@@ -2,6 +2,30 @@
 
 All notable changes to Vörwatch are documented here.
 
+## [0.11.0] - 2026-12-04
+
+### Added
+- **`vorwatch probe <your-site>`**: setup checks from the outside with curl and
+  openssl: security headers and content policy, old TLS, cookie flags, cross-origin
+  rules, open redirects, TRACE, and (on loopback only) exposed files. Reports what
+  is new or fixed since the last run. It is not a penetration test.
+- **Persistence watch**: new or changed cron jobs, systemd units and SSH keys.
+- **Setuid watch**: new setuid programs.
+- **Disk watch**: warns when a disk is 90% full.
+
+## [0.10.5]
+
+### Added
+- Certificate expiry watch, including the certificate nginx is actually serving
+  and failed renewal services.
+- Token watch: age of server tokens and Cloudflare token expiry. Off until
+  `VORWATCH_TOKEN_ENV_FILE` is set.
+
+### Fixed
+- Tailscale listening ports no longer reported as new.
+- SSH alerts skip your trusted address ranges.
+- Log lines with no client address are ignored.
+
 ## [0.10.3] - 2026-09-14
 
 ### Added

@@ -1,4 +1,4 @@
-# Vörwatch v0.10.3
+# Vörwatch v0.11.0
 
 **Vör's Watch** — lightweight, dependency-free VPS anomaly detection in a single bash script.
 
@@ -8,7 +8,6 @@ Vörwatch watches a Linux server for the signs that usually show up early in a c
 
 It does **not** ban, block, or auto-remediate anything. Every alert is a recommendation for you to review. That's a deliberate design choice, not a missing feature — see (#philosophy).
 
-<img width="994" height="579" alt="image" src="https://github.com/user-attachments/assets/7da10027-f54a-46cf-a11f-f64106ee1d58" />
 
 ---
 
@@ -26,6 +25,19 @@ It covers four broad areas:
 Everything it finds lands in a flat alert log, viewable as a text or JSON report, with optional email delivery (urgent findings immediately, everything else in a scheduled digest). It never takes action on your behalf — see [Philosophy](#philosophy).
 
 Sites behind a CDN or proxy can also configure a **trusted outbound CIDR allowlist** so first-seen-IP alerts stop firing on the CDN's own rotating edge ranges — see [Noise reduction](#noise-reduction).
+
+## Probe your own site
+
+```bash
+VORWATCH_PROBE_SITES="https://example.com" vorwatch probe https://example.com
+```
+
+Checks setup mistakes from the outside (headers, content policy, TLS, cookies,
+cross-origin rules, redirects). Only sites listed in `VORWATCH_PROBE_SITES` are
+probed. Exposed-file checks run only against loopback, so your own fail2ban rules
+do not ban you. It is not a penetration test.
+
+New in 0.11.0 on the host side: persistence, setuid and disk-space watches.
 
 ## Features
 
@@ -155,11 +167,11 @@ Scoped deliberately narrow: only your nginx **top-5 source IPs by request count*
 
 ```
 Top 5 source IPs by request count (risk 1-5, 5=critical, via AbuseIPDB):
-    115.187.232.43         35 requests  [risk 1]
-    74.7.243.194           38 requests  [risk 4] [bot: GPTBot]
-    3.99.128.211           17 requests  [risk 2]
-    216.73.217.6           8 requests   [risk 5]
-    34.56.201.30           5 requests   [risk 1]
+    198.51.100.10         35 requests  [risk 1]
+    198.51.100.50           38 requests  [risk 4] [bot: GPTBot]
+    198.51.100.30           17 requests  [risk 2]
+    198.51.100.20           8 requests   [risk 5]
+    198.51.100.40           5 requests   [risk 1]
 ```
 
 Note the risk score isn't just a function of volume — a low-traffic IP can still come back as high-risk if AbuseIPDB has real abuse reports against it, which raw request counts alone would never catch. It also isn't request-pattern-aware — large cloud IP ranges (AWS, Azure, GCP) that host legitimate crawlers alongside bad actors often score misleadingly high just for being on that shared infrastructure. That's what the `[bot: ...]` tag above is for: it's a separate, independent signal (the dominant user-agent for that IP, matched against `VORWATCH_KNOWN_BOT_UA_REGEX`) that tells you *why* an IP might be flagged despite being a known-good crawler like GPTBot, Googlebot, or ClaudeBot — a risk-4 GPTBot and a risk-4 unknown scanner are not the same thing, even though AbuseIPDB alone can't tell you that.
@@ -274,8 +286,8 @@ If email fails — bad key, network hiccup, whatever — it fails silently and n
 -- nginx (current log file only) --
   Requests logged:        449
   Top 5 source IPs by request count (risk 1-5, 5=critical, via AbuseIPDB):
-    115.187.232.43       35 requests  [risk 1]
-    74.7.243.194         38 requests  [risk 4] [bot: GPTBot]
+    198.51.100.10       35 requests  [risk 1]
+    198.51.100.50         38 requests  [risk 4] [bot: GPTBot]
   ...
 
 -- Package Vulnerabilities (OSV.dev, cached) --

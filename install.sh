@@ -27,6 +27,8 @@ fi
 
 install -m 755 "$SCRIPT_DIR/bin/vorwatch" /usr/local/bin/vorwatch
 echo "[OK] Installed /usr/local/bin/vorwatch"
+install -m 755 "$SCRIPT_DIR/bin/vorwatch-probe" /usr/local/bin/vorwatch-probe
+echo "[OK] Installed /usr/local/bin/vorwatch-probe"
 
 mkdir -p /etc/vorwatch
 

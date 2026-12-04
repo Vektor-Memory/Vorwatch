@@ -1,0 +1,100 @@
+#!/bin/bash
+# vorwatch probe: outside-in setup checks for YOUR OWN site. curl and openssl only. Read-only requests, spaced out.
+# Not a penetration test: it finds setup mistakes, not logic flaws. Idea of an outside-in pass credited to Strix (Apache-2.0); written fresh.
+# Usage: vorwatch probe https://example.com
+#   VORWATCH_PROBE_SITES   space-separated list of sites you own. Anything else is refused.
+#   VORWATCH_PROBE_RESOLVE IP to connect to (127.0.0.1 on the server itself)
+#   VORWATCH_PROBE_EXPOSED true = also ask for /.env, /.git and backups. Only on loopback: from outside, fail2ban can ban you.
+#   VORWATCH_DIR           where the last result is kept (default ~/.vorwatch)
+# Exit: 0 nothing new, 1 something new since the last run, 2 could not run.
+set -uo pipefail
+URL="${1:-}"; URL="${URL%/}"
+[[ "$URL" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || { echo "usage: vorwatch probe https://your-site" >&2; exit 2; }
+case " ${VORWATCH_PROBE_SITES:-} " in *" $URL "*) ;; *) echo "refused: $URL is not in VORWATCH_PROBE_SITES (list only sites you own)" >&2; exit 2 ;; esac
+SCHEME="${URL%%://*}"; HOSTPORT="${URL#*://}"; HOST="${HOSTPORT%%:*}"
+if [[ "$HOSTPORT" == *:* ]]; then PORT="${HOSTPORT##*:}"; elif [ "$SCHEME" = https ]; then PORT=443; else PORT=80; fi
+RESOLVE="${VORWATCH_PROBE_RESOLVE:-}"
+DIR="${VORWATCH_DIR:-$HOME/.vorwatch}"; mkdir -p "$DIR" || exit 2
+STATE="$DIR/probe-${HOST}-${PORT}.txt"
+FOUND=()
+add() { FOUND+=("$1"); }
+req() {  # req <path> [curl args...]
+  local p="$1"; shift; sleep "${VORWATCH_PROBE_DELAY:-1}"
+  curl -sS -m 15 ${RESOLVE:+--resolve "$HOST:$PORT:$RESOLVE"} -A "vorwatch-probe" "$@" "$URL$p" 2>/dev/null
+}
+
+HEAD="$(req / -D - -o /dev/null | tr -d '\r')"
+[ -n "$HEAD" ] || { echo "could not reach $URL" >&2; exit 2; }
+hdr() { printf '%s\n' "$HEAD" | grep -i "^$1:" | head -1 | cut -d: -f2- | sed 's/^ *//'; }
+
+# Headers and content policy
+if [ "$SCHEME" = https ] && [ -z "$(hdr strict-transport-security)" ]; then add "HIGH no HSTS header"; fi
+[ -n "$(hdr x-content-type-options)" ] || add "LOW no X-Content-Type-Options header"
+CSP="$(hdr content-security-policy)"
+if [ -z "$CSP" ]; then
+  [ -n "$(hdr content-security-policy-report-only)" ] && add "MEDIUM content policy is report-only: nothing is blocked" || add "MEDIUM no content security policy"
+else
+  [[ "$CSP" == *"'unsafe-eval'"* ]] && add "MEDIUM content policy allows unsafe-eval"
+  [[ "$CSP" =~ (default-src|script-src)[^\;]*[[:space:]](\*|https:)([[:space:]\;]|$) ]] && add "MEDIUM content policy allows scripts from any site"
+fi
+if [ -z "$(hdr x-frame-options)" ] && [[ "$CSP" != *frame-ancestors* ]]; then add "MEDIUM the page can be framed by other sites"; fi
+[[ "$(hdr server)" =~ /[0-9] ]] && add "LOW the Server header shows a version number"
+
+# Cookies
+while IFS= read -r c; do
+  [ -n "$c" ] || continue; name="${c%%=*}"; low="${c,,}"
+  [[ "$SCHEME" == https && "$low" != *secure* ]] && add "MEDIUM cookie $name has no Secure flag"
+  [[ "$low" != *httponly* ]] && add "LOW cookie $name has no HttpOnly flag"
+  [[ "$low" != *samesite* ]] && add "LOW cookie $name has no SameSite setting"
+done < <(printf '%s\n' "$HEAD" | grep -i '^set-cookie:' | sed 's/^[^:]*: *//')
+
+# Cross-origin: a stranger's origin must not be trusted
+C="$(req / -D - -o /dev/null -H 'Origin: https://probe.invalid' | tr -d '\r')"
+if printf '%s' "$C" | grep -qi '^access-control-allow-origin: *https://probe.invalid'; then
+  if printf '%s' "$C" | grep -qi '^access-control-allow-credentials: *true'; then add "HIGH any website can read signed-in responses (CORS)"; else add "MEDIUM any origin is echoed back (CORS)"; fi
+fi
+
+# Methods
+T="$(req / -X TRACE -o /dev/null -w '%{http_code}')"; [ "$T" = 200 ] && add "MEDIUM TRACE is allowed"
+
+# Open redirect through common parameters
+for q in next url redirect return; do
+  L="$(req "/?$q=https://probe.invalid/" -o /dev/null -w '%{redirect_url}')"
+  [[ "$L" == https://probe.invalid* ]] && add "HIGH open redirect through ?$q="
+done
+
+# Plain http should move to https
+if [ "$SCHEME" = https ] && [ "$PORT" = 443 ]; then
+  P="$(curl -sS -m 15 ${RESOLVE:+--resolve "$HOST:80:$RESOLVE"} -o /dev/null -w '%{http_code} %{redirect_url}' "http://$HOST/" 2>/dev/null)"
+  [[ "$P" == 200* ]] && add "HIGH the site is served over plain http too"
+fi
+
+# Old TLS
+if [ "$SCHEME" = https ]; then
+  for v in tls1 tls1_1; do
+    if echo | timeout 15 openssl s_client -connect "${RESOLVE:-$HOST}:$PORT" -servername "$HOST" "-$v" -cipher 'DEFAULT:@SECLEVEL=0' 2>/dev/null | grep -qE '^ *Cipher *(is|:) *[A-Z0-9_-]{5,}'; then add "MEDIUM old $v is accepted"; fi
+  done
+fi
+
+# Files that should never be served (loopback only)
+if [ "${VORWATCH_PROBE_EXPOSED:-false}" = true ]; then
+  if [[ "$RESOLVE" == 127.* || "$HOST" == localhost || "$HOST" == 127.* ]]; then
+    for pair in '/.env|^[A-Z_]+=' '/.git/HEAD|^ref: ' '/.git/config|^\[core\]' '/backup.sql|(CREATE TABLE|INSERT INTO)' '/wp-config.php.bak|DB_PASSWORD' '/.DS_Store|Bud1'; do
+      p="${pair%%|*}"; sign="${pair#*|}"
+      # the content must look like the real file: a friendly 200 error page does not count
+      req "$p" -f | head -c 4000 | grep -aqE "$sign" && add "HIGH $p is readable"
+    done
+  else
+    echo "note: exposed-file checks skipped, they run only against loopback (set VORWATCH_PROBE_RESOLVE=127.0.0.1 on the server)"
+  fi
+fi
+
+NOW="$(printf '%s\n' "${FOUND[@]:-}" | sed '/^$/d' | sort -u)"
+OLD="$(cat "$STATE" 2>/dev/null || true)"
+NEW="$(comm -23 <(printf '%s\n' "$NOW" | sed '/^$/d') <(printf '%s\n' "$OLD" | sed '/^$/d'))"
+FIXED="$(comm -13 <(printf '%s\n' "$NOW" | sed '/^$/d') <(printf '%s\n' "$OLD" | sed '/^$/d'))"
+printf '%s\n' "$NOW" > "$STATE"
+echo "vorwatch probe: $URL"
+if [ -z "$NOW" ]; then echo "  nothing found by these checks"; else while IFS= read -r l; do mark=" "; grep -qxF "$l" <<<"$NEW" && mark="+"; echo " $mark $l"; done <<<"$NOW"; fi
+[ -n "$FIXED" ] && while IFS= read -r l; do echo " - fixed: $l"; done <<<"$FIXED"
+[ -z "$NEW" ] && exit 0 || exit 1
