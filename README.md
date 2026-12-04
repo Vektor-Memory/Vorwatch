@@ -1,4 +1,4 @@
-# Vörwatch v0.11.0
+# Vörwatch v0.11.1
 
 **Vör's Watch** — lightweight, dependency-free VPS anomaly detection in a single bash script.
 

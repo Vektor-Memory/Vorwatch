@@ -2,6 +2,18 @@
 
 All notable changes to Vörwatch are documented here.
 
+## [0.11.1] - 2026-12-04
+
+### Fixed
+- `vorwatch check` no longer stops part way when no Cloudflare token is set,
+  so the checks after it run.
+- `vorwatch probe` runs after an npm install and reads its settings from the
+  config file.
+- `vorwatch-install` after an npm install now finds its files.
+- The installer stops with a message if it cannot copy a program.
+- The setup wizard works when run directly as root.
+- README: correct npm package name and clone address.
+
 ## [0.11.0] - 2026-12-04
 
 ### Added

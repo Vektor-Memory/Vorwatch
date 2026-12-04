@@ -17,7 +17,8 @@
 # ─────────────────────────────────────────────────────────────────────────
 set -uo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# resolve links first: npm runs this as "vorwatch-install", a link to this file
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 MODE="${1:-wizard}"
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -25,10 +26,15 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
-install -m 755 "$SCRIPT_DIR/bin/vorwatch" /usr/local/bin/vorwatch
-echo "[OK] Installed /usr/local/bin/vorwatch"
-install -m 755 "$SCRIPT_DIR/bin/vorwatch-probe" /usr/local/bin/vorwatch-probe
-echo "[OK] Installed /usr/local/bin/vorwatch-probe"
+for f in vorwatch vorwatch-probe; do
+  src="$SCRIPT_DIR/bin/$f"; dst="/usr/local/bin/$f"
+  if [ "$src" -ef "$dst" ]; then
+    chmod 755 "$src"   # npm already linked it here
+  else
+    install -m 755 "$src" "$dst" || { echo "[FAIL] could not install $dst" >&2; exit 1; }
+  fi
+  echo "[OK] Installed $dst"
+done
 
 mkdir -p /etc/vorwatch
 
@@ -50,7 +56,7 @@ elif [ "$MODE" != "skip-conf" ]; then
   echo "Press Enter on any question to accept the default shown."
   echo
 
-  read -rp "Data directory for baseline/alerts/state [/home/$SUDO_USER/vorwatch]: " ans
+  read -rp "Data directory for baseline/alerts/state [/home/${SUDO_USER:-$USER}/vorwatch]: " ans
   VORWATCH_DIR="${ans:-/home/${SUDO_USER:-$USER}/vorwatch}"
 
   read -rp "Check interval, cron syntax [*/15 * * * *]: " ans
