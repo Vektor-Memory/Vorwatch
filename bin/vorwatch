@@ -1,7 +1,7 @@
 #!/bin/bash
 set -uo pipefail
 
-VERSION="0.10.3"
+VERSION="0.11.0"
 
 CONFIG_FILE="${VORWATCH_CONFIG:-/etc/vorwatch/vorwatch.conf}"
 [ -f "$CONFIG_FILE" ] && source "$CONFIG_FILE"
@@ -115,7 +115,7 @@ EMAIL_URGENT_STATE="$DIR/email-urgent-state.txt"
 EMAIL_FREQUENCY="${VORWATCH_EMAIL_FREQUENCY:-monday}"
 case "$EMAIL_FREQUENCY" in
   daily) DEFAULT_EMAIL_CRON="0 22 * * *" ;;
-  *)     DEFAULT_EMAIL_CRON="0 22 * * 0" ;;  # Sun 22:00 UTC = Mon 08:00 AEST (Brisbane, no DST)
+  *)     DEFAULT_EMAIL_CRON="0 22 * * 0" ;;  # Sunday 22:00 UTC
 esac
 EMAIL_CRON="${VORWATCH_EMAIL_CRON:-$DEFAULT_EMAIL_CRON}"
 
@@ -189,7 +189,9 @@ check_urgent_and_notify() {
     "nginx_volume|High request volume" \
     "nginx_scan|Path-scanning pattern" \
     "rootkit|Rootkit scan" \
-    "kev|Known Exploited Vulnerabilities"
+    "kev|Known Exploited Vulnerabilities" \
+    "cert|CERT-WATCH:" \
+    "token|TOKEN-WATCH:"
   do
     cat="${pair%%|*}"
     pattern="${pair#*|}"
@@ -500,6 +502,9 @@ check_listening_ports() {
       owner=$(echo "$current" | grep -F "$portspec" | grep -oE "$EPHEMERAL_PORT_PROCS" | head -1)
       [ -n "$owner" ] && continue
     fi
+    if [[ "$ip" == *"%tailscale0" ]] && echo "$current" | grep -F "$portspec" | grep -q '"tailscaled"'; then
+      continue
+    fi
     filtered="${filtered}${portspec} "
   done <<< "$new"
   [ -n "$filtered" ] && alert "New listening port(s) not in baseline: $filtered"
@@ -597,7 +602,7 @@ check_recent_auth_against_blocklist() {
   recent_ips=$(sudo journalctl -u ssh --since "1 hour ago" 2>/dev/null | grep -oE 'from [0-9.]+' | awk '{print $2}' | sort -u)
   while read -r ip; do
     [ -z "$ip" ] && continue
-    ip_in_blocklist "$ip" && alert "SSH attempt in the last hour from a KNOWN-BAD IP (public blocklist): $ip"
+    ip_in_blocklist "$ip" && ! ip_in_trusted "$ip" && alert "SSH attempt in the last hour from a KNOWN-BAD IP (public blocklist): $ip"
   done <<< "$recent_ips"
 }
 
@@ -778,7 +783,7 @@ check_nginx_anomalies() {
   echo "$recent" | awk '{print $1}' | sort | uniq -c | sort -rn | \
     awk -v th="$NGINX_REQ_THRESHOLD" '$1+0 >= th {print $1" "$2}' | \
   while read -r count ip; do
-    [ -z "$ip" ] && continue
+    [ -z "$ip" ] || [ "$ip" = "-" ] && continue
     ip_in_trusted "$ip" && continue
     alert "High request volume from $ip: $count requests in recent nginx log window (threshold $NGINX_REQ_THRESHOLD) - RECOMMENDATION: review; if malicious, ban manually (e.g. 'sudo ufw deny from $ip', or via your fail2ban nginx jail if one is configured: 'sudo fail2ban-client set <jail> banip $ip')"
   done
@@ -786,7 +791,7 @@ check_nginx_anomalies() {
   echo "$recent" | awk '$9==404 {print $1}' | sort | uniq -c | sort -rn | \
     awk -v th="$NGINX_404_THRESHOLD" '$1+0 >= th {print $1" "$2}' | \
   while read -r count ip; do
-    [ -z "$ip" ] && continue
+    [ -z "$ip" ] || [ "$ip" = "-" ] && continue
     ip_in_trusted "$ip" && continue
     alert "Path-scanning pattern from $ip: $count distinct 404s in recent nginx log window (threshold $NGINX_404_THRESHOLD) - RECOMMENDATION: review; if malicious, ban manually (e.g. 'sudo ufw deny from $ip', or via your fail2ban nginx jail if one is configured: 'sudo fail2ban-client set <jail> banip $ip')"
   done
@@ -810,7 +815,7 @@ check_nginx_anomalies() {
   adaptive_scanners=$(echo "$recent" | awk '$9 ~ /^(404|403|400)$/ {print $1, $7}' | sort -u | awk '{count[$1]++} END {for (ip in count) if (count[ip] >= 15) print ip, count[ip]}')
   if [ -n "$adaptive_scanners" ]; then
     while read -r ip count; do
-      [ -z "$ip" ] && continue
+      [ -z "$ip" ] || [ "$ip" = "-" ] && continue
       ip_in_trusted "$ip" && continue
       alert "CRITICAL: Autonomous/Adaptive scan detected. IP $ip hit $count distinct missing or forbidden paths within the log window."
       log_ban_candidate "$ip" "adaptive-scan-velocity"
@@ -964,6 +969,177 @@ check_vulnerabilities() {
   fi
 }
 
+# --- Certificate expiry watch (added in 0.10.3) ---
+CERT_WARN_DAYS="${VORWATCH_CERT_WARN_DAYS:-14}"
+CERT_HOSTS="${VORWATCH_CERT_HOSTS:-}"
+CERT_RENEW_UNITS="${VORWATCH_CERT_RENEW_UNITS:-certbot.service snap.certbot.renew.service}"
+CERT_LIVE_DIR="${VORWATCH_CERT_LIVE_DIR:-/etc/letsencrypt/live}"
+
+cert_days_left() {
+  local ts
+  ts=$(date -d "$1" +%s 2>/dev/null) || return 1
+  echo $(( (ts - $(date +%s)) / 86400 ))
+}
+
+# Warns CERT_WARN_DAYS before expiry for (1) every certificate certbot holds on
+# disk, (2) the certificate nginx is actually serving for each vhost name (catches
+# a renewed cert that was never reloaded), and (3) renewal units left in a failed
+# state. Extra hosts: VORWATCH_CERT_HOSTS="name[=addr:port] ..." (default addr
+# 127.0.0.1:443). Alerts start with CERT-WATCH: and are emailed as urgent.
+check_cert_expiry() {
+  local f name end days entry host addr u hosts
+  for f in $(sudo -n find "$CERT_LIVE_DIR" -mindepth 2 -maxdepth 2 -name cert.pem 2>/dev/null); do
+    name=$(basename "$(dirname "$f")")
+    end=$(sudo -n openssl x509 -noout -enddate -in "$f" 2>/dev/null | cut -d= -f2) || true
+    [ -n "$end" ] || continue
+    days=$(cert_days_left "$end") || continue
+    if [ "$days" -lt 0 ]; then
+      alert "CERT-WATCH: $name EXPIRED $(( -days )) day(s) ago (certificate on disk, $end)"
+    elif [ "$days" -le "$CERT_WARN_DAYS" ]; then
+      alert "CERT-WATCH: $name expires in ${days} day(s) (certificate on disk, $end) - renewal has not happened"
+    fi
+  done
+  hosts="$CERT_HOSTS"
+  if [ -z "$hosts" ]; then
+    hosts=$(sudo -n grep -rhoE 'server_name +[^;]+' /etc/nginx/sites-enabled /etc/nginx/conf.d 2>/dev/null | sed 's/^server_name *//' | xargs -n1 2>/dev/null | grep -E '^[A-Za-z0-9-]+([.][A-Za-z0-9-]+)+$' | sort -u | paste -sd' ') || true
+  fi
+  for entry in $hosts; do
+    host="${entry%%=*}"
+    addr="127.0.0.1:443"
+    [ "$entry" != "$host" ] && addr="${entry#*=}"
+    end=$(echo | timeout 10 openssl s_client -connect "$addr" -servername "$host" 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2) || true
+    if [ -z "$end" ]; then
+      echo "[$DATE] ROUTINE: cert check: no certificate served for $host at $addr" >> "$LOG"
+      continue
+    fi
+    days=$(cert_days_left "$end") || continue
+    if [ "$days" -lt 0 ]; then
+      alert "CERT-WATCH: $host is SERVING AN EXPIRED certificate ($end)"
+    elif [ "$days" -le "$CERT_WARN_DAYS" ]; then
+      alert "CERT-WATCH: $host is serving a certificate that expires in ${days} day(s) ($end) - nginx may need a reload"
+    fi
+  done
+  for u in $CERT_RENEW_UNITS; do
+    if systemctl is-failed --quiet "$u" 2>/dev/null; then
+      alert "CERT-WATCH: renewal service $u is in a failed state (see journalctl -u $u)"
+    fi
+  done
+  return 0
+}
+
+# --- Token watch (added in 0.10.4) ---
+# Reads token values from your .env WITHOUT printing or copying them. A Cloudflare token is sent only to Cloudflare, to check it.
+# (1) age: stores only a 12-char sha256 prefix + first-seen date; alerts when a token is older than
+#     TOKEN_MAX_AGE_DAYS (a changed value resets the clock, so rotating clears the alert).
+# (2) Cloudflare: verifies the token is active and warns TOKEN_WARN_DAYS before its expires_on date
+#     (API checked once a week, Sunday 22:xx UTC, the same time as the combined report). Alerts start with TOKEN-WATCH: and are emailed as urgent.
+TOKEN_ENV_FILE="${VORWATCH_TOKEN_ENV_FILE:-}"   # off until you point it at your .env file
+TOKEN_WATCH_NAMES="${VORWATCH_TOKEN_NAMES:-CF_API_TOKEN}"
+TOKEN_MAX_AGE_DAYS="${VORWATCH_TOKEN_MAX_AGE_DAYS:-90}"
+TOKEN_WARN_DAYS="${VORWATCH_TOKEN_WARN_DAYS:-14}"
+TOKEN_AGE_STATE="$DIR/token-age.txt"
+TOKEN_CF_STAMP="$DIR/.token-cf-last"
+TOKEN_CF_DOW="${VORWATCH_TOKEN_CF_DOW:-7}"    # 1=Mon .. 7=Sun (UTC)
+TOKEN_CF_HOUR="${VORWATCH_TOKEN_CF_HOUR:-22}"  # UTC hour
+
+check_token_expiry() {
+  local name val hash prev prev_hash first now age cf st exp days
+  [ -r "$TOKEN_ENV_FILE" ] || return 0
+  touch "$TOKEN_AGE_STATE" 2>/dev/null || return 0
+  now=$(date +%s)
+  for name in $TOKEN_WATCH_NAMES; do
+    val=$(grep -E "^${name}=" "$TOKEN_ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2- | tr -d "\"'") || true
+    [ -n "$val" ] || continue
+    hash=$(printf '%s' "$val" | sha256sum | cut -c1-12)
+    prev=$(grep "^$name " "$TOKEN_AGE_STATE" 2>/dev/null | tail -1)
+    prev_hash=$(echo "$prev" | awk '{print $2}')
+    first=$(echo "$prev" | awk '{print $3}')
+    if [ "$prev_hash" != "$hash" ] || [ -z "$first" ]; then
+      first=$now
+      { grep -v "^$name " "$TOKEN_AGE_STATE" 2>/dev/null || true; echo "$name $hash $first"; } > "$TOKEN_AGE_STATE.tmp"
+      mv "$TOKEN_AGE_STATE.tmp" "$TOKEN_AGE_STATE"
+    fi
+    age=$(( (now - first) / 86400 ))
+    if [ "$age" -ge "$TOKEN_MAX_AGE_DAYS" ]; then
+      alert "TOKEN-WATCH: $name has not been rotated for ${age} day(s) (policy ${TOKEN_MAX_AGE_DAYS}) - RECOMMENDATION: rotate it and update the vault"
+    fi
+    if [ "$name" = "CF_API_TOKEN" ]; then
+      [ "$(date -u +%u)" = "$TOKEN_CF_DOW" ] && [ "$(date -u +%H)" = "$TOKEN_CF_HOUR" ] || continue
+      find "$TOKEN_CF_STAMP" -mmin -1440 2>/dev/null | grep -q . && continue
+      cf=$(curl -s --max-time 15 -H "Authorization: Bearer $val" https://api.cloudflare.com/client/v4/user/tokens/verify 2>/dev/null) || true
+      [ -n "$cf" ] || continue
+      touch "$TOKEN_CF_STAMP" 2>/dev/null || true
+      st=$(echo "$cf" | python3 -c 'import sys,json
+try:
+    d=json.load(sys.stdin)
+    r=d.get("result") or {}
+    if not d.get("success"):
+        print("invalid|")
+    else:
+        print((r.get("status") or "unknown")+"|"+(r.get("expires_on") or ""))
+except Exception:
+    print("unparsed|")' 2>/dev/null) || true
+      exp="${st#*|}"; st="${st%%|*}"
+      case "$st" in
+        active) : ;;
+        unparsed|unknown|"") echo "[$DATE] ROUTINE: token check: Cloudflare verify not conclusive" >> "$LOG" ;;
+        *) alert "TOKEN-WATCH: Cloudflare API token is not valid (status: $st) - RECOMMENDATION: check the token in the Cloudflare dashboard" ;;
+      esac
+      if [ "$st" = "active" ] && [ -n "$exp" ]; then
+        days=$(( ( $(date -d "$exp" +%s 2>/dev/null || echo "$now") - now ) / 86400 ))
+        if [ "$days" -le "$TOKEN_WARN_DAYS" ]; then
+          alert "TOKEN-WATCH: Cloudflare API token expires in ${days} day(s) ($exp) - RECOMMENDATION: create a replacement and update the vault"
+        fi
+      fi
+    fi
+  done
+  return 0
+}
+# --- end token watch ---
+
+# --- Persistence, setuid and disk watch (added in 0.11.0) ---
+# Recommend-only, like everything else. The first run records what is there and stays quiet.
+PERSIST_PATHS="${VORWATCH_PERSIST_PATHS:-/etc/cron.d /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /var/spool/cron/crontabs /etc/systemd/system /etc/rc.local /etc/ld.so.preload /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys}"
+PERSIST_STATE="$DIR/persistence-state.txt"
+SUID_ROOTS="${VORWATCH_SUID_ROOTS:-/usr /bin /sbin /opt /tmp /var/tmp /dev/shm /home}"
+SUID_STATE="$DIR/suid-state.txt"
+DISK_WARN_PCT="${VORWATCH_DISK_WARN_PCT:-90}"
+
+# compare_state <state file> <new list> <message>: alerts once for every line not seen before
+compare_state() {
+  local state="$1" now="$2" msg="$3" line
+  if [ -f "$state" ]; then
+    while IFS= read -r line; do
+      [ -n "$line" ] && alert "$msg ${line##*  }"
+    done < <(comm -13 <(sort "$state") <(printf '%s\n' "$now" | sort))
+  fi
+  printf '%s\n' "$now" > "$state"
+}
+
+check_persistence() {
+  local now
+  # shellcheck disable=SC2086
+  now=$( { sudo -n find $PERSIST_PATHS -maxdepth 2 -type f -exec sha256sum {} + 2>/dev/null || find $PERSIST_PATHS -maxdepth 2 -type f -exec sha256sum {} + 2>/dev/null; } | sort -k2 )
+  compare_state "$PERSIST_STATE" "$now" "PERSISTENCE-WATCH: new or changed start-up file (cron, service or SSH key) -"
+}
+
+check_suid() {
+  local now
+  # shellcheck disable=SC2086
+  now=$( { sudo -n find $SUID_ROOTS -xdev -type f -perm -4000 2>/dev/null || find $SUID_ROOTS -xdev -type f -perm -4000 2>/dev/null; } | sort )
+  compare_state "$SUID_STATE" "$now" "SUID-WATCH: new setuid program -"
+}
+
+check_disk_space() {
+  local pct mount
+  while read -r pct mount; do
+    pct="${pct%\%}"
+    [[ "$pct" =~ ^[0-9]+$ ]] && [ "$pct" -ge "$DISK_WARN_PCT" ] && alert "DISK-WATCH: $mount is ${pct}% full - logs and backups may start failing"
+  done < <(df -P -x tmpfs -x devtmpfs -x squashfs -x overlay 2>/dev/null | awk 'NR>1{print $5, $6}')
+  return 0
+}
+# --- end persistence watch ---
+
 cmd_check() {
   RUN_ALERTS=""
   refresh_blocklist
@@ -989,6 +1165,11 @@ cmd_check() {
   check_dropper_files
   check_dns_anomalies
   check_vulnerabilities
+  check_cert_expiry
+  check_token_expiry
+  check_persistence
+  check_suid
+  check_disk_space
   prune_seen_ips
   check_urgent_and_notify
   return 0
@@ -1702,6 +1883,7 @@ case "${1:-help}" in
   status)    shift; cmd_status "$@" ;;
   install)   shift; cmd_install "$@" ;;
   uninstall) shift; cmd_uninstall "$@" ;;
+  probe)     shift; exec "$(dirname "$(readlink -f "$0")")/vorwatch-probe" "$@" ;;
   version|--version|-v) cmd_version ;;
   help|--help|-h|*) cmd_help ;;
 esac
