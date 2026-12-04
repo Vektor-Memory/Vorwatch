@@ -26,18 +26,52 @@ Everything it finds lands in a flat alert log, viewable as a text or JSON report
 
 Sites behind a CDN or proxy can also configure a **trusted outbound CIDR allowlist** so first-seen-IP alerts stop firing on the CDN's own rotating edge ranges — see [Noise reduction](#noise-reduction).
 
+## New in 0.11.0
+
+| Added | What it does |
+|---|---|
+| `vorwatch probe <site>` | Checks your own site from the outside for setup mistakes |
+| Persistence watch | New or changed cron jobs, systemd units, `rc.local`, `ld.so.preload` and SSH keys |
+| Setuid watch | New setuid programs |
+| Disk watch | A disk at or above 90% |
+| Certificate watch | Certificates close to expiry, including the one nginx is serving |
+| Token watch | Tokens not rotated, and Cloudflare token expiry (off until configured) |
+
+The first `vorwatch check` records the cron jobs, services, keys and setuid
+programs already present and stays quiet about them. Review them yourself once.
+
 ## Probe your own site
 
 ```bash
 VORWATCH_PROBE_SITES="https://example.com" vorwatch probe https://example.com
 ```
 
-Checks setup mistakes from the outside (headers, content policy, TLS, cookies,
-cross-origin rules, redirects). Only sites listed in `VORWATCH_PROBE_SITES` are
-probed. Exposed-file checks run only against loopback, so your own fail2ban rules
-do not ban you. It is not a penetration test.
+Example output (`+` marks what is new since the last run):
 
-New in 0.11.0 on the host side: persistence, setuid and disk-space watches.
+```text
+vorwatch probe: https://example.com
+ + MEDIUM content policy is report-only: nothing is blocked
+   LOW the Server header shows a version number
+ - fixed: HIGH no HSTS header
+```
+
+| Check | Reports |
+|---|---|
+| Security headers | Missing HSTS or `X-Content-Type-Options`, framing allowed, version shown |
+| Content policy | Missing, report-only, `unsafe-eval`, scripts from any site |
+| Cookies | Missing `Secure`, `HttpOnly` or `SameSite` |
+| Cross-origin | Another website's origin is trusted |
+| Redirects and methods | Open redirect through common parameters, `TRACE` allowed |
+| TLS and http | TLS 1.0 or 1.1 accepted, site also served over plain http |
+| Exposed files | `.env`, `.git`, database dump and config backups (loopback only) |
+
+- Only sites listed in `VORWATCH_PROBE_SITES` are probed. Probe only sites you own.
+- Exposed-file checks need `VORWATCH_PROBE_EXPOSED=true` and
+  `VORWATCH_PROBE_RESOLVE=127.0.0.1`, run on the server itself, so your own
+  fail2ban rules do not ban you.
+- Exit code: `0` nothing new, `1` something new, `2` could not run. Suits cron.
+- It is **not** a penetration test: it cannot find flaws in how your application
+  behaves, such as one user reading another's data.
 
 ## Features
 
@@ -114,6 +148,7 @@ vorwatch report today   # see what's happened
 | `vorwatch status` | One-line health check of the monitor itself |
 | `vorwatch install` | Install cron job(s) — check always installs; email digest installs only if configured |
 | `vorwatch uninstall` | Remove cron job(s) |
+| `vorwatch probe <url>` | Outside-in setup checks on a site you own |
 | `vorwatch version` | Print version |
 | `vorwatch help` | Full usage |
 
@@ -160,6 +195,20 @@ All settings live in `/etc/vorwatch/vorwatch.conf` — plain shell variable assi
 | `VORWATCH_CF_EDGE_SCAN` | `true` | Toggles the edge-probe check on/off (only active if the token/zone above are set) |
 | `VORWATCH_CF_EDGE_WINDOW_MIN` | `15` | Minutes of edge traffic to query per check |
 | `VORWATCH_REPORT_EXCLUDE_IPS` | unset | Comma-separated IPs to exclude from the nginx top-5 source IP list in reports (e.g. your own known-safe IP, so it doesn't crowd out real signal) |
+| `VORWATCH_PERSIST_PATHS` | cron, systemd, SSH key paths | Folders and files watched for new start-up entries |
+| `VORWATCH_SUID_ROOTS` | `/usr /bin /sbin /opt /tmp /var/tmp /dev/shm /home` | Where to look for new setuid programs |
+| `VORWATCH_DISK_WARN_PCT` | `90` | Disk fill level that raises an alert |
+| `VORWATCH_CERT_WARN_DAYS` | `14` | Days of warning before a certificate expires |
+| `VORWATCH_CERT_HOSTS` | names from nginx | Extra hosts to check, as `name[=addr:port]` |
+| `VORWATCH_TOKEN_ENV_FILE` | unset | Your `.env` file. Token watch is off until set |
+| `VORWATCH_TOKEN_NAMES` | `CF_API_TOKEN` | Variable names to watch in that file |
+| `VORWATCH_TOKEN_MAX_AGE_DAYS` | `90` | Alert when a token has not changed for this long |
+| `VORWATCH_TOKEN_WARN_DAYS` | `14` | Days of warning before a Cloudflare token expires |
+| `VORWATCH_PROBE_SITES` | unset | Space-separated sites you own that `probe` may check |
+| `VORWATCH_PROBE_RESOLVE` | unset | IP to connect to, such as `127.0.0.1` on the server |
+| `VORWATCH_PROBE_EXPOSED` | `false` | Also ask for files that should never be served (loopback only) |
+
+Token watch reads values without printing them. A Cloudflare token is sent only to Cloudflare, to check it.
 
 ## IP reputation scoring
 
