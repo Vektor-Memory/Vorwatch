@@ -110,8 +110,8 @@ Nothing else required for the core checks. No package manager dependencies, no r
 ## Install
 
 ```bash
-git clone https://github.com/vektormemory/vorwatch.git
-cd vorwatch
+git clone https://github.com/Vektor-Memory/Vorwatch.git
+cd Vorwatch
 sudo bash install.sh
 ```
 
@@ -122,7 +122,7 @@ Prefer no prompts? `sudo bash install.sh --defaults` copies `vorwatch.conf.examp
 ### npm
 
 ```bash
-npm install -g vorwatch
+sudo npm install -g @vektormemory/vorwatch
 sudo vorwatch-install
 ```
 
