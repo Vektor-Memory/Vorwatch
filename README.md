@@ -26,7 +26,7 @@ Everything it finds lands in a flat alert log, viewable as a text or JSON report
 
 Sites behind a CDN or proxy can also configure a **trusted outbound CIDR allowlist** so first-seen-IP alerts stop firing on the CDN's own rotating edge ranges — see [Noise reduction](#noise-reduction).
 
-## New in 0.11.0
+## New in 0.11.1
 
 | Added | What it does |
 |---|---|
