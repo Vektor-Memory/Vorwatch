@@ -1,5 +1,10 @@
 # Vörwatch v0.11.1
 
+<img width="1600" height="860" alt="image" src="https://github.com/user-attachments/assets/7cef02ac-af8c-4246-b601-432ddba62515" />
+<img width="1600" height="860" alt="image" src="https://github.com/user-attachments/assets/6739a033-5938-4975-af6b-768b51d09cc6" />
+
+
+
 **Vör's Watch** — lightweight, dependency-free VPS anomaly detection in a single bash script.
 
 Named for Vör, the Old Norse goddess of vigilant awareness, described in the Prose Edda as "wise and inquiring, so that nothing can be concealed from her."
