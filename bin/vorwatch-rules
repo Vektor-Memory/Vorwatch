@@ -1,0 +1,94 @@
+#!/bin/bash
+# vorwatch rules: "N matching log lines from one address within M minutes". Reads logs only, never blocks anything.
+# Ideas credited to CrowdSec (leaky buckets, explain, simulation, rule tests); written fresh in bash and awk.
+#   vorwatch rules                       print matches as: rule<TAB>tag<TAB>address<TAB>count<TAB>minutes<TAB>label
+#   vorwatch rules --simulate FILE KIND  run the rules over an old log (KIND: nginx, ssh or sudo); nothing is recorded
+#   vorwatch rules --explain ADDRESS     show the log lines each rule counted for that address
+# Rules file: VORWATCH_RULES (default /etc/vorwatch/rules.conf). One rule per line, fields split by two or more spaces:
+#   name  kind  count  minutes  tag  extended-regex
+# Labels: VORWATCH_ADDRESS_LABELS = your own "cidr label" file (for example country or network lists). Nothing is downloaded.
+set -uo pipefail
+RULES="${VORWATCH_RULES:-/etc/vorwatch/rules.conf}"
+LINES="${VORWATCH_RULE_LINES:-20000}"
+LABELS="${VORWATCH_ADDRESS_LABELS:-}"
+
+default_rules() {
+  cat <<'EOF'
+ssh-password-guessing  ssh  6  10  T1110  Failed password for
+ssh-user-guessing  ssh  6  10  T1110.001  Invalid user .* from
+sudo-failures  sudo  3  10  T1548.003  authentication failure|incorrect password attempt
+web-login-guessing  nginx  15  5  T1110  "POST [^"]*(login|signin|wp-login|auth)[^"]*" (401|403)
+web-scanning  nginx  25  5  T1595  " (404|403) [0-9]+
+web-server-errors  nginx  30  5  T1499  " 5[0-9][0-9] [0-9]+
+web-sql-injection  nginx  3  10  T1190  "(get|post|head) [^"]*(union(\+|%20|/\*\*/)+(all(\+|%20)+)?select|information_schema|(%27|')(\+|%20)*(or|and)(\+|%20)+[%0-9a-z']+(=|%3d)|sleep(\(|%28)[0-9]|benchmark(\(|%28))
+web-script-injection  nginx  3  10  T1190  "(get|post|head) [^"]*((<|%3c)(script|svg|iframe|img)|javascript(:|%3a)|on(error|load)(=|%3d))
+EOF
+}
+rules() { if [ -r "$RULES" ]; then cat "$RULES"; else default_rules; fi | grep -vE '^[[:space:]]*(#|$)' | tr -d '\r'; }
+
+log_lines() {   # <kind>
+  case "$1" in
+    nginx) tail -n "$LINES" "${VORWATCH_NGINX_LOG:-/var/log/nginx/access.log}" 2>/dev/null || sudo -n tail -n "$LINES" "${VORWATCH_NGINX_LOG:-/var/log/nginx/access.log}" 2>/dev/null ;;
+    ssh|sudo)
+      local f="${VORWATCH_AUTH_LOG:-}"
+      if [ -n "$f" ]; then tail -n "$LINES" "$f" 2>/dev/null
+      elif command -v journalctl >/dev/null 2>&1; then
+        if [ "$1" = ssh ]; then sudo -n journalctl -t sshd -t sshd-session -o short-iso --since "-1 day" --no-pager 2>/dev/null | tail -n "$LINES"
+        else sudo -n journalctl -t sudo -o short-iso --since "-1 day" --no-pager 2>/dev/null | tail -n "$LINES"; fi
+      fi ;;
+  esac
+}
+
+# reads log lines, prints "address count" for each address that reached the count inside the window
+match() {   # <regex> <count> <minutes> [explain address]
+  RE="$1" awk -v need="$2" -v mins="$3" -v want="${4:-}" '
+    function days(y,m,d,   a,yy,mm) { a=int((14-m)/12); yy=y+4800-a; mm=m+12*a-3; return d+int((153*mm+2)/5)+365*yy+int(yy/4)-int(yy/100)+int(yy/400) }
+    function month(s) { return (index("JanFebMarAprMayJunJulAugSepOctNovDec", s)+2)/3 }
+    function stamp(l,   t,p) {
+      if (match(l, /\[[0-9][0-9]\/[A-Z][a-z][a-z]\/[0-9][0-9][0-9][0-9]:[0-9][0-9]:[0-9][0-9]/)) { t=substr(l,RSTART+1,RLENGTH-1); return days(substr(t,8,4), month(substr(t,4,3)), substr(t,1,2))*1440 + substr(t,13,2)*60 + substr(t,16,2) }
+      if (match(l, /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]/)) { t=substr(l,RSTART,RLENGTH); return days(substr(t,1,4), substr(t,6,2), substr(t,9,2))*1440 + substr(t,12,2)*60 + substr(t,15,2) }
+      if (match(l, /^[A-Z][a-z][a-z] +[0-9]+ [0-9][0-9]:[0-9][0-9]/)) { split(substr(l,RSTART,RLENGTH), p, /[ :]+/); return days(2000, month(p[1]), p[2])*1440 + p[3]*60 + p[4] }
+      return -1 }
+    function who(l,   p) {
+      if (match(l, / from [0-9a-fA-F.:]+/)) return substr(l,RSTART+6,RLENGTH-6)
+      if (match(l, /rhost=[0-9a-fA-F.:]+/)) return substr(l,RSTART+6,RLENGTH-6)
+      split(l, p, " "); if (p[1] ~ /^([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+|[0-9a-fA-F]*:[0-9a-fA-F:]+)$/) return p[1]
+      if (match(l, /user=[A-Za-z0-9_.-]+/)) return substr(l,RSTART+5,RLENGTH-5)
+      if (match(l, /sudo(\[[0-9]+\])?: +[A-Za-z0-9_.-]+/)) { split(substr(l,RSTART,RLENGTH), p, /: +/); return p[2] }
+      return "" }
+    $0 ~ ENVIRON["RE"] || tolower($0) ~ ENVIRON["RE"] {
+      a=who($0); t=stamp($0); if (a=="" || t<0 || a=="127.0.0.1" || a=="::1") next
+      if (want!="") { if (a==want) print "    " substr($0,1,220); next }
+      n[a]++; q[a, n[a]]=t; if (!(a in head)) head[a]=1
+      while (t - q[a, head[a]] >= mins) { delete q[a, head[a]]; head[a]++ }
+      c=n[a]-head[a]+1; if (c>best[a]) best[a]=c }
+    END { if (want=="") for (a in best) if (best[a]>=need) print a, best[a] }'
+}
+
+label() {   # <ipv4> -> the first matching label
+  [ -r "$LABELS" ] || return 0
+  awk -v ip="$1" 'function num(s,  p) { split(s,p,"."); return p[1]*16777216+p[2]*65536+p[3]*256+p[4] }
+    BEGIN { if (ip !~ /^[0-9.]+$/) exit }
+    $1 ~ /^[0-9.]+\/[0-9]+$/ { split($1,c,"/"); size=2^(32-c[2]); if (int(num(ip)/size)==int(num(c[1])/size)) { $1=""; sub(/^ /,""); print; exit } }' "$LABELS"
+}
+
+run() {   # [kind file] [explain address]
+  local only="${1:-}" file="${2:-}" explain="${3:-}" name kind need mins tag re out a c
+  while IFS= read -r line; do
+    read -r name kind need mins tag re <<< "$(printf '%s' "$line" | sed -E 's/  +/\t/g' | awk -F'\t' '{print $1" "$2" "$3" "$4" "$5" "$6}')"
+    re=$(printf '%s' "$line" | sed -E 's/^([^ ]+ +){5}//')
+    [[ "$need" =~ ^[0-9]+$ && "$mins" =~ ^[0-9]+$ && -n "$re" ]] || { echo "skipped bad rule: $name" >&2; continue; }
+    [ -z "$only" ] || [ "$only" = "$kind" ] || continue
+    out=$(if [ -n "$file" ]; then cat "$file"; else log_lines "$kind"; fi | match "$re" "$need" "$mins" "$explain")
+    [ -n "$out" ] || continue
+    if [ -n "$explain" ]; then echo "$name ($tag), counts $need in $mins min:"; printf '%s\n' "$out" | tail -n 20
+    else while read -r a c; do printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$tag" "$a" "$c" "$mins" "$(label "$a")"; done <<< "$out"; fi
+  done < <(rules)
+}
+
+case "${1:-}" in
+  "") run ;;
+  --simulate) [ -r "${2:-}" ] && [ -n "${3:-}" ] || { echo "usage: vorwatch rules --simulate FILE nginx|ssh|sudo" >&2; exit 2; }; run "$3" "$2" ;;
+  --explain) [ -n "${2:-}" ] || { echo "usage: vorwatch rules --explain ADDRESS" >&2; exit 2; }; run "" "" "$2" ;;
+  *) echo "usage: vorwatch rules [--simulate FILE KIND | --explain ADDRESS]" >&2; exit 2 ;;
+esac

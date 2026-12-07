@@ -1,7 +1,7 @@
 #!/bin/bash
 set -uo pipefail
 
-VERSION="0.11.1"
+VERSION="0.12.0"
 
 CONFIG_FILE="${VORWATCH_CONFIG:-/etc/vorwatch/vorwatch.conf}"
 [ -f "$CONFIG_FILE" ] && source "$CONFIG_FILE"
@@ -136,7 +136,40 @@ warn()  { echo "${C_YELLOW}[WARN]${C_RESET} $1"; }
 bad()   { echo "${C_RED}[FAIL]${C_RESET} $1"; }
 info()  { echo "${C_DIM}$1${C_RESET}"; }
 
+# allow.txt lines: "YYYY-MM-DD text". Alerts containing the text are set aside until that date.
+_allowed() {
+  [ -f "$DIR/allow.txt" ] || return 1
+  local until text today
+  today=$(date '+%Y-%m-%d')
+  while read -r until text || [ -n "$until" ]; do
+    text="${text%$'\r'}"
+    [[ "$until" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && [ -n "$text" ] || continue
+    [[ ! "$today" > "$until" && "$1" == *"$text"* ]] && return 0
+  done < "$DIR/allow.txt"
+  return 1
+}
+
+_attack_tag() {
+  case "$1" in
+    *"KNOWN-BAD IP"*) echo T1078 ;;
+    *"threat blocklist"*) echo T1071 ;;
+    *"Path-scanning"*|*"Adaptive scan"*) echo T1595 ;;
+    *"Suspicious process"*|PROCESS-WATCH*) echo T1059 ;;
+    PERSISTENCE-WATCH*) echo T1053 ;;
+    SUID-WATCH*) echo T1548.001 ;;
+    *"Sudo rule"*) echo T1548.003 ;;
+    *"UID 0"*|*"empty password"*|*"added account"*) echo T1136 ;;
+    *"Credential exposure"*) echo T1552.001 ;;
+    HIDDEN-WATCH*|*"Rootkit scan"*) echo T1014 ;;
+    *"history"*) echo T1070.003 ;;
+    *"New listening port"*) echo T1571 ;;
+  esac
+}
+
 alert() {
+  if _allowed "$1"; then echo "[$DATE] ALLOWED: $1" >> "$DIR/allowed.log"; return 0; fi
+  local tag=""; [ "$ATTACK_TAGS" = "true" ] && tag=$(_attack_tag "$1")
+  [ -n "$tag" ] && set -- "$1 [$tag]"
   echo "[$DATE] ALERT: $1" | tee -a "$LOG" >/dev/null
   RUN_ALERTS="${RUN_ALERTS}${1}
 "
@@ -177,6 +210,9 @@ check_urgent_and_notify() {
   [ -n "$EMAIL_TO" ] || return
   [ -n "$RUN_ALERTS" ] || return
   touch "$EMAIL_URGENT_STATE"
+  # VORWATCH_URGENT_ALSO: comma separated pieces of alert text, e.g. "HARDENING-WATCH:,PROCESS-WATCH:"
+  local URGENT_ALSO=() extra n=0
+  local IFS_OLD="$IFS"; IFS=','; for extra in ${VORWATCH_URGENT_ALSO:-}; do [ -n "$extra" ] && URGENT_ALSO+=("also$((n+=1))|$extra"); done; IFS="$IFS_OLD"
 
   local now to_send=""
   now=$(date +%s)
@@ -191,7 +227,8 @@ check_urgent_and_notify() {
     "rootkit|Rootkit scan" \
     "kev|Known Exploited Vulnerabilities" \
     "cert|CERT-WATCH:" \
-    "token|TOKEN-WATCH:"
+    "token|TOKEN-WATCH:" \
+    ${URGENT_ALSO[@]+"${URGENT_ALSO[@]}"}
   do
     cat="${pair%%|*}"
     pattern="${pair#*|}"
@@ -520,13 +557,23 @@ check_file_integrity() {
   [ -n "$changed" ] && alert "Critical file hash changed since baseline: $(echo "$changed" | tr '\n' ' | ')"
 }
 
+# addresses that never leave your own network (loopback, link-local and the reserved private and shared ranges)
+_is_internal() {
+  case "$1" in
+    127.*|10.*|192.168.*|169.254.*|::1|fe80:*|f[cd]??:*) return 0 ;;
+    172.1[6-9].*|172.2[0-9].*|172.3[01].*) return 0 ;;
+    100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*) return 0 ;;
+  esac
+  return 1
+}
+
 check_outbound_first_seen() {
   local conns
   conns=$(sudo ss -tnp state established 2>/dev/null | awk 'NR>1{print $4, $NF}')
   while read -r remote procinfo; do
     [ -z "$remote" ] && continue
     local ip="${remote%:*}"
-    case "$ip" in 127.*|100.6[4-9].*|100.[7-9][0-9].*|100.1[0-1][0-9].*|10.*|169.254.*) continue ;; esac
+    _is_internal "$ip" && continue
     local proc
     proc=$(echo "$procinfo" | grep -oE '"[^"]+"' | tr -d '"' | head -1)
     [ -z "$proc" ] && proc="unknown"
@@ -1140,6 +1187,226 @@ check_disk_space() {
 }
 # --- end persistence watch ---
 
+# --- 0.12 host checks: report only, first run records quietly, each finding alerts once ---
+HARDENING_CHECKS="${VORWATCH_HARDENING_CHECKS:-true}"
+PROC_WATCH="${VORWATCH_PROC_WATCH:-true}"
+HEALTH_CHECKS="${VORWATCH_HEALTH_CHECKS:-true}"
+INVENTORY_CHECKS="${VORWATCH_INVENTORY_CHECKS:-true}"
+WEBHOOK_URL="${VORWATCH_WEBHOOK_URL:-}"
+RULE_CHECKS="${VORWATCH_RULE_CHECKS:-true}"
+HIDDEN_CHECKS="${VORWATCH_HIDDEN_CHECKS:-true}"
+FIM_CHECKS="${VORWATCH_FIM_CHECKS:-true}"
+ATTACK_TAGS="${VORWATCH_ATTACK_TAGS:-true}"
+FIM_SKIP="${VORWATCH_FIM_SKIP:-/etc/(mtab|adjtime|ld\.so\.cache|resolv\.conf|\.pwd\.lock|\.updated|cni|letsencrypt/(csr|keys)/)|\.(swp|dpkg-old|dpkg-new|bak)}"
+WEBHOOK_LEVEL="${VORWATCH_WEBHOOK_LEVEL:-urgent}"   # urgent or all
+SYS_ROOT="${VORWATCH_SYS_ROOT:-}"   # tests only: read /etc, /proc and /var from another folder
+MEM_WARN_PCT="${VORWATCH_MEM_WARN_PCT:-90}"
+SWAP_WARN_PCT="${VORWATCH_SWAP_WARN_PCT:-80}"
+INODE_WARN_PCT="${VORWATCH_INODE_WARN_PCT:-90}"
+LOAD_WARN_PER_CPU="${VORWATCH_LOAD_WARN_PER_CPU:-2}"
+
+_ssh_findings() {
+  local conf
+  conf=$(sudo -n sshd -T 2>/dev/null || sshd -T 2>/dev/null) || return 0
+  awk '{k=tolower($1); v=tolower($2)}
+    k=="permitemptypasswords" && v=="yes" {print "SSH allows empty passwords (set PermitEmptyPasswords no)"}
+    k=="permitrootlogin" && v=="yes" {print "SSH allows root login with a password (set PermitRootLogin no)"}
+    k=="x11forwarding" && v=="yes" {print "SSH X11 forwarding is on (set X11Forwarding no)"}
+    k=="maxauthtries" && v+0>6 {print "SSH MaxAuthTries is " v " (set 6 or less)"}
+    (k=="ciphers" || k=="macs") && v ~ /(3des|arcfour|-cbc|hmac-md5)/ {print "SSH offers weak " k " (remove 3des, arcfour, cbc and md5)"}' <<< "$conf"
+}
+
+_sysctl_is() {   # <key path> <wanted: space separated> <message>; a missing key is skipped
+  local f="$SYS_ROOT/proc/sys/$1" v
+  [ -r "$f" ] || return 0
+  v=$(tr -d '[:space:]' < "$f")
+  case " $2 " in *" $v "*) ;; *) echo "$3" ;; esac
+}
+
+_kernel_findings() {
+  _sysctl_is kernel/randomize_va_space "2" "Address randomisation is not full (kernel.randomize_va_space=2)"
+  _sysctl_is net/ipv4/tcp_syncookies "1 2" "SYN cookies are off (net.ipv4.tcp_syncookies=1)"
+  _sysctl_is net/ipv4/conf/all/accept_redirects "0" "ICMP redirects are accepted (net.ipv4.conf.all.accept_redirects=0)"
+  _sysctl_is kernel/yama/ptrace_scope "1 2 3" "Any process may trace another (kernel.yama.ptrace_scope=1)"
+  _sysctl_is kernel/dmesg_restrict "1" "Any user can read kernel messages (kernel.dmesg_restrict=1)"
+  _sysctl_is fs/suid_dumpable "0 2" "Privileged programs can dump memory (fs.suid_dumpable=0)"
+  _sysctl_is fs/protected_symlinks "1" "Symlink protection is off (fs.protected_symlinks=1)"
+  _sysctl_is fs/protected_hardlinks "1" "Hardlink protection is off (fs.protected_hardlinks=1)"
+  _sysctl_is net/ipv4/conf/all/accept_source_route "0" "Source routed packets are accepted (net.ipv4.conf.all.accept_source_route=0)"
+}
+
+_firewall_findings() {
+  local ufw_out nft_out ipt_out
+  ufw_out=$(sudo -n ufw status 2>/dev/null || true)
+  case "$ufw_out" in *"Status: active"*) return 0 ;; esac
+  # without root the rule list cannot be read: say nothing rather than guess
+  sudo -n true 2>/dev/null || [ "$(id -u)" = "0" ] || return 0
+  nft_out=$(sudo -n nft list ruleset 2>/dev/null || true)
+  ipt_out=$(sudo -n iptables -S 2>/dev/null | grep -E '^-A|^-P INPUT DROP' || true)
+  case "$nft_out" in *"hook input"*) return 0 ;; esac
+  [ -n "$ipt_out" ] || echo "No firewall rules found for incoming traffic (ufw, nftables or iptables)"
+}
+
+_update_findings() {
+  [ -f "$SYS_ROOT/var/run/reboot-required" ] && echo "A reboot is waiting to apply updates"
+  [ -d "$SYS_ROOT/etc/apt/apt.conf.d" ] || return 0
+  grep -rqsE '^[[:space:]]*APT::Periodic::Unattended-Upgrade[[:space:]]+"[1-9]' "$SYS_ROOT/etc/apt/apt.conf.d" || echo "Automatic security updates are off (unattended-upgrades)"
+}
+
+_account_findings() {
+  awk -F: '$3==0 && $1!="root" {print "Extra account with root rights (UID 0): " $1}' "$SYS_ROOT/etc/passwd" 2>/dev/null
+  { cat "$SYS_ROOT/etc/shadow" 2>/dev/null || sudo -n cat "$SYS_ROOT/etc/shadow" 2>/dev/null; } | awk -F: '$2=="" {print "Account with an empty password: " $1}'
+  { sudo -n find "$SYS_ROOT/etc/sudoers.d" -type f -exec sha256sum {} + 2>/dev/null || find "$SYS_ROOT/etc/sudoers.d" -type f -exec sha256sum {} + 2>/dev/null; } | awk '{print "Sudo rule file added or changed: " $2 " (" substr($1,1,8) ")"}'
+}
+
+# mounts, permissions, services, /dev and network cards
+_system_findings() {
+  awk '($2=="/tmp" || $2=="/dev/shm") { m=","$4","; miss=""; if (m !~ /,nosuid,/) miss=miss" nosuid"; if (m !~ /,nodev,/) miss=miss" nodev"; if (miss!="") print "Mount " $2 " is missing:" miss " (add in /etc/fstab)" }' "$SYS_ROOT/proc/mounts" 2>/dev/null
+  local p
+  for p in etc/crontab etc/cron.d etc/cron.hourly etc/cron.daily etc/cron.weekly etc/cron.monthly etc/sudoers etc/sudoers.d; do
+    [ -e "$SYS_ROOT/$p" ] && find "$SYS_ROOT/$p" -maxdepth 1 ! -type l -perm /022 2>/dev/null | sed "s|^$SYS_ROOT|Others can change a schedule or sudo file (chmod go-w): |"
+  done
+  if command -v timedatectl >/dev/null 2>&1; then
+    [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = "no" ] && echo "Clock is not synchronised (timedatectl set-ntp true)"
+  fi
+  if command -v systemctl >/dev/null 2>&1; then
+    [ "$(systemctl is-active rsyslog 2>/dev/null)" = "active" ] || [ "$(systemctl is-active systemd-journald 2>/dev/null)" = "active" ] || echo "No logging service is running (start systemd-journald or rsyslog)"
+    [ "$(systemctl is-enabled auditd 2>/dev/null)" = "enabled" ] && [ "$(systemctl is-active auditd 2>/dev/null)" != "active" ] && echo "Audit service is enabled but not running (systemctl start auditd)"
+  fi
+  find "$SYS_ROOT/dev" -xdev -type f ! -path "$SYS_ROOT/dev/shm/*" ! -name '.udev*' 2>/dev/null | sed "s|^$SYS_ROOT|Ordinary file inside /dev (check what made it): |"
+  # bridges and container links are promiscuous by design
+  command -v ip >/dev/null 2>&1 && ip -o link 2>/dev/null | awk -F': ' '/PROMISC/ && $2 !~ /^(veth|docker|br-|virbr|cni|tap|flannel|cali)/ && $0 !~ / master / {split($2,n,"@"); print "Network card is listening to all traffic: " n[1]}'
+}
+
+# what is installed: names only, so ordinary upgrades stay quiet
+check_inventory() {
+  [ "$INVENTORY_CHECKS" = "true" ] || return 0
+  local state="$DIR/inventory-state.txt" now line
+  now=$( {
+    awk -F: '{print "account " $1}' "$SYS_ROOT/etc/passwd" 2>/dev/null
+    command -v dpkg-query >/dev/null 2>&1 && dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 2>/dev/null | awk '$1=="ii" && $2 !~ /^linux-(image|headers|modules|tools|oracle|aws|azure|gcp)/ {print "package " $2}'
+    command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files --type=service --state=enabled --no-legend --plain 2>/dev/null | awk '{print "service " $1}'
+  } | LC_ALL=C sort -u )
+  [ -n "$now" ] || return 0
+  if [ -f "$state" ]; then
+    while IFS= read -r line; do [ -n "$line" ] && alert "INVENTORY-WATCH: added $line"; done < <(LC_ALL=C comm -13 "$state" <(printf '%s\n' "$now"))
+    while IFS= read -r line; do [ -n "$line" ] && alert "INVENTORY-WATCH: removed $line"; done < <(LC_ALL=C comm -23 "$state" <(printf '%s\n' "$now"))
+  fi
+  printf '%s\n' "$now" > "$state"
+}
+
+# also send this run's alerts to Slack, Discord or any JSON webhook
+notify_webhook() {
+  [ -n "$WEBHOOK_URL" ] && [ -n "$RUN_ALERTS" ] || return 0
+  case "$WEBHOOK_URL" in https://*) ;; *) return 0 ;; esac
+  local body="$RUN_ALERTS" esc
+  [ "$WEBHOOK_LEVEL" = "all" ] || body=$(printf '%s' "$RUN_ALERTS" | grep -E "CRITICAL|threat blocklist|KNOWN-BAD IP|Critical file hash|Rootkit scan|Known Exploited" || true)
+  [ -n "$body" ] || return 0
+  esc=$(printf 'Vorwatch on %s\n%s' "$(hostname)" "$(printf '%s' "$body" | head -c 1500)" | json_escape)
+  # the address is a secret: it is passed on a pipe so it does not show in the process list
+  printf 'url = "%s"\n' "$WEBHOOK_URL" | curl -s --max-time 15 --config - -H "Content-Type: application/json" -d "{\"text\":\"$esc\",\"content\":\"$esc\"}" >/dev/null 2>&1 || true
+}
+
+# rule matches from vorwatch-rules: one alert per rule and address per day
+check_rules() {
+  [ "$RULE_CHECKS" = "true" ] || return 0
+  local helper state="$DIR/rules-state.txt" today name tag addr count mins lab
+  helper="$(dirname "$(readlink -f "$0")")/vorwatch-rules"
+  [ -f "$helper" ] || return 0
+  today=$(date '+%Y-%m-%d'); touch "$state"
+  grep "^$today " "$state" > "$state.tmp" 2>/dev/null || true; mv "$state.tmp" "$state"
+  while IFS=$'\t' read -r name tag addr count mins lab; do
+    [ -n "$addr" ] || continue
+    grep -qxF "$today $name $addr" "$state" && continue
+    echo "$today $name $addr" >> "$state"
+    alert "RULE-WATCH: $name from $addr: $count events within $mins min${lab:+ ($lab)} [$tag] - see 'vorwatch rules --explain $addr'"
+  done < <(VORWATCH_NGINX_LOG="$NGINX_ACCESS_LOG" VORWATCH_RULES="${VORWATCH_RULES:-/etc/vorwatch/rules.conf}" bash "$helper" 2>/dev/null)
+}
+
+# compare twice, so a program or port that has just started or stopped is not reported
+_hidden_once() {
+  local p last listed ports
+  listed=" $(cd /proc && echo [0-9]*) "
+  last=$(awk '{print $5}' /proc/loadavg 2>/dev/null); [ "${last:-0}" -le 200000 ] 2>/dev/null || last=200000
+  for ((p=2; p<=last; p++)); do
+    [ -d "/proc/$p" ] || continue
+    case "$listed" in *" $p "*) continue ;; esac
+    # threads are reachable but not listed: only a whole process counts
+    [ "$(awk '/^Tgid:/{print $2}' "/proc/$p/status" 2>/dev/null)" = "$p" ] && [ ! -e "$SYS_ROOT/proc/$p/.new" ] && echo "process $p is not listed in /proc"
+  done
+  command -v ss >/dev/null 2>&1 || return 0
+  ports=" $(ss -Htln 2>/dev/null | awk '{n=split($4,a,":"); print a[n]}' | tr '\n' ' ') "
+  awk 'FNR>1 && $4=="0A" {split($2,a,":"); print a[2]}' "$SYS_ROOT/proc/net/tcp" "$SYS_ROOT/proc/net/tcp6" 2>/dev/null | sort -u | while read -r p; do
+    p=$((16#$p)); case "$ports" in *" $p "*) ;; *) echo "port $p is open but not shown by ss" ;; esac
+  done
+}
+check_hidden() {
+  [ "$HIDDEN_CHECKS" = "true" ] || return 0
+  local first now
+  first=$(_hidden_once)
+  if [ -n "$first" ]; then sleep 2; now=$(comm -12 <(printf '%s\n' "$first" | sort) <(_hidden_once | sort)); else now=""; fi
+  compare_state "$DIR/hidden-state.txt" "$now" "HIDDEN-WATCH:"
+}
+
+# contents, owner, mode and size of files in chosen folders
+check_file_tree() {
+  [ "$FIM_CHECKS" = "true" ] || return 0
+  local state="$DIR/fim-state.txt" now dirs d line
+  dirs="${VORWATCH_FIM_DIRS:-/etc /usr/local/bin /usr/local/sbin}"
+  now=$(for d in $dirs; do
+      [ -d "$SYS_ROOT$d" ] || continue
+      sudo -n find "$SYS_ROOT$d" -xdev -type f -printf '%p\t%m %u:%g %s ' -exec sha256sum {} \; 2>/dev/null ||
+        find "$SYS_ROOT$d" -xdev -type f -readable -printf '%p\t%m %u:%g %s ' -exec sha256sum {} \; 2>/dev/null
+    done | awk -F'\t' '{split($2,f," "); print $1 "\t" f[1] " " f[2] " " f[3] " " substr(f[4],1,16)}' | grep -vE "$FIM_SKIP" | LC_ALL=C sort)
+  [ -n "$now" ] || return 0
+  if [ -f "$state" ]; then
+    while IFS= read -r line; do [ -n "$line" ] && alert "FILE-WATCH: $line"; done < <(awk -F'\t' '
+      NR==FNR {old[$1]=$2; next}
+      { if (!($1 in old)) print "added " $1
+        else if (old[$1]!=$2) { split(old[$1],o," "); split($2,n," "); w=""; if (o[1]!=n[1]) w=w " mode " o[1] "->" n[1]; if (o[2]!=n[2]) w=w " owner " o[2] "->" n[2]; if (o[4]!=n[4]) w=w " contents"; print "changed" w ": " $1 }
+        seen[$1]=1 }
+      END {for (p in old) if (!(p in seen)) print "removed " p}' "$state" <(printf '%s\n' "$now") | head -n 50)
+  fi
+  printf '%s\n' "$now" > "$state"
+}
+
+check_hardening() {
+  [ "$HARDENING_CHECKS" = "true" ] || return 0
+  local now
+  now=$( { _ssh_findings; _kernel_findings; _firewall_findings; _update_findings; _account_findings; _system_findings; } )
+  compare_state "$DIR/hardening-state.txt" "$now" "HARDENING-WATCH:"
+}
+
+# programs running from a throw-away folder, or whose file was deleted outside the package folders
+check_process_files() {
+  [ "$PROC_WATCH" = "true" ] || return 0
+  local link exe now=""
+  for link in "$SYS_ROOT"/proc/[0-9]*/exe; do
+    exe=$(readlink "$link" 2>/dev/null || sudo -n readlink "$link" 2>/dev/null) || continue
+    case "$exe" in
+      /tmp/*|/var/tmp/*|/dev/shm/*|"/memfd:"*) now="$now$exe"$'\n' ;;
+      /usr/*|/bin/*|/sbin/*|/lib*|/opt/*|/snap/*) ;;   # replaced by an upgrade
+      *" (deleted)") now="$now$exe"$'\n' ;;
+    esac
+  done
+  compare_state "$DIR/proc-state.txt" "$(printf '%s' "$now" | sort -u)" "PROCESS-WATCH: program running from a temporary or deleted file -"
+}
+
+check_health() {
+  [ "$HEALTH_CHECKS" = "true" ] || return 0
+  local now
+  now=$( {
+    command -v systemctl >/dev/null 2>&1 && systemctl --failed --no-legend --plain 2>/dev/null | awk '{print "Service failed: " $1}'
+    command -v systemctl >/dev/null 2>&1 && systemctl show '*.service' -p Id -p NRestarts 2>/dev/null | awk -F= '$1=="NRestarts"{n=$2} $1=="Id"{id=$2} /^$/{if(n+0>=5) print "Service keeps restarting: " id; n=0}'
+    awk -v warn="$MEM_WARN_PCT" -v swarn="$SWAP_WARN_PCT" '{m[$1]=$2}
+      END {if (m["MemTotal:"]>0 && 100-100*m["MemAvailable:"]/m["MemTotal:"]>=warn) print "Memory is over " warn "% used";
+           if (m["SwapTotal:"]>0 && 100-100*m["SwapFree:"]/m["SwapTotal:"]>=swarn) print "Swap is over " swarn "% used"}' "$SYS_ROOT/proc/meminfo" 2>/dev/null
+    awk -v cpus="$(nproc 2>/dev/null || echo 1)" -v per="$LOAD_WARN_PER_CPU" '$3>cpus*per {print "Load has stayed above " per " per CPU for 15 minutes"}' "$SYS_ROOT/proc/loadavg" 2>/dev/null
+    df -P -i -x tmpfs -x devtmpfs -x squashfs -x overlay 2>/dev/null | awk -v w="$INODE_WARN_PCT" 'NR>1 && $5 ~ /%$/ && $5+0>=w {print "Out of inodes soon on " $6 " (over " w "%)"}'
+  } )
+  compare_state "$DIR/health-state.txt" "$now" "HEALTH-WATCH:"
+}
+
 cmd_check() {
   RUN_ALERTS=""
   refresh_blocklist
@@ -1170,7 +1437,15 @@ cmd_check() {
   check_persistence
   check_suid
   check_disk_space
+  check_hardening
+  check_process_files
+  check_health
+  check_inventory
+  check_rules
+  check_hidden
+  check_file_tree
   prune_seen_ips
+  notify_webhook
   check_urgent_and_notify
   return 0
 }
@@ -1596,7 +1871,14 @@ cmd_report() {
     printf '    "blocklisted_outbound": %d,\n' "$blocked_out"
     printf '    "suspicious_proc_tree": %d,\n' "$sus_proc"
     printf '    "blocklisted_ssh_source": %d,\n' "$blocked_ssh"
-    printf '    "kev_hits": %d\n' "$kev_json"
+    printf '    "kev_hits": %d,\n' "$kev_json"
+    printf '    "hardening_alerts": %d,\n' "$(echo "$filtered" | grep -c "HARDENING-WATCH:" || true)"
+    printf '    "process_alerts": %d,\n' "$(echo "$filtered" | grep -c "PROCESS-WATCH:" || true)"
+    printf '    "health_alerts": %d,\n' "$(echo "$filtered" | grep -c "HEALTH-WATCH:" || true)"
+    printf '    "inventory_alerts": %d,\n' "$(echo "$filtered" | grep -c "INVENTORY-WATCH:" || true)"
+    printf '    "rule_alerts": %d,\n' "$(echo "$filtered" | grep -c "RULE-WATCH:" || true)"
+    printf '    "hidden_alerts": %d,\n' "$(echo "$filtered" | grep -c "HIDDEN-WATCH:" || true)"
+    printf '    "file_alerts": %d\n' "$(echo "$filtered" | grep -c "FILE-WATCH:" || true)"
     printf '  },\n'
     printf '  "recent_alerts": [\n'
     local first=1
@@ -1642,6 +1924,23 @@ cmd_report() {
     echo "  First-seen DNS queries: $(echo "$filtered" | grep -c "first-seen outbound DNS" || true)"
     echo "  Vulnerable packages:    $(echo "$filtered" | grep -c "known vulnerabilities" || true)"
     echo "  KEV (actively exploited): $(echo "$filtered" | grep -c "Known Exploited Vulnerabilities catalog" || true)"
+    echo "  Hardening changes:      $(echo "$filtered" | grep -c "HARDENING-WATCH:" || true)"
+    echo "  Odd running programs:   $(echo "$filtered" | grep -c "PROCESS-WATCH:" || true)"
+    echo "  Server health:          $(echo "$filtered" | grep -c "HEALTH-WATCH:" || true)"
+    echo "  Installed things:       $(echo "$filtered" | grep -c "INVENTORY-WATCH:" || true)"
+    echo "  Log rule matches:       $(echo "$filtered" | grep -c "RULE-WATCH:" || true)"
+    echo "  Hidden process or port: $(echo "$filtered" | grep -c "HIDDEN-WATCH:" || true)"
+    echo "  Files changed:          $(echo "$filtered" | grep -c "FILE-WATCH:" || true)"
+    echo
+
+    echo "${C_CYAN}-- Host Checks (open now, as of the last check) --${C_RESET}"
+    local pair f
+    for pair in "Hardening:hardening-state.txt" "Programs:proc-state.txt" "Health:health-state.txt"; do
+      f="$DIR/${pair#*:}"
+      if [ ! -f "$f" ]; then echo "  ${pair%%:*}: not checked yet"
+      elif grep -qv "^Sudo rule file" "$f" && grep -q . "$f"; then echo "  ${pair%%:*}:"; grep -v "^Sudo rule file" "$f" | sed "s/^/    /"
+      else echo "  ${pair%%:*}: nothing found"; fi
+    done
     echo
 
     report_vitals_text
@@ -1880,6 +2179,9 @@ case "${1:-help}" in
   baseline)  shift; cmd_baseline "$@" ;;
   check)     shift; cmd_check "$@" ;;
   report)    shift; cmd_report "$@" ;;
+  html)      shift; exec bash "$(dirname "$(readlink -f "$0")")/vorwatch-web" html "$@" ;;
+  fleet)     shift; exec bash "$(dirname "$(readlink -f "$0")")/vorwatch-web" fleet "$@" ;;
+  rules)     shift; VORWATCH_NGINX_LOG="$NGINX_ACCESS_LOG" exec bash "$(dirname "$(readlink -f "$0")")/vorwatch-rules" "$@" ;;
   status)    shift; cmd_status "$@" ;;
   install)   shift; cmd_install "$@" ;;
   uninstall) shift; cmd_uninstall "$@" ;;

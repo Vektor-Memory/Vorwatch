@@ -26,7 +26,7 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
-for f in vorwatch vorwatch-probe; do
+for f in vorwatch vorwatch-probe vorwatch-rules vorwatch-web; do
   src="$SCRIPT_DIR/bin/$f"; dst="/usr/local/bin/$f"
   if [ "$src" -ef "$dst" ]; then
     chmod 755 "$src"   # npm already linked it here

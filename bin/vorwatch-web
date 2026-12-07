@@ -1,0 +1,76 @@
+#!/bin/bash
+# vorwatch html / fleet: one self-contained page, no scripts, nothing loaded from outside. Reads only.
+#   vorwatch html [FILE] [--range 24h]   this server's report as a web page (default ./vorwatch-report.html)
+#   vorwatch fleet [FILE]                the last 24 hours of several servers, pulled over SSH
+# Servers: VORWATCH_FLEET (default /etc/vorwatch/fleet.conf), one per line: name  user@host  [port]
+#          VORWATCH_FLEET_KEY = SSH key to use. Keys only, never passwords. Needs python3.
+set -uo pipefail
+VW="$(dirname "$(readlink -f "$0")")/vorwatch"
+mode="${1:-}"; shift || true
+out=""; range=24h
+while [ $# -gt 0 ]; do case "$1" in --range) range="${2:-24h}"; shift 2 || break ;; *) out="$1"; shift ;; esac; done
+case "$range" in today|24h|7d|all) ;; *) echo "range: today, 24h, 7d or all" >&2; exit 2 ;; esac
+
+esc() { sed 's/\x1b\[[0-9;]*m//g; s/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g; s/"/\&quot;/g'; }
+head_html() {
+  printf '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src '\''none'\''; style-src '\''unsafe-inline'\''"><title>%s</title><style>body{font:14px/1.5 system-ui,sans-serif;margin:0 auto;max-width:900px;padding:20px;background:#f6f6f4;color:#111}section{background:#fff;border:1px solid #ddd;border-radius:12px;padding:14px 16px;margin:0 0 14px;overflow-x:auto}h1{font-size:22px}h2{font-size:13px;text-transform:uppercase;letter-spacing:.08em;margin:0 0 8px}pre{margin:0;white-space:pre-wrap;word-break:break-word;font:12px/1.6 ui-monospace,monospace}table{border-collapse:collapse;width:100%%}td,th{border-bottom:1px solid #eee;padding:5px 8px;text-align:right}td:first-child,th:first-child{text-align:left}.bad{font-weight:700;color:#a40000}@media(prefers-color-scheme:dark){body{background:#111;color:#eee}section{background:#1b1b1b;border-color:#333}td,th{border-color:#2a2a2a}.bad{color:#ff7b7b}}</style></head><body>\n' "$1"
+}
+
+case "$mode" in
+  html)
+    out="${out:-vorwatch-report.html}"
+    text="$(bash "$VW" report --range "$range" | esc)" || exit 1
+    umask 077   # the report names addresses and files: only you may read it
+    { head_html "Vorwatch report"; printf '<h1>Vorwatch: %s</h1>\n' "$(hostname | esc)"
+      printf '%s\n' "$text" | awk '
+        /^=+$/ || /Text Report/ {next}
+        /^-- .* --$/ { if (open) print "</pre></section>"; t=$0; gsub(/^-- | --$/, "", t); printf "<section><h2>%s</h2><pre>", t; open=1; next }
+        { if (!open) { if ($0 ~ /[^ ]/) print "<p>" $0 "</p>"; next } print }
+        END { if (open) print "</pre></section>" }'
+      echo '</body></html>'; } > "$out" || exit 1
+    echo "written: $out" ;;
+  fleet)
+    conf="${VORWATCH_FLEET:-/etc/vorwatch/fleet.conf}"; out="${out:-vorwatch-fleet.html}"
+    [ -r "$conf" ] || { echo "no server list at $conf (one per line: name user@host [port])" >&2; exit 2; }
+    command -v python3 >/dev/null 2>&1 || { echo "fleet needs python3" >&2; exit 2; }
+    tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT; n=0
+    while read -r name target port _ <&3 || [ -n "${name:-}" ]; do
+      port="${port:-22}"; port="${port%$'\r'}"; target="${target%$'\r'}"
+      [[ -z "$name" || "$name" == \#* ]] && continue
+      [[ "$target" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*@[A-Za-z0-9][A-Za-z0-9.:-]*$ && "$port" =~ ^[0-9]+$ ]] || { echo "skipped bad line: $name" >&2; continue; }
+      n=$((n+1)); printf '%s' "$name" > "$tmp/$n.name"
+      ssh -n -o BatchMode=yes -o ConnectTimeout=10 ${VORWATCH_FLEET_KEY:+-i "$VORWATCH_FLEET_KEY"} -p "$port" "$target" "vorwatch report --range 24h --json" 2>/dev/null | head -c 1000000 > "$tmp/$n.json" &
+      name=""
+    done 3< "$conf"
+    wait
+    umask 077
+    { head_html "Vorwatch fleet"; echo '<h1>Vorwatch: all servers, last 24 hours</h1><section>'
+      python3 -I - "$tmp" "$n" <<'PY'
+import html, json, sys
+d, n = sys.argv[1], int(sys.argv[2])
+rows, cols = [], []
+for i in range(1, n + 1):
+    name = open(f"{d}/{i}.name", encoding="utf-8", errors="replace").read()
+    try:
+        s = json.load(open(f"{d}/{i}.json", encoding="utf-8"))["summary"]
+        s = {str(k): int(v) for k, v in s.items()}
+    except Exception:
+        s = None
+    rows.append((name, s))
+    for k in (s or {}):
+        if k not in cols:
+            cols.append(k)
+print("<table><tr><th>Server</th>" + "".join("<th>%s</th>" % html.escape(c.replace("_", " ")) for c in cols) + "</tr>")
+for name, s in rows:
+    if s is None:
+        print('<tr><td>%s</td><td class="bad" colspan="%d">did not answer</td></tr>' % (html.escape(name), max(1, len(cols))))
+        print(name + ": did not answer", file=sys.stderr)
+        continue
+    print("<tr><td>%s</td>" % html.escape(name) + "".join('<td class="%s">%d</td>' % ("bad" if s.get(c) else "", s.get(c, 0)) for c in cols) + "</tr>")
+    print("%s: %d alerts" % (name, s.get("total_alerts", 0)), file=sys.stderr)
+print("</table>")
+PY
+      echo '</section></body></html>'; } > "$out"
+    echo "written: $out ($n servers)" ;;
+  *) echo "usage: vorwatch html [FILE] [--range R] | vorwatch fleet [FILE]" >&2; exit 2 ;;
+esac

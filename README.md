@@ -1,4 +1,4 @@
-# Vörwatch v0.11.1
+# Vörwatch v0.12.0
 
 <img width="1600" height="860" alt="image" src="https://github.com/user-attachments/assets/7cef02ac-af8c-4246-b601-432ddba62515" />
 <img width="1600" height="860" alt="image" src="https://github.com/user-attachments/assets/6739a033-5938-4975-af6b-768b51d09cc6" />
@@ -30,6 +30,31 @@ It covers four broad areas:
 Everything it finds lands in a flat alert log, viewable as a text or JSON report, with optional email delivery (urgent findings immediately, everything else in a scheduled digest). It never takes action on your behalf — see [Philosophy](#philosophy).
 
 Sites behind a CDN or proxy can also configure a **trusted outbound CIDR allowlist** so first-seen-IP alerts stop firing on the CDN's own rotating edge ranges — see [Noise reduction](#noise-reduction).
+
+## New in 0.12.0
+
+### Host checks
+
+`vorwatch check` also reports weak SSH and kernel settings, a missing firewall, updates waiting for a reboot, extra root accounts, programs running from `/tmp`, failed services and low resources. The first run records the current state in the data folder (`hardening-state.txt`, `proc-state.txt`, `health-state.txt`); read those once to see what is already there.
+
+It also checks mounts, schedule and sudo file permissions, the clock, logging, odd files in `/dev`, promiscuous network cards, and what was added or removed (accounts, packages, services).
+
+- **Silence a known item:** add `YYYY-MM-DD text` to `allow.txt` in the data folder; it expires on that date.
+- **Webhook:** `VORWATCH_WEBHOOK_URL` (https), `VORWATCH_WEBHOOK_LEVEL=urgent|all`.
+- **More instant emails:** `VORWATCH_URGENT_ALSO=HARDENING-WATCH:,PROCESS-WATCH:`
+
+### Log rules and more
+
+- `vorwatch rules`: N matching log lines from one address within M minutes (SSH, sudo, nginx). Edit `/etc/vorwatch/rules.conf` to change them.
+- `vorwatch rules --explain ADDRESS` shows the lines; `--simulate FILE nginx|ssh|sudo` tries rules on an old log.
+- Hidden process or port checks, and file integrity with owner and mode (`VORWATCH_FIM_DIRS`).
+- Alerts carry an ATT&CK technique tag; `VORWATCH_ADDRESS_LABELS` adds your own network names.
+
+### Web page and several servers
+
+- `vorwatch html [file]` writes this server's report as one web page.
+- `vorwatch fleet [file]` pulls the last 24 hours from the servers in `/etc/vorwatch/fleet.conf` (`name  user@host  [port]`) over SSH keys.
+- Two simple log rules flag likely SQL and script injection attempts. Expect misses.
 
 ## New in 0.11.1
 
