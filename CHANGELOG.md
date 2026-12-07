@@ -2,6 +2,22 @@
 
 All notable changes to Vörwatch are documented here.
 
+## [0.12.0] - 2026-12-08
+
+### Added
+- Log rules for SSH, sudo and nginx, with explain and simulate, including simple SQL and script injection rules.
+- Web page report (`vorwatch html`) and a several-server view over SSH (`vorwatch fleet`).
+- File integrity with owner and mode, hidden process and port checks, inventory of accounts, packages and services.
+- Host checks: SSH, kernel, firewall, updates, accounts, mounts, permissions, clock, logging, services and resources.
+- Allowlist with an expiry date, webhook alerts, extra urgent alert kinds, ATT&CK tags and address labels.
+- Probe: weak ciphers, folder listings, robots.txt, status, debug and framework pages.
+
+All new checks report only. The first run records what is there; later changes alert.
+
+### Fixed
+- The outbound address watch skips every reserved private and shared range.
+- `vorwatch probe` reports a bad certificate instead of "could not reach".
+
 ## [0.11.1] - 2026-12-04
 
 ### Fixed
