@@ -4,7 +4,6 @@
 <img width="1600" height="860" alt="image" src="https://github.com/user-attachments/assets/7cef02ac-af8c-4246-b601-432ddba62515" />
 <img width="1600" height="860" alt="image" src="https://github.com/user-attachments/assets/6739a033-5938-4975-af6b-768b51d09cc6" />
 <img width="1600" height="860" alt="vorwatch-0-12-0-log-rules-file-integrity-report-rules-v2" src="https://github.com/user-attachments/assets/c65815d8-ed75-4172-a4d4-299a31cf1991" />
-<img width="1600" height="860" alt="vorwatch-0-12-0-log-rules-file-integrity-report-rules-v2" src="https://github.com/user-attachments/assets/376b6d77-37e1-4ea6-a4e6-5a471a09228b" />
 <img width="1600" height="860" alt="vorwatch-0-12-0-log-rules-file-integrity-report-report" src="https://github.com/user-attachments/assets/0c8d287b-6ac5-4acd-9556-2815797acac8" />
 
 
