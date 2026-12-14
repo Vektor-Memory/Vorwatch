@@ -1,5 +1,5 @@
 
-# Vörwatch v0.12.0
+# Vörwatch v0.13.0
 
 <img width="1600" height="860" alt="vorwatch-0-12-0-log-rules-file-integrity-report-rules-v2" src="https://github.com/user-attachments/assets/c65815d8-ed75-4172-a4d4-299a31cf1991" />
 <img width="1600" height="860" alt="image" src="https://github.com/user-attachments/assets/6739a033-5938-4975-af6b-768b51d09cc6" />
@@ -130,6 +130,11 @@ vorwatch probe: https://example.com
 - **Package vulnerability scanning** — checks your installed package list against [OSV.dev](https://osv.dev)'s free vulnerability database in one batched call, no API key needed. Report output is capped (top packages by CVE count, top CVE IDs per package) so an older box with hundreds of historical findings doesn't blow out the report — full detail always lives in the cache file
 - **CISA KEV cross-reference** — cross-checks OSV-found CVE IDs against CISA's [Known Exploited Vulnerabilities catalog](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) (free, no key, actively maintained) so you can tell "OSV found something historical" apart from "this is confirmed being exploited right now" — a KEV match is treated as high-priority and emails immediately if configured
 - **Rootkit / backdoor scanning** — shells out to `chkrootkit` or `rkhunter` if either is installed, rate-limited independently of the check cadence
+- **Rootkit signs** — own short list of general signs: preloaded libraries, odd kernel modules, hiding folders, classic backdoor ports (no extra tools needed)
+- **Package file integrity** — daily `dpkg --verify` for system files changed since install (Debian, Ubuntu)
+- **Docker audit** — privileged containers, host network, Docker socket mounts, published ports, old images
+- **Writable and ownerless files** — daily scan for files anyone can write to and files with no owner
+- **Exposed services** — services listening on every interface that `ufw` allows from anywhere
 - **CIS-style hardening spot-checks** — sshd config (root login, password auth) and critical file permissions (`/etc/shadow`, `/etc/passwd`), only re-alerts when findings actually change
 - **DNS query anomaly detection** *(optional, off by default)* — first-seen queried domain tracking, same pattern as outbound IPs, if you point it at a resolver log
 - **Trusted outbound CIDR allowlist** *(optional)* — mark known-good infrastructure (your CDN's edge ranges, mail relay, etc.) so first-seen-outbound-IP alerts stop firing on traffic that isn't actually suspicious; can auto-fetch from a URL (e.g. Cloudflare's published ranges) or be set inline
