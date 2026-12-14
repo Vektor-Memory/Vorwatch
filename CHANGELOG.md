@@ -2,6 +2,18 @@
 
 All notable changes to Vörwatch are documented here.
 
+## [0.13.0] - 2026-12-14
+
+### Added
+- **Package files changed** (`PKG-INTEGRITY-WATCH`): once a day, `dpkg --verify` reports system files that a package installed and that have since changed or gone missing. Config files are skipped. Debian and Ubuntu only.
+- **Risky containers** (`DOCKER-WATCH`): running containers that are privileged, use the host network or process list, mount the Docker socket or a sensitive host folder, publish a port on every interface, or run an image older than 120 days.
+- **Signs of a rootkit** (`ROOTKIT-SIGNS`): a non-empty `/etc/ld.so.preload`, programs started with `LD_PRELOAD`, out-of-tree or unsigned kernel modules, kernel modules with well-known rootkit names, folders named like `...`, and something listening on a classic backdoor port.
+- **Writable or ownerless files** (`PERMS-WATCH`): once a day, files and folders anyone can write to, and files with no owner. Temp, container and database folders are skipped.
+- **Exposed services** (`EXPOSURE-WATCH`): services that listen on every interface and that ufw allows in from anywhere. A service the firewall holds back is not reported.
+- A switch for each (`VORWATCH_PKGVERIFY`, `VORWATCH_DOCKER_AUDIT`, `VORWATCH_ROOTKIT_SIGNS`, `VORWATCH_PERMS`, `VORWATCH_EXPOSURE`) and ATT&CK tags for the new alerts.
+
+All five report new findings only. The first run records what is there, so an existing issue is not repeated every 15 minutes.
+
 ## [0.12.0] - 2026-12-08
 
 ### Added

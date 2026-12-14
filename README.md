@@ -32,6 +32,20 @@ Everything it finds lands in a flat alert log, viewable as a text or JSON report
 
 Sites behind a CDN or proxy can also configure a **trusted outbound CIDR allowlist** so first-seen-IP alerts stop firing on the CDN's own rotating edge ranges — see [Noise reduction](#noise-reduction).
 
+## New in 0.13.0
+
+### More host checks
+
+`vorwatch check` now also reports:
+
+- **Package files changed** (`PKG-INTEGRITY-WATCH`): once a day it runs `dpkg --verify` and lists system files that a package installed and that have since changed or gone missing. Config files are skipped, since changing those is normal. Debian and Ubuntu only.
+- **Risky containers** (`DOCKER-WATCH`): privileged containers, the host network or process list, the Docker socket or a sensitive host folder mounted in, ports published on every interface, and images older than 120 days.
+- **Signs of a rootkit** (`ROOTKIT-SIGNS`): libraries forced into every program (`/etc/ld.so.preload`, `LD_PRELOAD`), out-of-tree or unsigned kernel modules, well-known rootkit module names, folders named like `...`, and a listener on a classic backdoor port. This is a short list of general signs. For a full signature scan, install `rkhunter` or `chkrootkit` and Vörwatch will use it.
+- **Writable or ownerless files** (`PERMS-WATCH`): once a day, files and folders anyone can write to, and files with no owner. Temp, container and database folders are skipped.
+- **Exposed services** (`EXPOSURE-WATCH`): services that listen on every interface and that `ufw` allows in from anywhere. A service the firewall holds back is not reported. Docker publishes ports around `ufw`, so the Docker check covers those.
+
+Each one reports new findings only. The first run records what is already there. Each has an on/off switch, listed under [Configuration](#configuration).
+
 ## New in 0.12.0
 
 ### Host checks
@@ -228,6 +242,17 @@ All settings live in `/etc/vorwatch/vorwatch.conf` — plain shell variable assi
 | `VORWATCH_REPORT_EXCLUDE_IPS` | unset | Comma-separated IPs to exclude from the nginx top-5 source IP list in reports (e.g. your own known-safe IP, so it doesn't crowd out real signal) |
 | `VORWATCH_PERSIST_PATHS` | cron, systemd, SSH key paths | Folders and files watched for new start-up entries |
 | `VORWATCH_SUID_ROOTS` | `/usr /bin /sbin /opt /tmp /var/tmp /dev/shm /home` | Where to look for new setuid programs |
+| `VORWATCH_PKGVERIFY` | `true` | Daily check of installed package files with `dpkg --verify` |
+| `VORWATCH_PKGVERIFY_HOURS` | `24` | Hours between package file checks |
+| `VORWATCH_DOCKER_AUDIT` | `true` | Audit of running containers |
+| `VORWATCH_DOCKER_MAX_IMAGE_DAYS` | `120` | Image age that is reported |
+| `VORWATCH_ROOTKIT_SIGNS` | `true` | General rootkit signs (preloaded libraries, kernel modules, hiding folders, backdoor ports) |
+| `VORWATCH_KNOWN_LKM_NAMES` | a short list | Kernel module names reported as known rootkits |
+| `VORWATCH_KNOWN_BACKDOOR_PORTS` | `1524 12345 27665 31335 31337` | Listening ports reported as classic backdoor ports |
+| `VORWATCH_PERMS` | `true` | Daily scan for world-writable and ownerless files |
+| `VORWATCH_PERMS_HOURS` | `24` | Hours between permission scans |
+| `VORWATCH_PERMS_SKIP` | temp, container and system folders | Folders the permission scan skips |
+| `VORWATCH_EXPOSURE` | `true` | Services open to the whole internet through `ufw` |
 | `VORWATCH_DISK_WARN_PCT` | `90` | Disk fill level that raises an alert |
 | `VORWATCH_CERT_WARN_DAYS` | `14` | Days of warning before a certificate expires |
 | `VORWATCH_CERT_HOSTS` | names from nginx | Extra hosts to check, as `name[=addr:port]` |
