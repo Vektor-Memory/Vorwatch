@@ -1,0 +1,2191 @@
+#!/bin/bash
+set -uo pipefail
+
+VERSION="0.12.0"
+
+CONFIG_FILE="${VORWATCH_CONFIG:-/etc/vorwatch/vorwatch.conf}"
+[ -f "$CONFIG_FILE" ] && source "$CONFIG_FILE"
+
+DIR="${VORWATCH_DIR:-$HOME/.vorwatch}"
+BASELINE="$DIR/baseline.txt"
+SEEN_IPS="$DIR/seen-outbound-ips.txt"
+EPHEMERAL_PORT_PROCS="${VORWATCH_EPHEMERAL_PORT_PROCS:-docker-proxy|containerd|kubelet}"
+EPHEMERAL_PORT_MIN="${VORWATCH_EPHEMERAL_PORT_MIN:-32768}"
+EPHEMERAL_PORT_MAX="${VORWATCH_EPHEMERAL_PORT_MAX:-65535}"
+DROPPER_SCAN="${VORWATCH_DROPPER_SCAN:-true}"
+DROPPER_PATHS="${VORWATCH_DROPPER_PATHS:-/tmp /dev/shm /var/tmp}"
+DROPPER_STATE="$DIR/dropper-state.txt"
+HISTORY_TAMPER_SCAN="${VORWATCH_HISTORY_TAMPER_SCAN:-true}"
+SEEN_DOMAINS="$DIR/seen-domains.txt"
+BLOCKLIST="$DIR/blocklist-cache.txt"
+BLOCKLIST_URL="${VORWATCH_BLOCKLIST_URL:-https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/firehol_level1.netset}"
+BLOCKLIST_AGE_MAX="${VORWATCH_BLOCKLIST_AGE_MAX:-86400}"
+CROWDSEC_API_KEY="${VORWATCH_CROWDSEC_API_KEY:-}"
+CROWDSEC_BLOCKLIST_ID="${VORWATCH_CROWDSEC_BLOCKLIST_ID:-}"
+CROWDSEC_BLOCKLIST="$DIR/crowdsec-blocklist-cache.txt"
+CROWDSEC_BLOCKLIST_AGE_MAX="${VORWATCH_CROWDSEC_BLOCKLIST_AGE_MAX:-86400}"
+
+# --- Trusted outbound CIDR allowlist (optional) ---
+# Sites fronted by a CDN/proxy (Cloudflare, etc.) or that routinely call
+# their own infrastructure (mail relay, API partners) generate constant
+# "first-seen outbound IP" noise for connections that aren't actually
+# suspicious -- CDN edge nodes rotate through huge, legitimate ranges.
+# This lets you mark known-good CIDRs so first-seen alerts only fire for
+# IPs genuinely outside your expected footprint. Trusted IPs are still
+# recorded (so you can audit them later) but never alert.
+TRUSTED_CIDRS="$DIR/trusted-cidrs.txt"
+TRUSTED_CIDRS_URL="${VORWATCH_TRUSTED_CIDRS_URL:-}"
+TRUSTED_CIDRS_EXTRA="${VORWATCH_TRUSTED_CIDRS:-}"
+TRUSTED_CIDRS_AGE_MAX="${VORWATCH_TRUSTED_CIDRS_AGE_MAX:-604800}"
+LOG="$DIR/alerts.log"
+CRONLOG="$DIR/cron.log"
+CRON_SCHEDULE="${VORWATCH_CRON_SCHEDULE:-*/15 * * * *}"
+SEEN_IP_TTL_DAYS="${VORWATCH_SEEN_IP_TTL_DAYS:-90}"
+DATE=$(date '+%Y-%m-%d %H:%M:%S %Z')
+
+REAL_HOME="$(getent passwd "${SUDO_USER:-$(id -un)}" | cut -d: -f6)"
+CRITICAL_FILES="${VORWATCH_CRITICAL_FILES:-/etc/ssh/sshd_config /etc/crontab /etc/nginx/nginx.conf ${REAL_HOME}/.ssh/authorized_keys}"
+# /etc/passwd and /etc/shadow are handled by check_account_files() below with
+# semantic diffing instead of a blunt whole-file hash, so routine package
+# installs that append a locked service account (e.g. clamav, postgres, nginx)
+# don't page the same way a real backdoor account would.
+PASSWD_SNAPSHOT="$DIR/snapshot_passwd"
+SHADOW_SNAPSHOT="$DIR/snapshot_shadow"
+
+# --- Package vulnerability scanning (optional, no API key needed) ---
+# Queries OSV.dev's free batch API with your installed package list in
+# a single HTTP call (not one call per package), parsed with python3
+# for correctness against nested JSON. Cached for VULN_CACHE_TTL_HOURS
+# so repeat runs don't re-hit the API. Skipped entirely if python3 or
+# /etc/os-release isn't available -- degrades gracefully like the
+# fail2ban/docker checks already do.
+VULN_SCAN="${VORWATCH_VULN_SCAN:-true}"
+VULN_CACHE="$DIR/vuln-cache.txt"
+VULN_CACHE_TTL_HOURS="${VORWATCH_VULN_CACHE_TTL_HOURS:-24}"
+VULN_LAST_FRESH="false"
+
+# --- CISA KEV cross-reference (optional, on by default) ---
+# OSV.dev intentionally returns every historical CVE/USN ever filed
+# against a package version -- including decades-old, low-severity, or
+# already-patched-elsewhere entries. That's comprehensive but not
+# actionable: a fully-patched box can still show 1000+ IDs. This cross-
+# references the CVE IDs OSV finds against CISA's Known Exploited
+# Vulnerabilities catalog -- a small, free, actively-maintained list of
+# CVEs with confirmed real-world exploitation. The intersection is what
+# actually deserves attention; everything else is background noise.
+KEV_SCAN="${VORWATCH_KEV_SCAN:-true}"
+KEV_CACHE="$DIR/kev-cache.txt"
+KEV_URL="${VORWATCH_KEV_URL:-https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json}"
+KEV_CACHE_TTL_HOURS="${VORWATCH_KEV_CACHE_TTL_HOURS:-24}"
+
+# --- Rootkit / backdoor signature scanning (optional) ---
+# Shells out to chkrootkit or rkhunter if either is installed, skipped
+# entirely if neither is present. Rate-limited independently of the
+# check cron -- a filesystem-wide scan is heavier than everything else
+# here, so it runs at most once per ROOTKIT_SCAN_HOURS regardless of
+# how often `vorwatch check` itself runs.
+ROOTKIT_SCAN="${VORWATCH_ROOTKIT_SCAN:-true}"
+ROOTKIT_STATE="$DIR/rootkit-last-scan.txt"
+ROOTKIT_SCAN_HOURS="${VORWATCH_ROOTKIT_SCAN_HOURS:-24}"
+
+# --- CIS-style hardening spot-checks (optional, on by default) ---
+# Cheap config/permission checks, not a full CIS benchmark run. Only
+# re-alerts when the set of findings changes, so a known, unfixed
+# issue doesn't re-fire every 15 minutes forever.
+CIS_CHECKS="${VORWATCH_CIS_CHECKS:-true}"
+
+# --- DNS query anomaly detection (optional, off unless a log is set) ---
+# Points at a resolver log (dnsmasq or systemd-resolved) and flags
+# first-seen queried domains, the same pattern used for outbound IPs.
+DNS_LOG="${VORWATCH_DNS_LOG:-}"
+DNS_WINDOW_LINES="${VORWATCH_DNS_WINDOW_LINES:-2000}"
+
+# Email notifications (optional -- everything below is a no-op if
+# VORWATCH_EMAIL_TO is unset). Users add their own recipient(s) via
+# VORWATCH_EMAIL_TO (comma-separated). Urgent alerts (blocklist hits,
+# integrity changes, nginx scan/volume anomalies, rootkit hits) bypass
+# the schedule and email immediately, subject to a per-category
+# cooldown so a sustained attack doesn't flood the inbox. Everything
+# else lands in the scheduled digest only.
+EMAIL_TO="${VORWATCH_EMAIL_TO:-}"
+EMAIL_FROM="${VORWATCH_EMAIL_FROM:-Vorwatch <alerts@yourdomain.com>}"
+RESEND_EMAIL_KEY="${VORWATCH_RESEND_API_KEY:-}"
+EMAIL_URGENT_COOLDOWN_HOURS="${VORWATCH_EMAIL_URGENT_COOLDOWN_HOURS:-4}"
+EMAIL_URGENT_STATE="$DIR/email-urgent-state.txt"
+EMAIL_FREQUENCY="${VORWATCH_EMAIL_FREQUENCY:-monday}"
+case "$EMAIL_FREQUENCY" in
+  daily) DEFAULT_EMAIL_CRON="0 22 * * *" ;;
+  *)     DEFAULT_EMAIL_CRON="0 22 * * 0" ;;  # Sunday 22:00 UTC
+esac
+EMAIL_CRON="${VORWATCH_EMAIL_CRON:-$DEFAULT_EMAIL_CRON}"
+
+RUN_ALERTS=""
+
+mkdir -p "$DIR"
+touch "$SEEN_IPS" "$SEEN_DOMAINS" "$LOG"
+
+if [ -t 1 ]; then
+  C_RESET=$'\033[0m'; C_BOLD=$'\033[1m'; C_DIM=$'\033[2m'
+  C_RED=$'\033[31m'; C_GREEN=$'\033[32m'; C_YELLOW=$'\033[33m'; C_CYAN=$'\033[36m'
+else
+  C_RESET=''; C_BOLD=''; C_DIM=''; C_RED=''; C_GREEN=''; C_YELLOW=''; C_CYAN=''
+fi
+
+ok()    { echo "${C_GREEN}[OK]${C_RESET}   $1"; }
+warn()  { echo "${C_YELLOW}[WARN]${C_RESET} $1"; }
+bad()   { echo "${C_RED}[FAIL]${C_RESET} $1"; }
+info()  { echo "${C_DIM}$1${C_RESET}"; }
+
+# allow.txt lines: "YYYY-MM-DD text". Alerts containing the text are set aside until that date.
+_allowed() {
+  [ -f "$DIR/allow.txt" ] || return 1
+  local until text today
+  today=$(date '+%Y-%m-%d')
+  while read -r until text || [ -n "$until" ]; do
+    text="${text%$'\r'}"
+    [[ "$until" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && [ -n "$text" ] || continue
+    [[ ! "$today" > "$until" && "$1" == *"$text"* ]] && return 0
+  done < "$DIR/allow.txt"
+  return 1
+}
+
+_attack_tag() {
+  case "$1" in
+    *"KNOWN-BAD IP"*) echo T1078 ;;
+    *"threat blocklist"*) echo T1071 ;;
+    *"Path-scanning"*|*"Adaptive scan"*) echo T1595 ;;
+    *"Suspicious process"*|PROCESS-WATCH*) echo T1059 ;;
+    PERSISTENCE-WATCH*) echo T1053 ;;
+    SUID-WATCH*) echo T1548.001 ;;
+    *"Sudo rule"*) echo T1548.003 ;;
+    *"UID 0"*|*"empty password"*|*"added account"*) echo T1136 ;;
+    *"Credential exposure"*) echo T1552.001 ;;
+    HIDDEN-WATCH*|*"Rootkit scan"*) echo T1014 ;;
+    *"history"*) echo T1070.003 ;;
+    *"New listening port"*) echo T1571 ;;
+  esac
+}
+
+alert() {
+  if _allowed "$1"; then echo "[$DATE] ALLOWED: $1" >> "$DIR/allowed.log"; return 0; fi
+  local tag=""; [ "$ATTACK_TAGS" = "true" ] && tag=$(_attack_tag "$1")
+  [ -n "$tag" ] && set -- "$1 [$tag]"
+  echo "[$DATE] ALERT: $1" | tee -a "$LOG" >/dev/null
+  RUN_ALERTS="${RUN_ALERTS}${1}
+"
+}
+
+# Sends a plain-text email via Resend's REST API. No-op (returns 1) if
+# EMAIL_TO or RESEND_EMAIL_KEY isn't configured. Never blocks or exits
+# the script on failure -- a broken email path shouldn't take down
+# monitoring itself.
+send_email() {
+  local subject="$1" body="$2"
+  [ -n "$EMAIL_TO" ] || return 1
+  [ -n "$RESEND_EMAIL_KEY" ] || return 1
+
+  local subject_esc body_esc to_json
+  subject_esc=$(echo -n "$subject" | json_escape)
+  body_esc=$(echo -n "$body" | json_escape)
+  to_json=$(echo "$EMAIL_TO" | tr ',' '\n' | sed 's/^ *//;s/ *$//' | grep -v '^$' | awk '{printf "\"%s\",", $0}' | sed 's/,$//')
+  [ -n "$to_json" ] || return 1
+
+  curl -s -X POST https://api.resend.com/emails \
+    --max-time 15 \
+    -H "Authorization: Bearer $RESEND_EMAIL_KEY" \
+    -H "Content-Type: application/json" \
+    -d "{\"from\":\"$EMAIL_FROM\",\"to\":[$to_json],\"subject\":\"$subject_esc\",\"text\":\"$body_esc\"}" \
+    >/dev/null 2>&1
+}
+
+# Scans this run's alerts for urgent categories (blocklist hits,
+# integrity changes, nginx scan/volume anomalies, rootkit hits) and
+# emails immediately if any are found and not in cooldown. Per-category
+# cooldown (EMAIL_URGENT_COOLDOWN_HOURS) so a sustained attack sends
+# one email per category per cooldown window, not one every 15 min.
+# New listening ports, suspicious process trees, CIS findings, package
+# vulnerabilities, and first-seen DNS queries are intentionally
+# excluded here -- they go to the scheduled digest only.
+check_urgent_and_notify() {
+  [ -n "$EMAIL_TO" ] || return
+  [ -n "$RUN_ALERTS" ] || return
+  touch "$EMAIL_URGENT_STATE"
+  # VORWATCH_URGENT_ALSO: comma separated pieces of alert text, e.g. "HARDENING-WATCH:,PROCESS-WATCH:"
+  local URGENT_ALSO=() extra n=0
+  local IFS_OLD="$IFS"; IFS=','; for extra in ${VORWATCH_URGENT_ALSO:-}; do [ -n "$extra" ] && URGENT_ALSO+=("also$((n+=1))|$extra"); done; IFS="$IFS_OLD"
+
+  local now to_send=""
+  now=$(date +%s)
+
+  local pair cat pattern matched last_sent age_h
+  for pair in \
+    "blocklist_outbound|threat blocklist" \
+    "blocklist_ssh|KNOWN-BAD IP" \
+    "integrity|Critical file hash" \
+    "nginx_volume|High request volume" \
+    "nginx_scan|Path-scanning pattern" \
+    "rootkit|Rootkit scan" \
+    "kev|Known Exploited Vulnerabilities" \
+    "cert|CERT-WATCH:" \
+    "token|TOKEN-WATCH:" \
+    ${URGENT_ALSO[@]+"${URGENT_ALSO[@]}"}
+  do
+    cat="${pair%%|*}"
+    pattern="${pair#*|}"
+    matched=$(echo "$RUN_ALERTS" | grep -F "$pattern" || true)
+    [ -n "$matched" ] || continue
+
+    last_sent=$(grep "^$cat " "$EMAIL_URGENT_STATE" 2>/dev/null | tail -1 | awk '{print $2}')
+    if [ -n "$last_sent" ]; then
+      age_h=$(( (now - last_sent) / 3600 ))
+      [ "$age_h" -lt "$EMAIL_URGENT_COOLDOWN_HOURS" ] && continue
+    fi
+
+    to_send="${to_send}${matched}
+"
+    grep -v "^$cat " "$EMAIL_URGENT_STATE" 2>/dev/null > "$EMAIL_URGENT_STATE.tmp" || true
+    echo "$cat $now" >> "$EMAIL_URGENT_STATE.tmp"
+    mv "$EMAIL_URGENT_STATE.tmp" "$EMAIL_URGENT_STATE"
+  done
+
+  [ -n "$to_send" ] || return
+  send_email "Vorwatch URGENT - $(hostname) - possible attack activity" "$to_send"
+}
+
+refresh_blocklist() {
+  if [ ! -f "$BLOCKLIST" ] || [ $(( $(date +%s) - $(stat -c %Y "$BLOCKLIST" 2>/dev/null || echo 0) )) -gt "$BLOCKLIST_AGE_MAX" ]; then
+    curl -s --max-time 15 "$BLOCKLIST_URL" -o "$BLOCKLIST.tmp" 2>/dev/null
+    if [ -s "$BLOCKLIST.tmp" ]; then
+      grep -v '^#' "$BLOCKLIST.tmp" > "$BLOCKLIST"
+      rm -f "$BLOCKLIST.tmp"
+    fi
+  fi
+}
+
+# Supports one or more comma-separated blocklist IDs (VORWATCH_CROWDSEC_BLOCKLIST_ID).
+# Each subscribed blocklist is downloaded separately and merged into one
+# cache file, same "many sources -> one CIDR file" pattern as the trusted-
+# CIDR allowlist. A 403 on any individual ID (not subscribed, or wrong key
+# type -- needs a Service API Key from console.crowdsec.net -> Settings ->
+# Service API Keys) is skipped rather than aborting the whole refresh, so
+# one bad/unsubscribed ID doesn't take down IDs that do work.
+refresh_crowdsec_blocklist() {
+  [ -n "$CROWDSEC_API_KEY" ] && [ -n "$CROWDSEC_BLOCKLIST_ID" ] || return
+  if [ ! -f "$CROWDSEC_BLOCKLIST" ] || [ $(( $(date +%s) - $(stat -c %Y "$CROWDSEC_BLOCKLIST" 2>/dev/null || echo 0) )) -gt "$CROWDSEC_BLOCKLIST_AGE_MAX" ]; then
+    local id merged=""
+    echo "$CROWDSEC_BLOCKLIST_ID" | tr ',' '\n' | sed 's/^ *//;s/ *$//' | grep -v '^$' | while read -r id; do
+      local http_code
+      http_code=$(curl -s --max-time 15 -H "x-api-key: $CROWDSEC_API_KEY" \
+        -w "%{http_code}" \
+        "https://admin.api.crowdsec.net/v1/blocklists/$id/download" \
+        -o "$CROWDSEC_BLOCKLIST.part.$id" 2>/dev/null)
+      if [ "$http_code" != "200" ]; then
+        rm -f "$CROWDSEC_BLOCKLIST.part.$id"
+        continue
+      fi
+    done
+    cat "$CROWDSEC_BLOCKLIST".part.* 2>/dev/null | \
+      grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?' | sort -u > "$CROWDSEC_BLOCKLIST.tmp"
+    if [ -s "$CROWDSEC_BLOCKLIST.tmp" ]; then
+      mv "$CROWDSEC_BLOCKLIST.tmp" "$CROWDSEC_BLOCKLIST"
+    else
+      rm -f "$CROWDSEC_BLOCKLIST.tmp"
+    fi
+    rm -f "$CROWDSEC_BLOCKLIST".part.*
+  fi
+}
+
+_ip_in_cidr_file() {
+  local ip="$1" file="$2"
+  [ -f "$file" ] || return 1
+  awk -v target="$ip" '
+    function ip2int(ip,   a,n) {
+      n = split(ip, a, ".")
+      if (n != 4) return -1
+      return (a[1]*16777216)+(a[2]*65536)+(a[3]*256)+a[4]
+    }
+    BEGIN { t = ip2int(target); found = 0 }
+    {
+      line = $0
+      sub(/#.*/, "", line)
+      gsub(/^[ \t]+|[ \t]+$/, "", line)
+      if (line == "") next
+      if (index(line, "/") > 0) {
+        split(line, parts, "/")
+        net = parts[1]; bits = parts[2] + 0
+      } else {
+        net = line; bits = 32
+      }
+      n = ip2int(net)
+      if (n < 0) next
+      size = 2 ^ (32 - bits)
+      if (t >= n && t < n + size) { found = 1; exit }
+    }
+    END { exit (found ? 0 : 1) }
+  ' "$file"
+}
+
+ip_in_blocklist() {
+  local ip="$1"
+  _ip_in_cidr_file "$ip" "$BLOCKLIST" && return 0
+  _ip_in_cidr_file "$ip" "$CROWDSEC_BLOCKLIST" && return 0
+  return 1
+}
+
+# Merges an optional fetched URL (e.g. Cloudflare's published IP ranges)
+# with an optional inline comma-separated list into one CIDR file. The
+# fetched portion is cached independently of the merge so a slow/failed
+# fetch doesn't wipe out a previously-good list.
+refresh_trusted_cidrs() {
+  if [ -n "$TRUSTED_CIDRS_URL" ]; then
+    if [ ! -f "$TRUSTED_CIDRS.fetched" ] || [ $(( $(date +%s) - $(stat -c %Y "$TRUSTED_CIDRS.fetched" 2>/dev/null || echo 0) )) -gt "$TRUSTED_CIDRS_AGE_MAX" ]; then
+      curl -s --max-time 15 "$TRUSTED_CIDRS_URL" -o "$TRUSTED_CIDRS.tmp" 2>/dev/null
+      if [ -s "$TRUSTED_CIDRS.tmp" ]; then
+        grep -v '^#' "$TRUSTED_CIDRS.tmp" > "$TRUSTED_CIDRS.fetched"
+        rm -f "$TRUSTED_CIDRS.tmp"
+      fi
+    fi
+  fi
+  {
+    [ -f "$TRUSTED_CIDRS.fetched" ] && cat "$TRUSTED_CIDRS.fetched"
+    [ -n "$TRUSTED_CIDRS_EXTRA" ] && echo "$TRUSTED_CIDRS_EXTRA" | tr ',' '\n' | sed 's/^ *//;s/ *$//'
+    true
+  } | grep -v '^$' > "$TRUSTED_CIDRS.new" 2>/dev/null
+  mv "$TRUSTED_CIDRS.new" "$TRUSTED_CIDRS" 2>/dev/null
+}
+
+# Same CIDR-match logic as ip_in_blocklist, against the trusted list
+# instead. Used to silence first-seen-outbound alerts for known-good
+# infrastructure (your CDN, your mail relay) without disabling the
+# first-seen check entirely.
+ip_in_trusted() {
+  local ip="$1"
+  [ -s "$TRUSTED_CIDRS" ] || return 1
+  awk -v target="$ip" '
+    function ip2int(ip,   a,n) {
+      n = split(ip, a, ".")
+      if (n != 4) return -1
+      return (a[1]*16777216)+(a[2]*65536)+(a[3]*256)+a[4]
+    }
+    BEGIN { t = ip2int(target); found = 0 }
+    {
+      line = $0
+      sub(/#.*/, "", line)
+      gsub(/^[ \t]+|[ \t]+$/, "", line)
+      if (line == "") next
+      if (index(line, "/") > 0) {
+        split(line, parts, "/")
+        net = parts[1]; bits = parts[2] + 0
+      } else {
+        net = line; bits = 32
+      }
+      n = ip2int(net)
+      if (n < 0) next
+      size = 2 ^ (32 - bits)
+      if (t >= n && t < n + size) { found = 1; exit }
+    }
+    END { exit (found ? 0 : 1) }
+  ' "$TRUSTED_CIDRS"
+}
+
+hash_critical_files() {
+  for f in $CRITICAL_FILES; do
+    if [ -r "$f" ]; then
+      echo "$(sudo sha256sum "$f" 2>/dev/null || sha256sum "$f" 2>/dev/null)"
+    elif sudo test -r "$f" 2>/dev/null; then
+      echo "$(sudo sha256sum "$f" 2>/dev/null)"
+    fi
+  done
+}
+
+cmd_baseline() {
+  {
+    echo "# captured $DATE"
+    echo "## listening_ports"
+    sudo ss -tlnp 2>/dev/null | awk 'NR>1{print $4}' | sort -u
+    echo "## docker_containers"
+    docker ps --format '{{.Names}}' 2>/dev/null | sort -u
+    echo "## known_process_names"
+    ps -eo comm= | sort -u
+    echo "## file_hashes"
+    hash_critical_files
+  } > "$BASELINE"
+  sudo cat /etc/passwd > "$PASSWD_SNAPSHOT" 2>/dev/null && chmod 600 "$PASSWD_SNAPSHOT"
+  sudo cat /etc/shadow > "$SHADOW_SNAPSHOT" 2>/dev/null && chmod 600 "$SHADOW_SNAPSHOT"
+  ok "Baseline captured -> $BASELINE"
+}
+
+classify_passwd_diff() {
+  local old="$1" new="$2" added removed user uid shell bad="" routine_users=""
+  removed=$(comm -23 <(sort "$old") <(sort "$new"))
+  added=$(comm -13 <(sort "$old") <(sort "$new"))
+  if [ -n "$removed" ]; then
+    echo "URGENT|existing /etc/passwd line(s) removed or modified: $(echo "$removed" | cut -d: -f1 | tr '\n' ' ')|"
+    return
+  fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    user=$(echo "$line" | cut -d: -f1)
+    uid=$(echo "$line" | cut -d: -f3)
+    shell=$(echo "$line" | awk -F: '{print $NF}')
+    case "$shell" in
+      */nologin|/bin/false|/bin/sync) : ;;
+      *) bad="${bad}${user}(shell=$shell) " ;;
+    esac
+    if echo "$uid" | grep -qE '^[0-9]+$' && [ "$uid" -lt 100 ]; then
+      bad="${bad}${user}(uid=$uid<100) "
+    fi
+    routine_users="${routine_users}${user} "
+  done <<EOF2
+$added
+EOF2
+  if [ -n "$bad" ]; then
+    echo "URGENT|new /etc/passwd account(s) look suspicious (human shell or reserved uid): $bad|"
+  elif [ -n "$added" ]; then
+    echo "ROUTINE|new service account(s) appended: ${routine_users}|${routine_users}"
+  else
+    echo "ROUTINE|no change|"
+  fi
+}
+
+classify_shadow_diff() {
+  local old="$1" new="$2" routine_users="$3" added removed user bad=""
+  removed=$(comm -23 <(sort "$old") <(sort "$new"))
+  added=$(comm -13 <(sort "$old") <(sort "$new"))
+  if [ -n "$removed" ]; then
+    echo "URGENT|existing /etc/shadow line(s) changed (password/hash modified): $(echo "$removed" | cut -d: -f1 | tr '\n' ' ')"
+    return
+  fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    user=$(echo "$line" | cut -d: -f1)
+    case " $routine_users " in
+      *" $user "*) : ;;
+      *) bad="${bad}${user} " ;;
+    esac
+  done <<EOF2
+$added
+EOF2
+  if [ -n "$bad" ]; then
+    echo "URGENT|new /etc/shadow entry not matched to a routine new account: $bad"
+  else
+    echo "ROUTINE|no unexplained change"
+  fi
+}
+
+check_account_files() {
+  [ -f "$PASSWD_SNAPSHOT" ] && [ -f "$SHADOW_SNAPSHOT" ] || return
+  local cur_p cur_s result_p status_p reason_p routine_users result_s status_s reason_s
+  cur_p=$(mktemp); cur_s=$(mktemp)
+  sudo cat /etc/passwd > "$cur_p" 2>/dev/null
+  sudo cat /etc/shadow > "$cur_s" 2>/dev/null
+  chmod 600 "$cur_p" "$cur_s" 2>/dev/null
+
+  result_p=$(classify_passwd_diff "$PASSWD_SNAPSHOT" "$cur_p")
+  status_p=$(echo "$result_p" | cut -d'|' -f1)
+  reason_p=$(echo "$result_p" | cut -d'|' -f2)
+  routine_users=$(echo "$result_p" | cut -d'|' -f3)
+
+  result_s=$(classify_shadow_diff "$SHADOW_SNAPSHOT" "$cur_s" "$routine_users")
+  status_s=$(echo "$result_s" | cut -d'|' -f1)
+  reason_s=$(echo "$result_s" | cut -d'|' -f2)
+
+  [ "$status_p" = "URGENT" ] && alert "$reason_p"
+  [ "$status_s" = "URGENT" ] && alert "$reason_s"
+
+  if [ "$status_p" != "URGENT" ] && [ "$status_s" != "URGENT" ]; then
+    if [ "$reason_p" != "no change" ] || [ "$reason_s" != "no unexplained change" ]; then
+      echo "[$DATE] ROUTINE: passwd: ${reason_p} | shadow: ${reason_s}" >> "$LOG"
+      cp "$cur_p" "$PASSWD_SNAPSHOT"; chmod 600 "$PASSWD_SNAPSHOT"
+      cp "$cur_s" "$SHADOW_SNAPSHOT"; chmod 600 "$SHADOW_SNAPSHOT"
+    fi
+  fi
+  rm -f "$cur_p" "$cur_s"
+}
+
+check_history_tampering() {
+  [ "$HISTORY_TAMPER_SCAN" = "true" ] || return
+  local targets=("$HOME/.bash_history" "$HOME/.zsh_history" "/root/.bash_history" "/root/.zsh_history")
+  local flagged=""
+
+  for hist in "${targets[@]}"; do
+    [ -e "$hist" ] || { sudo test -e "$hist" 2>/dev/null || continue; }
+
+    if sudo readlink "$hist" 2>/dev/null | grep -q "/dev/null"; then
+      flagged="${flagged}$hist is symlinked to /dev/null | "
+    fi
+
+    if [ ! -s "$hist" ] && sudo test -f "$hist"; then
+      flagged="${flagged}$hist is exactly 0 bytes | "
+    fi
+  done
+
+  flagged="${flagged% | }"
+  [ -n "$flagged" ] && alert "SUSPICIOUS: Shell history evasion detected: $flagged"
+}
+
+check_listening_ports() {
+  [ -f "$BASELINE" ] || return
+  local known current new filtered=""
+  known=$(sed -n '/## listening_ports/,/## docker_containers/p' "$BASELINE" | grep -v '##')
+  current=$(sudo ss -tlnp 2>/dev/null)
+  new=$(comm -13 <(echo "$known" | sort -u) <(echo "$current" | awk 'NR>1{print $4}' | sort -u))
+  [ -n "$new" ] || return
+  while read -r portspec; do
+    [ -z "$portspec" ] && continue
+    local ip="${portspec%:*}" port="${portspec##*:}"
+    if [ "$ip" = "127.0.0.1" ] && [ "$port" -ge "$EPHEMERAL_PORT_MIN" ] 2>/dev/null && [ "$port" -le "$EPHEMERAL_PORT_MAX" ] 2>/dev/null; then
+      local owner
+      owner=$(echo "$current" | grep -F "$portspec" | grep -oE "$EPHEMERAL_PORT_PROCS" | head -1)
+      [ -n "$owner" ] && continue
+    fi
+    if [[ "$ip" == *"%tailscale0" ]] && echo "$current" | grep -F "$portspec" | grep -q '"tailscaled"'; then
+      continue
+    fi
+    filtered="${filtered}${portspec} "
+  done <<< "$new"
+  [ -n "$filtered" ] && alert "New listening port(s) not in baseline: $filtered"
+}
+
+check_file_integrity() {
+  [ -f "$BASELINE" ] || return
+  grep -q '## file_hashes' "$BASELINE" || return
+  local known current changed
+  known=$(sed -n '/## file_hashes/,$p' "$BASELINE" | grep -v '##')
+  current=$(hash_critical_files)
+  changed=$(diff <(echo "$known" | awk '{print $2, $1}' | sort) <(echo "$current" | awk '{print $2, $1}' | sort) | grep '^[<>]')
+  [ -n "$changed" ] && alert "Critical file hash changed since baseline: $(echo "$changed" | tr '\n' ' | ')"
+}
+
+# addresses that never leave your own network (loopback, link-local and the reserved private and shared ranges)
+_is_internal() {
+  case "$1" in
+    127.*|10.*|192.168.*|169.254.*|::1|fe80:*|f[cd]??:*) return 0 ;;
+    172.1[6-9].*|172.2[0-9].*|172.3[01].*) return 0 ;;
+    100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*) return 0 ;;
+  esac
+  return 1
+}
+
+check_outbound_first_seen() {
+  local conns
+  conns=$(sudo ss -tnp state established 2>/dev/null | awk 'NR>1{print $4, $NF}')
+  while read -r remote procinfo; do
+    [ -z "$remote" ] && continue
+    local ip="${remote%:*}"
+    _is_internal "$ip" && continue
+    local proc
+    proc=$(echo "$procinfo" | grep -oE '"[^"]+"' | tr -d '"' | head -1)
+    [ -z "$proc" ] && proc="unknown"
+    if ! grep -qF "$ip " "$SEEN_IPS" 2>/dev/null; then
+      if ip_in_trusted "$ip"; then
+        echo "$ip  first_seen=$DATE trusted=1 proc=$proc" >> "$SEEN_IPS"
+        continue
+      fi
+      echo "$ip  first_seen=$DATE proc=$proc" >> "$SEEN_IPS"
+      if ip_in_blocklist "$ip"; then
+        alert "Outbound connection to NEW IP $ip via process '$proc' - this IP is on the public threat blocklist"
+      else
+        alert "Outbound connection to a first-seen IP: $ip via process '$proc' (not on blocklist, just new - review)"
+      fi
+    fi
+  done <<< "$conns"
+}
+
+prune_seen_ips() {
+  [ -f "$SEEN_IPS" ] || return
+  local cutoff
+  cutoff=$(date -d "-${SEEN_IP_TTL_DAYS} days" '+%s' 2>/dev/null) || return
+  awk -v cutoff="$cutoff" '
+    {
+      ts = $0; sub(/^.*first_seen=/, "", ts)
+      cmd = "date -d \"" ts "\" +%s 2>/dev/null"
+      cmd | getline epoch; close(cmd)
+      if (epoch == "" || epoch >= cutoff) print
+    }' "$SEEN_IPS" > "$SEEN_IPS.tmp" && mv "$SEEN_IPS.tmp" "$SEEN_IPS"
+}
+
+check_process_tree() {
+  local watched_parents="^(nginx|node|docker-proxy|containerd)$"
+  local suspicious_children="^(bash|sh|dash|python|python3|perl|nc|ncat|curl|wget)$"
+  local suspicious
+  suspicious=$(ps -eo pid=,ppid=,comm= 2>/dev/null | awk -v parents="$watched_parents" -v children="$suspicious_children" '
+      { pid[$1]=$3; ppid[$1]=$2 }
+      END {
+        for (p in pid) {
+          child = pid[p]; parentpid = ppid[p]
+          if (child ~ children && (parentpid in pid) && pid[parentpid] ~ parents) {
+            print "pid="p" comm="child" parent_pid="parentpid" parent_comm="pid[parentpid]
+          }
+        }
+      }')
+  [ -n "$suspicious" ] && alert "Suspicious process parent/child pairing detected: $(echo "$suspicious" | tr '\n' '; ')"
+}
+
+BUILD_TOOL_SCAN="${VORWATCH_BUILD_TOOL_SCAN:-true}"
+BUILD_TOOLS_REGEX="^(gcc|g\+\+|clang|make|go|rustc|cargo|npm|pip|phpize)$"
+BUILD_TOOL_EXCLUDE_PATHS="${VORWATCH_BUILD_TOOL_EXCLUDE_PATHS:-^/var/discourse|^/mnt/forum}"
+
+check_exploit_foundry() {
+  [ "$BUILD_TOOL_SCAN" = "true" ] || return
+  local procs flagged=""
+  procs=$(ps -eo pid,user,comm 2>/dev/null | awk 'NR>1')
+  while read -r pid user comm; do
+    [ -z "$comm" ] && continue
+    echo "$comm" | grep -qE "$BUILD_TOOLS_REGEX" || continue
+    [ "$user" = "root" ] && continue
+    local cwd
+    cwd=$(sudo readlink -f "/proc/$pid/cwd" 2>/dev/null)
+    if [ -n "$cwd" ] && echo "$cwd" | grep -qE "$BUILD_TOOL_EXCLUDE_PATHS"; then
+      continue
+    fi
+    flagged="${flagged}[PID:$pid User:$user Tool:$comm Cwd:${cwd:-unknown}] "
+  done <<< "$procs"
+  [ -n "$flagged" ] && alert "CRITICAL: Live compilation/build tool execution detected in non-root user space (Auto-recompilation/Exploit foundry suspected): $flagged"
+}
+
+check_recent_auth_against_blocklist() {
+  local recent_ips
+  recent_ips=$(sudo journalctl -u ssh --since "1 hour ago" 2>/dev/null | grep -oE 'from [0-9.]+' | awk '{print $2}' | sort -u)
+  while read -r ip; do
+    [ -z "$ip" ] && continue
+    ip_in_blocklist "$ip" && ! ip_in_trusted "$ip" && alert "SSH attempt in the last hour from a KNOWN-BAD IP (public blocklist): $ip"
+  done <<< "$recent_ips"
+}
+
+# Cheap config/permission spot-checks, not a full CIS benchmark suite.
+# Builds a findings string and only calls alert() when the finding set
+# has changed since the last run -- an unfixed issue won't re-alert
+# every 15 minutes forever, only when something changes (new problem,
+# or the old one gets fixed).
+check_cis_benchmarks() {
+  [ "$CIS_CHECKS" = "true" ] || return
+  local findings=""
+  local sshd_conf="/etc/ssh/sshd_config"
+  if [ -r "$sshd_conf" ] || sudo test -r "$sshd_conf" 2>/dev/null; then
+    local root_login pass_auth
+    root_login=$(sudo grep -iE '^[[:space:]]*PermitRootLogin' "$sshd_conf" 2>/dev/null | tail -1 | awk '{print tolower($2)}')
+    pass_auth=$(sudo grep -iE '^[[:space:]]*PasswordAuthentication' "$sshd_conf" 2>/dev/null | tail -1 | awk '{print tolower($2)}')
+    [ "$root_login" = "yes" ] && findings="${findings}PermitRootLogin is 'yes' in sshd_config (recommend: no or prohibit-password)
+"
+    [ "$pass_auth" = "yes" ] && findings="${findings}PasswordAuthentication is 'yes' in sshd_config (recommend: no, use key-only auth)
+"
+  fi
+
+  local perm
+  if [ -e /etc/shadow ]; then
+    perm=$(stat -c '%a' /etc/shadow 2>/dev/null || sudo stat -c '%a' /etc/shadow 2>/dev/null)
+    if [ -n "$perm" ] && [ "$perm" != "640" ] && [ "$perm" != "600" ]; then
+      findings="${findings}/etc/shadow has permissions $perm (expected 600 or 640)
+"
+    fi
+  fi
+  if [ -e /etc/passwd ]; then
+    perm=$(stat -c '%a' /etc/passwd 2>/dev/null)
+    if [ -n "$perm" ] && [ "$perm" != "644" ]; then
+      findings="${findings}/etc/passwd has permissions $perm (expected 644)
+"
+    fi
+  fi
+
+  findings="${findings%$'\n'}"
+
+  local state_file="$DIR/cis-state.txt"
+  local prev
+  prev=$(cat "$state_file" 2>/dev/null || true)
+  if [ "$findings" != "$prev" ]; then
+    echo "$findings" > "$state_file"
+    [ -n "$findings" ] && alert "CIS hardening check(s) failed: $(echo "$findings" | tr '\n' ' | ')"
+  fi
+}
+
+# Shells out to chkrootkit or rkhunter if either is installed. Rate
+# limited to once per ROOTKIT_SCAN_HOURS via a timestamp file, so it's
+# safe to call this from every `check` run without actually scanning
+# the filesystem every 15 minutes.
+check_rootkit() {
+  [ "$ROOTKIT_SCAN" = "true" ] || return
+  touch "$ROOTKIT_STATE"
+  local now last_run age_h
+  now=$(date +%s)
+  last_run=$(tail -1 "$ROOTKIT_STATE" 2>/dev/null)
+  if [ -n "$last_run" ]; then
+    age_h=$(( (now - last_run) / 3600 ))
+    [ "$age_h" -lt "$ROOTKIT_SCAN_HOURS" ] && return
+  fi
+  echo "$now" > "$ROOTKIT_STATE"
+
+  if command -v chkrootkit >/dev/null 2>&1; then
+    local hits
+    hits=$(sudo timeout 300 chkrootkit 2>/dev/null | grep "INFECTED" || true)
+    [ -n "$hits" ] && alert "Rootkit scan (chkrootkit) found possible infection(s): $(echo "$hits" | tr '\n' ' | ')"
+  elif command -v rkhunter >/dev/null 2>&1; then
+    local hits
+    hits=$(sudo timeout 300 rkhunter --check --skip-keypress --report-warnings-only 2>/dev/null || true)
+    [ -n "$hits" ] && alert "Rootkit scan (rkhunter) reported warning(s): $(echo "$hits" | tr '\n' ' | ')"
+  fi
+}
+
+check_dropper_files() {
+  [ "$DROPPER_SCAN" = "true" ] || return
+  local found=""
+  for d in $DROPPER_PATHS; do
+    [ -d "$d" ] || continue
+    found="${found}$(find "$d" -xdev -type f -perm /111 -mtime -1 2>/dev/null)\n"
+  done
+  found=$(echo -e "$found" | grep -v '^$' | sort -u)
+  [ -n "$found" ] || return
+  local new_hash prev_hash
+  new_hash=$(echo -n "$found" | sha256sum | awk '{print $1}')
+  prev_hash=$(cat "$DROPPER_STATE" 2>/dev/null || true)
+  if [ "$new_hash" != "$prev_hash" ]; then
+    echo "$new_hash" > "$DROPPER_STATE"
+    alert "CRITICAL: Executable file(s) dropped in volatile storage in the last 24h: $(echo "$found" | tr '\n' ' | ')"
+  fi
+}
+
+# Tracks first-seen queried domains from a resolver log, the same
+# pattern used for first-seen outbound IPs. No-op unless VORWATCH_DNS_LOG
+# points at a readable log file (not every box runs a local resolver
+# that logs queries).
+check_dns_anomalies() {
+  [ -n "$DNS_LOG" ] && [ -r "$DNS_LOG" ] || return
+  local recent domains
+  recent=$(tail -n "$DNS_WINDOW_LINES" "$DNS_LOG" 2>/dev/null)
+  [ -n "$recent" ] || return
+  domains=$(echo "$recent" | grep -oE '([a-zA-Z0-9_-]+\.)+[a-zA-Z]{2,}' | sort -u)
+  while read -r d; do
+    [ -z "$d" ] && continue
+    if ! grep -qF "$d " "$SEEN_DOMAINS" 2>/dev/null; then
+      echo "$d  first_seen=$DATE" >> "$SEEN_DOMAINS"
+      alert "First-seen outbound DNS query: $d (not seen before - review if unexpected)"
+    fi
+  done <<< "$domains"
+}
+
+
+CRED_SCAN="${VORWATCH_CRED_SCAN:-true}"
+CRED_STATE="$DIR/cred-scan-state.txt"
+AI_KEY_PATTERNS=(
+  "sk-ant-api03-[a-zA-Z0-9_-]{70,}"
+  "sk-proj-[a-zA-Z0-9_-]{40,}"
+  "ghp_[a-zA-Z0-9]{36}"
+)
+CRED_SCAN_FILES="${VORWATCH_CRED_SCAN_FILES:-$HOME/.git-credentials $HOME/.gitconfig $HOME/.bash_history $HOME/.zsh_history $HOME/.ssh/config /root/.git-credentials /root/.gitconfig /root/.bash_history /root/.zsh_history $HOME/.aws/credentials $HOME/.azure/accessTokens.json $HOME/.config/gcloud/credentials.db /root/.aws/credentials /root/.azure/accessTokens.json /root/.config/gcloud/credentials.db}"
+CRED_SCAN_GIT_DIRS="${VORWATCH_CRED_SCAN_GIT_DIRS:-$HOME/.git /root/.git}"
+
+scan_credential_exposure() {
+  [ "$CRED_SCAN" = "true" ] || return
+  local found=""
+  for f in $CRED_SCAN_FILES; do
+    [ -r "$f" ] || { sudo test -r "$f" 2>/dev/null || continue; }
+    for pattern in "${AI_KEY_PATTERNS[@]}"; do
+      if (sudo grep -qE "$pattern" "$f" 2>/dev/null || grep -qE "$pattern" "$f" 2>/dev/null); then
+        found="${found}$f matched a known API key pattern\n"
+      fi
+    done
+  done
+  for d in $CRED_SCAN_GIT_DIRS; do
+    [ -f "$d/config" ] || continue
+    if grep -qE 'https://[^:/]+:[^@/]+@' "$d/config" 2>/dev/null; then
+      found="${found}$d/config contains an embedded https://user:token@ credential URL\n"
+    fi
+  done
+  found="${found%$'\n'}"
+  local state_file="$CRED_STATE" prev
+  prev=$(cat "$state_file" 2>/dev/null || true)
+  if [ "$found" != "$prev" ]; then
+    echo "$found" > "$state_file"
+    [ -n "$found" ] && alert "CRITICAL: Credential exposure detected: $(echo "$found" | tr '\n' ' | ')"
+  fi
+}
+NGINX_ACCESS_LOG_FOR_CHECK="${VORWATCH_NGINX_LOG:-/var/log/nginx/access.log}"
+NGINX_REQ_THRESHOLD="${VORWATCH_NGINX_REQ_THRESHOLD:-200}"
+NGINX_404_THRESHOLD="${VORWATCH_NGINX_404_THRESHOLD:-20}"
+NGINX_WINDOW_LINES="${VORWATCH_NGINX_WINDOW_LINES:-3000}"
+
+# --- Known-bot annotation for nginx top source IPs (optional) ---
+# AbuseIPDB risk scores reflect the reputation of the IP's /24 or ASN,
+# not the specific request pattern -- large cloud ranges (AWS, Azure,
+# GCP) that host legitimate crawlers alongside bad actors often score
+# misleadingly high. This annotates the report's top-5 source IPs with
+# a recognized bot name (from their dominant user-agent) when one
+# matches, so a risk-4 GPTBot doesn't read the same as a risk-4 unknown
+# scanner without more digging.
+KNOWN_BOT_UA_REGEX="${VORWATCH_KNOWN_BOT_UA_REGEX:-Googlebot|bingbot|Slurp|DuckDuckBot|Baiduspider|YandexBot|GPTBot|ChatGPT-User|OAI-SearchBot|ClaudeBot|anthropic-ai|PerplexityBot|CCBot|facebookexternalhit|Twitterbot|LinkedInBot|AhrefsBot|SemrushBot|MJ12bot|PetalBot|Applebot|UptimeRobot}"
+REPORT_EXCLUDE_IPS="${VORWATCH_REPORT_EXCLUDE_IPS:-}"
+HIGH_VALUE_404_TARGETS="${VORWATCH_HIGH_VALUE_404_TARGETS:-service-account\.json|\.env$|\.env\.production|terraform\.tfstate|firebase-adminsdk|id_rsa$|\.aws/credentials|docker\.sock|private\.key$}"
+HIGH_VALUE_404_STATE="$DIR/high-value-404-state.txt"
+SSRF_SCAN="${VORWATCH_SSRF_SCAN:-true}"
+SSRF_STATE="$DIR/ssrf-state.txt"
+SSRF_SIGNATURES="${VORWATCH_SSRF_SIGNATURES:-169.254.169.254|fd00:ec2::254|169.254.170.2|metadata.google.internal|metadata.alibaba.internal|file://|dict://|gopher://}"
+UA_ROTATION_SCAN="${VORWATCH_UA_ROTATION_SCAN:-true}"
+
+check_nginx_anomalies() {
+  [ -r "$NGINX_ACCESS_LOG_FOR_CHECK" ] || return
+  local recent
+  recent=$(tail -n "$NGINX_WINDOW_LINES" "$NGINX_ACCESS_LOG_FOR_CHECK" 2>/dev/null)
+  [ -n "$recent" ] || return
+
+  echo "$recent" | awk '{print $1}' | sort | uniq -c | sort -rn | \
+    awk -v th="$NGINX_REQ_THRESHOLD" '$1+0 >= th {print $1" "$2}' | \
+  while read -r count ip; do
+    [ -z "$ip" ] || [ "$ip" = "-" ] && continue
+    ip_in_trusted "$ip" && continue
+    alert "High request volume from $ip: $count requests in recent nginx log window (threshold $NGINX_REQ_THRESHOLD) - RECOMMENDATION: review; if malicious, ban manually (e.g. 'sudo ufw deny from $ip', or via your fail2ban nginx jail if one is configured: 'sudo fail2ban-client set <jail> banip $ip')"
+  done
+
+  echo "$recent" | awk '$9==404 {print $1}' | sort | uniq -c | sort -rn | \
+    awk -v th="$NGINX_404_THRESHOLD" '$1+0 >= th {print $1" "$2}' | \
+  while read -r count ip; do
+    [ -z "$ip" ] || [ "$ip" = "-" ] && continue
+    ip_in_trusted "$ip" && continue
+    alert "Path-scanning pattern from $ip: $count distinct 404s in recent nginx log window (threshold $NGINX_404_THRESHOLD) - RECOMMENDATION: review; if malicious, ban manually (e.g. 'sudo ufw deny from $ip', or via your fail2ban nginx jail if one is configured: 'sudo fail2ban-client set <jail> banip $ip')"
+  done
+
+  local hv_hits
+  hv_hits=$(echo "$recent" | awk '$9 ~ /^(404|400|403)$/ {print $1, $7}' | grep -EI "$HIGH_VALUE_404_TARGETS" | sort -u)
+  if [ -n "$hv_hits" ]; then
+    local hv_hash prev_hv
+    hv_hash=$(echo -n "$hv_hits" | sha256sum | awk '{print $1}')
+    prev_hv=$(cat "$HIGH_VALUE_404_STATE" 2>/dev/null || true)
+    if [ "$hv_hash" != "$prev_hv" ]; then
+      echo "$hv_hash" > "$HIGH_VALUE_404_STATE"
+      alert "CRITICAL: Targeted probe for high-value path detected: $(echo "$hv_hits" | tr '\n' ' | ')"
+      echo "$hv_hits" | awk '{print $1}' | sort -u | while read -r ip; do
+        log_ban_candidate "$ip" "high-value-secret-file-probe"
+      done
+    fi
+  fi
+
+  local adaptive_scanners
+  adaptive_scanners=$(echo "$recent" | awk '$9 ~ /^(404|403|400)$/ {print $1, $7}' | sort -u | awk '{count[$1]++} END {for (ip in count) if (count[ip] >= 15) print ip, count[ip]}')
+  if [ -n "$adaptive_scanners" ]; then
+    while read -r ip count; do
+      [ -z "$ip" ] || [ "$ip" = "-" ] && continue
+      ip_in_trusted "$ip" && continue
+      alert "CRITICAL: Autonomous/Adaptive scan detected. IP $ip hit $count distinct missing or forbidden paths within the log window."
+      log_ban_candidate "$ip" "adaptive-scan-velocity"
+    done <<< "$adaptive_scanners"
+  fi
+}
+
+IPBAN_LOG="${VORWATCH_IPBAN_LOG:-/var/log/vorwatch-actionable.log}"
+
+log_ban_candidate() {
+  local ip="$1" reason="$2"
+  [ -n "$ip" ] || return
+  ip_in_trusted "$ip" && return
+  echo "$(date -u '+%Y-%m-%d %H:%M:%S') IP_BAN_CANDIDATE ip=$ip reason=\"$reason\"" >> "$IPBAN_LOG" 2>/dev/null
+}
+
+check_ssrf_probes() {
+  [ "$SSRF_SCAN" = "true" ] || return
+  [ -r "$NGINX_ACCESS_LOG_FOR_CHECK" ] || return
+  local recent hits
+  recent=$(tail -n "$NGINX_WINDOW_LINES" "$NGINX_ACCESS_LOG_FOR_CHECK" 2>/dev/null)
+  [ -n "$recent" ] || return
+  hits=$(echo "$recent" | grep -EI "$SSRF_SIGNATURES" | awk '{print $1, $7}' | sort -u)
+  [ -n "$hits" ] || return
+  local state_file="$SSRF_STATE" new_hash prev_hash
+  new_hash=$(echo -n "$hits" | sha256sum | awk '{print $1}')
+  prev_hash=$(cat "$state_file" 2>/dev/null || true)
+  if [ "$new_hash" != "$prev_hash" ]; then
+    echo "$new_hash" > "$state_file"
+    alert "CRITICAL: SSRF / cloud-metadata probe detected: $(echo "$hits" | tr '\n' ' | ')"
+    echo "$hits" | awk '{print $1}' | sort -u | while read -r ip; do
+      log_ban_candidate "$ip" "ssrf-cloud-metadata-probe"
+    done
+  fi
+}
+
+
+VORWATCH_CF_EDGE_SCAN="${VORWATCH_CF_EDGE_SCAN:-true}"
+CF_EDGE_STATE="$DIR/cf-edge-state.txt"
+CF_EDGE_WINDOW_MIN="${VORWATCH_CF_EDGE_WINDOW_MIN:-15}"
+
+check_cloudflare_edge_probes() {
+  [ "$VORWATCH_CF_EDGE_SCAN" = "true" ] || return
+  [ -n "${VORWATCH_CF_API_TOKEN:-}" ] && [ -n "${VORWATCH_CF_ZONE_ID:-}" ] || return 0
+  local since until resp hits
+  since=$(date -u -d "-${CF_EDGE_WINDOW_MIN} minutes" +%Y-%m-%dT%H:%M:%SZ)
+  until=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  local gql_query
+  gql_query=$(printf '{"query":"query { viewer { zones(filter: {zoneTag: \\"%s\\"}) { httpRequestsAdaptiveGroups(limit: 1000, filter: {datetime_geq: \\"%s\\", datetime_leq: \\"%s\\", edgeResponseStatus_geq: 400}) { dimensions { clientIP clientRequestPath edgeResponseStatus } } } } }"}' \
+    "$VORWATCH_CF_ZONE_ID" "$since" "$until")
+  resp=$(curl -s --max-time 10 -X POST "https://api.cloudflare.com/client/v4/graphql" \
+    -H "Authorization: Bearer $VORWATCH_CF_API_TOKEN" \
+    -H "Content-Type: application/json" \
+    --data "$gql_query" 2>/dev/null)
+  [ -n "$resp" ] || return
+  local py_out row_count
+  py_out=$(HV_PATTERN="$HIGH_VALUE_404_TARGETS" python3 -c "
+import json, sys, re, os
+try:
+    d = json.load(sys.stdin)
+    zones = d.get('data', {}).get('viewer', {}).get('zones', [])
+    pat = re.compile(os.environ['HV_PATTERN'])
+    out = []
+    total = 0
+    for z in zones:
+        groups = z.get('httpRequestsAdaptiveGroups', [])
+        total += len(groups)
+        for g in groups:
+            dim = g.get('dimensions', {})
+            path = dim.get('clientRequestPath', '')
+            if path and pat.search(path):
+                out.append(dim.get('clientIP', '') + ' ' + path)
+    print('ROWCOUNT:' + str(total))
+    print(chr(10).join(sorted(set(out))))
+except Exception:
+    print('ROWCOUNT:0')
+" <<< "$resp" 2>/dev/null)
+  row_count=$(echo "$py_out" | head -1 | sed 's/^ROWCOUNT://')
+  hits=$(echo "$py_out" | tail -n +2)
+  if [ "${row_count:-0}" -ge 1000 ] 2>/dev/null; then
+    echo "[$DATE] WARNING: Cloudflare edge-probe query hit the 1000-row cap (no pagination) -- results for this window may be truncated" | tee -a "$LOG" >/dev/null
+  fi
+  [ -n "$hits" ] || return
+  local state_file="$CF_EDGE_STATE" new_hash prev_hash
+  new_hash=$(echo -n "$hits" | sha256sum | awk '{print $1}')
+  prev_hash=$(cat "$state_file" 2>/dev/null || true)
+  if [ "$new_hash" != "$prev_hash" ]; then
+    echo "$new_hash" > "$state_file"
+    alert "CRITICAL: Cloudflare edge-blocked high-value probe detected (invisible to origin nginx logs): $(echo "$hits" | tr '\n' ' | ')"
+    echo "$hits" | awk '{print $1}' | sort -u | while read -r ip; do
+      log_ban_candidate "$ip" "cf-edge-secret-probe"
+    done
+  fi
+}
+check_ua_rotation() {
+  [ "$UA_ROTATION_SCAN" = "true" ] || return
+  [ -r "$NGINX_ACCESS_LOG_FOR_CHECK" ] || return
+  local recent hits flagged=""
+  recent=$(tail -n "$NGINX_WINDOW_LINES" "$NGINX_ACCESS_LOG_FOR_CHECK" 2>/dev/null)
+  [ -n "$recent" ] || return
+  hits=$(echo "$recent" | awk -F'"' '{print $1, $6}' | \
+    while read -r ip ua; do
+      bot=$(echo "$ua" | grep -oE "$KNOWN_BOT_UA_REGEX" | head -1)
+      [ -n "$bot" ] && echo "$ip|$bot"
+    done | sort -u | awk -F'|' '{count[$1]++} END{for (ip in count) if (count[ip] >= 2) print ip}')
+  [ -n "$hits" ] || return
+  while read -r ip; do
+    [ -z "$ip" ] && continue
+    ip_in_trusted "$ip" && continue
+    flagged="${flagged}${ip} "
+  done <<< "$hits"
+  [ -n "$flagged" ] && alert "SUSPICIOUS: UA rotation detected -- IP(s) presenting multiple known-crawler identities in one window (real crawlers keep one UA): $flagged"
+}
+
+json_escape() {
+  sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e ':a;N;$!ba;s/\n/\\n/g'
+}
+
+# Only alerts when a fresh scan actually ran (not a cache hit), so
+# vulnerable-package alerts fire at most once per VULN_CACHE_TTL_HOURS
+# instead of every 15-minute check cycle. Writes a single summary alert
+# rather than one per package -- OSV.dev returns every historical
+# CVE/USN against a package version, which on an older box can mean
+# dozens of packages; one alert line per package would flood the log
+# and the digest email. Full detail always lives in the report and the
+# cache file, this just signals that a fresh scan found something.
+check_vulnerabilities() {
+  [ "$VULN_SCAN" = "true" ] || return
+  # scan_vulnerabilities() is invoked via command substitution below, which
+  # runs it in a subshell -- VULN_LAST_FRESH="true" set inside never reaches
+  # this scope, so freshness is instead detected by watching whether the
+  # cache file's mtime actually changed across the call.
+  local cache_before cache_after
+  cache_before=$(stat -c %Y "$VULN_CACHE" 2>/dev/null || echo 0)
+  local findings
+  findings=$(scan_vulnerabilities | filter_upgradable)
+  cache_after=$(stat -c %Y "$VULN_CACHE" 2>/dev/null || echo 0)
+  [ "$cache_after" != "$cache_before" ] || return
+  [ -n "$findings" ] || return
+  local pkg_count cve_total
+  pkg_count=$(echo "$findings" | grep -c .)
+  cve_total=$(echo "$findings" | awk -F': ' '{n=split($2,a,","); t+=n} END{print t+0}')
+  alert "$pkg_count installed package(s) have known vulnerabilities ($cve_total total CVE/USN ID(s)) - see 'vorwatch report' for the list, or https://osv.dev"
+
+  fetch_kev
+  local kev_hits kev_count
+  kev_hits=$(kev_matches "$findings")
+  if [ -n "$kev_hits" ]; then
+    kev_count=$(echo "$kev_hits" | grep -c .)
+    alert "$kev_count installed package CVE(s) are on CISA's Known Exploited Vulnerabilities catalog (confirmed real-world exploitation): $(echo "$kev_hits" | tr '\n' ' ') - patch these first, see 'vorwatch report'"
+  fi
+}
+
+# --- Certificate expiry watch (added in 0.10.3) ---
+CERT_WARN_DAYS="${VORWATCH_CERT_WARN_DAYS:-14}"
+CERT_HOSTS="${VORWATCH_CERT_HOSTS:-}"
+CERT_RENEW_UNITS="${VORWATCH_CERT_RENEW_UNITS:-certbot.service snap.certbot.renew.service}"
+CERT_LIVE_DIR="${VORWATCH_CERT_LIVE_DIR:-/etc/letsencrypt/live}"
+
+cert_days_left() {
+  local ts
+  ts=$(date -d "$1" +%s 2>/dev/null) || return 1
+  echo $(( (ts - $(date +%s)) / 86400 ))
+}
+
+# Warns CERT_WARN_DAYS before expiry for (1) every certificate certbot holds on
+# disk, (2) the certificate nginx is actually serving for each vhost name (catches
+# a renewed cert that was never reloaded), and (3) renewal units left in a failed
+# state. Extra hosts: VORWATCH_CERT_HOSTS="name[=addr:port] ..." (default addr
+# 127.0.0.1:443). Alerts start with CERT-WATCH: and are emailed as urgent.
+check_cert_expiry() {
+  local f name end days entry host addr u hosts
+  for f in $(sudo -n find "$CERT_LIVE_DIR" -mindepth 2 -maxdepth 2 -name cert.pem 2>/dev/null); do
+    name=$(basename "$(dirname "$f")")
+    end=$(sudo -n openssl x509 -noout -enddate -in "$f" 2>/dev/null | cut -d= -f2) || true
+    [ -n "$end" ] || continue
+    days=$(cert_days_left "$end") || continue
+    if [ "$days" -lt 0 ]; then
+      alert "CERT-WATCH: $name EXPIRED $(( -days )) day(s) ago (certificate on disk, $end)"
+    elif [ "$days" -le "$CERT_WARN_DAYS" ]; then
+      alert "CERT-WATCH: $name expires in ${days} day(s) (certificate on disk, $end) - renewal has not happened"
+    fi
+  done
+  hosts="$CERT_HOSTS"
+  if [ -z "$hosts" ]; then
+    hosts=$(sudo -n grep -rhoE 'server_name +[^;]+' /etc/nginx/sites-enabled /etc/nginx/conf.d 2>/dev/null | sed 's/^server_name *//' | xargs -n1 2>/dev/null | grep -E '^[A-Za-z0-9-]+([.][A-Za-z0-9-]+)+$' | sort -u | paste -sd' ') || true
+  fi
+  for entry in $hosts; do
+    host="${entry%%=*}"
+    addr="127.0.0.1:443"
+    [ "$entry" != "$host" ] && addr="${entry#*=}"
+    end=$(echo | timeout 10 openssl s_client -connect "$addr" -servername "$host" 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2) || true
+    if [ -z "$end" ]; then
+      echo "[$DATE] ROUTINE: cert check: no certificate served for $host at $addr" >> "$LOG"
+      continue
+    fi
+    days=$(cert_days_left "$end") || continue
+    if [ "$days" -lt 0 ]; then
+      alert "CERT-WATCH: $host is SERVING AN EXPIRED certificate ($end)"
+    elif [ "$days" -le "$CERT_WARN_DAYS" ]; then
+      alert "CERT-WATCH: $host is serving a certificate that expires in ${days} day(s) ($end) - nginx may need a reload"
+    fi
+  done
+  for u in $CERT_RENEW_UNITS; do
+    if systemctl is-failed --quiet "$u" 2>/dev/null; then
+      alert "CERT-WATCH: renewal service $u is in a failed state (see journalctl -u $u)"
+    fi
+  done
+  return 0
+}
+
+# --- Token watch (added in 0.10.4) ---
+# Reads token values from your .env WITHOUT printing or copying them. A Cloudflare token is sent only to Cloudflare, to check it.
+# (1) age: stores only a 12-char sha256 prefix + first-seen date; alerts when a token is older than
+#     TOKEN_MAX_AGE_DAYS (a changed value resets the clock, so rotating clears the alert).
+# (2) Cloudflare: verifies the token is active and warns TOKEN_WARN_DAYS before its expires_on date
+#     (API checked once a week, Sunday 22:xx UTC, the same time as the combined report). Alerts start with TOKEN-WATCH: and are emailed as urgent.
+TOKEN_ENV_FILE="${VORWATCH_TOKEN_ENV_FILE:-}"   # off until you point it at your .env file
+TOKEN_WATCH_NAMES="${VORWATCH_TOKEN_NAMES:-CF_API_TOKEN}"
+TOKEN_MAX_AGE_DAYS="${VORWATCH_TOKEN_MAX_AGE_DAYS:-90}"
+TOKEN_WARN_DAYS="${VORWATCH_TOKEN_WARN_DAYS:-14}"
+TOKEN_AGE_STATE="$DIR/token-age.txt"
+TOKEN_CF_STAMP="$DIR/.token-cf-last"
+TOKEN_CF_DOW="${VORWATCH_TOKEN_CF_DOW:-7}"    # 1=Mon .. 7=Sun (UTC)
+TOKEN_CF_HOUR="${VORWATCH_TOKEN_CF_HOUR:-22}"  # UTC hour
+
+check_token_expiry() {
+  local name val hash prev prev_hash first now age cf st exp days
+  [ -r "$TOKEN_ENV_FILE" ] || return 0
+  touch "$TOKEN_AGE_STATE" 2>/dev/null || return 0
+  now=$(date +%s)
+  for name in $TOKEN_WATCH_NAMES; do
+    val=$(grep -E "^${name}=" "$TOKEN_ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2- | tr -d "\"'") || true
+    [ -n "$val" ] || continue
+    hash=$(printf '%s' "$val" | sha256sum | cut -c1-12)
+    prev=$(grep "^$name " "$TOKEN_AGE_STATE" 2>/dev/null | tail -1)
+    prev_hash=$(echo "$prev" | awk '{print $2}')
+    first=$(echo "$prev" | awk '{print $3}')
+    if [ "$prev_hash" != "$hash" ] || [ -z "$first" ]; then
+      first=$now
+      { grep -v "^$name " "$TOKEN_AGE_STATE" 2>/dev/null || true; echo "$name $hash $first"; } > "$TOKEN_AGE_STATE.tmp"
+      mv "$TOKEN_AGE_STATE.tmp" "$TOKEN_AGE_STATE"
+    fi
+    age=$(( (now - first) / 86400 ))
+    if [ "$age" -ge "$TOKEN_MAX_AGE_DAYS" ]; then
+      alert "TOKEN-WATCH: $name has not been rotated for ${age} day(s) (policy ${TOKEN_MAX_AGE_DAYS}) - RECOMMENDATION: rotate it and update the vault"
+    fi
+    if [ "$name" = "CF_API_TOKEN" ]; then
+      [ "$(date -u +%u)" = "$TOKEN_CF_DOW" ] && [ "$(date -u +%H)" = "$TOKEN_CF_HOUR" ] || continue
+      find "$TOKEN_CF_STAMP" -mmin -1440 2>/dev/null | grep -q . && continue
+      cf=$(curl -s --max-time 15 -H "Authorization: Bearer $val" https://api.cloudflare.com/client/v4/user/tokens/verify 2>/dev/null) || true
+      [ -n "$cf" ] || continue
+      touch "$TOKEN_CF_STAMP" 2>/dev/null || true
+      st=$(echo "$cf" | python3 -c 'import sys,json
+try:
+    d=json.load(sys.stdin)
+    r=d.get("result") or {}
+    if not d.get("success"):
+        print("invalid|")
+    else:
+        print((r.get("status") or "unknown")+"|"+(r.get("expires_on") or ""))
+except Exception:
+    print("unparsed|")' 2>/dev/null) || true
+      exp="${st#*|}"; st="${st%%|*}"
+      case "$st" in
+        active) : ;;
+        unparsed|unknown|"") echo "[$DATE] ROUTINE: token check: Cloudflare verify not conclusive" >> "$LOG" ;;
+        *) alert "TOKEN-WATCH: Cloudflare API token is not valid (status: $st) - RECOMMENDATION: check the token in the Cloudflare dashboard" ;;
+      esac
+      if [ "$st" = "active" ] && [ -n "$exp" ]; then
+        days=$(( ( $(date -d "$exp" +%s 2>/dev/null || echo "$now") - now ) / 86400 ))
+        if [ "$days" -le "$TOKEN_WARN_DAYS" ]; then
+          alert "TOKEN-WATCH: Cloudflare API token expires in ${days} day(s) ($exp) - RECOMMENDATION: create a replacement and update the vault"
+        fi
+      fi
+    fi
+  done
+  return 0
+}
+# --- end token watch ---
+
+# --- Persistence, setuid and disk watch (added in 0.11.0) ---
+# Recommend-only, like everything else. The first run records what is there and stays quiet.
+PERSIST_PATHS="${VORWATCH_PERSIST_PATHS:-/etc/cron.d /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /var/spool/cron/crontabs /etc/systemd/system /etc/rc.local /etc/ld.so.preload /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys}"
+PERSIST_STATE="$DIR/persistence-state.txt"
+SUID_ROOTS="${VORWATCH_SUID_ROOTS:-/usr /bin /sbin /opt /tmp /var/tmp /dev/shm /home}"
+SUID_STATE="$DIR/suid-state.txt"
+DISK_WARN_PCT="${VORWATCH_DISK_WARN_PCT:-90}"
+
+# compare_state <state file> <new list> <message>: alerts once for every line not seen before
+compare_state() {
+  local state="$1" now="$2" msg="$3" line
+  if [ -f "$state" ]; then
+    while IFS= read -r line; do
+      [ -n "$line" ] && alert "$msg ${line##*  }"
+    done < <(comm -13 <(sort "$state") <(printf '%s\n' "$now" | sort))
+  fi
+  printf '%s\n' "$now" > "$state"
+}
+
+check_persistence() {
+  local now
+  # shellcheck disable=SC2086
+  now=$( { sudo -n find $PERSIST_PATHS -maxdepth 2 -type f -exec sha256sum {} + 2>/dev/null || find $PERSIST_PATHS -maxdepth 2 -type f -exec sha256sum {} + 2>/dev/null; } | sort -k2 )
+  compare_state "$PERSIST_STATE" "$now" "PERSISTENCE-WATCH: new or changed start-up file (cron, service or SSH key) -"
+}
+
+check_suid() {
+  local now
+  # shellcheck disable=SC2086
+  now=$( { sudo -n find $SUID_ROOTS -xdev -type f -perm -4000 2>/dev/null || find $SUID_ROOTS -xdev -type f -perm -4000 2>/dev/null; } | sort )
+  compare_state "$SUID_STATE" "$now" "SUID-WATCH: new setuid program -"
+}
+
+check_disk_space() {
+  local pct mount
+  while read -r pct mount; do
+    pct="${pct%\%}"
+    [[ "$pct" =~ ^[0-9]+$ ]] && [ "$pct" -ge "$DISK_WARN_PCT" ] && alert "DISK-WATCH: $mount is ${pct}% full - logs and backups may start failing"
+  done < <(df -P -x tmpfs -x devtmpfs -x squashfs -x overlay 2>/dev/null | awk 'NR>1{print $5, $6}')
+  return 0
+}
+# --- end persistence watch ---
+
+# --- 0.12 host checks: report only, first run records quietly, each finding alerts once ---
+HARDENING_CHECKS="${VORWATCH_HARDENING_CHECKS:-true}"
+PROC_WATCH="${VORWATCH_PROC_WATCH:-true}"
+HEALTH_CHECKS="${VORWATCH_HEALTH_CHECKS:-true}"
+INVENTORY_CHECKS="${VORWATCH_INVENTORY_CHECKS:-true}"
+WEBHOOK_URL="${VORWATCH_WEBHOOK_URL:-}"
+RULE_CHECKS="${VORWATCH_RULE_CHECKS:-true}"
+HIDDEN_CHECKS="${VORWATCH_HIDDEN_CHECKS:-true}"
+FIM_CHECKS="${VORWATCH_FIM_CHECKS:-true}"
+ATTACK_TAGS="${VORWATCH_ATTACK_TAGS:-true}"
+FIM_SKIP="${VORWATCH_FIM_SKIP:-/etc/(mtab|adjtime|ld\.so\.cache|resolv\.conf|\.pwd\.lock|\.updated|cni|letsencrypt/(csr|keys)/)|\.(swp|dpkg-old|dpkg-new|bak)}"
+WEBHOOK_LEVEL="${VORWATCH_WEBHOOK_LEVEL:-urgent}"   # urgent or all
+SYS_ROOT="${VORWATCH_SYS_ROOT:-}"   # tests only: read /etc, /proc and /var from another folder
+MEM_WARN_PCT="${VORWATCH_MEM_WARN_PCT:-90}"
+SWAP_WARN_PCT="${VORWATCH_SWAP_WARN_PCT:-80}"
+INODE_WARN_PCT="${VORWATCH_INODE_WARN_PCT:-90}"
+LOAD_WARN_PER_CPU="${VORWATCH_LOAD_WARN_PER_CPU:-2}"
+
+_ssh_findings() {
+  local conf
+  conf=$(sudo -n sshd -T 2>/dev/null || sshd -T 2>/dev/null) || return 0
+  awk '{k=tolower($1); v=tolower($2)}
+    k=="permitemptypasswords" && v=="yes" {print "SSH allows empty passwords (set PermitEmptyPasswords no)"}
+    k=="permitrootlogin" && v=="yes" {print "SSH allows root login with a password (set PermitRootLogin no)"}
+    k=="x11forwarding" && v=="yes" {print "SSH X11 forwarding is on (set X11Forwarding no)"}
+    k=="maxauthtries" && v+0>6 {print "SSH MaxAuthTries is " v " (set 6 or less)"}
+    (k=="ciphers" || k=="macs") && v ~ /(3des|arcfour|-cbc|hmac-md5)/ {print "SSH offers weak " k " (remove 3des, arcfour, cbc and md5)"}' <<< "$conf"
+}
+
+_sysctl_is() {   # <key path> <wanted: space separated> <message>; a missing key is skipped
+  local f="$SYS_ROOT/proc/sys/$1" v
+  [ -r "$f" ] || return 0
+  v=$(tr -d '[:space:]' < "$f")
+  case " $2 " in *" $v "*) ;; *) echo "$3" ;; esac
+}
+
+_kernel_findings() {
+  _sysctl_is kernel/randomize_va_space "2" "Address randomisation is not full (kernel.randomize_va_space=2)"
+  _sysctl_is net/ipv4/tcp_syncookies "1 2" "SYN cookies are off (net.ipv4.tcp_syncookies=1)"
+  _sysctl_is net/ipv4/conf/all/accept_redirects "0" "ICMP redirects are accepted (net.ipv4.conf.all.accept_redirects=0)"
+  _sysctl_is kernel/yama/ptrace_scope "1 2 3" "Any process may trace another (kernel.yama.ptrace_scope=1)"
+  _sysctl_is kernel/dmesg_restrict "1" "Any user can read kernel messages (kernel.dmesg_restrict=1)"
+  _sysctl_is fs/suid_dumpable "0 2" "Privileged programs can dump memory (fs.suid_dumpable=0)"
+  _sysctl_is fs/protected_symlinks "1" "Symlink protection is off (fs.protected_symlinks=1)"
+  _sysctl_is fs/protected_hardlinks "1" "Hardlink protection is off (fs.protected_hardlinks=1)"
+  _sysctl_is net/ipv4/conf/all/accept_source_route "0" "Source routed packets are accepted (net.ipv4.conf.all.accept_source_route=0)"
+}
+
+_firewall_findings() {
+  local ufw_out nft_out ipt_out
+  ufw_out=$(sudo -n ufw status 2>/dev/null || true)
+  case "$ufw_out" in *"Status: active"*) return 0 ;; esac
+  # without root the rule list cannot be read: say nothing rather than guess
+  sudo -n true 2>/dev/null || [ "$(id -u)" = "0" ] || return 0
+  nft_out=$(sudo -n nft list ruleset 2>/dev/null || true)
+  ipt_out=$(sudo -n iptables -S 2>/dev/null | grep -E '^-A|^-P INPUT DROP' || true)
+  case "$nft_out" in *"hook input"*) return 0 ;; esac
+  [ -n "$ipt_out" ] || echo "No firewall rules found for incoming traffic (ufw, nftables or iptables)"
+}
+
+_update_findings() {
+  [ -f "$SYS_ROOT/var/run/reboot-required" ] && echo "A reboot is waiting to apply updates"
+  [ -d "$SYS_ROOT/etc/apt/apt.conf.d" ] || return 0
+  grep -rqsE '^[[:space:]]*APT::Periodic::Unattended-Upgrade[[:space:]]+"[1-9]' "$SYS_ROOT/etc/apt/apt.conf.d" || echo "Automatic security updates are off (unattended-upgrades)"
+}
+
+_account_findings() {
+  awk -F: '$3==0 && $1!="root" {print "Extra account with root rights (UID 0): " $1}' "$SYS_ROOT/etc/passwd" 2>/dev/null
+  { cat "$SYS_ROOT/etc/shadow" 2>/dev/null || sudo -n cat "$SYS_ROOT/etc/shadow" 2>/dev/null; } | awk -F: '$2=="" {print "Account with an empty password: " $1}'
+  { sudo -n find "$SYS_ROOT/etc/sudoers.d" -type f -exec sha256sum {} + 2>/dev/null || find "$SYS_ROOT/etc/sudoers.d" -type f -exec sha256sum {} + 2>/dev/null; } | awk '{print "Sudo rule file added or changed: " $2 " (" substr($1,1,8) ")"}'
+}
+
+# mounts, permissions, services, /dev and network cards
+_system_findings() {
+  awk '($2=="/tmp" || $2=="/dev/shm") { m=","$4","; miss=""; if (m !~ /,nosuid,/) miss=miss" nosuid"; if (m !~ /,nodev,/) miss=miss" nodev"; if (miss!="") print "Mount " $2 " is missing:" miss " (add in /etc/fstab)" }' "$SYS_ROOT/proc/mounts" 2>/dev/null
+  local p
+  for p in etc/crontab etc/cron.d etc/cron.hourly etc/cron.daily etc/cron.weekly etc/cron.monthly etc/sudoers etc/sudoers.d; do
+    [ -e "$SYS_ROOT/$p" ] && find "$SYS_ROOT/$p" -maxdepth 1 ! -type l -perm /022 2>/dev/null | sed "s|^$SYS_ROOT|Others can change a schedule or sudo file (chmod go-w): |"
+  done
+  if command -v timedatectl >/dev/null 2>&1; then
+    [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = "no" ] && echo "Clock is not synchronised (timedatectl set-ntp true)"
+  fi
+  if command -v systemctl >/dev/null 2>&1; then
+    [ "$(systemctl is-active rsyslog 2>/dev/null)" = "active" ] || [ "$(systemctl is-active systemd-journald 2>/dev/null)" = "active" ] || echo "No logging service is running (start systemd-journald or rsyslog)"
+    [ "$(systemctl is-enabled auditd 2>/dev/null)" = "enabled" ] && [ "$(systemctl is-active auditd 2>/dev/null)" != "active" ] && echo "Audit service is enabled but not running (systemctl start auditd)"
+  fi
+  find "$SYS_ROOT/dev" -xdev -type f ! -path "$SYS_ROOT/dev/shm/*" ! -name '.udev*' 2>/dev/null | sed "s|^$SYS_ROOT|Ordinary file inside /dev (check what made it): |"
+  # bridges and container links are promiscuous by design
+  command -v ip >/dev/null 2>&1 && ip -o link 2>/dev/null | awk -F': ' '/PROMISC/ && $2 !~ /^(veth|docker|br-|virbr|cni|tap|flannel|cali)/ && $0 !~ / master / {split($2,n,"@"); print "Network card is listening to all traffic: " n[1]}'
+}
+
+# what is installed: names only, so ordinary upgrades stay quiet
+check_inventory() {
+  [ "$INVENTORY_CHECKS" = "true" ] || return 0
+  local state="$DIR/inventory-state.txt" now line
+  now=$( {
+    awk -F: '{print "account " $1}' "$SYS_ROOT/etc/passwd" 2>/dev/null
+    command -v dpkg-query >/dev/null 2>&1 && dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 2>/dev/null | awk '$1=="ii" && $2 !~ /^linux-(image|headers|modules|tools|oracle|aws|azure|gcp)/ {print "package " $2}'
+    command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files --type=service --state=enabled --no-legend --plain 2>/dev/null | awk '{print "service " $1}'
+  } | LC_ALL=C sort -u )
+  [ -n "$now" ] || return 0
+  if [ -f "$state" ]; then
+    while IFS= read -r line; do [ -n "$line" ] && alert "INVENTORY-WATCH: added $line"; done < <(LC_ALL=C comm -13 "$state" <(printf '%s\n' "$now"))
+    while IFS= read -r line; do [ -n "$line" ] && alert "INVENTORY-WATCH: removed $line"; done < <(LC_ALL=C comm -23 "$state" <(printf '%s\n' "$now"))
+  fi
+  printf '%s\n' "$now" > "$state"
+}
+
+# also send this run's alerts to Slack, Discord or any JSON webhook
+notify_webhook() {
+  [ -n "$WEBHOOK_URL" ] && [ -n "$RUN_ALERTS" ] || return 0
+  case "$WEBHOOK_URL" in https://*) ;; *) return 0 ;; esac
+  local body="$RUN_ALERTS" esc
+  [ "$WEBHOOK_LEVEL" = "all" ] || body=$(printf '%s' "$RUN_ALERTS" | grep -E "CRITICAL|threat blocklist|KNOWN-BAD IP|Critical file hash|Rootkit scan|Known Exploited" || true)
+  [ -n "$body" ] || return 0
+  esc=$(printf 'Vorwatch on %s\n%s' "$(hostname)" "$(printf '%s' "$body" | head -c 1500)" | json_escape)
+  # the address is a secret: it is passed on a pipe so it does not show in the process list
+  printf 'url = "%s"\n' "$WEBHOOK_URL" | curl -s --max-time 15 --config - -H "Content-Type: application/json" -d "{\"text\":\"$esc\",\"content\":\"$esc\"}" >/dev/null 2>&1 || true
+}
+
+# rule matches from vorwatch-rules: one alert per rule and address per day
+check_rules() {
+  [ "$RULE_CHECKS" = "true" ] || return 0
+  local helper state="$DIR/rules-state.txt" today name tag addr count mins lab
+  helper="$(dirname "$(readlink -f "$0")")/vorwatch-rules"
+  [ -f "$helper" ] || return 0
+  today=$(date '+%Y-%m-%d'); touch "$state"
+  grep "^$today " "$state" > "$state.tmp" 2>/dev/null || true; mv "$state.tmp" "$state"
+  while IFS=$'\t' read -r name tag addr count mins lab; do
+    [ -n "$addr" ] || continue
+    grep -qxF "$today $name $addr" "$state" && continue
+    echo "$today $name $addr" >> "$state"
+    alert "RULE-WATCH: $name from $addr: $count events within $mins min${lab:+ ($lab)} [$tag] - see 'vorwatch rules --explain $addr'"
+  done < <(VORWATCH_NGINX_LOG="$NGINX_ACCESS_LOG" VORWATCH_RULES="${VORWATCH_RULES:-/etc/vorwatch/rules.conf}" bash "$helper" 2>/dev/null)
+}
+
+# compare twice, so a program or port that has just started or stopped is not reported
+_hidden_once() {
+  local p last listed ports
+  listed=" $(cd /proc && echo [0-9]*) "
+  last=$(awk '{print $5}' /proc/loadavg 2>/dev/null); [ "${last:-0}" -le 200000 ] 2>/dev/null || last=200000
+  for ((p=2; p<=last; p++)); do
+    [ -d "/proc/$p" ] || continue
+    case "$listed" in *" $p "*) continue ;; esac
+    # threads are reachable but not listed: only a whole process counts
+    [ "$(awk '/^Tgid:/{print $2}' "/proc/$p/status" 2>/dev/null)" = "$p" ] && [ ! -e "$SYS_ROOT/proc/$p/.new" ] && echo "process $p is not listed in /proc"
+  done
+  command -v ss >/dev/null 2>&1 || return 0
+  ports=" $(ss -Htln 2>/dev/null | awk '{n=split($4,a,":"); print a[n]}' | tr '\n' ' ') "
+  awk 'FNR>1 && $4=="0A" {split($2,a,":"); print a[2]}' "$SYS_ROOT/proc/net/tcp" "$SYS_ROOT/proc/net/tcp6" 2>/dev/null | sort -u | while read -r p; do
+    p=$((16#$p)); case "$ports" in *" $p "*) ;; *) echo "port $p is open but not shown by ss" ;; esac
+  done
+}
+check_hidden() {
+  [ "$HIDDEN_CHECKS" = "true" ] || return 0
+  local first now
+  first=$(_hidden_once)
+  if [ -n "$first" ]; then sleep 2; now=$(comm -12 <(printf '%s\n' "$first" | sort) <(_hidden_once | sort)); else now=""; fi
+  compare_state "$DIR/hidden-state.txt" "$now" "HIDDEN-WATCH:"
+}
+
+# contents, owner, mode and size of files in chosen folders
+check_file_tree() {
+  [ "$FIM_CHECKS" = "true" ] || return 0
+  local state="$DIR/fim-state.txt" now dirs d line
+  dirs="${VORWATCH_FIM_DIRS:-/etc /usr/local/bin /usr/local/sbin}"
+  now=$(for d in $dirs; do
+      [ -d "$SYS_ROOT$d" ] || continue
+      sudo -n find "$SYS_ROOT$d" -xdev -type f -printf '%p\t%m %u:%g %s ' -exec sha256sum {} \; 2>/dev/null ||
+        find "$SYS_ROOT$d" -xdev -type f -readable -printf '%p\t%m %u:%g %s ' -exec sha256sum {} \; 2>/dev/null
+    done | awk -F'\t' '{split($2,f," "); print $1 "\t" f[1] " " f[2] " " f[3] " " substr(f[4],1,16)}' | grep -vE "$FIM_SKIP" | LC_ALL=C sort)
+  [ -n "$now" ] || return 0
+  if [ -f "$state" ]; then
+    while IFS= read -r line; do [ -n "$line" ] && alert "FILE-WATCH: $line"; done < <(awk -F'\t' '
+      NR==FNR {old[$1]=$2; next}
+      { if (!($1 in old)) print "added " $1
+        else if (old[$1]!=$2) { split(old[$1],o," "); split($2,n," "); w=""; if (o[1]!=n[1]) w=w " mode " o[1] "->" n[1]; if (o[2]!=n[2]) w=w " owner " o[2] "->" n[2]; if (o[4]!=n[4]) w=w " contents"; print "changed" w ": " $1 }
+        seen[$1]=1 }
+      END {for (p in old) if (!(p in seen)) print "removed " p}' "$state" <(printf '%s\n' "$now") | head -n 50)
+  fi
+  printf '%s\n' "$now" > "$state"
+}
+
+check_hardening() {
+  [ "$HARDENING_CHECKS" = "true" ] || return 0
+  local now
+  now=$( { _ssh_findings; _kernel_findings; _firewall_findings; _update_findings; _account_findings; _system_findings; } )
+  compare_state "$DIR/hardening-state.txt" "$now" "HARDENING-WATCH:"
+}
+
+# programs running from a throw-away folder, or whose file was deleted outside the package folders
+check_process_files() {
+  [ "$PROC_WATCH" = "true" ] || return 0
+  local link exe now=""
+  for link in "$SYS_ROOT"/proc/[0-9]*/exe; do
+    exe=$(readlink "$link" 2>/dev/null || sudo -n readlink "$link" 2>/dev/null) || continue
+    case "$exe" in
+      /tmp/*|/var/tmp/*|/dev/shm/*|"/memfd:"*) now="$now$exe"$'\n' ;;
+      /usr/*|/bin/*|/sbin/*|/lib*|/opt/*|/snap/*) ;;   # replaced by an upgrade
+      *" (deleted)") now="$now$exe"$'\n' ;;
+    esac
+  done
+  compare_state "$DIR/proc-state.txt" "$(printf '%s' "$now" | sort -u)" "PROCESS-WATCH: program running from a temporary or deleted file -"
+}
+
+check_health() {
+  [ "$HEALTH_CHECKS" = "true" ] || return 0
+  local now
+  now=$( {
+    command -v systemctl >/dev/null 2>&1 && systemctl --failed --no-legend --plain 2>/dev/null | awk '{print "Service failed: " $1}'
+    command -v systemctl >/dev/null 2>&1 && systemctl show '*.service' -p Id -p NRestarts 2>/dev/null | awk -F= '$1=="NRestarts"{n=$2} $1=="Id"{id=$2} /^$/{if(n+0>=5) print "Service keeps restarting: " id; n=0}'
+    awk -v warn="$MEM_WARN_PCT" -v swarn="$SWAP_WARN_PCT" '{m[$1]=$2}
+      END {if (m["MemTotal:"]>0 && 100-100*m["MemAvailable:"]/m["MemTotal:"]>=warn) print "Memory is over " warn "% used";
+           if (m["SwapTotal:"]>0 && 100-100*m["SwapFree:"]/m["SwapTotal:"]>=swarn) print "Swap is over " swarn "% used"}' "$SYS_ROOT/proc/meminfo" 2>/dev/null
+    awk -v cpus="$(nproc 2>/dev/null || echo 1)" -v per="$LOAD_WARN_PER_CPU" '$3>cpus*per {print "Load has stayed above " per " per CPU for 15 minutes"}' "$SYS_ROOT/proc/loadavg" 2>/dev/null
+    df -P -i -x tmpfs -x devtmpfs -x squashfs -x overlay 2>/dev/null | awk -v w="$INODE_WARN_PCT" 'NR>1 && $5 ~ /%$/ && $5+0>=w {print "Out of inodes soon on " $6 " (over " w "%)"}'
+  } )
+  compare_state "$DIR/health-state.txt" "$now" "HEALTH-WATCH:"
+}
+
+cmd_check() {
+  RUN_ALERTS=""
+  refresh_blocklist
+  refresh_crowdsec_blocklist
+  refresh_trusted_cidrs
+  check_listening_ports
+  check_file_integrity
+  check_account_files
+
+  check_history_tampering
+  scan_credential_exposure
+  check_outbound_first_seen
+  check_process_tree
+  check_exploit_foundry
+  check_recent_auth_against_blocklist
+  check_nginx_anomalies
+  check_ssrf_probes
+  check_cloudflare_edge_probes
+  check_ua_rotation
+  check_cis_benchmarks
+  check_rootkit
+
+  check_dropper_files
+  check_dns_anomalies
+  check_vulnerabilities
+  check_cert_expiry
+  check_token_expiry
+  check_persistence
+  check_suid
+  check_disk_space
+  check_hardening
+  check_process_files
+  check_health
+  check_inventory
+  check_rules
+  check_hidden
+  check_file_tree
+  prune_seen_ips
+  notify_webhook
+  check_urgent_and_notify
+  return 0
+}
+
+NGINX_ACCESS_LOG="${VORWATCH_NGINX_LOG:-/var/log/nginx/access.log}"
+
+ABUSEIPDB_KEY="${VORWATCH_ABUSEIPDB_KEY:-}"
+IP_REP_CACHE="$DIR/ip-reputation-cache.txt"
+IP_REP_CACHE_TTL_DAYS="${VORWATCH_IP_REP_CACHE_TTL_DAYS:-7}"
+
+# Looks up a single IP's abuse confidence via AbuseIPDB and maps it to a
+# 1-5 risk level (5 = most dangerous). File-cached per IP for
+# IP_REP_CACHE_TTL_DAYS so repeat report runs against the same source IPs
+# don't re-hit the API. Only ever called for the nginx top-5 source IPs
+# inside `report` -- never from `check`, and never for the (much larger)
+# first-seen outbound IP list. Returns "unrated" if no key is configured
+# or the lookup fails; never blocks the report.
+ip_reputation_score() {
+  local ip="$1"
+  [ -n "$ABUSEIPDB_KEY" ] || { echo "unrated"; return; }
+
+  local now cached ts score age_days
+  now=$(date +%s)
+  if [ -f "$IP_REP_CACHE" ]; then
+    cached=$(grep "^$ip " "$IP_REP_CACHE" 2>/dev/null | tail -1)
+    if [ -n "$cached" ]; then
+      ts=$(echo "$cached" | awk '{print $2}')
+      score=$(echo "$cached" | awk '{print $3}')
+      age_days=$(( (now - ts) / 86400 ))
+      if [ "$age_days" -lt "$IP_REP_CACHE_TTL_DAYS" ]; then
+        echo "$score"
+        return
+      fi
+    fi
+  fi
+
+  local resp conf level
+  resp=$(curl -s -G --max-time 8 https://api.abuseipdb.com/api/v2/check \
+    --data-urlencode "ipAddress=$ip" -d maxAgeInDays=90 \
+    -H "Key: $ABUSEIPDB_KEY" -H "Accept: application/json" 2>/dev/null)
+  conf=$(echo "$resp" | grep -oE '"abuseConfidenceScore":[0-9]+' | grep -oE '[0-9]+$')
+
+  if [ -z "$conf" ]; then
+    echo "unrated"
+    return
+  fi
+
+  if   [ "$conf" -ge 85 ]; then level=5
+  elif [ "$conf" -ge 60 ]; then level=4
+  elif [ "$conf" -ge 40 ]; then level=3
+  elif [ "$conf" -ge 20 ]; then level=2
+  else level=1
+  fi
+
+  grep -v "^$ip " "$IP_REP_CACHE" 2>/dev/null > "$IP_REP_CACHE.tmp"
+  echo "$ip $now $level" >> "$IP_REP_CACHE.tmp"
+  mv "$IP_REP_CACHE.tmp" "$IP_REP_CACHE"
+  echo "$level"
+}
+
+# Scans installed packages against OSV.dev's free vulnerability database
+# in a single batched HTTP call (not one call per package), parsed with
+# python3's stdlib json module for correctness against nested response
+# data -- bash regex against arbitrarily nested JSON is fragile enough
+# to produce false pairings, so this leans on python3 instead like the
+# rest of the script leans on coreutils. Cached for VULN_CACHE_TTL_HOURS.
+# Sets VULN_LAST_FRESH=true only when an actual scan ran this call (not
+# a cache hit), so callers can tell the difference.
+filter_upgradable() {
+  local input upgradable
+  input=$(cat)
+  [ -n "$input" ] || return
+  upgradable=$(apt list --upgradable 2>/dev/null | cut -d/ -f1)
+  if [ -z "$upgradable" ]; then
+    echo "$input"
+    return
+  fi
+  echo "$input" | awk -v upg="$upgradable" '
+    BEGIN { n = split(upg, arr, "\n"); for (i = 1; i <= n; i++) up[arr[i]] = 1 }
+    { split($1, f, " "); if (f[1] in up) print }
+  '
+}
+
+scan_vulnerabilities() {
+  [ "$VULN_SCAN" = "true" ] || return
+  VULN_LAST_FRESH="false"
+
+  local now cache_ts age_h
+  now=$(date +%s)
+  if [ -f "$VULN_CACHE" ]; then
+    cache_ts=$(head -1 "$VULN_CACHE" 2>/dev/null | awk '{print $4}')
+    if [ -n "$cache_ts" ]; then
+      age_h=$(( (now - cache_ts) / 3600 ))
+      if [ "$age_h" -lt "$VULN_CACHE_TTL_HOURS" ]; then
+        tail -n +2 "$VULN_CACHE" 2>/dev/null
+        return
+      fi
+    fi
+  fi
+
+  command -v python3 >/dev/null 2>&1 || return
+  [ -r /etc/os-release ] || return
+
+  local pkg_list
+  if command -v dpkg-query >/dev/null 2>&1; then
+    pkg_list=$(dpkg-query -W -f='${Package}\t${Version}\n' 2>/dev/null)
+  elif command -v rpm >/dev/null 2>&1; then
+    pkg_list=$(rpm -qa --queryformat '%{NAME}\t%{VERSION}-%{RELEASE}\n' 2>/dev/null)
+  else
+    return
+  fi
+  [ -n "$pkg_list" ] || return
+
+  VULN_LAST_FRESH="true"
+  local findings
+  findings=$(echo "$pkg_list" | python3 -c '
+import sys, json, urllib.request
+
+pkgs = []
+for line in sys.stdin:
+    line = line.rstrip("\n")
+    if not line or "\t" not in line:
+        continue
+    name, version = line.split("\t", 1)
+    pkgs.append((name, version))
+
+osrelease = {}
+try:
+    with open("/etc/os-release") as f:
+        for line in f:
+            if "=" in line:
+                k, v = line.rstrip().split("=", 1)
+                osrelease[k] = v.strip("\"")
+except Exception:
+    pass
+
+os_id = osrelease.get("ID", "")
+os_ver = osrelease.get("VERSION_ID", "")
+eco_map = {"ubuntu": "Ubuntu:" + os_ver, "debian": "Debian:" + os_ver, "alpine": "Alpine:v" + os_ver}
+ecosystem = eco_map.get(os_id)
+if not ecosystem or not pkgs:
+    sys.exit(0)
+
+pkgs = pkgs[:1000]
+queries = [{"package": {"name": n, "ecosystem": ecosystem}, "version": v} for n, v in pkgs]
+
+try:
+    req = urllib.request.Request(
+        "https://api.osv.dev/v1/querybatch",
+        data=json.dumps({"queries": queries}).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        data = json.loads(resp.read().decode())
+except Exception:
+    sys.exit(0)
+
+results = data.get("results", [])
+for (name, version), result in zip(pkgs, results):
+    vulns = (result or {}).get("vulns", [])
+    if vulns:
+        ids = ",".join(v.get("id", "?") for v in vulns)
+        print(name + " " + version + ": " + ids)
+' 2>/dev/null)
+
+  {
+    echo "# cached at $now"
+    echo "$findings"
+  } > "$VULN_CACHE"
+
+  echo "$findings"
+}
+
+# Downloads and caches CISA's Known Exploited Vulnerabilities catalog as
+# a flat list of CVE IDs. Small (a few thousand entries), free, no API
+# key, updated by CISA as new exploitation is confirmed. Cached for
+# KEV_CACHE_TTL_HOURS like the vuln scan itself.
+fetch_kev() {
+  [ "$KEV_SCAN" = "true" ] || return
+  local now cache_ts age_h
+  now=$(date +%s)
+  if [ -f "$KEV_CACHE" ]; then
+    cache_ts=$(head -1 "$KEV_CACHE" 2>/dev/null | awk '{print $4}')
+    if [ -n "$cache_ts" ]; then
+      age_h=$(( (now - cache_ts) / 3600 ))
+      [ "$age_h" -lt "$KEV_CACHE_TTL_HOURS" ] && return
+    fi
+  fi
+  command -v python3 >/dev/null 2>&1 || return
+  local resp
+  resp=$(curl -s --max-time 20 "$KEV_URL" 2>/dev/null)
+  [ -n "$resp" ] || return
+  local ids
+  ids=$(echo "$resp" | python3 -c '
+import sys, json
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+for v in data.get("vulnerabilities", []):
+    cve = v.get("cveID")
+    if cve:
+        print(cve)
+' 2>/dev/null)
+  [ -n "$ids" ] || return
+  {
+    echo "# cached at $now"
+    echo "$ids"
+  } > "$KEV_CACHE"
+}
+
+# Extracts CVE IDs embedded in OSV findings (e.g. "UBUNTU-CVE-2024-6387"
+# contains "CVE-2024-6387") and intersects them against the cached KEV
+# list. Plain USN-only IDs with no embedded CVE can't be matched this
+# way and are silently skipped -- that's a known limitation, not a bug.
+kev_matches() {
+  local findings="$1"
+  [ "$KEV_SCAN" = "true" ] || return
+  [ -s "$KEV_CACHE" ] || return
+  echo "$findings" | grep -oE 'CVE-[0-9]{4}-[0-9]+' | sort -u | \
+  while read -r cve; do
+    grep -qxF "$cve" "$KEV_CACHE" 2>/dev/null && echo "$cve"
+  done
+}
+
+report_fail2ban_text() {
+  command -v fail2ban-client >/dev/null 2>&1 || return
+  local jails
+  jails=$(sudo fail2ban-client status 2>/dev/null | grep 'Jail list' | sed 's/.*://' | tr ',' '\n' | sed 's/^ *//;s/ *$//')
+  [ -n "$jails" ] || return
+  echo "${C_CYAN}-- fail2ban --${C_RESET}"
+  while read -r jail; do
+    [ -z "$jail" ] && continue
+    local detail failed cur_banned tot_banned
+    detail=$(sudo fail2ban-client status "$jail" 2>/dev/null)
+    failed=$(echo "$detail" | grep 'Total failed' | awk -F: '{gsub(/[ \t]/,"",$2); print $2}')
+    cur_banned=$(echo "$detail" | grep 'Currently banned' | awk -F: '{gsub(/[ \t]/,"",$2); print $2}')
+    tot_banned=$(echo "$detail" | grep 'Total banned' | awk -F: '{gsub(/[ \t]/,"",$2); print $2}')
+    printf "  %-24s total_failed=%-8s currently_banned=%-6s total_banned=%s\n" "$jail" "${failed:-0}" "${cur_banned:-0}" "${tot_banned:-0}"
+  done <<< "$jails"
+  echo
+}
+
+report_vitals_text() {
+  echo "${C_CYAN}-- System Vitals --${C_RESET}"
+  local load mem disk uptime_h
+  load=$(uptime 2>/dev/null | sed 's/.*load average: //')
+  mem=$(free -m 2>/dev/null | awk '/^Mem:/{printf "%dMB/%dMB used (%.0f%%)", $3, $2, ($2>0 ? $3/$2*100 : 0)}')
+  disk=$(df -h / 2>/dev/null | awk 'NR==2{print $3"/"$2" used ("$5")"}')
+  uptime_h=$(uptime -p 2>/dev/null || uptime 2>/dev/null | awk -F'( |,)' '{print $3, $4}')
+  echo "  Load average: ${load:-unavailable}"
+  echo "  Memory:       ${mem:-unavailable}"
+  echo "  Disk (/):     ${disk:-unavailable}"
+  echo "  Uptime:       ${uptime_h:-unavailable}"
+  echo
+}
+
+report_nginx_text() {
+  [ -r "$NGINX_ACCESS_LOG" ] || return
+  echo "${C_CYAN}-- nginx (current log file only) --${C_RESET}"
+  local total
+  total=$(wc -l < "$NGINX_ACCESS_LOG" 2>/dev/null || echo 0)
+  echo "  Requests logged:        $total"
+  echo "  Status code breakdown:"
+  awk '{print $9}' "$NGINX_ACCESS_LOG" 2>/dev/null | grep -E '^[0-9]{3}$' | sort | uniq -c | sort -rn | head -6 | \
+    awk '{printf "    %-5s %s\n", $2, $1}'
+  echo "  Top 5 source IPs by request count (risk 1-5, 5=critical, via AbuseIPDB):"
+  local exclude_filter="cat"
+  if [ -n "$REPORT_EXCLUDE_IPS" ]; then
+    exclude_filter="grep -vFf <(echo \"$REPORT_EXCLUDE_IPS\" | tr ',' '\n')"
+  fi
+  awk '{print $1}' "$NGINX_ACCESS_LOG" 2>/dev/null | eval "$exclude_filter" | sort | uniq -c | sort -rn | head -5 | \
+  while read -r count ip; do
+    [ -z "$ip" ] && continue
+    local risk bot_tag ua
+    risk=$(ip_reputation_score "$ip")
+    bot_tag=""
+    # Split on double-quote instead of anchoring to end-of-line: some nginx
+    # configs (this one included) append extra unquoted fields after the
+    # user-agent (e.g. "cf_ip=..."), which breaks a $-anchored quote match.
+    # In the standard combined log format the user-agent is always the 3rd
+    # quoted segment (request, referer, user-agent), i.e. awk field 6 when
+    # splitting on '"'.
+    ua=$(grep -F "$ip " "$NGINX_ACCESS_LOG" 2>/dev/null | awk -F'"' 'NF>=6{print $6}' | sort | uniq -c | sort -rn | head -1 | sed -E 's/^ *[0-9]+ //')
+    if [ -n "$ua" ] && echo "$ua" | grep -qiE "$KNOWN_BOT_UA_REGEX"; then
+      bot_tag=" [bot: $(echo "$ua" | grep -ioE "$KNOWN_BOT_UA_REGEX" | head -1)]"
+    fi
+    printf "    %-20s %-12s [risk %s]%s\n" "$ip" "$count requests" "$risk" "$bot_tag"
+  done
+  echo "  Top 5 paths returning 404 (scan/probe signal):"
+  awk '$9==404 {print $7}' "$NGINX_ACCESS_LOG" 2>/dev/null | sort | uniq -c | sort -rn | head -5 | \
+    awk '{printf "    %-40s %s hits\n", $2, $1}'
+  echo
+}
+
+report_vulnerabilities_text() {
+  [ "$VULN_SCAN" = "true" ] || return
+  echo "${C_CYAN}-- Package Vulnerabilities (OSV.dev, cached) --${C_RESET}"
+  local findings pkg_count cve_total shown
+  findings=$(scan_vulnerabilities | filter_upgradable)
+  if [ -n "$findings" ]; then
+    pkg_count=$(echo "$findings" | grep -c .)
+    cve_total=$(echo "$findings" | awk -F': ' '{n=split($2,a,","); t+=n} END{print t+0}')
+    echo "  $pkg_count package(s), $cve_total total CVE/USN ID(s) found (via OSV.dev, filtered to packages with an apt upgrade available)"
+    shown="${VORWATCH_VULN_REPORT_MAX:-15}"
+    local ids_shown="${VORWATCH_VULN_IDS_PER_PKG:-8}"
+    echo "$findings" \
+      | awk -F': ' '{n=split($2,a,","); print n"\t"$0}' \
+      | sort -t$'\t' -k1,1 -rn \
+      | cut -f2- \
+      | head -n "$shown" \
+      | awk -F': ' -v ids_shown="$ids_shown" '
+          { n = split($2, a, ",")
+            line = $1 ": "
+            lim = (n < ids_shown ? n : ids_shown)
+            for (i = 1; i <= lim; i++) { line = line a[i] (i < lim ? "," : "") }
+            if (n > ids_shown) line = line " (+" (n - ids_shown) " more)"
+            print line
+          }' \
+      | sed 's/^/  /'
+    if [ "$pkg_count" -gt "$shown" ]; then
+      echo "  ... and $(( pkg_count - shown )) more package(s) not shown (see $VULN_CACHE for the full list)"
+    fi
+    echo "  Look up any ID at: https://osv.dev/vulnerability/<ID>"
+
+    fetch_kev
+    local kev_hits kev_count
+    kev_hits=$(kev_matches "$findings")
+    echo
+    echo "${C_CYAN}-- Actively Exploited (CISA KEV cross-reference) --${C_RESET}"
+    if [ -n "$kev_hits" ]; then
+      kev_count=$(echo "$kev_hits" | grep -c .)
+      echo "  ${C_RED}$kev_count CVE ID(s) above are on CISA's Known Exploited Vulnerabilities catalog -- confirmed real-world exploitation, prioritize these first:${C_RESET}"
+      echo "$kev_hits" | sed 's/^/    /'
+      echo "  Details: https://www.cisa.gov/known-exploited-vulnerabilities-catalog"
+    else
+      echo "  none of the $cve_total CVE ID(s) above are on CISA's KEV list -- nothing here has confirmed real-world exploitation"
+    fi
+  else
+    echo "  none found (or python3/os-release unavailable, or scan not yet run)"
+  fi
+  echo
+}
+
+report_rootkit_text() {
+  [ "$ROOTKIT_SCAN" = "true" ] || return
+  command -v chkrootkit >/dev/null 2>&1 || command -v rkhunter >/dev/null 2>&1 || return
+  echo "${C_CYAN}-- Rootkit Scan --${C_RESET}"
+  if [ -f "$ROOTKIT_STATE" ]; then
+    local last_run age_h
+    last_run=$(tail -1 "$ROOTKIT_STATE" 2>/dev/null)
+    if [ -n "$last_run" ]; then
+      age_h=$(( ($(date +%s) - last_run) / 3600 ))
+      echo "  Last scan: ${age_h}h ago (runs at most every ${ROOTKIT_SCAN_HOURS}h)"
+    fi
+  else
+    echo "  Not yet run -- next 'vorwatch check' will trigger the first scan"
+  fi
+  echo
+}
+
+cmd_report() {
+  local range="all"
+  local as_json="false"
+  local as_email="false"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --range) range="$2"; shift 2 ;;
+      --json) as_json="true"; shift ;;
+      --email) as_email="true"; shift ;;
+      today|24h|7d|all) range="$1"; shift ;;
+      *) shift ;;
+    esac
+  done
+
+  filter_log() {
+    case "$range" in
+      today) grep "^\[$(date '+%Y-%m-%d')" "$LOG" 2>/dev/null ;;
+      24h)
+        awk -v cutoff="$(date -d '24 hours ago' '+%s' 2>/dev/null)" '
+          { ts = substr($0, 2, 19); cmd = "date -d \"" ts "\" +%s 2>/dev/null"; cmd | getline epoch; close(cmd); if (epoch >= cutoff) print }
+        ' "$LOG" 2>/dev/null ;;
+      7d)
+        awk -v cutoff="$(date -d '7 days ago' '+%s' 2>/dev/null)" '
+          { ts = substr($0, 2, 19); cmd = "date -d \"" ts "\" +%s 2>/dev/null"; cmd | getline epoch; close(cmd); if (epoch >= cutoff) print }
+        ' "$LOG" 2>/dev/null ;;
+      *) cat "$LOG" 2>/dev/null ;;
+    esac
+  }
+
+  local filtered total blocklist_age_h blocklist_entries known_ips
+  filtered=$(filter_log)
+  total=$(echo "$filtered" | grep -c "ALERT:" || true)
+  blocklist_age_h=0
+  blocklist_entries=0
+  [ -f "$BLOCKLIST" ] && blocklist_age_h=$(( ($(date +%s) - $(stat -c %Y "$BLOCKLIST")) / 3600 )) && blocklist_entries=$(wc -l < "$BLOCKLIST")
+  known_ips=$(wc -l < "$SEEN_IPS" 2>/dev/null || echo 0)
+
+  if [ "$as_json" = "true" ]; then
+    local new_ports first_seen blocked_out sus_proc blocked_ssh
+    new_ports=$(echo "$filtered" | grep -c "New listening port" || true)
+    first_seen=$(echo "$filtered" | grep -c "first-seen IP:" || true)
+    blocked_out=$(echo "$filtered" | grep -c "threat blocklist" || true)
+    sus_proc=$(echo "$filtered" | grep -c "Suspicious process" || true)
+    blocked_ssh=$(echo "$filtered" | grep -c "KNOWN-BAD IP" || true)
+    local kev_json
+    kev_json=$(echo "$filtered" | grep -c "Known Exploited Vulnerabilities catalog" || true)
+
+    printf '{\n'
+    printf '  "generated": "%s",\n' "$(echo -n "$DATE" | json_escape)"
+    printf '  "range": "%s",\n' "$range"
+    printf '  "monitor": {\n'
+    printf '    "baseline_captured": %s,\n' "$([ -f "$BASELINE" ] && echo "\"$(head -1 "$BASELINE" | sed 's/# captured //' | json_escape)\"" || echo "null")"
+    printf '    "blocklist_age_hours": %d,\n' "$blocklist_age_h"
+    printf '    "blocklist_entries": %d,\n' "$blocklist_entries"
+    printf '    "known_outbound_ips": %d\n' "$known_ips"
+    printf '  },\n'
+    printf '  "summary": {\n'
+    printf '    "total_alerts": %d,\n' "$total"
+    printf '    "new_listening_ports": %d,\n' "$new_ports"
+    printf '    "first_seen_outbound_ip": %d,\n' "$first_seen"
+    printf '    "blocklisted_outbound": %d,\n' "$blocked_out"
+    printf '    "suspicious_proc_tree": %d,\n' "$sus_proc"
+    printf '    "blocklisted_ssh_source": %d,\n' "$blocked_ssh"
+    printf '    "kev_hits": %d,\n' "$kev_json"
+    printf '    "hardening_alerts": %d,\n' "$(echo "$filtered" | grep -c "HARDENING-WATCH:" || true)"
+    printf '    "process_alerts": %d,\n' "$(echo "$filtered" | grep -c "PROCESS-WATCH:" || true)"
+    printf '    "health_alerts": %d,\n' "$(echo "$filtered" | grep -c "HEALTH-WATCH:" || true)"
+    printf '    "inventory_alerts": %d,\n' "$(echo "$filtered" | grep -c "INVENTORY-WATCH:" || true)"
+    printf '    "rule_alerts": %d,\n' "$(echo "$filtered" | grep -c "RULE-WATCH:" || true)"
+    printf '    "hidden_alerts": %d,\n' "$(echo "$filtered" | grep -c "HIDDEN-WATCH:" || true)"
+    printf '    "file_alerts": %d\n' "$(echo "$filtered" | grep -c "FILE-WATCH:" || true)"
+    printf '  },\n'
+    printf '  "recent_alerts": [\n'
+    local first=1
+    while IFS= read -r line; do
+      [ -z "$line" ] && continue
+      [ "$first" -eq 0 ] && printf ',\n'
+      printf '    "%s"' "$(echo -n "$line" | json_escape)"
+      first=0
+    done < <(echo "$filtered" | tail -20)
+    printf '\n  ]\n'
+    printf '}\n'
+    return 0
+  fi
+
+  generate_report_text() {
+    echo "${C_BOLD}============================================================${C_RESET}"
+    echo "${C_BOLD} Vörwatch — VPS Anomaly Detection — Text Report${C_RESET}"
+    echo " Generated: $DATE"
+    echo " Range: $range"
+    echo "${C_BOLD}============================================================${C_RESET}"
+    echo
+
+    local hits
+    hits=$(echo "$filtered" | grep -E "threat blocklist|KNOWN-BAD IP|Critical file hash|Rootkit scan|Known Exploited Vulnerabilities catalog")
+    echo "${C_CYAN}-- High Priority (blocklist matches + integrity/rootkit/KEV hits) --${C_RESET}"
+    if [ -n "$hits" ]; then
+      echo "$hits" | sed "s/^/  ${C_RED}/;s/\$/${C_RESET}/"
+    else
+      echo "  none"
+    fi
+    echo
+
+    echo "${C_CYAN}-- Alert Summary ($range) --${C_RESET}"
+    echo "  Total alerts:           $total"
+    echo "  New listening ports:    $(echo "$filtered" | grep -c "New listening port" || true)"
+    echo "  Critical file changed:  $(echo "$filtered" | grep -c "Critical file hash" || true)"
+    echo "  First-seen outbound IP: $(echo "$filtered" | grep -c "first-seen IP:" || true)"
+    echo "  Blocklisted outbound:   $(echo "$filtered" | grep -c "threat blocklist" || true)"
+    echo "  Suspicious proc tree:   $(echo "$filtered" | grep -c "Suspicious process" || true)"
+    echo "  Blocklisted SSH source: $(echo "$filtered" | grep -c "KNOWN-BAD IP" || true)"
+    echo "  CIS hardening findings: $(echo "$filtered" | grep -c "CIS hardening" || true)"
+    echo "  Rootkit findings:       $(echo "$filtered" | grep -c "Rootkit scan" || true)"
+    echo "  First-seen DNS queries: $(echo "$filtered" | grep -c "first-seen outbound DNS" || true)"
+    echo "  Vulnerable packages:    $(echo "$filtered" | grep -c "known vulnerabilities" || true)"
+    echo "  KEV (actively exploited): $(echo "$filtered" | grep -c "Known Exploited Vulnerabilities catalog" || true)"
+    echo "  Hardening changes:      $(echo "$filtered" | grep -c "HARDENING-WATCH:" || true)"
+    echo "  Odd running programs:   $(echo "$filtered" | grep -c "PROCESS-WATCH:" || true)"
+    echo "  Server health:          $(echo "$filtered" | grep -c "HEALTH-WATCH:" || true)"
+    echo "  Installed things:       $(echo "$filtered" | grep -c "INVENTORY-WATCH:" || true)"
+    echo "  Log rule matches:       $(echo "$filtered" | grep -c "RULE-WATCH:" || true)"
+    echo "  Hidden process or port: $(echo "$filtered" | grep -c "HIDDEN-WATCH:" || true)"
+    echo "  Files changed:          $(echo "$filtered" | grep -c "FILE-WATCH:" || true)"
+    echo
+
+    echo "${C_CYAN}-- Host Checks (open now, as of the last check) --${C_RESET}"
+    local pair f
+    for pair in "Hardening:hardening-state.txt" "Programs:proc-state.txt" "Health:health-state.txt"; do
+      f="$DIR/${pair#*:}"
+      if [ ! -f "$f" ]; then echo "  ${pair%%:*}: not checked yet"
+      elif grep -qv "^Sudo rule file" "$f" && grep -q . "$f"; then echo "  ${pair%%:*}:"; grep -v "^Sudo rule file" "$f" | sed "s/^/    /"
+      else echo "  ${pair%%:*}: nothing found"; fi
+    done
+    echo
+
+    report_vitals_text
+    report_fail2ban_text
+    report_nginx_text
+    report_vulnerabilities_text
+    report_rootkit_text
+
+    echo "${C_CYAN}-- Monitor Health --${C_RESET}"
+    if [ -f "$BASELINE" ]; then
+      echo "  Baseline captured:     $(head -1 "$BASELINE" | sed 's/# captured //')"
+    else
+      echo "  Baseline captured:     NEVER - run: vorwatch baseline"
+    fi
+    if [ -f "$CRONLOG" ]; then
+      echo "  Last cron run (mtime): $(stat -c '%y' "$CRONLOG" 2>/dev/null | cut -d. -f1)"
+    else
+      echo "  Last cron run:         no cron.log found - run: vorwatch install"
+    fi
+    if [ -f "$BLOCKLIST" ]; then
+      echo "  Blocklist age:         ${blocklist_age_h}h old, $blocklist_entries entries"
+    else
+      echo "  Blocklist:             not yet downloaded"
+    fi
+    echo "  Known outbound IPs:    $known_ips"
+    echo
+
+    echo "${C_CYAN}-- Most Recent Alerts (up to 10) --${C_RESET}"
+    if [ -n "$filtered" ]; then
+      echo "$filtered" | tail -10 | sed 's/^/  /'
+    else
+      echo "  none in this range"
+    fi
+    echo
+
+    echo "${C_BOLD}============================================================${C_RESET}"
+  }
+
+  if [ "$as_email" = "true" ]; then
+    local saved_reset="$C_RESET" saved_bold="$C_BOLD" saved_dim="$C_DIM" saved_red="$C_RED" saved_green="$C_GREEN" saved_yellow="$C_YELLOW" saved_cyan="$C_CYAN"
+    C_RESET=''; C_BOLD=''; C_DIM=''; C_RED=''; C_GREEN=''; C_YELLOW=''; C_CYAN=''
+    local email_body
+    email_body=$(generate_report_text)
+    C_RESET="$saved_reset"; C_BOLD="$saved_bold"; C_DIM="$saved_dim"; C_RED="$saved_red"; C_GREEN="$saved_green"; C_YELLOW="$saved_yellow"; C_CYAN="$saved_cyan"
+    send_email "Vorwatch Digest - $(hostname) - $range" "$email_body"
+    return 0
+  fi
+
+  generate_report_text
+  return 0
+}
+
+cmd_status() {
+  echo "${C_BOLD}Vörwatch v$VERSION${C_RESET} — status"
+  echo
+  [ -f "$BASELINE" ] && ok "Baseline captured ($(head -1 "$BASELINE" | sed 's/# captured //'))" || warn "No baseline yet — run: vorwatch baseline"
+  if grep -q '## file_hashes' "$BASELINE" 2>/dev/null; then
+    ok "File-integrity baseline present ($(sed -n '/## file_hashes/,$p' "$BASELINE" | grep -c . ) files watched)"
+  else
+    warn "No file-integrity baseline — run: vorwatch baseline (to add it)"
+  fi
+  if crontab -l 2>/dev/null | grep -q "vorwatch check"; then
+    ok "Cron job installed ($CRON_SCHEDULE)"
+  else
+    warn "Cron job not installed — run: vorwatch install"
+  fi
+  if [ -f "$BLOCKLIST" ]; then
+    local age_h=$(( ($(date +%s) - $(stat -c %Y "$BLOCKLIST")) / 3600 ))
+    if [ "$age_h" -lt 25 ]; then ok "Blocklist fresh (${age_h}h old, $(wc -l < "$BLOCKLIST") entries, CIDR-aware matching)"; else warn "Blocklist stale (${age_h}h old)"; fi
+  else
+    warn "Blocklist not yet downloaded — run: vorwatch check"
+  fi
+  if [ -f /etc/logrotate.d/vorwatch ]; then
+    ok "Log rotation configured"
+  else
+    warn "No log rotation — run install.sh again, or add /etc/logrotate.d/vorwatch manually"
+  fi
+  if [ "$VULN_SCAN" = "true" ]; then
+    if command -v python3 >/dev/null 2>&1; then
+      ok "Package vulnerability scanning enabled (OSV.dev, cached ${VULN_CACHE_TTL_HOURS}h)"
+    else
+      warn "Package vulnerability scanning enabled but python3 not found — scans will be skipped"
+    fi
+  fi
+  if [ "$ROOTKIT_SCAN" = "true" ]; then
+    if command -v chkrootkit >/dev/null 2>&1 || command -v rkhunter >/dev/null 2>&1; then
+      ok "Rootkit scanning enabled (every ${ROOTKIT_SCAN_HOURS}h)"
+    else
+      info "  Rootkit scanning enabled but neither chkrootkit nor rkhunter is installed — skipped"
+    fi
+  fi
+  if [ "$KEV_SCAN" = "true" ]; then
+    if [ -s "$KEV_CACHE" ]; then
+      ok "CISA KEV cross-reference enabled ($(grep -c . "$KEV_CACHE" 2>/dev/null || echo 0) entries cached)"
+    else
+      info "  CISA KEV cross-reference enabled but not yet fetched — runs on next 'vorwatch check' or 'report'"
+    fi
+  fi
+  if [ -n "$TRUSTED_CIDRS_URL" ] || [ -n "$TRUSTED_CIDRS_EXTRA" ]; then
+    ok "Trusted outbound CIDR allowlist configured ($(grep -c . "$TRUSTED_CIDRS" 2>/dev/null || echo 0) ranges)"
+  fi
+  local alert_count
+  alert_count=$(wc -l < "$LOG" 2>/dev/null || echo 0)
+  info "  $alert_count total alerts logged, $(wc -l < "$SEEN_IPS" 2>/dev/null || echo 0) known outbound IPs (TTL ${SEEN_IP_TTL_DAYS}d)"
+  echo "  data dir: $DIR"
+  echo "  config:   $CONFIG_FILE $([ -f "$CONFIG_FILE" ] || echo '(not found, using defaults)')"
+}
+
+cmd_install() {
+  local self
+  self=$(readlink -f "$0")
+  (
+    crontab -l 2>/dev/null | grep -v "vorwatch check" | grep -v "vorwatch report --range 7d --email"
+    echo "$CRON_SCHEDULE $self check >> \"$CRONLOG\" 2>&1"
+    if [ -n "$EMAIL_TO" ]; then
+      echo "$EMAIL_CRON $self report --range 7d --email >> \"$CRONLOG\" 2>&1"
+    fi
+  ) | crontab -
+  ok "Cron job installed: $CRON_SCHEDULE $self check"
+  if [ -n "$EMAIL_TO" ]; then
+    ok "Email digest scheduled: $EMAIL_CRON (frequency: $EMAIL_FREQUENCY) -> $EMAIL_TO"
+  else
+    info "  No VORWATCH_EMAIL_TO configured - email digest not scheduled"
+  fi
+  [ -f "$BASELINE" ] || { cmd_baseline; }
+}
+
+cmd_uninstall() {
+  crontab -l 2>/dev/null | grep -v "vorwatch check" | grep -v "vorwatch report --range 7d --email" | crontab -
+  ok "Cron job(s) removed"
+}
+
+cmd_help() {
+  cat << 'HELP_EOF'
+vorwatch — Vör's Watch: lightweight VPS anomaly detection
+
+Usage:
+  vorwatch baseline              capture current state as "known good"
+  vorwatch check                 run all detection scenarios, log findings
+  vorwatch report [--range R] [--json] [--email]
+                                  text or JSON report (R = all|today|24h|7d)
+                                  --email sends the text report via Resend
+                                  instead of printing it
+  vorwatch status                one-line health check of the monitor itself
+  vorwatch install               install cron job(s) -- the check cron
+                                  always installs; the email digest cron
+                                  installs only if VORWATCH_EMAIL_TO is set
+  vorwatch uninstall             remove cron job(s)
+  vorwatch help                  this message
+  vorwatch version                print version
+
+Email config (all optional, set in /etc/vorwatch/vorwatch.conf):
+  VORWATCH_EMAIL_TO                comma-separated recipient list
+  VORWATCH_EMAIL_FROM              default: Vorwatch <alerts@yourdomain.com>
+                                    (must be a domain verified in Resend)
+  VORWATCH_RESEND_API_KEY          Resend API key
+  VORWATCH_EMAIL_FREQUENCY         daily | monday (default: monday)
+  VORWATCH_EMAIL_CRON              raw cron override for the digest send time
+  VORWATCH_EMAIL_URGENT_COOLDOWN_HOURS
+                                    min hours between repeat urgent emails
+                                    of the same category (default: 4)
+
+Additional detection layers (all optional, all on by default except DNS):
+  VORWATCH_VULN_SCAN                true|false (default true) - package
+                                     vulnerability scan via OSV.dev, needs
+                                     python3, no API key required
+  VORWATCH_VULN_CACHE_TTL_HOURS     default 24 - how often to re-scan
+  VORWATCH_VULN_REPORT_MAX          default 15 - max packages shown in
+                                     the report before summarizing the rest
+  VORWATCH_VULN_IDS_PER_PKG         default 8 - max CVE/USN IDs shown per
+                                     package line before summarizing
+  VORWATCH_ROOTKIT_SCAN             true|false (default true) - uses
+                                     chkrootkit or rkhunter if installed,
+                                     skipped entirely if neither is present
+  VORWATCH_ROOTKIT_SCAN_HOURS       default 24 - min hours between scans
+  VORWATCH_CIS_CHECKS               true|false (default true) - sshd
+                                     hardening + critical file permission
+                                     spot-checks
+  VORWATCH_DNS_LOG                  unset by default - path to a resolver
+                                     log (dnsmasq/systemd-resolved) to
+                                     enable first-seen DNS query tracking
+  VORWATCH_DNS_WINDOW_LINES         default 2000
+
+Noise reduction / signal quality (all optional):
+  VORWATCH_KEV_SCAN                 true|false (default true) - cross-
+                                     references OSV-found CVE IDs against
+                                     CISA's Known Exploited Vulnerabilities
+                                     catalog, so you can tell "actually
+                                     exploited in the wild" apart from
+                                     "OSV found something historical"
+  VORWATCH_KEV_CACHE_TTL_HOURS      default 24 - how often to re-fetch
+                                     the KEV catalog
+  VORWATCH_TRUSTED_CIDRS            comma-separated CIDRs/IPs that should
+                                     never trigger a first-seen-outbound-IP
+                                     alert (e.g. your CDN's edge ranges,
+                                     mail relay, or other known-good infra)
+  VORWATCH_TRUSTED_CIDRS_URL        optional URL to fetch a trusted CIDR
+                                     list from (e.g. Cloudflare's published
+                                     ranges: https://www.cloudflare.com/ips-v4),
+                                     merged with VORWATCH_TRUSTED_CIDRS and
+                                     refreshed every VORWATCH_TRUSTED_CIDRS_AGE_MAX
+                                     seconds (default 7 days)
+  VORWATCH_TRUSTED_CIDRS_AGE_MAX    default 604800 (7 days)
+  VORWATCH_CROWDSEC_API_KEY         CrowdSec Service API key (from
+                                     console.crowdsec.net -> Settings ->
+                                     Service API Keys). Unset = feature
+                                     is a no-op, no network calls made.
+  VORWATCH_CROWDSEC_BLOCKLIST_ID    ID of a blocklist you're subscribed
+                                     to in the CrowdSec console (Blocklists
+                                     tab). Feeds into the same IP-reputation
+                                     check as the firehol blocklist.
+  VORWATCH_CROWDSEC_BLOCKLIST_AGE_MAX  default 86400 (24h) - re-fetch interval
+  VORWATCH_KNOWN_BOT_UA_REGEX       override the built-in list of known
+                                     good crawler user-agents (Googlebot,
+                                     GPTBot, ClaudeBot, etc.) annotated
+                                     next to nginx top-5 source IPs, so a
+                                     risk score on shared cloud IP space
+                                     doesn't read the same as an unknown
+                                     scanner without checking the log
+                                     yourself
+
+Urgent alerts (blocklisted outbound/SSH, critical file changes, nginx
+scan/volume anomalies, rootkit hits, CISA KEV matches) email immediately
+regardless of schedule, subject to the per-category cooldown above.
+Everything else (new ports, suspicious process trees, CIS findings,
+vulnerable packages, first-seen DNS queries, routine first-seen IPs)
+appears in the scheduled digest only.
+HELP_EOF
+}
+
+cmd_version() {
+  echo "vorwatch $VERSION"
+}
+
+case "${1:-help}" in
+  baseline)  shift; cmd_baseline "$@" ;;
+  check)     shift; cmd_check "$@" ;;
+  report)    shift; cmd_report "$@" ;;
+  html)      shift; exec bash "$(dirname "$(readlink -f "$0")")/vorwatch-web" html "$@" ;;
+  fleet)     shift; exec bash "$(dirname "$(readlink -f "$0")")/vorwatch-web" fleet "$@" ;;
+  rules)     shift; VORWATCH_NGINX_LOG="$NGINX_ACCESS_LOG" exec bash "$(dirname "$(readlink -f "$0")")/vorwatch-rules" "$@" ;;
+  status)    shift; cmd_status "$@" ;;
+  install)   shift; cmd_install "$@" ;;
+  uninstall) shift; cmd_uninstall "$@" ;;
+  probe)     shift; export ${!VORWATCH_@} >/dev/null; exec bash "$(dirname "$(readlink -f "$0")")/vorwatch-probe" "$@" ;;   # pass on settings from the config file
+  version|--version|-v) cmd_version ;;
+  help|--help|-h|*) cmd_help ;;
+esac
