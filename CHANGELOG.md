@@ -2,6 +2,23 @@
 
 All notable changes to Vörwatch are documented here.
 
+## [0.15.1] - 2026-12-21
+
+### Added
+- **Library vulnerability watch** (`LIB-VULN-WATCH`, `vorwatch libs`): checks npm (`package-lock.json`, `npm-shrinkwrap.json`, `yarn.lock`, `pnpm-lock.yaml`, global packages), Python (`requirements.txt`, `poetry.lock`, `uv.lock`, `Pipfile.lock`, installed packages), Go (`go.mod`), Rust (`Cargo.lock`), PHP (`composer.lock`), Ruby (`Gemfile.lock`), Java (`gradle.lockfile`) and .NET (`packages.lock.json`) against OSV.dev. Each finding shows its severity and the version that fixes it. Alerts cover HIGH and above, once per package and advisory.
+- **Installed software and Docker watch** (`SOFTWARE-EOL-WATCH`, `SOFTWARE-VERSION-WATCH`, `IMAGE-AGE-WATCH`, `vorwatch software`): finds about 80 well-known tools you have installed, reads their versions, and checks them against endoflife.date. Flags release lines that are out of support or close to it, newer patches for tools your package manager does not own, and Docker base images that are unsupported or old.
+- **Node.js runtime check** (`NODE-VERSION-WATCH`): compares your Node with the newest release in the same line, and flags apps still running an older Node than the one on disk.
+- **Self-test.** Each scanner first looks up a known-vulnerable test package. If that lookup fails or a scan crashes, vorwatch raises `LIB-SCAN-ERROR` or `SOFTWARE-SCAN-ERROR` instead of reporting a clean result.
+- Report sections and Alert Summary counters for all of the above. New settings: `VORWATCH_LIB_SCAN`, `VORWATCH_LIB_HOURS`, `VORWATCH_LIB_MIN_SEVERITY`, `VORWATCH_LIB_ROOTS`, `VORWATCH_LIB_MAX_ALERTS`, `VORWATCH_SW_SCAN`, `VORWATCH_SW_HOURS`, `VORWATCH_IMAGE_MAX_DAYS`, `VORWATCH_EOL_SOON_DAYS`, `VORWATCH_EOL_EXTRA`, `VORWATCH_NODEWATCH`.
+- `install.sh` copies the two new helper programs, `vorwatch-libscan` and `vorwatch-eolscan`.
+
+### Changed
+- Path-scanning, adaptive-scan and high-request-volume alerts fire once per kind and IP per day. The IP still goes to the ban-candidate log on every cycle.
+- The package section of the report says how many installed packages have known issues but no upgrade yet, instead of "none found".
+
+### Fixed
+- `install.sh` no longer stops with "USER: unbound variable" when run as root without `$USER` set.
+
 ## [0.13.0] - 2026-12-14
 
 ### Added
