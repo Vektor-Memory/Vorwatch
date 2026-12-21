@@ -20,13 +20,16 @@ set -uo pipefail
 # resolve links first: npm runs this as "vorwatch-install", a link to this file
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 MODE="${1:-wizard}"
+# home folder of the person who ran sudo (or of root when run directly); never relies on $USER being set
+if [ -n "${SUDO_USER:-}" ]; then RUN_HOME="$(getent passwd "$SUDO_USER" | cut -d: -f6)"; fi
+RUN_HOME="${RUN_HOME:-${HOME:-/root}}"
 
 if [ "$(id -u)" -ne 0 ]; then
   echo "Run with sudo: sudo bash install.sh" >&2
   exit 1
 fi
 
-for f in vorwatch vorwatch-probe vorwatch-rules vorwatch-web; do
+for f in vorwatch vorwatch-probe vorwatch-rules vorwatch-web vorwatch-libscan vorwatch-eolscan; do
   src="$SCRIPT_DIR/bin/$f"; dst="/usr/local/bin/$f"
   if [ "$src" -ef "$dst" ]; then
     chmod 755 "$src"   # npm already linked it here
@@ -56,8 +59,8 @@ elif [ "$MODE" != "skip-conf" ]; then
   echo "Press Enter on any question to accept the default shown."
   echo
 
-  read -rp "Data directory for baseline/alerts/state [/home/${SUDO_USER:-$USER}/vorwatch]: " ans
-  VORWATCH_DIR="${ans:-/home/${SUDO_USER:-$USER}/vorwatch}"
+  read -rp "Data directory for baseline/alerts/state [${RUN_HOME}/vorwatch]: " ans
+  VORWATCH_DIR="${ans:-${RUN_HOME}/vorwatch}"
 
   read -rp "Check interval, cron syntax [*/15 * * * *]: " ans
   VORWATCH_CRON_SCHEDULE="${ans:-*/15 * * * *}"
@@ -132,7 +135,7 @@ LOGROTATE_DIR="${VORWATCH_DIR:-}"
 if [ -z "$LOGROTATE_DIR" ] && [ -f /etc/vorwatch/vorwatch.conf ]; then
   LOGROTATE_DIR=$(grep '^VORWATCH_DIR=' /etc/vorwatch/vorwatch.conf | sed -E 's/^VORWATCH_DIR="?([^"]*)"?$/\1/')
 fi
-LOGROTATE_DIR="${LOGROTATE_DIR:-/home/${SUDO_USER:-$USER}/.vorwatch}"
+LOGROTATE_DIR="${LOGROTATE_DIR:-${RUN_HOME}/.vorwatch}"
 
 cat > /etc/logrotate.d/vorwatch << ROTATE_EOF
 # /etc/logrotate.d/vorwatch

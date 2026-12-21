@@ -1,0 +1,449 @@
+#!/usr/bin/env python3
+"""vorwatch-libscan: scan installed libraries (npm, PyPI) against OSV.dev.
+
+Prints tab-separated lines on stdout:
+  STAT  <ecosystem>  <packages scanned>  <sources>
+  FIND  <ecosystem>  <name>  <version>  <advisory id>  <severity>  <fixed in>  <where>  <cve aliases>
+  ERR   <message>            (the scan or its self-test did not work; never silent)
+  OK    self-test            (canary advisory lookup worked)
+
+Environment:
+  VORWATCH_LIB_ROOTS   folders to search for lockfiles (default: /home /opt /srv /var/www)
+  VORWATCH_LIB_DEPTH   max folder depth (default 7)
+  VORWATCH_LIB_CACHE   advisory detail cache file (JSON)
+  VORWATCH_LIB_MAX_DETAIL  max new advisory lookups per run (default 200)
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.request
+
+ROOTS = os.environ.get("VORWATCH_LIB_ROOTS", "/home /opt /srv /var/www").split()
+DEPTH = int(os.environ.get("VORWATCH_LIB_DEPTH", "7"))
+CACHE = os.environ.get("VORWATCH_LIB_CACHE", os.path.expanduser("~/.vorwatch-osv-detail.json"))
+MAX_DETAIL = int(os.environ.get("VORWATCH_LIB_MAX_DETAIL", "200"))
+SKIP_DIRS = {"node_modules", ".git", ".cache", ".npm", "backups", "__pycache__", "snap", "target", "vendor-cache"}
+SKIP_SUBSTR = (".bak", ".pre-", "-backup", "_backup")
+GLOBAL_NPM = ["/usr/local/lib/node_modules", "/usr/lib/node_modules"]
+OSV = "https://api.osv.dev/v1"
+
+
+def post(path, body, timeout=40):
+    req = urllib.request.Request(OSV + path, data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode())
+
+
+def get(path, timeout=20):
+    with urllib.request.urlopen(OSV + path, timeout=timeout) as r:
+        return json.loads(r.read().decode())
+
+
+LOCKNAMES = {"package-lock.json", "npm-shrinkwrap.json", "requirements.txt", "yarn.lock", "pnpm-lock.yaml",
+             "go.mod", "Cargo.lock", "composer.lock", "Gemfile.lock", "poetry.lock", "uv.lock",
+             "Pipfile.lock", "gradle.lockfile", "packages.lock.json"}
+
+
+def walk_lockfiles():
+    out = []
+    for root in ROOTS:
+        if not os.path.isdir(root):
+            continue
+        base_depth = root.rstrip("/").count("/")
+        for d, dirs, files in os.walk(root):
+            if d.count("/") - base_depth >= DEPTH:
+                dirs[:] = []
+            dirs[:] = [x for x in dirs if x not in SKIP_DIRS and not any(s in x for s in SKIP_SUBSTR)]
+            if any(s in d for s in SKIP_SUBSTR):
+                continue
+            for f in files:
+                if f in LOCKNAMES:
+                    out.append(os.path.join(d, f))
+    return out
+
+
+def npm_from_lock(path):
+    pk = {}
+    try:
+        data = json.load(open(path, encoding="utf-8"))
+    except Exception as e:
+        print("ERR\tcould not read %s: %s" % (path, str(e)[:60]))
+        return pk
+    pkgs = data.get("packages")
+    if isinstance(pkgs, dict):
+        for key, meta in pkgs.items():
+            if not key or not isinstance(meta, dict) or meta.get("link"):
+                continue
+            ver = meta.get("version")
+            name = meta.get("name") or key.split("node_modules/")[-1]
+            if ver and name:
+                pk[("npm", name, ver)] = path
+    else:
+        def rec(deps):
+            for name, meta in (deps or {}).items():
+                if isinstance(meta, dict):
+                    if meta.get("version") and not str(meta["version"]).startswith(("file:", "git", "http")):
+                        pk[("npm", name, meta["version"])] = path
+                    rec(meta.get("dependencies"))
+        rec(data.get("dependencies"))
+    return pk
+
+
+def pypi_from_requirements(path):
+    pk = {}
+    try:
+        for line in open(path, encoding="utf-8", errors="replace"):
+            m = re.match(r"^\s*([A-Za-z0-9_.\-]+)\s*==\s*([A-Za-z0-9_.\-+!]+)\s*(?:;.*)?(?:#.*)?$", line)
+            if m:
+                pk[("PyPI", m.group(1), m.group(2))] = path
+    except Exception as e:
+        print("ERR\tcould not read %s: %s" % (path, str(e)[:60]))
+    return pk
+
+
+def npm_global():
+    pk = {}
+    for root in GLOBAL_NPM:
+        if not os.path.isdir(root):
+            continue
+        for d, dirs, files in os.walk(root):
+            dirs[:] = [x for x in dirs if x != ".bin"]
+            if "package.json" in files and ("node_modules" in d or d == root):
+                try:
+                    j = json.load(open(os.path.join(d, "package.json"), encoding="utf-8"))
+                    if j.get("name") and j.get("version") and d != root:
+                        pk[("npm", j["name"], j["version"])] = root + " (global)"
+                except Exception:
+                    pass
+    return pk
+
+
+def pip_installed():
+    pk = {}
+    for py in ("python3",):
+        try:
+            r = subprocess.run([py, "-m", "pip", "list", "--format=json", "--disable-pip-version-check"],
+                               capture_output=True, text=True, timeout=60)
+            if r.returncode == 0 and r.stdout.strip():
+                for p in json.loads(r.stdout):
+                    pk[("PyPI", p["name"], p["version"])] = "pip (installed)"
+        except Exception:
+            pass
+    return pk
+
+
+def _toml(path):
+    try:
+        import tomllib
+        with open(path, "rb") as f:
+            return tomllib.load(f)
+    except Exception as e:
+        print("ERR\tcould not read %s: %s" % (path, str(e)[:60]))
+        return {}
+
+
+def yarn_lock(path):
+    pk = {}
+    names = []
+    try:
+        for line in open(path, encoding="utf-8", errors="replace"):
+            if line.startswith("#") or not line.strip():
+                continue
+            if not line.startswith(" ") and line.rstrip().endswith(":"):
+                names = []
+                for part in line.rstrip()[:-1].split(","):
+                    part = part.strip().strip('"')
+                    if part.startswith("__metadata"):
+                        continue
+                    if "@" in part[1:]:
+                        names.append(part.rsplit("@", 1)[0])
+            else:
+                m = re.match(r'^\s+version:?\s+"?([^"\s]+)"?\s*$', line)
+                if m and names:
+                    for n in set(names):
+                        pk[("npm", n, m.group(1))] = path
+                    names = []
+    except Exception as e:
+        print("ERR\tcould not read %s: %s" % (path, str(e)[:60]))
+    return pk
+
+
+def pnpm_lock(path):
+    pk = {}
+    r1 = re.compile(r"^  ['\"]?/?(@?[^@'\"\s/]+(?:/[^@'\"\s/]+)?)@(\d[^('\":\s]*)")
+    r2 = re.compile(r"^  ['\"]?/(@?[^/'\"\s]+(?:/[^/'\"\s]+)?)/(\d[^:_('\"\s]*)")
+    try:
+        for line in open(path, encoding="utf-8", errors="replace"):
+            m = r1.match(line) or r2.match(line)
+            if m and line.rstrip().endswith(":"):
+                pk[("npm", m.group(1), m.group(2))] = path
+    except Exception as e:
+        print("ERR\tcould not read %s: %s" % (path, str(e)[:60]))
+    return pk
+
+
+def go_mod(path):
+    pk = {}
+    inblock = False
+    try:
+        for line in open(path, encoding="utf-8", errors="replace"):
+            s = line.split("//")[0].strip()
+            if s.startswith("require ("):
+                inblock = True
+                continue
+            if inblock and s == ")":
+                inblock = False
+                continue
+            m = re.match(r"^(?:require\s+)?(\S+)\s+v(\d\S*)$", s) if (inblock or s.startswith("require ")) else None
+            if m:
+                pk[("Go", m.group(1), m.group(2))] = path
+    except Exception as e:
+        print("ERR\tcould not read %s: %s" % (path, str(e)[:60]))
+    return pk
+
+
+def cargo_lock(path):
+    pk = {}
+    for pkg in _toml(path).get("package", []):
+        if pkg.get("source") and pkg.get("name") and pkg.get("version"):
+            pk[("crates.io", pkg["name"], pkg["version"])] = path
+    return pk
+
+
+def composer_lock(path):
+    pk = {}
+    try:
+        d = json.load(open(path, encoding="utf-8"))
+        for sec in ("packages", "packages-dev"):
+            for p in d.get(sec) or []:
+                if p.get("name") and p.get("version"):
+                    pk[("Packagist", p["name"], str(p["version"]).lstrip("v"))] = path
+    except Exception as e:
+        print("ERR\tcould not read %s: %s" % (path, str(e)[:60]))
+    return pk
+
+
+def gemfile_lock(path):
+    pk = {}
+    try:
+        for line in open(path, encoding="utf-8", errors="replace"):
+            m = re.match(r"^    ([A-Za-z0-9_.\-]+) \((\d[\w.]*)(?:-[\w\-]+)?\)\s*$", line)
+            if m:
+                pk[("RubyGems", m.group(1), m.group(2))] = path
+    except Exception as e:
+        print("ERR\tcould not read %s: %s" % (path, str(e)[:60]))
+    return pk
+
+
+def poetry_like(path):
+    pk = {}
+    for pkg in _toml(path).get("package", []):
+        src = pkg.get("source") or {}
+        if isinstance(src, dict) and src.get("type") in ("virtual", "editable", "directory"):
+            continue
+        if pkg.get("name") and pkg.get("version"):
+            pk[("PyPI", pkg["name"], pkg["version"])] = path
+    return pk
+
+
+def pipfile_lock(path):
+    pk = {}
+    try:
+        d = json.load(open(path, encoding="utf-8"))
+        for sec in ("default", "develop"):
+            for n, meta in (d.get(sec) or {}).items():
+                v = (meta.get("version") or "").lstrip("=")
+                if v:
+                    pk[("PyPI", n, v)] = path
+    except Exception as e:
+        print("ERR\tcould not read %s: %s" % (path, str(e)[:60]))
+    return pk
+
+
+def gradle_lock(path):
+    pk = {}
+    try:
+        for line in open(path, encoding="utf-8", errors="replace"):
+            m = re.match(r"^([\w.\-]+):([\w.\-]+):([\w.\-+]+)=", line)
+            if m:
+                pk[("Maven", m.group(1) + ":" + m.group(2), m.group(3))] = path
+    except Exception as e:
+        print("ERR\tcould not read %s: %s" % (path, str(e)[:60]))
+    return pk
+
+
+def nuget_lock(path):
+    pk = {}
+    try:
+        d = json.load(open(path, encoding="utf-8"))
+        for tfm in (d.get("dependencies") or {}).values():
+            for n, meta in tfm.items():
+                if meta.get("resolved") and meta.get("type") != "Project":
+                    pk[("NuGet", n, meta["resolved"])] = path
+    except Exception as e:
+        print("ERR\tcould not read %s: %s" % (path, str(e)[:60]))
+    return pk
+
+
+def dist_infos():
+    """Python packages found as *.dist-info folders under the roots (virtualenvs, site-packages)."""
+    pk = {}
+    roots = list(ROOTS) + ["/usr/local/lib", os.path.expanduser("~/.local/lib")]
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        base = root.rstrip("/").count("/")
+        for d, dirs, files in os.walk(root):
+            if d.count("/") - base >= DEPTH + 3:
+                dirs[:] = []
+            dirs[:] = [x for x in dirs if x not in ("node_modules", ".git", "backups", ".cache")]
+            for x in list(dirs):
+                if x.endswith(".dist-info"):
+                    meta = os.path.join(d, x, "METADATA")
+                    try:
+                        name = ver = None
+                        for line in open(meta, encoding="utf-8", errors="replace"):
+                            if line.startswith("Name: "):
+                                name = line[6:].strip()
+                            elif line.startswith("Version: "):
+                                ver = line[9:].strip()
+                            if name and ver:
+                                break
+                        if name and ver:
+                            pk[("PyPI", name, ver)] = d
+                    except Exception:
+                        pass
+                    dirs.remove(x)
+    return pk
+
+
+PARSERS = {
+    "package-lock.json": npm_from_lock, "npm-shrinkwrap.json": npm_from_lock,
+    "requirements.txt": pypi_from_requirements, "yarn.lock": yarn_lock, "pnpm-lock.yaml": pnpm_lock,
+    "go.mod": go_mod, "Cargo.lock": cargo_lock, "composer.lock": composer_lock, "Gemfile.lock": gemfile_lock,
+    "poetry.lock": poetry_like, "uv.lock": poetry_like, "Pipfile.lock": pipfile_lock,
+    "gradle.lockfile": gradle_lock, "packages.lock.json": nuget_lock,
+}
+ECOSYSTEMS = ("npm", "PyPI", "Go", "crates.io", "Packagist", "RubyGems", "Maven", "NuGet")
+
+
+def sev_of(detail):
+    s = (detail.get("database_specific") or {}).get("severity")
+    if s:
+        return str(s).upper()
+    for e in detail.get("severity") or []:
+        sc = str(e.get("score", ""))
+        if sc.startswith("CVSS:"):
+            return "RATED-CVSS"
+    for a in detail.get("affected") or []:
+        s = (a.get("ecosystem_specific") or {}).get("severity") or (a.get("database_specific") or {}).get("severity")
+        if s:
+            return str(s).upper()
+    return "UNRATED"
+
+
+def fixed_of(detail, eco, name):
+    fixed = []
+    for a in detail.get("affected") or []:
+        pk = a.get("package") or {}
+        if pk.get("name", "").lower() != name.lower():
+            continue
+        for rng in a.get("ranges") or []:
+            for ev in rng.get("events") or []:
+                if "fixed" in ev:
+                    fixed.append(ev["fixed"])
+    return ",".join(sorted(set(fixed))[:3]) or "no fix listed"
+
+
+def main():
+    # self-test: a known-vulnerable canary must come back with advisories, or the scan cannot be trusted
+    try:
+        r = post("/query", {"package": {"name": "lodash", "ecosystem": "npm"}, "version": "4.17.15"})
+        if not r.get("vulns"):
+            print("ERR\tself-test failed: OSV.dev returned no advisories for the lodash 4.17.15 canary")
+            return
+        print("OK\tself-test")
+    except Exception as e:
+        print("ERR\tOSV.dev could not be reached (%s)" % str(e)[:80])
+        return
+
+    pk = {}
+    locks = walk_lockfiles()
+    for p in locks:
+        pk.update(PARSERS[os.path.basename(p)](p))
+    pk.update(npm_global())
+    pk.update(pip_installed())
+    pk.update(dist_infos())
+
+    by_eco = {}
+    for (eco, name, ver), src in pk.items():
+        by_eco.setdefault(eco, []).append((name, ver, src))
+    for eco in ECOSYSTEMS:
+        n = len(by_eco.get(eco, []))
+        srcs = len({s for _, _, s in by_eco.get(eco, [])})
+        print("STAT\t%s\t%d\t%d source(s)" % (eco, n, srcs))
+    if not pk:
+        return
+
+    items = [(eco, name, ver, src) for (eco, name, ver), src in pk.items()]
+    hits = []  # (eco,name,ver,src,[ids])
+    for i in range(0, len(items), 500):
+        chunk = items[i:i + 500]
+        try:
+            res = post("/querybatch", {"queries": [
+                {"package": {"name": n, "ecosystem": e}, "version": v} for e, n, v, _ in chunk]}, timeout=60)
+        except Exception as e:
+            print("ERR\tbatch query failed (%s)" % str(e)[:80])
+            return
+        results = res.get("results", [])
+        if len(results) != len(chunk):
+            print("ERR\tOSV.dev returned %d results for %d packages" % (len(results), len(chunk)))
+            return
+        for it, rr in zip(chunk, results):
+            ids = [v["id"] for v in (rr or {}).get("vulns", [])]
+            if ids:
+                hits.append((it[0], it[1], it[2], it[3], ids))
+
+    try:
+        cache = json.load(open(CACHE))
+    except Exception:
+        cache = {}
+    new_lookups = 0
+    for eco, name, ver, src, ids in hits:
+        for vid in ids:
+            if vid in cache or new_lookups >= MAX_DETAIL:
+                continue
+            try:
+                cache[vid] = get("/vulns/" + vid)
+                new_lookups += 1
+            except Exception:
+                pass
+    try:
+        slim = {k: {kk: v.get(kk) for kk in ("id", "aliases", "withdrawn", "database_specific", "severity", "affected")}
+                for k, v in cache.items()}
+        with open(CACHE, "w") as f:
+            json.dump(slim, f)
+    except Exception:
+        pass
+
+    for eco, name, ver, src, ids in sorted(hits):
+        for vid in ids:
+            d = cache.get(vid)
+            if not d:
+                print("FIND\t%s\t%s\t%s\t%s\tUNRATED\tdetail not fetched\t%s\t" % (eco, name, ver, vid, src))
+                continue
+            if d.get("withdrawn"):
+                continue
+            cves = ",".join(a for a in (d.get("aliases") or []) if a.startswith("CVE-"))
+            print("FIND\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s" % (
+                eco, name, ver, vid, sev_of(d), fixed_of(d, eco, name), src, cves))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:  # a crash must never look like "nothing found"
+        print("ERR\tthe library scan crashed: %s: %s" % (type(e).__name__, str(e)[:80]))

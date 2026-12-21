@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+"""vorwatch-eolscan: installed tools and Docker images against endoflife.date.
+
+Detects which well-known tools are installed (only those), reads their version, and checks the
+release line on https://endoflife.date. Prints tab-separated lines:
+  STAT   <n> tool(s) detected: <list>
+  EOL    <what>  <version>  <end-of-life date>  ended|soon     (release line is out of support)
+  BEHIND <what>  <version>  <newest in that line>               (hand-installed, not owned by apt/dpkg)
+  AGE    <image> <days>                                          (Docker image older than the limit)
+  ERR    <message>                                               (a check could not run; never silent)
+  OK     self-test
+
+Environment:
+  VORWATCH_EOL_SOON_DAYS   warn this many days before end of life (default 90)
+  VORWATCH_IMAGE_MAX_DAYS  Docker image age limit in days (default 270)
+  VORWATCH_EOL_EXTRA       file with extra tools, one per line:  slug|command|regex-with-one-group
+"""
+import datetime
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+SOON = int(os.environ.get("VORWATCH_EOL_SOON_DAYS", "90"))
+IMG_MAX = int(os.environ.get("VORWATCH_IMAGE_MAX_DAYS", "270"))
+TODAY = datetime.date.today()
+API = "https://endoflife.date/api/%s.json"
+
+# slug on endoflife.date | command (first word is looked up in PATH) | regex, version in group 1
+TOOLS = [
+    ("nodejs", "node -v", r"v?(\d+\.\d+\.\d+)"),
+    ("python", "python3 --version", r"Python (\d+\.\d+\.\d+)"),
+    ("nginx", "nginx -v", r"nginx/(\d+\.\d+\.\d+)"),
+    ("apache-http-server", "apache2 -v", r"Apache/(\d+\.\d+\.\d+)"),
+    ("haproxy", "haproxy -v", r"version (\d+\.\d+\.\d+)"),
+    ("postgresql", "psql --version", r"(\d+(?:\.\d+)+)"),
+    ("mysql", "mysql --version", r"Ver (\d+\.\d+\.\d+)(?!.*MariaDB)"),
+    ("mariadb", "mariadb --version", r"Distrib (\d+\.\d+\.\d+)"),
+    ("redis", "redis-server --version", r"v=(\d+\.\d+\.\d+)"),
+    ("mongodb", "mongod --version", r"db version v(\d+\.\d+\.\d+)"),
+    ("memcached", "memcached -h", r"memcached (\d+\.\d+\.\d+)"),
+    ("rabbitmq", "rabbitmqctl version", r"(\d+\.\d+\.\d+)"),
+    ("elasticsearch", "elasticsearch --version", r"Version: (\d+\.\d+\.\d+)"),
+    ("php", "php -v", r"PHP (\d+\.\d+\.\d+)"),
+    ("ruby", "ruby -v", r"ruby (\d+\.\d+\.\d+)"),
+    ("go", "go version", r"go(\d+\.\d+(?:\.\d+)?)"),
+    ("dotnet", "dotnet --version", r"(\d+\.\d+\.\d+)"),
+    ("docker-engine", "docker --version", r"Docker version (\d+\.\d+\.\d+)"),
+    ("kubernetes", "kubectl version --client", r"v(\d+\.\d+\.\d+)"),
+    ("terraform", "terraform version", r"Terraform v(\d+\.\d+\.\d+)"),
+    ("openssl", "openssl version", r"OpenSSL (\d+\.\d+\.\d+)"),
+    ("openssh", "ssh -V", r"OpenSSH_(\d+\.\d+)"),
+    ("git", "git --version", r"git version (\d+\.\d+\.\d+)"),
+    ("curl", "curl --version", r"curl (\d+\.\d+\.\d+)"),
+    ("sqlite", "sqlite3 --version", r"^(\d+\.\d+\.\d+)"),
+    ("tailscale", "tailscale version", r"^(\d+\.\d+\.\d+)"),
+    ("ffmpeg", "ffmpeg -version", r"ffmpeg version n?(\d+\.\d+(?:\.\d+)?)"),
+    ("varnish", "varnishd -V", r"varnish-(\d+\.\d+\.\d+)"),
+    ("ansible", "ansible --version", r"core (\d+\.\d+\.\d+)"),
+    ("gitlab", "gitlab-rake gitlab:env:info", r"GitLab information\s+Version:\s+(\d+\.\d+\.\d+)"),
+    ("java", "java -version", r'version "(\d+(?:\.\d+)*)'),
+    ("tomcat", "catalina.sh version", r"Server number:\s+(\d+\.\d+\.\d+)"),
+    ("maven", "mvn -v", r"Apache Maven (\d+\.\d+\.\d+)"),
+    ("gradle", "gradle --version", r"Gradle (\d+\.\d+(?:\.\d+)?)"),
+    ("rust", "rustc --version", r"rustc (\d+\.\d+\.\d+)"),
+    ("perl", "perl -e print($^V)", r"v(\d+\.\d+\.\d+)"),
+    ("lua", "lua -v", r"Lua (\d+\.\d+(?:\.\d+)?)"),
+    ("deno", "deno --version", r"deno (\d+\.\d+\.\d+)"),
+    ("bun", "bun --version", r"^(\d+\.\d+\.\d+)"),
+    ("composer", "composer --version", r"Composer version (\d+\.\d+\.\d+)"),
+    ("bash", "bash --version", r"version (\d+\.\d+)"),
+    ("zsh", "zsh --version", r"zsh (\d+\.\d+)"),
+    ("caddy", "caddy version", r"v(\d+\.\d+\.\d+)"),
+    ("traefik", "traefik version", r"Version:\s+(\d+\.\d+\.\d+)"),
+    ("envoy", "envoy --version", r"/(\d+\.\d+\.\d+)/"),
+    ("lighttpd", "lighttpd -v", r"lighttpd/(\d+\.\d+\.\d+)"),
+    ("squid", "squid -v", r"Squid Cache: Version (\d+\.\d+)"),
+    ("grafana", "grafana-server -v", r"Version (\d+\.\d+\.\d+)"),
+    ("prometheus", "prometheus --version", r"prometheus, version (\d+\.\d+\.\d+)"),
+    ("consul", "consul version", r"Consul v(\d+\.\d+\.\d+)"),
+    ("vault", "vault version", r"Vault v(\d+\.\d+\.\d+)"),
+    ("nomad", "nomad version", r"Nomad v(\d+\.\d+\.\d+)"),
+    ("etcd", "etcd --version", r"etcd Version: (\d+\.\d+\.\d+)"),
+    ("clickhouse", "clickhouse-client --version", r"version (\d+\.\d+\.\d+)"),
+    ("cassandra", "cassandra -v", r"^(\d+\.\d+\.\d+)"),
+    ("kafka", "kafka-topics.sh --version", r"^(\d+\.\d+\.\d+)"),
+    ("opensearch", "opensearch --version", r"Version: (\d+\.\d+\.\d+)"),
+    ("influxdb", "influxd version", r"InfluxDB v(\d+\.\d+\.\d+)"),
+    ("postfix", "postconf -d mail_version", r"mail_version = (\d+\.\d+\.\d+)"),
+    ("dovecot", "dovecot --version", r"^(\d+\.\d+\.\d+)"),
+    ("exim", "exim -bV", r"Exim version (\d+\.\d+)"),
+    ("bind", "named -v", r"BIND (\d+\.\d+\.\d+)"),
+    ("unbound", "unbound -V", r"Version (\d+\.\d+\.\d+)"),
+    ("samba", "smbd --version", r"Version (\d+\.\d+\.\d+)"),
+    ("openvpn", "openvpn --version", r"OpenVPN (\d+\.\d+\.\d+)"),
+    ("strongswan", "ipsec --version", r"strongSwan U(\d+\.\d+\.\d+)"),
+    ("fail2ban", "fail2ban-client --version", r"Fail2Ban v(\d+\.\d+\.\d+)"),
+    ("podman", "podman --version", r"podman version (\d+\.\d+\.\d+)"),
+    ("containerd", "containerd --version", r"v(\d+\.\d+\.\d+)"),
+    ("helm", "helm version --short", r"v(\d+\.\d+\.\d+)"),
+    ("puppet", "puppet --version", r"^(\d+\.\d+\.\d+)"),
+    ("salt", "salt --version", r"salt (\d+(?:\.\d+)?)"),
+    ("vagrant", "vagrant --version", r"Vagrant (\d+\.\d+\.\d+)"),
+    ("wordpress", "wp core version", r"^(\d+\.\d+(?:\.\d+)?)"),
+    ("drupal", "drush status --field=drupal-version", r"^(\d+\.\d+\.\d+)"),
+    ("moodle", "moosh info", r"(\d+\.\d+(?:\.\d+)?)"),
+    ("nextcloud", "occ status", r"version:\s+(\d+\.\d+\.\d+)"),
+    ("grafana-agent", "grafana-agent --version", r"agent, version v(\d+\.\d+\.\d+)"),
+    ("tor", "tor --version", r"Tor version (\d+\.\d+\.\d+)"),
+    ("python", "python --version", r"Python (\d+\.\d+\.\d+)"),
+    ("nodejs", "nodejs -v", r"v(\d+\.\d+\.\d+)"),
+]
+IMAGE_SLUGS = {"postgres": "postgresql", "redis": "redis", "mysql": "mysql", "mariadb": "mariadb",
+               "nginx": "nginx", "node": "nodejs", "python": "python", "ubuntu": "ubuntu", "alpine": "alpine",
+               "php": "php", "ruby": "ruby", "golang": "go", "mongo": "mongodb", "rabbitmq": "rabbitmq",
+               "memcached": "memcached", "httpd": "apache-http-server", "elasticsearch": "elasticsearch"}
+
+_cache = {}
+
+
+def cycles(slug):
+    if slug not in _cache:
+        with urllib.request.urlopen(API % slug, timeout=25) as r:
+            _cache[slug] = json.loads(r.read().decode())
+    return _cache[slug]
+
+
+def vt(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v)[:4])
+
+
+def pick_cycle(rows, ver):
+    best = None
+    for c in rows:
+        cy = str(c.get("cycle"))
+        if ver == cy or ver.startswith(cy + "."):
+            if best is None or len(cy) > len(str(best["cycle"])):
+                best = c
+    return best
+
+
+def eol_status(c):
+    e = c.get("eol")
+    if e is True:
+        return "ended", "already"
+    if isinstance(e, str):
+        try:
+            d = datetime.date.fromisoformat(e)
+        except ValueError:
+            return None, None
+        if d <= TODAY:
+            return "ended", e
+        if (d - TODAY).days <= SOON:
+            return "soon", e
+    return None, None
+
+
+def run(cmd):
+    exe = shutil.which(cmd.split()[0])
+    if not exe:
+        return None, None
+    try:
+        r = subprocess.run([exe] + cmd.split()[1:], capture_output=True, text=True, timeout=15)
+        return exe, (r.stdout + "\n" + r.stderr)
+    except Exception:
+        return exe, None
+
+
+def dpkg_owned(path):
+    try:
+        real = os.path.realpath(path)
+        r = subprocess.run(["dpkg", "-S", real], capture_output=True, text=True, timeout=15)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def check_product(slug, what, ver, exe, check_behind):
+    try:
+        rows = cycles(slug)
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            print("ERR\tcould not read endoflife.date for %s (%s)" % (slug, str(e)[:60]))
+        return  # 404 = endoflife.date does not track this product: nothing to compare
+    except Exception as e:
+        print("ERR\tcould not read endoflife.date for %s (%s)" % (slug, str(e)[:60]))
+        return
+    c = pick_cycle(rows, ver)
+    if not c:
+        return
+    st, date = eol_status(c)
+    if st:
+        print("EOL\t%s\t%s\t%s\t%s" % (what, ver, date, st))
+    latest = c.get("latest")
+    if check_behind and latest and re.match(r"^\d", str(latest)) and vt(str(latest)) > vt(ver):
+        print("BEHIND\t%s\t%s\t%s" % (what, ver, latest))
+
+
+def os_release():
+    d = {}
+    try:
+        for line in open("/etc/os-release"):
+            if "=" in line:
+                k, v = line.rstrip().split("=", 1)
+                d[k] = v.strip('"')
+    except Exception:
+        pass
+    return d
+
+
+def docker_images():
+    exe = shutil.which("docker")
+    if not exe:
+        return None
+    for pre in ([], ["sudo", "-n"]):
+        try:
+            r = subprocess.run(pre + [exe, "images", "--format", "{{.Repository}}:{{.Tag}}\t{{.CreatedAt}}"],
+                               capture_output=True, text=True, timeout=30)
+            if r.returncode == 0:
+                return [l.split("\t") for l in r.stdout.splitlines() if "\t" in l]
+        except Exception:
+            pass
+    return "no-access"
+
+
+def main():
+    try:
+        rows = cycles("nodejs")
+        if not rows or "cycle" not in rows[0]:
+            raise ValueError("unexpected answer")
+        print("OK\tself-test")
+    except Exception as e:
+        print("ERR\tendoflife.date could not be read (%s)" % str(e)[:80])
+        return
+
+    tools = list(TOOLS)
+    extra = os.environ.get("VORWATCH_EOL_EXTRA")
+    if extra and os.path.isfile(extra):
+        for line in open(extra):
+            p = line.strip().split("|")
+            if len(p) == 3 and not line.startswith("#"):
+                tools.append((p[0], p[1], p[2]))
+
+    found = []
+    for slug, cmd, rx in tools:
+        exe, out = run(cmd)
+        if not exe:
+            continue
+        if out is None:
+            continue
+        m = re.search(rx, out, re.M)
+        if not m:
+            continue
+        ver = m.group(1)
+        if "%s %s" % (slug, ver) in found:
+            continue
+        found.append("%s %s" % (slug, ver))
+        owned = dpkg_owned(exe)
+        what = slug if not owned else slug + " (apt)"
+        check_product(slug, what, ver, exe, check_behind=not owned)
+
+    osr = os_release()
+    if osr.get("ID") in ("ubuntu", "debian", "alpine", "fedora", "rhel", "centos", "rocky", "almalinux") and osr.get("VERSION_ID"):
+        ver = osr["VERSION_ID"]
+        slug = {"rhel": "rhel", "almalinux": "almalinux", "rocky": "rocky-linux"}.get(osr["ID"], osr["ID"])
+        found.append("%s %s" % (slug, ver))
+        check_product(slug, "operating system " + slug, ver, None, check_behind=False)
+
+    imgs = docker_images()
+    if imgs == "no-access":
+        print("ERR\tDocker is installed but its images cannot be listed by this user (images not checked)")
+    elif imgs:
+        found.append("docker images %d" % len(imgs))
+        for ref, created in imgs:
+            repo, _, tag = ref.rpartition(":")
+            base = repo.split("/")[-1]
+            if "<none>" in ref:
+                continue
+            try:
+                days = (datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None) - datetime.datetime.strptime(created[:19], "%Y-%m-%d %H:%M:%S")).days
+                if days > IMG_MAX:
+                    print("AGE\t%s\t%d" % (ref, days))
+            except Exception:
+                pass
+            slug = IMAGE_SLUGS.get(base)
+            m = re.match(r"^v?(\d+(?:\.\d+)*)", tag)
+            if slug and m:
+                check_product(slug, "image " + ref, m.group(1), None, check_behind=False)
+
+    print("STAT\t%d item(s) checked: %s" % (len(found), ", ".join(found) or "none"))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:
+        print("ERR\tthe software scan crashed: %s: %s" % (type(e).__name__, str(e)[:80]))

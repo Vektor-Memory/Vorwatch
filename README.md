@@ -1,5 +1,5 @@
 
-# Vörwatch v0.13.0
+# Vörwatch v0.15.1
 
 <img width="1600" height="860" alt="vorwatch-0-12-0-log-rules-file-integrity-report-rules-v2" src="https://github.com/user-attachments/assets/c65815d8-ed75-4172-a4d4-299a31cf1991" />
 <img width="1600" height="860" alt="image" src="https://github.com/user-attachments/assets/6739a033-5938-4975-af6b-768b51d09cc6" />
@@ -31,6 +31,25 @@ It covers four broad areas:
 Everything it finds lands in a flat alert log, viewable as a text or JSON report, with optional email delivery (urgent findings immediately, everything else in a scheduled digest). It never takes action on your behalf — see [Philosophy](#philosophy).
 
 Sites behind a CDN or proxy can also configure a **trusted outbound CIDR allowlist** so first-seen-IP alerts stop firing on the CDN's own rotating edge ranges — see [Noise reduction](#noise-reduction).
+
+## New in 0.15
+
+### Libraries and installed software
+
+Until now the vulnerability scan covered only system packages, and only those that already had an upgrade waiting. Most of what runs on a server is installed another way: npm and Python packages, Go and Rust programs, hand-installed runtimes, Docker images. 0.15 checks those too, and it checks itself.
+
+- **`vorwatch libs`** scans lockfiles and installed libraries against [OSV.dev](https://osv.dev) and reports the severity and the fixed version of each advisory. Supported: npm (`package-lock.json`, `npm-shrinkwrap.json`, `yarn.lock`, `pnpm-lock.yaml`, global packages), Python (`requirements.txt`, `poetry.lock`, `uv.lock`, `Pipfile.lock`, installed packages), Go (`go.mod`), Rust (`Cargo.lock`), PHP (`composer.lock`), Ruby (`Gemfile.lock`), Java (`gradle.lockfile`) and .NET (`packages.lock.json`). It searches `/home /opt /srv /var/www` by default.
+- **`vorwatch software`** finds the well-known tools you have installed (about 80: web servers, databases, language runtimes, Docker, mail and DNS servers, and more), reads each version and checks it against [endoflife.date](https://endoflife.date). A release line that is out of support, or close to it, is flagged. A tool that your package manager does not own is also flagged when a newer patch exists. Docker images are checked for base-image support and age.
+- **Node.js runtime check** compares your Node with the newest release in the same major line, and flags apps still running an older Node than the one on disk (upgraded but not restarted).
+- **Self-test.** Each scanner first looks up a known-vulnerable test package. If that lookup fails, or a scan crashes, vorwatch raises `LIB-SCAN-ERROR` or `SOFTWARE-SCAN-ERROR` instead of reporting a clean result.
+- **Alerts** are `LIB-VULN-WATCH` (HIGH and above, once per package and advisory), `SOFTWARE-EOL-WATCH`, `SOFTWARE-VERSION-WATCH`, `IMAGE-AGE-WATCH` and `NODE-VERSION-WATCH`. Everything runs daily inside `vorwatch check`. The report has a section for each, and the Alert Summary has counters.
+- **Needs:** `python3` and internet access to `api.osv.dev` and `endoflife.date`. No API keys.
+
+### Quieter scan alerts (0.15.1)
+
+A scanner that keeps hitting your site used to raise the same alert every cycle. Path-scanning, adaptive-scan and high-request-volume alerts now fire once per kind and IP per day. The IP is still passed to the ban-candidate log on every cycle.
+
+The apt section of the report no longer reads "none found" when OSV.dev knows of issues that have no apt upgrade yet. It says how many packages are affected.
 
 ## New in 0.13.0
 
@@ -127,14 +146,10 @@ vorwatch probe: https://example.com
 - **SSH auth cross-reference** — checks recent SSH connection attempts against the threat blocklist
 - **nginx anomaly detection** — high-request-volume and 404-scanning detection per source IP, configurable thresholds
 - **fail2ban + nginx stats** — bundled into one report
+- **Library and software watch** — npm, Python, Go, Rust, PHP, Ruby, Java and .NET lockfiles against OSV.dev, installed tools and Docker images against endoflife.date, the Node runtime, with a self-test so a broken check never looks clean
 - **Package vulnerability scanning** — checks your installed package list against [OSV.dev](https://osv.dev)'s free vulnerability database in one batched call, no API key needed. Report output is capped (top packages by CVE count, top CVE IDs per package) so an older box with hundreds of historical findings doesn't blow out the report — full detail always lives in the cache file
 - **CISA KEV cross-reference** — cross-checks OSV-found CVE IDs against CISA's [Known Exploited Vulnerabilities catalog](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) (free, no key, actively maintained) so you can tell "OSV found something historical" apart from "this is confirmed being exploited right now" — a KEV match is treated as high-priority and emails immediately if configured
 - **Rootkit / backdoor scanning** — shells out to `chkrootkit` or `rkhunter` if either is installed, rate-limited independently of the check cadence
-- **Rootkit signs** — own short list of general signs: preloaded libraries, odd kernel modules, hiding folders, classic backdoor ports (no extra tools needed)
-- **Package file integrity** — daily `dpkg --verify` for system files changed since install (Debian, Ubuntu)
-- **Docker audit** — privileged containers, host network, Docker socket mounts, published ports, old images
-- **Writable and ownerless files** — daily scan for files anyone can write to and files with no owner
-- **Exposed services** — services listening on every interface that `ufw` allows from anywhere
 - **CIS-style hardening spot-checks** — sshd config (root login, password auth) and critical file permissions (`/etc/shadow`, `/etc/passwd`), only re-alerts when findings actually change
 - **DNS query anomaly detection** *(optional, off by default)* — first-seen queried domain tracking, same pattern as outbound IPs, if you point it at a resolver log
 - **Trusted outbound CIDR allowlist** *(optional)* — mark known-good infrastructure (your CDN's edge ranges, mail relay, etc.) so first-seen-outbound-IP alerts stop firing on traffic that isn't actually suspicious; can auto-fetch from a URL (e.g. Cloudflare's published ranges) or be set inline
@@ -194,6 +209,8 @@ vorwatch report today   # see what's happened
 |---|---|
 | `vorwatch baseline` | Capture current state (ports, processes, file hashes) as "known good" |
 | `vorwatch check` | Run all detection scenarios, log findings, send urgent emails if configured |
+| `vorwatch libs` | Scan lockfiles and installed libraries (npm, Python, Go, Rust, PHP, Ruby, Java, .NET) for known vulnerabilities now |
+| `vorwatch software` | Check installed tools and Docker images against end-of-life dates now |
 | `vorwatch report [--range R] [--json] [--email]` | Text or JSON report. `R` = `all` \| `today` \| `24h` \| `7d`. `--email` sends the report instead of printing it |
 | `vorwatch status` | One-line health check of the monitor itself |
 | `vorwatch install` | Install cron job(s) — check always installs; email digest installs only if configured |
@@ -229,6 +246,17 @@ All settings live in `/etc/vorwatch/vorwatch.conf` — plain shell variable assi
 | `VORWATCH_VULN_CACHE_TTL_HOURS` | `24` | How often to re-scan (OSV.dev is queried once per TTL window, not per check) |
 | `VORWATCH_VULN_REPORT_MAX` | `15` | Max packages shown in the report before summarizing the rest |
 | `VORWATCH_VULN_IDS_PER_PKG` | `8` | Max CVE/USN IDs shown per package line before summarizing |
+| `VORWATCH_LIB_SCAN` | `true` | Library vulnerability scan (npm, Python, Go, Rust, PHP, Ruby, Java, .NET) |
+| `VORWATCH_LIB_HOURS` | `24` | Hours between library scans |
+| `VORWATCH_LIB_MIN_SEVERITY` | `HIGH` | Lowest severity that raises an alert (`CRITICAL`, `HIGH`, `MODERATE`, `LOW`) |
+| `VORWATCH_LIB_ROOTS` | `/home /opt /srv /var/www` | Folders searched for lockfiles |
+| `VORWATCH_LIB_MAX_ALERTS` | `12` | Library alerts per run before a "N more" summary line |
+| `VORWATCH_SW_SCAN` | `true` | Installed-software and Docker end-of-life check |
+| `VORWATCH_SW_HOURS` | `24` | Hours between software checks |
+| `VORWATCH_IMAGE_MAX_DAYS` | `270` | Docker image age that raises an alert |
+| `VORWATCH_EOL_SOON_DAYS` | `90` | Warn this many days before a release line's end of support |
+| `VORWATCH_EOL_EXTRA` | unset | File of extra tools to detect, one `slug\|command\|regex` per line |
+| `VORWATCH_NODEWATCH` | `true` | Node.js runtime version check |
 | `VORWATCH_ROOTKIT_SCAN` | `true` | Uses `chkrootkit` or `rkhunter` if installed, skipped entirely if neither is present |
 | `VORWATCH_ROOTKIT_SCAN_HOURS` | `24` | Minimum hours between rootkit scans, independent of the check cadence |
 | `VORWATCH_CIS_CHECKS` | `true` | sshd hardening + critical file permission spot-checks |

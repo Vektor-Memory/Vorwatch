@@ -1,7 +1,7 @@
 #!/bin/bash
 set -uo pipefail
 
-VERSION="0.13.0"
+VERSION="0.15.1"
 
 CONFIG_FILE="${VORWATCH_CONFIG:-/etc/vorwatch/vorwatch.conf}"
 [ -f "$CONFIG_FILE" ] && source "$CONFIG_FILE"
@@ -826,6 +826,16 @@ SSRF_STATE="$DIR/ssrf-state.txt"
 SSRF_SIGNATURES="${VORWATCH_SSRF_SIGNATURES:-169.254.169.254|fd00:ec2::254|169.254.170.2|metadata.google.internal|metadata.alibaba.internal|file://|dict://|gopher://}"
 UA_ROTATION_SCAN="${VORWATCH_UA_ROTATION_SCAN:-true}"
 
+# One alert per kind and IP per calendar day, so a scanner that keeps hitting the site does not repeat
+# the same alert every 15-minute cycle (the ban pipeline still sees it every cycle). Returns 1 if this
+# kind+IP was already alerted today.
+_once_per_day() {
+  local f="$DIR/daily-alert-keys.txt" today; today=$(date +%F)
+  [ -f "$f" ] && ! grep -q "^$today " "$f" 2>/dev/null && : > "$f"
+  grep -qxF "$today $1" "$f" 2>/dev/null && return 1
+  echo "$today $1" >> "$f"; return 0
+}
+
 check_nginx_anomalies() {
   [ -r "$NGINX_ACCESS_LOG_FOR_CHECK" ] || return
   local recent
@@ -837,7 +847,7 @@ check_nginx_anomalies() {
   while read -r count ip; do
     [ -z "$ip" ] || [ "$ip" = "-" ] && continue
     ip_in_trusted "$ip" && continue
-    alert "High request volume from $ip: $count requests in recent nginx log window (threshold $NGINX_REQ_THRESHOLD) - RECOMMENDATION: review; if malicious, ban manually (e.g. 'sudo ufw deny from $ip', or via your fail2ban nginx jail if one is configured: 'sudo fail2ban-client set <jail> banip $ip')"
+    _once_per_day "reqvol $ip" && alert "High request volume from $ip: $count requests in recent nginx log window (threshold $NGINX_REQ_THRESHOLD) - RECOMMENDATION: review; if malicious, ban manually (e.g. 'sudo ufw deny from $ip', or via your fail2ban nginx jail if one is configured: 'sudo fail2ban-client set <jail> banip $ip')"
   done
 
   echo "$recent" | awk '$9==404 {print $1}' | sort | uniq -c | sort -rn | \
@@ -845,7 +855,7 @@ check_nginx_anomalies() {
   while read -r count ip; do
     [ -z "$ip" ] || [ "$ip" = "-" ] && continue
     ip_in_trusted "$ip" && continue
-    alert "Path-scanning pattern from $ip: $count distinct 404s in recent nginx log window (threshold $NGINX_404_THRESHOLD) - RECOMMENDATION: review; if malicious, ban manually (e.g. 'sudo ufw deny from $ip', or via your fail2ban nginx jail if one is configured: 'sudo fail2ban-client set <jail> banip $ip')"
+    _once_per_day "pathscan $ip" && alert "Path-scanning pattern from $ip: $count distinct 404s in recent nginx log window (threshold $NGINX_404_THRESHOLD) - RECOMMENDATION: review; if malicious, ban manually (e.g. 'sudo ufw deny from $ip', or via your fail2ban nginx jail if one is configured: 'sudo fail2ban-client set <jail> banip $ip')"
   done
 
   local hv_hits
@@ -869,7 +879,7 @@ check_nginx_anomalies() {
     while read -r ip count; do
       [ -z "$ip" ] || [ "$ip" = "-" ] && continue
       ip_in_trusted "$ip" && continue
-      alert "CRITICAL: Autonomous/Adaptive scan detected. IP $ip hit $count distinct missing or forbidden paths within the log window."
+      _once_per_day "adaptive $ip" && alert "CRITICAL: Autonomous/Adaptive scan detected. IP $ip hit $count distinct missing or forbidden paths within the log window."
       log_ban_candidate "$ip" "adaptive-scan-velocity"
     done <<< "$adaptive_scanners"
   fi
@@ -1196,6 +1206,251 @@ check_pkg_integrity() {
   touch "$stamp"
   now=$( { timeout 300 sudo -n dpkg --verify 2>/dev/null || timeout 300 dpkg --verify 2>/dev/null; } | awk '$2 != "c"' | sed -E 's/[[:space:]]+/ /g' | sort )
   compare_state "$PKGVERIFY_STATE" "$now" "PKG-INTEGRITY-WATCH: package file changed or missing -"
+}
+
+# The Node.js runtime itself. It is installed by hand (not through apt), so the package scan never sees it.
+# Once a day: ask nodejs.org for the newest release in the same major line as the installed node, and
+# alert once per new gap. Also alerts when a pm2 app still runs an older node than the one on disk
+# (it was upgraded but not restarted). Needs curl and python3; skips quietly if the lookup fails.
+NODEWATCH_CHECKS="${VORWATCH_NODEWATCH:-true}"
+NODEWATCH_HOURS="${VORWATCH_NODEWATCH_HOURS:-24}"
+NODEWATCH_STATE="$DIR/nodewatch-state.txt"
+check_node_runtime() {
+  [ "$NODEWATCH_CHECKS" = "true" ] || return 0
+  command -v node >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1 || return 0
+  local stamp="$DIR/nodewatch-stamp" cur newest stale now="" line
+  if [ -f "$stamp" ] && [ -z "$(find "$stamp" -mmin +$((NODEWATCH_HOURS * 60)) 2>/dev/null)" ]; then return 0; fi
+  touch "$stamp"
+  cur=$(node -v 2>/dev/null)
+  [ -n "$cur" ] || return 0
+  newest=$(curl -fsS --max-time 25 https://nodejs.org/dist/index.json 2>/dev/null | python3 -c '
+import sys, json
+cur = sys.argv[1].lstrip("v")
+t = lambda v: tuple(int(x) for x in v.lstrip("v").split("."))
+try:
+    rel = json.load(sys.stdin)
+    c = t(cur)
+    rel = [r for r in rel if "-" not in r["version"]]
+    newer = [r for r in rel if t(r["version"])[0] == c[0] and t(r["version"]) > c]
+    if newer:
+        top = max(newer, key=lambda r: t(r["version"]))
+        sec = any(r.get("security") for r in newer)
+        print(top["version"] + (" (includes a security release)" if sec else ""))
+except Exception as e:
+    print("LOOKUP-FAILED " + str(e)[:60])
+' "$cur")
+  case "$newest" in
+    LOOKUP-FAILED*) now="the node version check could not read the nodejs.org list ($newest)" ;;
+    "") ;;
+    *) now="node $cur is behind $newest - update it, then restart the apps" ;;
+  esac
+  if command -v pm2 >/dev/null 2>&1; then
+    stale=$(pm2 jlist 2>/dev/null | python3 -c '
+import sys, json
+cur = sys.argv[1]
+try:
+    for a in json.load(sys.stdin):
+        v = a["pm2_env"].get("node_version")
+        if v and "v" + v.lstrip("v") != cur:
+            print(a["name"] + " runs node v" + v.lstrip("v"))
+except Exception:
+    pass
+' "$cur")
+    [ -n "$stale" ] && now="${now:+$now
+}app(s) on an older node than $cur (restart needed): $(printf '%s' "$stale" | tr '\n' ',' | sed 's/,$//')"
+  fi
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    grep -qxF "$line" "$NODEWATCH_STATE" 2>/dev/null || alert "NODE-VERSION-WATCH: $line"
+  done <<< "$now"
+  printf '%s\n' "$now" > "$NODEWATCH_STATE"
+}
+
+# --- Library vulnerability watch (added in 0.14.0) ---
+# The apt scan only covers system packages. This covers what apt never sees: npm packages (every
+# package-lock.json under LIB_ROOTS plus global npm), pinned Python requirements and pip-installed
+# packages. The work is done by the vorwatch-libscan helper, which checks each name+version against
+# OSV.dev, reads severity and the fixed version for every advisory, and runs a self-test first.
+# Alerts: one line per package+advisory at or above LIB_MIN_SEVERITY, once per new finding. A scan that
+# fails or whose self-test fails raises its own alert, so a broken check can never look like "all clear".
+LIB_SCAN="${VORWATCH_LIB_SCAN:-true}"
+LIB_HOURS="${VORWATCH_LIB_HOURS:-24}"
+LIB_MIN_SEVERITY="${VORWATCH_LIB_MIN_SEVERITY:-HIGH}"
+LIB_MAX_ALERTS="${VORWATCH_LIB_MAX_ALERTS:-12}"
+LIB_FINDINGS="$DIR/libs-findings.txt"
+LIB_STATS="$DIR/libs-stats.txt"
+LIB_STATE="$DIR/libs-alerted.txt"
+LIB_ERRSTATE="$DIR/libs-error-state.txt"
+
+_libscan_bin() {
+  local d; d="$(dirname "$(readlink -f "$0")")"
+  if [ -x "$d/vorwatch-libscan" ]; then echo "$d/vorwatch-libscan"; elif command -v vorwatch-libscan >/dev/null 2>&1; then command -v vorwatch-libscan; fi
+}
+
+# severity rank: CRITICAL 4, HIGH 3, MODERATE 2, LOW 1, anything unrated counts as 3 so it is never hidden
+_sev_rank() {
+  case "$1" in CRITICAL) echo 4 ;; HIGH) echo 3 ;; MODERATE|MEDIUM) echo 2 ;; LOW) echo 1 ;; *) echo 3 ;; esac
+}
+
+scan_libraries() {
+  local bin; bin=$(_libscan_bin)
+  [ -n "$bin" ] || { echo "ERR	the vorwatch-libscan helper is missing (expected next to vorwatch)"; return; }
+  command -v python3 >/dev/null 2>&1 || { echo "ERR	python3 is not installed, so libraries cannot be scanned"; return; }
+  local res rc
+  res=$(VORWATCH_LIB_CACHE="$DIR/osv-detail-cache.json" python3 "$bin" 2>&1); rc=$?
+  printf '%s\n' "$res"
+  [ "$rc" -eq 0 ] || printf 'ERR\tthe library scan exited with code %s\n' "$rc"
+}
+
+check_libraries() {
+  [ "$LIB_SCAN" = "true" ] || return 0
+  local stamp="$DIR/libs-stamp" out err min line n=0 total=0 key
+  if [ -f "$stamp" ] && [ -z "$(find "$stamp" -mmin +$((LIB_HOURS * 60)) 2>/dev/null)" ]; then return 0; fi
+  touch "$stamp"
+  out=$(scan_libraries)
+  err=$(printf '%s\n' "$out" | awk -F'\t' '$1=="ERR"{print $2}')
+  if [ -n "$err" ]; then
+    while IFS= read -r line; do
+      grep -qxF "$line" "$LIB_ERRSTATE" 2>/dev/null || alert "LIB-SCAN-ERROR: $line (library vulnerabilities were NOT checked)"
+    done <<< "$err"
+    printf '%s\n' "$err" > "$LIB_ERRSTATE"
+    return 0
+  fi
+  : > "$LIB_ERRSTATE"
+  printf '%s\n' "$out" | awk -F'\t' '$1=="STAT"{print $2": "$3" packages from "$4}' > "$LIB_STATS"
+  printf '%s\n' "$out" | awk -F'\t' '$1=="FIND"' > "$LIB_FINDINGS"
+  min=$(_sev_rank "$LIB_MIN_SEVERITY")
+  touch "$LIB_STATE"
+  while IFS=$'\t' read -r _ eco name ver id sev fix where cves; do
+    [ -n "$id" ] || continue
+    [ "$(_sev_rank "$sev")" -ge "$min" ] || continue
+    key="$eco $name $ver $id"
+    grep -qxF "$key" "$LIB_STATE" 2>/dev/null && continue
+    total=$((total + 1))
+    echo "$key" >> "$LIB_STATE"
+    if [ "$n" -lt "$LIB_MAX_ALERTS" ]; then
+      n=$((n + 1))
+      alert "LIB-VULN-WATCH: $eco $name $ver has $id ($sev), fixed in $fix${cves:+ [$cves]} - found in ${where#/home/*/}"
+    fi
+  done < "$LIB_FINDINGS"
+  [ "$total" -gt "$n" ] && alert "LIB-VULN-WATCH: $((total - n)) more new library finding(s) not listed - run 'vorwatch libs'"
+  return 0
+}
+
+report_libraries_text() {
+  [ "$LIB_SCAN" = "true" ] || return
+  echo "${C_CYAN}-- Library Vulnerabilities (npm and Python, OSV.dev) --${C_RESET}"
+  if [ ! -f "$LIB_STATS" ] && [ ! -s "$LIB_ERRSTATE" ]; then echo "  not scanned yet (runs daily with 'vorwatch check', or run 'vorwatch libs')"; echo; return; fi
+  [ -s "$LIB_ERRSTATE" ] && sed 's/^/  ERROR: /' "$LIB_ERRSTATE"
+  [ -f "$LIB_STATS" ] && sed 's/^/  scanned - /' "$LIB_STATS"
+  if [ -s "$LIB_FINDINGS" ]; then
+    awk -F'\t' '{c[$6]++} END{for(k in c) printf "  %s: %d\n", k, c[k]}' "$LIB_FINDINGS" | sort
+    echo "  Worst first (CRITICAL, then HIGH):"
+    awk -F'\t' '$6=="CRITICAL"{print "1\t"$0} $6=="HIGH"{print "2\t"$0}' "$LIB_FINDINGS" | sort -s -k1,1 | head -n "${VORWATCH_LIB_REPORT_MAX:-15}" \
+      | awk -F'\t' '{printf "    %s %s %s  %s (%s) fix: %s\n", $3, $4, $5, $6, $7, $8}'
+    echo "  Full list: vorwatch libs"
+  else
+    echo "  no known vulnerabilities in the scanned libraries"
+  fi
+  echo
+}
+
+cmd_libs() {
+  local out
+  echo "Scanning libraries (npm lockfiles, global npm, Python) against OSV.dev ..."
+  out=$(scan_libraries)
+  if printf '%s\n' "$out" | grep -q '^ERR'; then printf '%s\n' "$out" | awk -F'\t' '$1=="ERR"{print "ERROR: "$2}'; return 1; fi
+  printf '%s\n' "$out" | awk -F'\t' '$1=="STAT"{print "scanned "$2": "$3" packages from "$4}'
+  printf '%s\n' "$out" | awk -F'\t' '$1=="FIND"{r=($6=="CRITICAL"?1:($6=="HIGH"?2:($6=="MODERATE"||$6=="MEDIUM"?4:($6=="LOW"?5:3)))); print r"\t"$0}' | sort -s -t$'\t' -k1,1n \
+    | awk -F'\t' '{printf "%-9s %s %s %s  %s  fix: %s  (%s)\n", $7, $3, $4, $5, $6, $8, $9}'
+  printf '%s\n' "$out" | awk -F'\t' '$1=="FIND"{c[$6]++} END{for(k in c) printf "total %s: %d\n", k, c[k]}'
+}
+
+# --- Software and Docker image watch (added in 0.15.0) ---
+# Detects which well-known tools are installed (nginx, node, python, databases, docker, openssl, git ...)
+# and checks each release line on endoflife.date: out of support, near end of life, or (for hand-installed
+# tools that apt does not manage) behind the newest patch. Also checks Docker images: base-image support
+# and age. The work is done by the vorwatch-eolscan helper, which runs a self-test first; failures alert.
+SW_SCAN="${VORWATCH_SW_SCAN:-true}"
+SW_HOURS="${VORWATCH_SW_HOURS:-24}"
+SW_FINDINGS="$DIR/software-findings.txt"
+SW_STATS="$DIR/software-stats.txt"
+SW_STATE="$DIR/software-alerted.txt"
+SW_ERRSTATE="$DIR/software-error-state.txt"
+
+_eolscan_bin() {
+  local d; d="$(dirname "$(readlink -f "$0")")"
+  if [ -x "$d/vorwatch-eolscan" ]; then echo "$d/vorwatch-eolscan"; elif command -v vorwatch-eolscan >/dev/null 2>&1; then command -v vorwatch-eolscan; fi
+}
+
+scan_software() {
+  local bin; bin=$(_eolscan_bin)
+  [ -n "$bin" ] || { echo "ERR	the vorwatch-eolscan helper is missing (expected next to vorwatch)"; return; }
+  command -v python3 >/dev/null 2>&1 || { echo "ERR	python3 is not installed, so software cannot be checked"; return; }
+  local res rc
+  res=$(python3 "$bin" 2>&1); rc=$?
+  printf '%s\n' "$res"
+  [ "$rc" -eq 0 ] || printf 'ERR\tthe software scan exited with code %s\n' "$rc"
+}
+
+_sw_message() {
+  # tab-separated scan line -> one human sentence (empty for lines that are not findings)
+  local kind="$1" a="$2" b="$3" c="$4" d="$5"
+  case "$kind" in
+    EOL)
+      if [ "$d" = "soon" ]; then echo "SOFTWARE-EOL-WATCH: $a $b reaches end of support on $c - plan the upgrade"
+      else case "$a" in *"(apt)"*) echo "SOFTWARE-EOL-WATCH: $a $b upstream support ended $c - your distribution may still backport fixes, plan a move to a supported line" ;; *) echo "SOFTWARE-EOL-WATCH: $a $b is out of support (ended $c) - upgrade to a supported release" ;; esac; fi ;;
+    BEHIND) [ "$a" = "nodejs" ] || echo "SOFTWARE-VERSION-WATCH: $a $b is behind $c (newest patch in the same line) - update it" ;;
+    AGE) echo "IMAGE-AGE-WATCH: Docker image $a is $b days old - pull a fresh one and rebuild" ;;
+  esac
+}
+
+check_software() {
+  [ "$SW_SCAN" = "true" ] || return 0
+  local stamp="$DIR/software-stamp" out err kind a b c d msg line
+  if [ -f "$stamp" ] && [ -z "$(find "$stamp" -mmin +$((SW_HOURS * 60)) 2>/dev/null)" ]; then return 0; fi
+  touch "$stamp"
+  out=$(scan_software)
+  err=$(printf '%s\n' "$out" | awk -F'\t' '$1=="ERR"{print $2}')
+  if [ -n "$err" ]; then
+    while IFS= read -r line; do
+      grep -qxF "$line" "$SW_ERRSTATE" 2>/dev/null || alert "SOFTWARE-SCAN-ERROR: $line (software versions were NOT fully checked)"
+    done <<< "$err"
+    printf '%s\n' "$err" > "$SW_ERRSTATE"
+  else
+    : > "$SW_ERRSTATE"
+  fi
+  printf '%s\n' "$out" | awk -F'\t' '$1=="STAT"{print $2}' > "$SW_STATS"
+  : > "$SW_FINDINGS"; touch "$SW_STATE"
+  while IFS=$'\t' read -r kind a b c d; do
+    msg=$(_sw_message "$kind" "$a" "$b" "$c" "$d")
+    [ -n "$msg" ] || continue
+    echo "$msg" >> "$SW_FINDINGS"
+    grep -qxF "$msg" "$SW_STATE" 2>/dev/null || { echo "$msg" >> "$SW_STATE"; alert "$msg"; }
+  done < <(printf '%s\n' "$out" | awk -F'\t' '$1=="EOL"||$1=="BEHIND"||$1=="AGE"')
+  return 0
+}
+
+report_software_text() {
+  [ "$SW_SCAN" = "true" ] || return
+  echo "${C_CYAN}-- Software Versions and Docker Images (endoflife.date) --${C_RESET}"
+  if [ ! -f "$SW_STATS" ] && [ ! -s "$SW_ERRSTATE" ]; then echo "  not checked yet (runs daily with 'vorwatch check', or run 'vorwatch software')"; echo; return; fi
+  [ -s "$SW_ERRSTATE" ] && sed 's/^/  ERROR: /' "$SW_ERRSTATE"
+  [ -f "$SW_STATS" ] && sed 's/^/  checked - /' "$SW_STATS"
+  if [ -s "$SW_FINDINGS" ]; then sed 's/^[A-Z-]*: /  - /' "$SW_FINDINGS"; else echo "  nothing out of support or behind"; fi
+  echo
+}
+
+cmd_software() {
+  local out kind a b c d msg any=0
+  echo "Checking installed software and Docker images against endoflife.date ..."
+  out=$(scan_software)
+  printf '%s\n' "$out" | awk -F'\t' '$1=="ERR"{print "ERROR: "$2}'
+  printf '%s\n' "$out" | awk -F'\t' '$1=="STAT"{print "checked: "$2}'
+  while IFS=$'\t' read -r kind a b c d; do
+    msg=$(_sw_message "$kind" "$a" "$b" "$c" "$d"); [ -n "$msg" ] && { echo "  ${msg#*: }"; any=1; }
+  done < <(printf '%s\n' "$out" | awk -F'\t' '$1=="EOL"||$1=="BEHIND"||$1=="AGE"')
+  [ "$any" = 1 ] || echo "  nothing out of support or behind"
 }
 
 # running containers that are set up in a risky way: privileged, host network or process list, Docker's own
@@ -1602,6 +1857,9 @@ cmd_check() {
   check_persistence
   check_suid
   check_pkg_integrity
+  check_node_runtime
+  check_libraries
+  check_software
   check_docker
   check_rootkit_signs
   check_perms
@@ -1956,7 +2214,13 @@ report_vulnerabilities_text() {
       echo "  none of the $cve_total CVE ID(s) above are on CISA's KEV list -- nothing here has confirmed real-world exploitation"
     fi
   else
-    echo "  none found (or python3/os-release unavailable, or scan not yet run)"
+    local all_n
+    all_n=$(scan_vulnerabilities | grep -c . || true)
+    if [ "${all_n:-0}" -gt 0 ]; then
+      echo "  none with an apt fix available. OSV.dev still lists known issues for $all_n installed package(s) that have no upgrade yet (list: $VULN_CACHE)"
+    else
+      echo "  none found (or python3/os-release unavailable, or scan not yet run)"
+    fi
   fi
   echo
 }
@@ -2101,6 +2365,9 @@ cmd_report() {
     echo "  Log rule matches:       $(echo "$filtered" | grep -c "RULE-WATCH:" || true)"
     echo "  Hidden process or port: $(echo "$filtered" | grep -c "HIDDEN-WATCH:" || true)"
     echo "  Files changed:          $(echo "$filtered" | grep -c "FILE-WATCH:" || true)"
+    echo "  Library vulnerabilities: $(echo "$filtered" | grep -c "LIB-VULN-WATCH:" || true)"
+    echo "  Software / Docker watch: $(echo "$filtered" | grep -cE "SOFTWARE-(EOL|VERSION)-WATCH:|IMAGE-AGE-WATCH:|NODE-VERSION-WATCH:" || true)"
+    echo "  Checks that could not run: $(echo "$filtered" | grep -cE "LIB-SCAN-ERROR:|SOFTWARE-SCAN-ERROR:" || true)"
     echo
 
     echo "${C_CYAN}-- Host Checks (open now, as of the last check) --${C_RESET}"
@@ -2117,6 +2384,8 @@ cmd_report() {
     report_fail2ban_text
     report_nginx_text
     report_vulnerabilities_text
+    report_libraries_text
+    report_software_text
     report_rootkit_text
 
     echo "${C_CYAN}-- Monitor Health --${C_RESET}"
@@ -2250,6 +2519,8 @@ vorwatch — Vör's Watch: lightweight VPS anomaly detection
 Usage:
   vorwatch baseline              capture current state as "known good"
   vorwatch check                 run all detection scenarios, log findings
+  vorwatch libs                  scan libraries (npm, Python, Go, Rust, PHP, Ruby, Java, .NET) for known vulnerabilities now
+  vorwatch software              check installed tools and Docker images against end-of-life dates now
   vorwatch report [--range R] [--json] [--email]
                                   text or JSON report (R = all|today|24h|7d)
                                   --email sends the text report via Resend
@@ -2364,6 +2635,8 @@ case "${1:-help}" in
   baseline)  shift; cmd_baseline "$@" ;;
   check)     shift; cmd_check "$@" ;;
   report)    shift; cmd_report "$@" ;;
+  libs)      shift; cmd_libs "$@" ;;
+  software)  shift; cmd_software "$@" ;;
   html)      shift; exec bash "$(dirname "$(readlink -f "$0")")/vorwatch-web" html "$@" ;;
   fleet)     shift; exec bash "$(dirname "$(readlink -f "$0")")/vorwatch-web" fleet "$@" ;;
   rules)     shift; VORWATCH_NGINX_LOG="$NGINX_ACCESS_LOG" exec bash "$(dirname "$(readlink -f "$0")")/vorwatch-rules" "$@" ;;
