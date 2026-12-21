@@ -45,7 +45,7 @@ Until now the vulnerability scan covered only system packages, and only those th
 - **Alerts** are `LIB-VULN-WATCH` (HIGH and above, once per package and advisory), `SOFTWARE-EOL-WATCH`, `SOFTWARE-VERSION-WATCH`, `IMAGE-AGE-WATCH` and `NODE-VERSION-WATCH`. Everything runs daily inside `vorwatch check`. The report has a section for each, and the Alert Summary has counters.
 - **Needs:** `python3` and internet access to `api.osv.dev` and `endoflife.date`. No API keys.
 
-### Quieter scan alerts (0.15.1)
+### Fewer repeat alerts (0.15.1)
 
 A scanner that keeps hitting your site used to raise the same alert every cycle. Path-scanning, adaptive-scan and high-request-volume alerts now fire once per kind and IP per day. The IP is still passed to the ban-candidate log on every cycle.
 
