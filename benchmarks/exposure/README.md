@@ -42,3 +42,5 @@ Vorwatch's ranking was not changed for this benchmark.
 - Only the ranking is measured. Detection, the live web proof and access log search are not.
 - Files stand in for `/proc` and Docker. No real server, kernel or firewall was used.
 - One finding per folder, all HIGH. No other tool was compared.
+
+Rerun 2026-12-25 (ranking code `dcd8d6e5d816862c`, Windows): the same figures and the same misses.
