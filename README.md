@@ -147,14 +147,14 @@ Coverage for JavaScript, TypeScript, Go, PHP and Ruby is **basic**: expect misse
 
 ## Benchmarks
 
-Held-out halves, 2026-12-23, score = true positive rate minus false positive rate.
+Held-out halves, 2026-12-25, score = true positive rate minus false positive rate.
 
 | Held-out half | Default | With `--extra-tier` |
 |---|--:|--:|
 | OWASP BenchmarkPython | 78.8 | 85.9 |
 | OWASP BenchmarkJava | 87.5 | 87.5 |
 | NIST Juliet Java | 79.7 | 89.0 |
-| NIST Juliet C/C++ | 63.0 | 81.0 |
+| NIST Juliet C/C++ | 62.9 | 80.8 |
 | NIST Juliet C# | 76.4 | 91.3 |
 
 **Vorwatch's rules were tuned on all five of these benchmarks.** The held-out half shares code templates with the development half, so these are not independent results or detection rates for your code. Losses include unsafe deserialisation at 0 on BenchmarkPython, null dereference at 0 on Juliet Java, path traversal at 48 and memory release at 59 on Juliet C/C++, and cleartext at 47 on Juliet C# (all cases).

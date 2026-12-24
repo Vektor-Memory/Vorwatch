@@ -1,6 +1,6 @@
 # Benchmarks
 
-Measured 2026-12-23 on snapshots of the 0.17.0 source tree (the runs used two code versions). 0.17.0 is not yet released.
+Measured 2026-12-25 on the 0.17.0 code in this repository, on a Windows desktop with Python 3.13.3. The kit is in [`benchmarks/`](../benchmarks); `benchmarks/results/` holds these runs, with the SHA-256 of every file measured.
 
 ## Read this first
 
@@ -19,7 +19,7 @@ Score is true positive rate minus false positive rate, averaged over categories.
 | OWASP BenchmarkPython | 78.8 | 85.9 |
 | OWASP BenchmarkJava | 87.5 | 87.5 |
 | NIST Juliet Java | 79.7 | 89.0 |
-| NIST Juliet C/C++ | 63.0 | 81.0 |
+| NIST Juliet C/C++ | 62.9 | 80.8 |
 | NIST Juliet C# | 76.4 | 91.3 |
 
 ## Where Vorwatch loses
@@ -28,16 +28,47 @@ Figures here are over all cases.
 
 - BenchmarkPython: unsafe deserialisation scores 0; weak hash scores 0 in the default tier.
 - BenchmarkJava: weak hash 69 and weak crypto 75.
-- Juliet C/C++: path traversal 48, memory release 59, buffer errors 68, command injection 79.
+- Juliet C/C++: path traversal 48, memory release 59, buffer errors 66 (with 3.6% false alarms), command injection 79.
 - Juliet C#: cleartext 47. Juliet Java: null dereference 0, path traversal 77.
 - In the default tier, Juliet divide by zero and integer overflow score 0 (Java, C/C++, C#), as does null dereference (C/C++, C#).
-- Package reading: none of django's 6 packages were read, and 9 of kafka's 11, against Trivy's list.
+- Package reading: against the package list of Trivy 0.77.0, none of django's 6 packages were read, and 9 of kafka's 11.
 - Older Python does worse: BenchmarkPython held-out was 58.9 on Python 3.10, where some files cannot be parsed.
 
-## Method
+## Reproduce
 
-The benchmark kit is not in this repository. It calls the same rule and follower functions as the app scan, without the app scan's time limits, on a Windows desktop with Python 3.13.
+Needs Python 3.13 and git. Run from `benchmarks/`:
+
+```
+python -I bench.py owasp-python
+python -I bench.py owasp-java
+python -I bench.py juliet-java
+python -I bench.py juliet-c
+python -I bench.py juliet-cs
+python -I bench.py deps
+python -I exposure/score.py tune
+python -I exposure/score.py check
+python -I exposure/score.py final
+```
+
+The first six fetch third-party sources at pinned commits or checksums into `benchmarks/data/`; none are stored here. The figures on this page were measured on copies fetched earlier and checked against those pins (`--src`), so the download and unzip steps themselves have not been run. The Older Python figure is `owasp-python` run with Python 3.10.
+
+The kit calls the same rule and follower functions as the app scan, without the app scan's time limits. Method and licences: [`benchmarks/METHOD.md`](../benchmarks/METHOD.md).
+
+## What was tuned on what
+
+| set | how it shaped Vorwatch |
+|---|---|
+| OWASP BenchmarkPython | techniques were chosen from its patterns |
+| OWASP BenchmarkJava | settings and input-following methods were chosen by comparing scores on it |
+| Juliet Java, C/C++, C# | the same, on a sample of 100 cases per weakness; per-category results on the full sets were read too |
+| django, kafka, curl, efcore, nest (package reading) | gaps found on efcore and kafka were worked on |
+| exposure `tune`, `check` | may be used to improve the ranking or confirm a change |
+| exposure `final` | not tuned on |
+
+## Exposure ranking
+
+Whether a finding in reachable code is ranked above one in dormant code, on small made-up servers written by this project. Pair accuracy: `tune` 1.000 (18 pairs), `check` 1.000 (12), `final` 0.844 (16). Severity alone scores 0.5. It is not a rate for real servers; see [`benchmarks/exposure/README.md`](../benchmarks/exposure/README.md).
 
 ## Not measured
 
-Real-world accuracy, other scanners, library advisory accuracy, timing on a small server, cloud checks against real accounts. No other tool's figures are published here.
+Real-world accuracy, other scanners, library advisory accuracy, timing on a small server, cloud checks against real accounts. No other tool's scores are published here.
