@@ -1,0 +1,689 @@
+#!/usr/bin/env python3
+"""vorwatch-engines: scanners you chose to install, run beside Vorwatch's own rules. None is installed unless you ask.
+
+  vorwatch engines [--json]     what is installed, its licence, and where its makers explain installing it
+  vorwatch engines install [name...] [--yes]
+                                download trivy, hadolint, gitleaks, gosec, opengrep and/or checkov (Linux amd64 or
+                                arm64). Lists version, size, licence and source first and asks; --yes answers for
+                                scripts. No name means all six. Offline mode blocks it.
+
+Installed engines go to VORWATCH_ENGINES_DIR (default: <VORWATCH_DIR or ~/.vorwatch>/engines) and are used from
+there unless the same command is on PATH. Versions and SHA-256 checksums are pinned in this file. Checkov is
+installed with pip into its own venv: its wheel is checked, its dependencies are whatever pip picks (not pinned).
+
+Trivy, Hadolint and Checkov add Dockerfile and Terraform results (part of 'vorwatch check' and 'vorwatch ci').
+Gitleaks, Trivy and Semgrep or Opengrep add application results (part of 'vorwatch app').
+gosec adds Go code results only when you also set VORWATCH_GOSEC_ON=true: it needs your Go toolchain to load the
+packages (nothing is fetched: GOPROXY is off, so modules must already be on this machine).
+Trivy, when installed, also adds packages, licences and (only from a database it already has) vulnerabilities to
+'vorwatch libs', 'vorwatch image' and 'vorwatch sbom'; those rows say so. VORWATCH_TRIVY_TIMEOUT: seconds (180).
+Every result they add names the engine and its rule id. VORWATCH_APP_EXTERNAL=false turns all of them off.
+Semgrep and Opengrep run only with your own rules: VORWATCH_SEMGREP_CONFIG=/path/to/rules (a file or folder here).
+No rules are shipped with Vorwatch, and none is downloaded for them.
+
+VORWATCH_<ENGINE> sets the command of one engine. VORWATCH_ENGINE_TIMEOUT: seconds for the Dockerfile and
+Terraform engines together (45).
+"""
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import platform
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.request
+
+sys.dont_write_bytecode = True
+
+# name: (licence of the engine, what it adds, official install page, command that shows its version)
+ENGINES = {
+    "trivy": ("Apache-2.0", "Dockerfile and Terraform checks, secrets", "https://trivy.dev/docs/latest/getting-started/installation/", "--version"),
+    "hadolint": ("GPL-3.0 (run as a separate program)", "Dockerfile checks", "https://github.com/hadolint/hadolint#install", "--version"),
+    "checkov": ("Apache-2.0", "Dockerfile and Terraform checks", "https://www.checkov.io/2.Basics/Installing%20Checkov.html", "--version"),
+    "gitleaks": ("MIT", "secrets", "https://github.com/gitleaks/gitleaks#installing", "version"),
+    "semgrep": ("engine LGPL-2.1; rules from the Semgrep registry are under the Semgrep Rules License, which forbids passing them on",
+                "code checks with your rules", "https://semgrep.dev/docs/getting-started/quickstart", "--version"),
+    "gosec": ("Apache-2.0", "Go code checks (needs Go; off until VORWATCH_GOSEC_ON=true)", "https://github.com/securego/gosec#installation", "-version"),
+    "opengrep": ("LGPL-2.1", "code checks with your rules", "https://github.com/opengrep/opengrep#installation", "--version"),
+}
+# the same problem under another scanner's id. Only ids listed here are merged; anything else is kept apart.
+TOPICS = {
+    "root": ("DL3002", "CKV_DOCKER_8", "DS002", "DS-0002", "AVD-DS-0002"),
+    "tag": ("DL3006", "DL3007", "CKV_DOCKER_7", "DS001", "DS-0001", "AVD-DS-0001"),
+    "ssh": ("CKV_DOCKER_1", "DS004", "DS-0004", "AVD-DS-0004"),
+    "open": ("CKV_AWS_24", "CKV_AWS_25", "AVD-AWS-0107", "AWS-0107"),
+}
+SEVERITY = {"CRITICAL": "HIGH", "HIGH": "HIGH", "ERROR": "HIGH", "MEDIUM": "MEDIUM", "WARNING": "MEDIUM"}
+MAX_PER_ENGINE = 100
+
+
+def clean(s):
+    return re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]+", " ", str(s))
+
+
+def engines_dir():
+    return os.path.abspath(os.environ.get("VORWATCH_ENGINES_DIR") or os.path.join(
+        os.environ.get("VORWATCH_DIR") or os.path.join(os.path.expanduser("~"), ".vorwatch"), "engines"))
+
+
+def trusted(path):
+    """owned by root or by this user, and no one else can change it"""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    return st.st_uid in (0, os.geteuid()) and not st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+
+
+def managed(tool):
+    """an engine put there by 'vorwatch engines install'"""
+    if os.name != "posix":
+        return None
+    root = engines_dir()
+    path = os.path.join(root, "bin", tool)
+    if os.path.isfile(path) and os.access(path, os.X_OK) and all(map(trusted, (root, os.path.dirname(path), path))):
+        return path
+    return None
+
+
+BAD_TRIVY = ("0.69.4", "0.69.5", "0.69.6")   # releases that stole credentials (GHSA-69fq-xp46-6x23)
+TRIVY_REFUSED = "trivy was not used: the installed version is 0.69.4, 0.69.5 or 0.69.6, a malicious release " \
+    "(GHSA-69fq-xp46-6x23). Remove it, and replace every key this machine held"
+_refused = {}
+
+
+def refused(cmd):
+    """True for a known-bad Trivy. Asking for the version runs it once; nothing more is run"""
+    key = tuple(cmd)
+    if key not in _refused:
+        try:
+            res = subprocess.run(cmd + ["--version"], capture_output=True, timeout=20, env=environment())
+            found = re.search(r"Version:\s*v?(\d+\.\d+\.\d+)", res.stdout.decode("utf-8", "replace"))
+        except (OSError, subprocess.SubprocessError):
+            found = None
+        _refused[key] = bool(found) and found.group(1) in BAD_TRIVY
+    return _refused[key]
+
+
+def command(tool):
+    own = os.environ.get("VORWATCH_" + tool.upper(), "").split()
+    if not own:
+        found = shutil.which(tool) or managed(tool)
+        own = [os.path.abspath(found)] if found else None
+    if own and tool == "trivy" and refused(own):
+        return None
+    return own
+
+
+def topic(rule):
+    for name, ids in TOPICS.items():
+        if rule in ids:
+            return name
+    return ""
+
+
+def environment():
+    """no downloads, no usage reports, no platform sign-in"""
+    env = {k: v for k, v in os.environ.items() if k not in ("BC_API_KEY", "PRISMA_API_URL", "SEMGREP_APP_TOKEN")}
+    env.update({"TRIVY_SKIP_DB_UPDATE": "true", "TRIVY_SKIP_JAVA_DB_UPDATE": "true", "TRIVY_SKIP_CHECK_UPDATE": "true",
+                "TRIVY_OFFLINE_SCAN": "true", "TRIVY_DISABLE_TELEMETRY": "true", "TRIVY_SKIP_VERSION_CHECK": "true",
+                "SEMGREP_SEND_METRICS": "off", "SEMGREP_ENABLE_VERSION_CHECK": "0"})
+    return env
+
+
+# gosec rules left out: unchecked errors are far too common in working code to be a finding
+GOSEC_SKIP = "G104,G307"
+
+
+def gosec_wanted():
+    return os.environ.get("VORWATCH_GOSEC_ON", "") == "true"
+
+
+def run_gosec(cmd, folder, report, seconds):
+    """[(path, line, rule, severity, is_secret)] for the Go module in folder"""
+    env = environment()
+    # no module or toolchain downloads, and no C compiler run for cgo files of a scanned folder
+    env.update({"GOPROXY": "off", "GOTOOLCHAIN": "local", "CGO_ENABLED": "0", "GOFLAGS": "", "GOSUMDB": "off"})
+    res = subprocess.run(cmd + ["-quiet", "-no-fail", "-exclude=" + GOSEC_SKIP, "-fmt=json", "-out=" + report, "./..."],
+                         capture_output=True, timeout=seconds, cwd=folder, env=env)
+    if res.returncode:
+        raise ValueError("exit code %d" % res.returncode)
+    if not os.path.exists(report):
+        return [], 0              # -quiet writes nothing when there is nothing to say
+    with open(report, encoding="utf-8", errors="replace") as f:
+        data = json.load(f)
+    got = []
+    for x in data.get("Issues") or []:
+        # an unsure result is listed as low
+        sev = "LOW" if x.get("confidence") == "LOW" else SEVERITY.get(str(x.get("severity")).upper(), "LOW")
+        got.append((x["file"], str(x.get("line") or 0).split("-")[0], x["rule_id"], sev, x["rule_id"] == "G101"))
+    return got, len(data.get("Golang errors") or {})
+
+
+def run_tool(args, seconds, work, report=None):
+    """work: an empty folder, so no settings file from a scanned folder is picked up from the current directory"""
+    res = subprocess.run(args, capture_output=True, timeout=seconds, cwd=work, env=environment())
+    if report:
+        with open(report, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    else:
+        text = res.stdout.decode("utf-8", "replace")
+    data = json.loads(text or "null")
+    if res.returncode not in (0, 1) or data is None:
+        raise ValueError("exit code %d" % res.returncode)
+    return data
+
+
+def rules_path():
+    """(absolute path of your local rules, problem). Registry names and addresses would be downloaded, so are refused."""
+    rules = os.environ.get("VORWATCH_SEMGREP_CONFIG", "")
+    if not rules:
+        return "", None
+    if not os.path.exists(rules):
+        return "", "VORWATCH_SEMGREP_CONFIG is not a file or folder on this machine, so semgrep/opengrep did not run"
+    return os.path.abspath(rules), None
+
+
+def own_id(rule, rules):
+    """semgrep and opengrep put the folder of your rule file in front of each id: take it off again"""
+    base = rules if os.path.isdir(rules) else os.path.dirname(rules)
+    for path in (base, os.path.splitdrive(base)[1]):   # semgrep keeps a Windows drive letter, opengrep drops it
+        prefix = "".join(p + "." for p in re.split(r"[\\/:]+", path) if p)
+        if prefix and rule.startswith(prefix):
+            return rule[len(prefix):]
+    return rule
+
+
+def run_code(folders, deadline, now=time.monotonic):
+    """(hits [(folder, path, line, tool, rule, severity, is_secret)], tools used, problems). Matched text is never kept."""
+    hits, used, problems = [], [], []
+    rules, problem = rules_path()
+    if problem:
+        problems.append(problem)
+    code = "opengrep" if command("opengrep") else "semgrep"
+    if not command("trivy") and True in _refused.values():
+        problems.append(TRIVY_REFUSED)
+    with tempfile.TemporaryDirectory(prefix="vorwatch-engine-") as work:
+        report = os.path.join(work, "report.json")
+        for tool in ("gitleaks", "trivy", code, "gosec"):
+            cmd = command(tool)
+            if not cmd or (tool == code and not rules) or (tool == "gosec" and not gosec_wanted()):
+                continue
+            if tool == "gosec" and not command("go"):
+                problems.append("gosec needs Go on this machine, so it did not run")
+                continue
+            used.append(tool)
+            for folder in folders[:10]:
+                left = deadline - now()
+                if left < 3:
+                    problems.append("%s: no time left (raise VORWATCH_APP_TIMEOUT)" % tool)
+                    break
+                full = os.path.abspath(folder)
+                if tool == "gosec" and not os.path.isfile(os.path.join(full, "go.mod")):
+                    continue
+                if tool == "gosec":
+                    args = []
+                elif tool == "gitleaks":
+                    args = ["detect", "--no-git", "--redact", "--exit-code", "0", "--report-format", "json", "--report-path", report, "--source", full]
+                elif tool == "trivy":
+                    args = ["fs", "--quiet", "--scanners", "secret", "--skip-dirs", "**/node_modules", "--format", "json", "--output", report, full]
+                else:   # opengrep has no usage reports to switch off
+                    args = ["scan"] + (["--metrics=off", "--disable-version-check"] if tool == "semgrep" else []) + \
+                        ["--quiet", "--config", rules, "--json", "--output", report, full]
+                try:
+                    if os.path.exists(report):
+                        os.remove(report)
+                    if tool == "gosec":
+                        got, broken = run_gosec(cmd, full, report, min(left, 60))
+                        if broken:
+                            problems.append("gosec could not load %d package file(s) in %s, so they were not checked" % (broken, folder))
+                    else:
+                        data = run_tool(cmd + args, min(left, 30), work, report)
+                    if tool == "gosec":
+                        pass
+                    elif tool == "gitleaks":
+                        got = [(x["File"], x.get("StartLine") or 0, x["RuleID"], "HIGH", True) for x in data]
+                    elif tool == "trivy":
+                        got = [(os.path.join(full, r["Target"]), s.get("StartLine") or 0, s["RuleID"], "HIGH", True)
+                               for r in data.get("Results") or [] for s in r.get("Secrets") or []]
+                    else:
+                        got = [(x["path"], (x.get("start") or {}).get("line") or 0, own_id(x["check_id"], rules),
+                                SEVERITY.get(str((x.get("extra") or {}).get("severity") or "ERROR").upper(), "LOW"), False)
+                               for x in data.get("results", [])]
+                    got = sorted(set((os.path.join(full, p), int(n), str(r), s, k) for p, n, r, s, k in got))
+                    if len(got) > MAX_PER_ENGINE:
+                        problems.append("%s found %d results in %s; only %d are listed" % (tool, len(got), folder, MAX_PER_ENGINE))
+                    hits += [(folder, p, n, tool, r, s, k) for p, n, r, s, k in got[:MAX_PER_ENGINE]]
+                except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as e:
+                    problems.append("%s could not scan %s (%s)" % (tool, folder, str(e)[:60]))
+    return hits, used, problems
+
+
+def remote_modules(paths):
+    """Terraform files that name a module to be downloaded"""
+    out = []
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                text = f.read(1024 * 1024)
+        except OSError:
+            continue
+        for block in re.finditer(r"(?m)^\s*module\s+\"[^\"]*\"\s*\{(.*?)^\s*\}", text, re.S):
+            source = re.search(r"(?m)^\s*source\s*=\s*\"([^\"]*)\"", block.group(1))
+            if source and not source.group(1).startswith((".", "/")):
+                out.append(path)
+                break
+    return out
+
+
+def modules_allowed():
+    """Trivy may fetch remote Terraform modules: that is an outside call, so it needs its switch and is recorded"""
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-cloud")
+    loader = importlib.machinery.SourceFileLoader("vwcloud", path)
+    cloud = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwcloud", loader))
+    loader.exec_module(cloud)
+    if not cloud.allowed("engine-modules")[0]:
+        return False
+    cloud.record("engine-modules", cloud.SERVICES["engine-modules"][2], cloud.SERVICES["engine-modules"][3])
+    return True
+
+
+# purl type -> the ecosystem names Vorwatch uses; deb, apk and rpm are system packages
+PURL_ECO = {"npm": "npm", "pypi": "PyPI", "golang": "Go", "cargo": "crates.io", "composer": "Packagist", "gem": "RubyGems",
+            "maven": "Maven", "nuget": "NuGet", "pub": "Pub", "hex": "Hex", "swift": "SwiftURL", "conan": "ConanCenter",
+            "julia": "Julia", "deb": "OS", "apk": "OS", "rpm": "OS"}
+
+
+def same_package(eco, name, version):
+    """one key for a package however a scanner spells it"""
+    if eco == "PyPI":
+        name = re.sub(r"[-_.]+", "-", name).lower()
+    return name, version[1:] if eco == "Go" and version.startswith("v") else version
+
+
+def read_trivy(data):
+    """(packages, vulnerabilities) of a Trivy JSON report"""
+    packages, vulns = [], []
+    for r in data.get("Results") or []:
+        known = {}
+        target = clean(r.get("Target") or "")
+        for p in r.get("Packages") or []:
+            kind = str((p.get("Identifier") or {}).get("PURL") or "").partition(":")[2].partition("/")[0]
+            eco = PURL_ECO.get(kind)
+            if not eco or not p.get("Name") or not re.match(r"v?\d|.*:", str(p.get("Version") or "")):
+                continue
+            name, version = p["Name"], str(p["Version"])
+            if eco == "OS":     # advisories are listed under the source package, as Vorwatch does
+                name = p.get("SrcName") or name
+                version = p.get("SrcVersion") or version
+                if p.get("SrcRelease"):
+                    version += "-" + p["SrcRelease"]
+                if p.get("SrcEpoch"):
+                    version = "%s:%s" % (p["SrcEpoch"], version)
+            name, version = clean(name), same_package(eco, clean(name), clean(version))[1]
+            item = {"eco": eco, "name": name, "version": version, "where": clean(p.get("FilePath") or target),
+                    "licence": clean(" AND ".join(p.get("Licenses") or []))[:100]}
+            known[(p["Name"], str(p.get("InstalledVersion") or p["Version"]))] = item
+            known.setdefault((p.get("ID"), None), item)
+            packages.append(item)
+        for v in r.get("Vulnerabilities") or []:
+            item = known.get((v.get("PkgID"), None)) or known.get((v.get("PkgName"), str(v.get("InstalledVersion"))))
+            if not item or not v.get("VulnerabilityID"):
+                continue
+            sev = str(v.get("Severity") or "").upper()
+            vulns.append(dict(item, id=clean(v["VulnerabilityID"]), aliases=[clean(a) for a in v.get("VendorIDs") or []],
+                              sev={"MEDIUM": "MODERATE", "UNKNOWN": "UNRATED", "": "UNRATED"}.get(sev, sev),
+                              fix=clean(v.get("FixedVersion") or "") or "no fix listed"))
+    return packages, vulns
+
+
+def trivy_inventory(target, kind, seconds=None):
+    """(packages, vulnerabilities, note) from an installed Trivy, for an image tar (kind "image") or a folder ("fs").
+    Nothing is downloaded: vulnerabilities come only from a database Trivy already has."""
+    cmd = command("trivy")
+    if not cmd or os.environ.get("VORWATCH_APP_EXTERNAL", "") == "false":
+        return [], [], ""
+    seconds = float(seconds or os.environ.get("VORWATCH_TRIVY_TIMEOUT") or 180)
+    where = ["--input", os.path.abspath(target)] if kind == "image" else [os.path.abspath(target)]
+    error = ""
+    with tempfile.TemporaryDirectory(prefix="vorwatch-engine-") as work:
+        report = os.path.join(work, "report.json")
+        for scanners in ("vuln,license", "license"):
+            args = [kind, "--quiet", "--format", "json", "--output", report, "--list-all-pkgs", "--scanners", scanners,
+                    "--offline-scan", "--skip-db-update", "--skip-java-db-update"]
+            try:
+                if os.path.exists(report):
+                    os.remove(report)
+                packages, vulns = read_trivy(run_tool(cmd + args + where, seconds, work, report))
+                return packages, vulns, "" if scanners != "license" else \
+                    "Trivy has no usable local vulnerability database, so it added packages and licences only"
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as e:
+                error = clean(e)[:80]
+    return [], [], "Trivy gave no usable result (%s)" % error
+
+
+def run_config(dockerfiles, terraform, seconds=None):
+    """(hits [(path, first line, last line, tool, rule, severity, title)], tools used, problems)"""
+    hits, used, problems = [], [], []
+    deadline = time.monotonic() + float(seconds or os.environ.get("VORWATCH_ENGINE_TIMEOUT") or 45)
+    files = {os.path.normcase(os.path.abspath(p)): p for p in list(dockerfiles) + list(terraform)}
+
+    def add(tool, path, first, last, rule, severity, title):
+        mine = files.get(os.path.normcase(os.path.abspath(path)))
+        if mine:
+            hits.append((mine, int(first or 1), int(last or first or 1), tool, clean(rule), severity, clean(title)[:160]))
+
+    def left(tool):
+        if deadline - time.monotonic() < 3:
+            problems.append("%s: no time left, so some files were not checked (raise VORWATCH_ENGINE_TIMEOUT)" % tool)
+            return 0
+        return deadline - time.monotonic()
+
+    with tempfile.TemporaryDirectory(prefix="vorwatch-engine-") as work:
+        def attempt(tool, args, report, read):
+            seconds_left = left(tool)
+            if not seconds_left:
+                return
+            if tool not in used:
+                used.append(tool)
+            try:
+                read(run_tool(command(tool) + args, seconds_left, work, report))
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as e:
+                problems.append("%s gave no usable result (%s)" % (tool, clean(e)[:80]))
+
+        docker = [os.path.abspath(p) for p in dockerfiles][:200]
+        every = [os.path.abspath(p) for p in files.values()][:200]
+        if files and len(files) > 200:
+            problems.append("more than 200 Dockerfile and Terraform files; the engines did not see them all")
+
+        if docker and command("hadolint"):
+            def read(data):
+                for x in data:
+                    add("hadolint", os.path.join(work, x["file"]), x.get("line"), x.get("line"), x["code"],
+                        "MEDIUM" if x.get("level") in ("error", "warning") else "LOW", x.get("message"))
+            attempt("hadolint", ["--no-fail", "--format", "json"] + docker, None, read)
+
+        if every and command("checkov"):
+            def read(data):
+                for part in data if isinstance(data, list) else [data]:
+                    for x in (part.get("results") or {}).get("failed_checks") or []:
+                        span = x.get("file_line_range") or [1, 1]
+                        add("checkov", x["file_abs_path"], span[0], span[1], x["check_id"],
+                            SEVERITY.get(str(x.get("severity") or "MEDIUM").upper(), "LOW"), x.get("check_name"))
+            # files are named one by one: a .checkov.yaml in a scanned folder could otherwise load code
+            attempt("checkov", ["--output", "json", "--quiet", "--compact", "--soft-fail", "--skip-download",
+                                "--download-external-modules", "false", "--framework", "dockerfile", "terraform", "-f"] + every, None, read)
+
+        if files and command("trivy"):
+            targets = [os.path.abspath(p) for p in dockerfiles]
+            folders = sorted({os.path.dirname(os.path.abspath(p)) for p in terraform})
+            fetch = remote_modules(os.path.abspath(p) for p in terraform)
+            if fetch and not modules_allowed():
+                skipped = {os.path.dirname(p) for p in fetch}
+                folders = [f for f in folders if f not in skipped]
+                problems.append("trivy did not check %d Terraform folder(s) that use remote modules, which it may download "
+                                "(to allow: vorwatch cloud on engine-modules)" % len(skipped))
+            report = os.path.join(work, "report.json")
+            for target in (targets + folders)[:50]:
+                def read(data, target=target):
+                    base = target if os.path.isdir(target) else os.path.dirname(target)
+                    for r in data.get("Results") or []:
+                        for x in r.get("Misconfigurations") or []:
+                            if x.get("Status", "FAIL") != "FAIL":
+                                continue
+                            where = x.get("CauseMetadata") or {}
+                            add("trivy", os.path.join(base, r["Target"]), where.get("StartLine"), where.get("EndLine"), x["ID"],
+                                SEVERITY.get(x.get("Severity", ""), "LOW"), x.get("Title"))
+                if os.path.exists(report):
+                    os.remove(report)
+                attempt("trivy", ["config", "--quiet", "--format", "json", "--output", report, target], report, read)
+            if len(targets + folders) > 50:
+                problems.append("trivy checked the first 50 Dockerfiles and Terraform folders only")
+    seen, out = set(), []
+    for h in sorted(hits):   # a folder scan and a file scan can report one result twice
+        if h[:5] not in seen:
+            seen.add(h[:5])
+            out.append(h)
+    return out, used, problems
+
+
+GITHUB = "https://github.com/%s/releases/download/%s/%s"
+# name: (version, repository, tag, {machine: (file, bytes, sha256)}); a .tar.gz holds the program under the engine's name
+PINS = {
+    "trivy": ("0.77.0", "aquasecurity/trivy", "v0.77.0", {
+        "amd64": ("trivy_0.77.0_Linux-64bit.tar.gz", 53080331, "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6"),
+        "arm64": ("trivy_0.77.0_Linux-ARM64.tar.gz", 47708446, "fd74c0251b136a68532f1cdbe38c3a52c2da1b4f11b0b81f643babfbc36ca595")}),
+    "hadolint": ("2.17.0", "hadolint/hadolint", "v2.17.0", {
+        "amd64": ("hadolint-linux-x86_64", 51439560, "f6b18723466c74b16396a3d9a7018a7822592978a7246ddb6f4e2de1357706b3"),
+        "arm64": ("hadolint-linux-arm64", 55888456, "10253e832d05a2a0abeae267260d2b046517b7e6249340f55672b6eb300f6ecf")}),
+    "gitleaks": ("8.30.1", "gitleaks/gitleaks", "v8.30.1", {
+        "amd64": ("gitleaks_8.30.1_linux_x64.tar.gz", 8230402, "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"),
+        "arm64": ("gitleaks_8.30.1_linux_arm64.tar.gz", 7601421, "e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080")}),
+    "gosec": ("2.31.0", "securego/gosec", "v2.31.0", {
+        "amd64": ("gosec_2.31.0_linux_amd64.tar.gz", 38004961, "2b7a0a078ae4a524459181d8eec8fb993a171c6038ffc9c0b3e8d2223f0e5cf0"),
+        "arm64": ("gosec_2.31.0_linux_arm64.tar.gz", 36065701, "719f8c98eebda2107dcf1a4f8140468f59e50dee786bd2d0c919b58d7784078f")}),
+    "opengrep": ("2.2.0", "opengrep/opengrep", "v2.2.0", {
+        "amd64": ("opengrep_linux_x86", 162012064, "c5c4eaa125fb86348107e90faedee4fb8dfcd69b02eede3d035a7dd798e73a74"),
+        "arm64": ("opengrep_linux_aarch64", 166232568, "135a399a546e555f386dec49fd66ccd4a569245d0e304b0109974c98d97470ca")}),
+}
+CHECKOV = ("3.4.16", "checkov-3.4.16-py3-none-any.whl", 2386769, "a95ac79cca034a6c96a6a3e12607103e4d3380dd169c4ed02e1d6bf443fb1a38",
+           "https://files.pythonhosted.org/packages/54/96/9b58b78995c30f9634343df8004190b883d7e9eb1c997c8844ba56962b56/")
+INSTALLABLE = ("trivy", "hadolint", "gitleaks", "gosec", "opengrep", "checkov")
+
+
+def machine():
+    """amd64 or arm64 on Linux, else empty"""
+    if not sys.platform.startswith("linux"):
+        return ""
+    return {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(platform.machine().lower(), "")
+
+
+def pin(name, arch):
+    """(version, file, bytes, sha256, address) or None"""
+    if name == "checkov":
+        version, name_, size, digest, base = CHECKOV
+        return version, name_, size, digest, base + name_
+    version, repo, tag, files = PINS[name]
+    if arch not in files:
+        return None
+    file, size, digest = files[arch]
+    return version, file, size, digest, GITHUB % (repo, tag, file)
+
+
+def cloud_helper():
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-cloud")
+    loader = importlib.machinery.SourceFileLoader("vwcloud", path)
+    cloud = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwcloud", loader))
+    loader.exec_module(cloud)
+    return cloud
+
+
+class HttpsOnly(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not newurl.startswith("https://"):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def fetch(url, path, size):
+    with urllib.request.build_opener(HttpsOnly).open(url, timeout=60) as r, open(path, "wb") as f:
+        got = 0
+        while got <= size:
+            block = r.read(1 << 20)
+            if not block:
+                break
+            got += len(block)
+            f.write(block)
+
+
+def checked_download(url, path, size, digest, cloud):
+    cloud.record("engine-install", url.split("/")[2], "a request for a scanner release file; nothing about this machine")
+    fetch(url, path, size)
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    if os.path.getsize(path) != size or h.hexdigest() != digest:
+        raise ValueError("the download does not match the pinned size and SHA-256, so it was not installed")
+
+
+def install_binary(name, file, download, root):
+    program = os.path.join(root, "bin", name)
+    new = program + ".new"
+    if file.endswith(".tar.gz"):
+        with tarfile.open(download) as tar:   # one named regular file is copied out; nothing else is unpacked
+            member = tar.getmember(name)
+            if not member.isfile():
+                raise ValueError("%s in the archive is not a file" % name)
+            with tar.extractfile(member) as src, open(new, "wb") as out:
+                shutil.copyfileobj(src, out)
+    else:
+        shutil.copyfile(download, new)
+    os.chmod(new, 0o755)
+    os.replace(new, program)
+
+
+def install_checkov(wheel, root):
+    venv = os.path.join(root, "checkov-venv")
+    fresh = not os.path.exists(venv)
+    env = dict(os.environ, PIP_DISABLE_PIP_VERSION_CHECK="1")
+    try:
+        for args in ([sys.executable, "-m", "venv", venv],
+                     [os.path.join(venv, "bin", "python"), "-m", "pip", "install", "--quiet", "--no-cache-dir", wheel]):
+            res = subprocess.run(args, capture_output=True, timeout=900, env=env)
+            if res.returncode:
+                last = (res.stdout + res.stderr).decode("utf-8", "replace").strip()
+                hint = " (install your system's python3-venv package)" if "ensurepip" in last else ""
+                raise ValueError("%s failed%s: %s" % ("venv" if "venv" in args else "pip", hint, clean(last)[-160:]))
+        link = os.path.join(root, "bin", "checkov")
+        if os.path.lexists(link):
+            os.remove(link)
+        os.symlink(os.path.join(venv, "bin", "checkov"), link)
+    except BaseException:
+        if fresh:
+            shutil.rmtree(venv, ignore_errors=True)
+        raise
+
+
+def install(names, yes):
+    names = list(dict.fromkeys(names)) or list(INSTALLABLE)
+    wrong = [n for n in names if n not in INSTALLABLE]
+    if wrong:
+        sys.stderr.write("cannot install %s; choose from: %s\n" % (clean(" ".join(wrong)), " ".join(INSTALLABLE)))
+        return 2
+    cloud = cloud_helper()
+    if cloud.offline(cloud.settings()[0]):
+        sys.stderr.write("not run: offline mode is on\n")
+        return 2
+    arch = machine()
+    if not arch:
+        sys.stderr.write("engines install works on Linux amd64 and arm64 only; see 'vorwatch engines' for the makers' pages\n")
+        return 2
+    plan = [(n, pin(n, arch)) for n in names]
+    missing = [n for n, p in plan if not p]
+    if missing:
+        sys.stderr.write("no pinned %s download for %s\n" % (" ".join(missing), arch))
+        return 2
+    root = engines_dir()
+    print("To be downloaded and installed in %s:" % root)
+    for name, (version, file, size, digest, url) in plan:
+        print("  %-9s %-7s %6.1f MB  %s\n            %s" % (name, version, size / 1e6, ENGINES[name][0], url))
+    if "checkov" in names:
+        print("  checkov: the size is its wheel only. pip then downloads its dependencies (several hundred MB on disk),\n"
+              "  with their own licences; they are not version or checksum pinned.")
+    print("These are other makers' programs under their own licences. No scanning rules are downloaded for them\n"
+          "beyond what each program carries.")
+    if not yes:
+        try:
+            answer = input("Download and install? [y/N] ")
+        except (EOFError, KeyboardInterrupt):
+            answer = ""
+        if answer.strip().lower() not in ("y", "yes"):
+            print("nothing was downloaded")
+            return 1
+    for folder in (root, os.path.join(root, "bin")):
+        os.makedirs(folder, exist_ok=True)
+        os.chmod(folder, 0o755)
+    failed = 0
+    old = os.umask(0o022)
+    try:
+        for name, (version, file, size, digest, url) in plan:
+            try:
+                with tempfile.TemporaryDirectory(prefix="download-", dir=root) as work:
+                    download = os.path.join(work, file)
+                    checked_download(url, download, size, digest, cloud)
+                    if name == "checkov":
+                        install_checkov(download, root)
+                    else:
+                        install_binary(name, file, download, root)
+                print("installed %s %s" % (name, version))
+            except (OSError, ValueError, KeyError, tarfile.TarError, subprocess.SubprocessError) as e:
+                failed += 1
+                sys.stderr.write("%s was not installed: %s\n" % (name, clean(e)[:260]))
+    finally:
+        os.umask(old)
+    if "gosec" in names:
+        print("gosec stays off until VORWATCH_GOSEC_ON=true and needs Go.")
+    if "opengrep" in names:
+        print("opengrep runs only with your own rules (VORWATCH_SEMGREP_CONFIG).")
+    return 1 if failed else 0
+
+
+def installed():
+    rows = []
+    for name, (licence, adds, page, flag) in ENGINES.items():
+        cmd, version = command(name), ""
+        if cmd:
+            try:
+                res = subprocess.run(cmd + [flag], capture_output=True, timeout=20, env=environment())
+                found = re.search(r"\d+\.\d+(\.\d+)?", res.stdout.decode("utf-8", "replace"))
+                version = found.group(0) if found else ""
+            except (OSError, subprocess.SubprocessError):
+                pass
+        rows.append({"engine": name, "installed": bool(cmd), "path": " ".join(cmd) if cmd else "", "version": version,
+                     "licence": licence, "adds": adds, "install": page})
+    return rows
+
+
+def main(argv):
+    for stream in (sys.stdout, sys.stderr):   # names from a scanned machine may not fit this terminal or pipe
+        if getattr(stream, "errors", "") == "strict" and hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
+    if set(argv) & {"--help", "-h"}:
+        print(__doc__)
+        return 0
+    if argv[:1] == ["install"]:
+        rest = argv[1:]
+        if not any(a.startswith("-") and a != "--yes" for a in rest):
+            return install([a for a in rest if a != "--yes"], "--yes" in rest)
+    if argv not in ([], ["--json"]):
+        sys.stderr.write("usage: vorwatch engines [--json] | install [name...] [--yes]\n")
+        return 2
+    rows = installed()
+    if argv:
+        print(json.dumps(rows, indent=1))
+        return 0
+    for r in rows:
+        print("%-9s %s\n          adds %s; licence %s\n          %s" % (
+            r["engine"], "installed %s (%s)" % (r["version"], r["path"]) if r["installed"] else "not installed",
+            r["adds"], r["licence"], r["install"]))
+    if True in _refused.values():
+        print("\n" + TRIVY_REFUSED)
+    rules, problem = rules_path()
+    print("\n" + (problem or ("Your rules for semgrep/opengrep: " + rules if rules else
+                              "semgrep and opengrep do not run until VORWATCH_SEMGREP_CONFIG names your own rules.")))
+    if os.environ.get("VORWATCH_APP_EXTERNAL", "") == "false":
+        print("VORWATCH_APP_EXTERNAL=false: none of them is run.")
+    print("None is installed unless you ask: vorwatch engines install [name...], or use the pages above.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,2133 @@
+#!/usr/bin/env python3
+"""vorwatch-appscan: mistakes in your own applications.
+
+  secrets  credentials in git remote URLs and config; secret-looking strings in web folders
+  env      values the code reads (process.env.X, os.environ) that nothing sets
+  files    files in web folders that should not be public
+  admin    configured admin URLs on this machine that answer without credentials
+  code     a few high-precision mistakes in JavaScript and Python (vorwatch-coderules)
+  external gitleaks, trivy, semgrep or opengrep, only when already installed (vorwatch-engines)
+
+Severity follows exposure (vorwatch-context): running and reachable stays HIGH, running with no public route
+is MEDIUM, dormant is LOW. Flagged web files are asked for on loopback to prove whether they are served, the
+access logs are searched for earlier requests, and a finding that disappears is recorded as fixed.
+
+Usage: vorwatch-appscan [--text] [--new] [--snapshot FILE] [--ledger FILE]
+Secret VALUES are never printed, only the file and the type. Environment checks print names only.
+Prints tab-separated lines:
+  FIND   <check> <HIGH|MEDIUM|LOW> <where> <what> <why it matters> <how to fix> <note> <has anyone tried it>
+  FIXED  <check> <where> <what> <date verified> <date first seen>
+  STAT   <text>
+  ERR    <check> <message>        (a check could not run completely; never silent)
+  OK     self-test <check>
+
+Environment (lists are space separated):
+  VORWATCH_APP_DIRS       application folders   (default /srv /opt /var/www /home /root)
+  VORWATCH_WEB_ROOTS      web folders           (default: from nginx/apache config, plus /var/www); "none" = no web folders
+  VORWATCH_ADMIN_URLS     loopback URLs that must refuse an anonymous GET, as url or url|host-header; "none" = none
+  VORWATCH_APP_ENV_FILES  extra files that set variables
+  VORWATCH_APP_ALLOW      allowlist file, one glob per line, matched against "<check> <where> <what>"
+  VORWATCH_APP_TIMEOUT    seconds for the whole scan (default 300)
+  VORWATCH_APP_MAX_FILES  most files looked at (default 200000)
+  VORWATCH_APP_PROOF      false = do not ask the local web server for flagged files
+  VORWATCH_APP_LOGS       false = do not search access logs for earlier requests
+  VORWATCH_APP_EXTERNAL   false = do not call other scanners
+  VORWATCH_SEMGREP_CONFIG local semgrep rules; without it semgrep is not run
+  VORWATCH_SYS_ROOT       prefix for /etc and /proc (testing)
+"""
+import contextlib
+import fnmatch
+import gc
+import glob
+import hashlib
+import http.client
+import http.server
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import ssl
+import sys
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.parse
+
+sys.dont_write_bytecode = True   # no cache folder beside the installed scripts
+
+
+def helper(name):
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), name)
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), path)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+context = helper("vorwatch-context")
+coderules = helper("vorwatch-coderules")
+engines = helper("vorwatch-engines")
+jsflow = helper("vorwatch-jsflow")
+exclude = helper("vorwatch-exclude")
+
+MAX_READ = 1024 * 1024
+MAX_PER_CHECK = 100
+MAX_PROOFS = 60
+CHECKS = ("secrets", "env", "files", "admin", "code", "context", "proof", "rootrun")
+
+# (part of the finding text, why it matters, how to fix)
+ADVICE = (
+    ("root runs this", "that account, or anyone who takes it over, can run any command as root", "give the file and every folder above it to root and remove group and world write (chown root:root, chmod go-w)"),
+    ("in root's PATH", "that account can plant a program that root then runs by name", "give the folder to root and remove group and world write, or take it out of PATH"),
+    ("readable by every account", "any local user or service can read the passwords in it", "chmod 600 the file and give it to the account that runs the app"),
+    ("tracked in git", "the next deploy from this repository can publish it", "move it out of the web folder and remove it from git (git rm --cached)"),
+    ("private key", "whoever reads this key can act as this server or account", "move the key out of the web folder and replace it with a new one"),
+    ("credentials in a git", "anyone who reads this file can push to or clone your repository", "remove the token from the remote URL, use an SSH key, then revoke the token"),
+    ("looks like it contains", "a secret in a web folder can be downloaded and used by strangers", "remove it from the file, keep it server side and issue a new one"),
+    ("environment file", "it holds passwords and keys", "move it outside the web folder or deny it in the web server, then rotate the values"),
+    ("database or SQL", "a download gives away your data", "move it outside the web folder"),
+    ("key or certificate", "private keys let others impersonate you", "move it outside the web folder and replace the key"),
+    ("git repository", "your whole source history can be rebuilt from it", "deploy without .git or deny it in the web server"),
+    ("SSH folder", "it may hold keys that log in to servers", "remove it from the web folder and replace the keys"),
+    ("in a web folder", "files meant to be private can be guessed and downloaded", "delete it, move it out of the web folder, or deny it in the web server"),
+    ("is read with no fallback", "a missing secret can switch a check off or break the feature", "set it in the service's environment, and make the code refuse to start without it"),
+    ("also unset", "the feature that reads these may not work", "set them, or give the code a default"),
+    ("without credentials", "anyone who can reach this address can use it", "require a login or token, or block the address in the web server"),
+    ("compared with the environment", "if the variable is unset, a request that sends nothing matches and gets in", "reject the request when the variable is empty, before comparing"),
+    ("request input is built into a database", "a visitor can read or change the database", "use placeholders and pass the values separately"),
+    ("request input chooses a file", "a visitor can read or overwrite files on this server", "keep only the file name, or check the resolved path stays in one folder"),
+    ("request input is built into an XPath", "a visitor can read data they should not see", "pass values as XPath variables"),
+    ("request input is built into an LDAP", "a visitor can change who the search matches", "escape the value with the LDAP filter escaping function"),
+    ("request input is sent back as HTML", "a visitor's link can run script in another user's browser", "escape the value or use a template with auto escaping"),
+    ("request input chooses where to redirect", "your address can be used to send people to a harmful site", "allow only your own paths or a fixed list of hosts"),
+    ("request input chooses the address", "a visitor can make this server call internal services", "allow only a fixed list of hosts"),
+    ("request input is compiled as a template", "a visitor can run code on this server", "keep the template fixed and pass the input as a variable"),
+    ("request input is deserialized", "a crafted value can run code on this server", "use JSON, or yaml.safe_load"),
+    ("XML parser resolves external entities", "a crafted document can read local files", "turn external entities off"),
+    ("request input is stored in the session", "later code may trust a value the visitor chose", "validate it before storing"),
+    ("predictable random", "a session or token can be guessed", "use the secrets module"),
+    ("weak hash", "MD5 and SHA-1 can be forged or reversed for passwords and signatures", "use SHA-256, or a password hash for passwords"),
+    ("cookie is sent without the secure", "the cookie can be read on an unencrypted connection", "set secure=True"),
+    ("certificate checks are off", "someone on the network can read and change the traffic", "turn certificate checking back on"),
+    ("accepted without a signature", "anyone can write their own token", "verify the signature with a fixed algorithm"),
+    ("debugger is open", "anyone who reaches it can run code", "turn debug off outside your own machine"),
+    ("unknown SSH host keys", "a machine in the middle would be trusted", "load known host keys and reject others"),
+    ("temporary file name can be taken", "another user can put a file there first", "use mkstemp or NamedTemporaryFile"),
+    ("request input reaches", "a visitor can run commands on this server", "pass arguments as a list without a shell, or allow only known values"),
+    ("admin route", "anyone who finds the address can use admin functions", "add authentication middleware to this route"),
+    ("webhook route", "anyone can send fake events, such as a payment that never happened", "verify the sender's signature before acting"),
+    ("reported by", "another scanner on this server found a likely secret or flaw", "open the file, confirm it, remove it and rotate any secret"),
+)
+
+
+MORE_ADVICE = {}   # why and how to fix, for rules that bring their own
+
+
+def advice(what):
+    if what in MORE_ADVICE:
+        return MORE_ADVICE[what]
+    return next(((why, fix) for key, why, fix in ADVICE if key in what), ("it was flagged by an application check", "review the file"))
+
+SKIP_DIRS = {"node_modules", "vendor", "venv", "__pycache__", "site-packages", "bower_components", "lost+found"}
+CODE_SKIP_DIRS = {"dist", "build", "test", "tests", "__tests__", "coverage"}
+CODE_EXT = (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx", ".py")
+APP_MARKERS = ("package.json", "requirements.txt", "pyproject.toml", "setup.py", "Pipfile")
+
+SECRET_NAME = re.compile(r"(SECRET|TOKEN|PASSWORD|PASSWD|(^|_)KEY($|_)|APIKEY|CREDENTIAL)")
+# names the operating system or runtime provides
+BUILTIN_ENV = {"HOME", "PATH", "PWD", "USER", "SHELL", "LANG", "TERM", "TZ", "TMPDIR", "TEMP", "TMP", "HOSTNAME",
+               "NODE_ENV", "PORT", "HOST", "DEBUG", "CI", "LOGNAME", "APPDATA", "USERPROFILE"}
+
+SECRET_PATTERNS = [
+    # a key needs a body: the BEGIN line, optional PEM headers, then base64. Real or escaped (\n) line breaks.
+    ("private key", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----"
+                               r"(?:\s|\\[rn]|<br\s*/?>)+(?:(?:Proc-Type|DEK-Info|Version|Comment|Charset):[^\n\\]*(?:\s|\\[rn])+)*"
+                               r"[A-Za-z0-9+/]{40}")),
+    ("AWS access key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("GitHub token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{40,})")),
+    ("GitLab token", re.compile(r"\bglpat-[A-Za-z0-9_\-]{20}")),
+    ("Slack token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}")),
+    ("payment live secret key", re.compile(r"\b[sr]k_live_[A-Za-z0-9]{20,}")),
+    ("AI provider key", re.compile(r"\bsk-(?:ant-|proj-|or-)?[A-Za-z0-9_\-]{32,}")),
+    ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_\-]{35}")),
+    ("password in a URL", re.compile(r"\b(?:https?|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp|ftp)://[^\s/:@'\"<>]{1,80}:(?!(?i:password|passwd|secret|token|mypassword)@|[A-Z]+(?:_[A-Z]+)+@)"
+                                     r"[^\s/@'\"<>${}]{6,200}@(?!(?:[\w\-]+\.)*example\.(?:com|org|net)\b|host(?:name)?\b)[A-Za-z0-9\[]")),
+    ("hard-coded secret", re.compile(r"(?i)\b(?:password|passwd|client_secret|secret_key|api_?key|api_secret|access_token|auth_token)\b['\"]?\s*[:=]\s*['\"](?!(?:your|example|change|xxx|test|dummy|placeholder|<|\$|\{))(?=[^'\"\s]*\d)(?=[^'\"\s]*[A-Za-z])[^'\"\s]{12,200}['\"]")),
+]
+# a password, a token shaped user name, or a stored header; a plain user name before the @ is not a credential
+GIT_CRED = re.compile(r"[A-Za-z+]+://[^/\s:@\"\]]*:[^/\s@\"]+@|https?://(?:(?:gh[pousr]_|github_pat_|glpat-)[^/\s@\"]*|(?=[^/\s@\":]*\d)[^/\s@\":]{20,}):?@|(?i:extraheader\s*=\s*authorization:)")
+
+PUBLIC_FILE_RULES = [
+    ("environment file", re.compile(r"^\.env($|[.\-_])|\.env$", re.I)),
+    ("backup file", re.compile(r"(\.(bak|old|orig|save|swp|swo|backup)$|~$|[._\-](backup|bak|copy|old)\.[a-z0-9]+$)", re.I)),
+    ("source map", re.compile(r"\.(js|css|ts)\.map$", re.I)),
+    ("database or SQL file", re.compile(r"\.(sql|sqlite3?|db|dump|mdb)(\.gz)?$", re.I)),
+    ("archive", re.compile(r"\.(zip|tar|tgz|tar\.gz|tar\.bz2|tar\.xz|7z|rar)$", re.I)),
+    ("notes or markdown", re.compile(r"\.(md|markdown)$|^(notes?|todo)\.txt$", re.I)),
+    ("log file", re.compile(r"\.log$", re.I)),
+    ("key or certificate store", re.compile(r"\.(key|pem|p12|pfx)$|^id_(rsa|ed25519|ecdsa)$", re.I)),
+]
+PUBLIC_DIRS = {".git": "git repository", ".svn": "version control folder", ".ssh": "SSH folder", "node_modules": "installed packages",
+               "_dev": "development folder", "notes": "notes folder", "private": "private folder", "drafts": "drafts folder",
+               "backup": "backup folder", "backups": "backup folder"}
+DOT_OK = {".well-known", ".htaccess", ".gitkeep", ".nojekyll", ".user.ini"}
+
+JS_READ = re.compile(r"process\.env(?:\.([A-Za-z_]\w*)|\[\s*['\"]([A-Za-z_]\w*)['\"]\s*\])")
+JS_DESTRUCT = re.compile(r"(?:const|let|var)\s*\{([^{}]*)\}\s*=\s*process\.env\b")
+PY_GET = re.compile(r"(?:\bos\.getenv|\bos\.environ\.get|\benviron\.get)\(\s*['\"]([A-Za-z_]\w*)['\"]\s*([,)])")
+PY_INDEX = re.compile(r"(?:\bos\.environ|\benviron)\[\s*['\"]([A-Za-z_]\w*)['\"]\s*\](?!\s*=[^=])")
+
+
+def clean(s):
+    return re.sub(r"[\t\r\n]", " ", str(s))
+
+
+def digest(text):
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def runtime_folders(base, dirs, files):
+    """(name, folders) of an unpacked language runtime that holds someone else's source, or None.
+    Only its own library folders are named: anything else put beside them is still read."""
+    if ".git" in dirs:
+        return None
+    if "include" in dirs and "bin" in dirs and os.path.isfile(os.path.join(base, "include", "node", "node_version.h")) \
+            and os.path.isfile(os.path.join(base, "bin", "node")):
+        return "Node.js", ("include", "lib", "share")
+    if "VERSION" in files and "src" in dirs and os.path.isfile(os.path.join(base, "src", "runtime", "proc.go")) \
+            and os.path.isfile(os.path.join(base, "bin", "go")):
+        return "Go", ("src", "pkg", "test", "lib", "misc", "api")
+    return None
+
+
+def secret_kinds(text):
+    return [kind for kind, rx in SECRET_PATTERNS if rx.search(text)]
+
+
+MORE = None   # vorwatch-coderules-more, loaded once and shared with the worker processes
+
+
+def work(job):
+    """one file's rules, which depend on nothing but the arguments"""
+    kind, args = job
+    try:
+        if kind == "secrets":
+            return secret_kinds(*args)
+        if kind == "rules":
+            return [list(x) for x in coderules.check_file(*args)]
+        return sorted(list(x) for x in MORE.scan_text(args[0], args[1], []))
+    except Exception:
+        return None   # done again in the main process, where the error is reported
+
+
+def idle_priority():
+    try:
+        os.nice(5)
+    except (AttributeError, OSError):
+        pass
+    try:   # a worker must not outlive a scan that is stopped from outside (PR_SET_PDEATHSIG, SIGKILL)
+        import ctypes
+        ctypes.CDLL(None).prctl(1, 9)
+    except (ImportError, AttributeError, OSError):
+        pass
+
+
+class TooLong(BaseException):   # not an Exception: a rule's own error handling must not swallow it
+    pass
+
+
+@contextlib.contextmanager
+def alarm_after(seconds):
+    """stop one file that would run past the scan's time limit (POSIX main thread only; elsewhere no limit)"""
+    if not hasattr(signal, "setitimer") or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def ring(*_):
+        raise TooLong()
+
+    before = signal.signal(signal.SIGALRM, ring)
+    signal.setitimer(signal.ITIMER_REAL, max(seconds, 1))
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, before)
+
+
+class FileCache:
+    """what the rules said about each file, kept by the file's hash, so that only changed files are read again.
+    It holds rule names and line numbers, never file contents. Any change to these scripts empties it."""
+
+    def __init__(self, ledger):
+        on = ledger and os.environ.get("VORWATCH_APP_CACHE", "true") != "false"
+        self.path = os.path.join(os.path.dirname(os.path.abspath(ledger)), "file-cache.json") if on else ""
+        self.old, self.new, self.hits, self.pool = {}, {}, 0, None
+        self.version = ""
+        if self.path:
+            try:
+                here = os.path.dirname(os.path.realpath(__file__))
+                total = hashlib.sha256(sys.version.encode())
+                for name in sorted(os.listdir(here)):
+                    if name.startswith("vorwatch-"):
+                        with open(os.path.join(here, name), "rb") as f:
+                            total.update(hashlib.sha256(f.read()).digest())
+                self.version = total.hexdigest()
+                with open(self.path, encoding="utf-8") as f:
+                    data = json.load(f)
+                if data.get("version") == self.version:
+                    self.old = data["files"]
+            except (OSError, ValueError, KeyError, AttributeError):
+                pass
+
+    def get(self, key):
+        value = self.new.get(key)
+        if value is None:
+            value = self.old.get(key)
+            if value is not None:
+                self.new[key] = value
+                self.hits += 1
+        return value
+
+    def put(self, key, value):
+        self.new[key] = value
+
+    def stop(self):
+        """end the workers now; waiting for them could run past the scan's time limit"""
+        if self.pool:
+            workers = list((getattr(self.pool, "_processes", None) or {}).values())
+            self.pool.shutdown(wait=False, cancel_futures=True)
+            for p in workers:
+                p.kill()
+        self.pool = False
+
+    def warm(self, jobs, left=120):
+        """jobs is {key: (kind, args)}; works out the missing ones on more than one processor where that is safe"""
+        todo = [(k, j) for k, j in jobs.items() if k not in self.new and k not in self.old]
+        cpus = os.cpu_count() or 1
+        if self.pool is False or left < 1 or len(todo) < 16 or cpus < 2 or not sys.platform.startswith("linux") or os.environ.get("VORWATCH_APP_JOBS") == "1":
+            return
+        try:
+            if self.pool is None:
+                import concurrent.futures, multiprocessing
+                wanted = int(os.environ.get("VORWATCH_APP_JOBS") or min(cpus - 1, 4))
+                self.pool = concurrent.futures.ProcessPoolExecutor(max(wanted, 1), multiprocessing.get_context("fork"), idle_priority)
+            for (key, _), value in zip(todo, self.pool.map(work, [j for _, j in todo], chunksize=4, timeout=min(left, 120))):
+                if value is not None:
+                    self.new[key] = value
+        except Exception:      # no pool here, or out of time: the files are done one at a time
+            self.stop()
+
+    def one(self, key, job, scan):
+        value = self.get(key)
+        if value is None:
+            try:
+                with alarm_after(scan.deadline - time.monotonic()):
+                    value = work(job)
+                    if value is None:   # run it again so that the error is seen
+                        kind, args = job
+                        value = secret_kinds(*args) if kind == "secrets" else list(coderules.check_file(*args)) if kind == "rules" \
+                            else sorted(MORE.scan_text(args[0], args[1], []))
+            except TooLong:
+                scan.deadline = min(scan.deadline, time.monotonic() - 1)
+                scan.out_of_time("secrets" if job[0] == "secrets" else "code")
+                return []   # not kept: the file was not finished
+            self.put(key, value)
+        return value
+
+    def save(self, stopped):
+        self.stop()
+        if not self.path:
+            return
+        files = dict(self.old, **self.new) if stopped else self.new
+        try:
+            write_private(self.path, json.dumps({"version": self.version, "files": files}))
+        except (OSError, ValueError, TypeError):
+            pass
+
+
+def batches(items, size=200):
+    for i in range(0, len(items), size):
+        yield items[i:i + size]
+
+
+class Scan:
+    def __init__(self, timeout, max_files, sys_root=""):
+        self.also = {}   # (check, where, what): other scanners that reported the same thing
+        self.deadline = time.monotonic() + timeout
+        self.files_left = max_files
+        self.sys_root = sys_root
+        self.finds = []
+        self.errors = []
+        self.stopped = False
+        self.places = {}   # finding -> (folder whose exposure ranks it, file to prove, path or route to look for in logs)
+        self.notes = {}
+        self.tries = {}
+        self.exposure = {}  # finding -> served, public, local, dormant, blocked or unknown (for the JSON export)
+        self.used = []     # other scanners that ran
+        self.cross = ""
+        self.lower = set()  # (check, where, what) of results that belong in the extra tier
+        self.web_only = {}  # env finding -> paths of the only web routes that read the value
+        self.tested = {}   # how many web folders, application folders and admin URLs were looked at
+        self.cache = FileCache("")
+        self.skipped = {}  # folder -> why its code was not read
+        self.excluded = {}  # file -> why the code rules leave it out, or None
+
+    def find(self, check, sev, where, what, folder=None, file=None, route=None):
+        if check == "code" and self.left_out(str(where).rsplit(":", 1)[0]):
+            return
+        f = (check, sev, clean(where), clean(what))
+        self.finds.append(f)
+        self.places[f] = (folder, file, route)
+
+    def left_out(self, path):
+        """vendored, generated or excluded by the owner: remembered so the results can name it"""
+        if path not in self.excluded:
+            why = exclude.reason(path)
+            if not why and any(w == "vendored code" and path.startswith(d + os.sep) for d, w in self.skipped.items()):
+                why = "vendored code"
+            self.excluded[path] = why
+        return self.excluded[path]
+
+    def err(self, check, msg):
+        if (check, msg) not in self.errors:
+            self.errors.append((check, clean(msg)))
+
+    def out_of_time(self, check):
+        if time.monotonic() > self.deadline or self.files_left <= 0:
+            if not self.stopped:
+                self.stopped = True
+            self.err(check, "the scan hit its time or file limit, so not everything was checked (raise VORWATCH_APP_TIMEOUT or narrow the folders)")
+            return True
+        return False
+
+    def read(self, path, check):
+        try:
+            if not os.path.isfile(path):
+                return None
+            with open(path, "rb") as f:
+                data = f.read(MAX_READ)
+        except PermissionError:
+            self.err(check, "some files could not be read (first: %s)" % path)
+            return None
+        except OSError:
+            return None
+        if b"\0" in data[:4096]:
+            return None
+        return data.decode("utf-8", "replace")
+
+    def walk(self, root, check, skip_hidden=True):
+        """os.walk with limits; unreadable folders are reported, links are not followed."""
+        def onerr(e):
+            self.err(check, "some folders under %s could not be read (first: %s)" % (root, e.filename))
+        for base, dirs, files in os.walk(root, onerror=onerr):
+            if self.out_of_time(check):
+                return
+            yield base, dirs, files
+            self.files_left -= len(files)
+            if skip_hidden:
+                dirs[:] = [d for d in dirs if not d.startswith(".") and d not in SKIP_DIRS]
+
+
+# ---------------------------------------------------------------- secrets and public files
+
+def check_git(scan, roots):
+    seen = set()
+    for root in roots:
+        for base, dirs, files in scan.walk(root, "secrets"):
+            if ".git" not in dirs and ".git" not in files:
+                continue
+            subs = glob.glob(os.path.join(glob.escape(os.path.join(base, ".git", "modules")), "**", "config"), recursive=True)
+            for cfg in [os.path.join(base, ".git", "config")] + sorted(subs)[:50]:
+                if cfg in seen:
+                    continue
+                seen.add(cfg)
+                text = scan.read(cfg, "secrets")
+                if text and any(GIT_CRED.search(line) for line in text.splitlines()):
+                    scan.find("secrets", "HIGH", cfg, "credentials in a git remote URL or config", folder=base, file=cfg)
+
+
+ENV_FILE = re.compile(r"(?i)^\.env(?:\.[\w\-]+)?$|\.env$")
+# other files that hold a password or token when this text is in them
+TOKEN_FILES = {".npmrc": re.compile(r"_auth(?:Token)?\s*=\s*[^$\s]"), ".netrc": re.compile(r"\bpassword\s+\S"),
+               ".git-credentials": re.compile(r"://[^/\s:@]*:[^/\s@]+@"), ".pgpass": re.compile(r"(?m)^[^#\n]*:[^:\n]*:[^:\n]*:[^:\n]*:\S")}
+ENV_SAMPLE = re.compile(r"(?i)example|sample|template|dist|defaults")
+
+
+def everyone_can_read(path, st=os.stat):
+    """the file and every folder above it let any account in"""
+    if not st(path).st_mode & 0o004:
+        return False
+    here = os.path.dirname(os.path.abspath(path))
+    while True:
+        if not st(here).st_mode & 0o001:
+            return False
+        up = os.path.dirname(here)
+        if up == here:
+            return True
+        here = up
+
+
+def check_env_modes(scan, roots, st=None, web=()):
+    if st is None:
+        if os.name != "posix":
+            return
+        st = os.stat
+    for root in roots:
+        for base, dirs, files in scan.walk(root, "secrets"):
+            for name in files:
+                if name not in TOKEN_FILES and (not ENV_FILE.search(name) or ENV_SAMPLE.search(name)):
+                    continue
+                path = os.path.join(base, name)
+                if any(context.inside(context.norm(path), w) for w in web):
+                    continue      # reported as a file in a web folder
+                try:
+                    if not everyone_can_read(path, st):
+                        continue
+                except OSError:
+                    continue
+                text = scan.read(path, "secrets") or ""
+                if name in TOKEN_FILES:
+                    if TOKEN_FILES[name].search(text):
+                        scan.find("secrets", "MEDIUM", path, "saved password or token file is readable by every account on this server")
+                elif any(SECRET_NAME.search(n) for n in env_names(text)):
+                    scan.find("secrets", "MEDIUM", path, "environment file with secrets is readable by every account on this server")
+
+
+# ---------------------------------------------------------------- what root runs, and who can change it
+
+INTERPRETERS = re.compile(r"^(?:ba|da|z)?sh$|^python[\d.]*$|^(?:node|nodejs|perl|ruby|php[\d.]*)$")
+AS_ANOTHER = re.compile(r"^(?:su|sudo|runuser|setpriv|gosu|chroot|docker|podman)$")
+
+
+def commands_in(line, cwd=""):
+    """the programs a shell line starts, and the script handed to an interpreter; data arguments are left out"""
+    found = []
+    for part in re.split(r"&&|\|\||[;|]|(?<![>&])&(?![>&])", line):
+        words = [w.strip("()\"'") for w in part.split()]
+        while words and (re.match(r"^\w+=", words[0]) or words[0] in ("then", "do", "exec", "nohup", "nice", "env", "time", "{", "!", "[", "test", "if")):
+            words = words[1:]
+        if not words:
+            continue
+        if words[0] == "cd":
+            cwd = words[1] if len(words) > 1 and words[1].startswith("/") else cwd
+            continue
+        name = words[0].rsplit("/", 1)[-1]
+        if AS_ANOTHER.match(name):
+            found += [words[0]] if words[0].startswith("/") else []
+            continue
+        if name in ("timeout", "flock", "ionice"):
+            words = next((words[i:] for i, w in enumerate(words) if i and (w.startswith("/") and not w.endswith(".lock"))), [""])
+            name = words[0].rsplit("/", 1)[-1]
+        if words[0].startswith("/"):
+            found.append(words[0])
+        if INTERPRETERS.match(name):
+            script = next((w for w in words[1:] if not w.startswith("-")), "")
+            if "-c" in words[1:] or "-m" in words[1:]:
+                script = ""
+            if script.startswith("/"):
+                found.append(script)
+            elif cwd and re.search(r"\.(?:sh|py|js|mjs|cjs|pl|rb|php)$", script):
+                found.append(cwd.rstrip("/") + "/" + script)
+    return [f for f in found if not f.startswith(("/dev/", "/proc/"))]
+
+
+# a shell script's "source FILE" and ". FILE", with an absolute path
+SOURCED = re.compile(r"""(?m)^[ \t]*(?:\[[^\n\]]*\][ \t]*&&[ \t]*)?(?:source|\.)[ \t]+["']?(/[^\s"';&|$]+)""")
+
+
+def loaded_by(sys_root, programs, env_files):
+    """files that what root runs reads in as code or settings: sourced scripts (followed) and unit environment files"""
+    out, queue = list(env_files), list(programs)
+    seen = set(queue)
+    while queue and len(seen) < 500:
+        p = queue.pop()
+        text = context.read_text(sys_root + p) or ""
+        if not (p.endswith(".sh") or re.match(r"#![^\n]*\b(?:ba|da|z)?sh\b", text) or p.startswith("/etc/cron")):
+            continue
+        for f in SOURCED.findall(text):
+            if f not in seen and not f.startswith(("/dev/", "/proc/")):
+                seen.add(f)
+                queue.append(f)
+                out.append(f)
+    return [f for f in dict.fromkeys(out) if f not in programs]
+
+
+def root_runs(sys_root, env_files=None):
+    """(PATH folders root searches, programs root starts on a schedule or as a service), as paths on the server"""
+    path_dirs, programs = [], []
+
+    def lines(p):
+        return (context.read_text(p) or "").splitlines()
+
+    def path_line(s):
+        m = re.match(r"^\s*(?:export\s+)?PATH\s*=\s*[\"']?([^\"'\s]+)", s) or re.match(r"^\s*Defaults\s+secure_path\s*=\s*\"?([^\"\s]+)", s)
+        if m:
+            path_dirs.extend(d for d in m.group(1).split(":") if d.startswith("/"))
+        return bool(m)
+
+    for f in [sys_root + "/etc/environment", sys_root + "/etc/sudoers"] + glob.glob(sys_root + "/etc/sudoers.d/*"):
+        for s in lines(f):
+            path_line(s)
+    tables = [(f, True) for f in [sys_root + "/etc/crontab"] + glob.glob(sys_root + "/etc/cron.d/*")]
+    tables += [(sys_root + p, False) for p in ("/var/spool/cron/crontabs/root", "/var/spool/cron/root")]
+    for f, has_user in tables:
+        for s in lines(f):
+            if path_line(s):
+                continue
+            m = re.match(r"^\s*(?:@\w+|[\d*][\d*/,\-]*(?:\s+[\d*A-Za-z/,\-]+){4})\s+(.+)$", s)
+            if not m:
+                continue
+            command = m.group(1)
+            if has_user:
+                user, _, command = command.partition(" ")
+                if user != "root":
+                    continue
+            programs += commands_in(command.split("%")[0])
+    for f in glob.glob(sys_root + "/etc/cron.*/*"):
+        if os.path.isfile(f):
+            programs.append(f[len(sys_root):].replace(os.sep, "/"))
+    base = sys_root + "/etc/systemd/system"
+    enabled = {os.path.basename(p) for p in glob.glob(base + "/*.wants/*")}
+    for unit in glob.glob(base + "/*.service"):
+        n = os.path.basename(unit)
+        if n not in enabled and n[:-8] + ".timer" not in enabled:
+            continue
+        text = context.read_text(unit) or ""
+        user = re.findall(r"(?m)^\s*User=(\S*)", text)
+        if (user and user[-1] not in ("", "root", "0")) or re.search(r"(?m)^\s*DynamicUser=(?:yes|true|1)", text):
+            continue
+        cwd = re.findall(r"(?m)^\s*WorkingDirectory=-?(/\S+)", text)
+        if env_files is not None:
+            env_files += re.findall(r"(?m)^\s*EnvironmentFile=-?(/[^\s*?]+)", text)
+        for cmd in re.findall(r"(?m)^\s*Exec(?:Start|StartPre|StartPost|Reload|Stop)=[-@+!:]*(.+)$", text):
+            programs += commands_in(cmd, cwd[-1] if cwd else "")
+    return list(dict.fromkeys(path_dirs)), list(dict.fromkeys(programs))
+
+
+def accounts(sys_root):
+    """({uid: name}, {gid: member names}, names that can already use sudo)"""
+    users, groups, admins, primary = {}, {}, set(), {}
+    for s in (context.read_text(sys_root + "/etc/passwd") or "").splitlines():
+        f = s.split(":")
+        if len(f) > 3 and f[2].isdigit() and f[3].isdigit():
+            users[int(f[2])] = f[0]
+            primary.setdefault(int(f[3]), []).append(f[0])
+    for s in (context.read_text(sys_root + "/etc/group") or "").splitlines():
+        f = s.split(":")
+        if len(f) > 3 and f[2].isdigit():
+            members = [m for m in f[3].strip().split(",") if m] + primary.get(int(f[2]), [])
+            groups[int(f[2])] = [m for m in members if m != "root"]
+            if f[0] in ("sudo", "wheel", "admin"):
+                admins.update(members)
+    for p in [sys_root + "/etc/sudoers"] + glob.glob(sys_root + "/etc/sudoers.d/*"):
+        admins.update(re.findall(r"(?m)^([a-z_][\w\-]*)\s+ALL\s*=.*\bALL\s*$", context.read_text(p) or ""))
+    return users, groups, admins
+
+
+def who_can_change(path, sys_root, users, groups, st=os.stat):
+    """(account or "any account", the part of the path it can write) for the nearest such part, else None"""
+    real = os.path.realpath(sys_root + path) if st is os.stat else sys_root + path
+    top = os.path.realpath(sys_root or "/") if st is os.stat else (sys_root or "/")
+    here, last = real, True
+    while True:
+        info = st(here)
+        shown = (here[len(top.rstrip("/\\")):] or "/").replace(os.sep, "/")
+        sticky_parent = not last and info.st_mode & 0o1000
+        if info.st_uid != 0:
+            return users.get(info.st_uid, "uid %d" % info.st_uid), shown
+        if info.st_mode & 0o002 and not sticky_parent:
+            return "any account", shown
+        if info.st_mode & 0o020 and info.st_gid != 0 and groups.get(info.st_gid) and not sticky_parent:
+            return groups[info.st_gid][0], shown
+        up = os.path.dirname(here)
+        if up == here or here == top:
+            return None
+        here, last = up, False
+
+
+def check_root_runs(scan, roots=None, st=None):
+    sys_root = scan.sys_root
+    if st is None:
+        if os.name != "posix":
+            return
+        st = os.stat
+    for p in ("/etc/sudoers", "/var/spool/cron/crontabs", "/var/spool/cron/crontabs/root"):
+        try:
+            if os.path.isdir(sys_root + p):
+                os.listdir(sys_root + p)
+            elif os.path.exists(sys_root + p):
+                open(sys_root + p, "rb").close()
+        except PermissionError:
+            scan.err("rootrun", "%s could not be read, so not everything root runs was checked (run as root)" % p)
+        except OSError:
+            pass
+    users, groups, admins = accounts(sys_root)
+    env_files = []
+    path_dirs, programs = root_runs(sys_root, env_files)
+    for paths, label in ((programs, "root runs this, and %s can change it (through %s)"),
+                         (loaded_by(sys_root, programs, env_files), "root loads this file, and %s can change it (through %s)"),
+                         (path_dirs, "folder in root's PATH that %s can change (through %s)")):
+        for p in paths:
+            try:
+                got = who_can_change(p, sys_root, users, groups, st)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                scan.err("rootrun", "some files root runs could not be looked at (first: %s)" % p)
+                continue
+            if got:
+                who, part = got
+                # an account that can already use sudo gains little, but a service running as it still would
+                sev = "MEDIUM" if who in admins else "HIGH"
+                scan.find("rootrun", sev, p, label % (who, part))
+
+
+# ---------------------------------------------------------------- private notes kept in the site's repository
+
+PRIVATE_NOTE = re.compile(r"(?i)(?:^|[/_\-. ])(?:strategy|confidential|private|internal|roadmap|handoff|todo|notes)(?=[_\-. ])[^/]*\.(?:md|markdown|txt|docx?|pdf|xlsx?|csv|pptx?)$")
+
+
+def index_names(data):
+    """file names listed in a git index (versions 2 to 4); git itself is not run, so no repository setting is executed"""
+    if data[:4] != b"DIRC" or len(data) < 12:
+        return []
+    version, count = int.from_bytes(data[4:8], "big"), int.from_bytes(data[8:12], "big")
+    out, at, last = [], 12, b""
+    for _ in range(min(count, 200000)):
+        start = at
+        if at + 62 > len(data):
+            break
+        flags = int.from_bytes(data[at + 60:at + 62], "big")
+        at += 62 + (2 if version >= 3 and flags & 0x4000 else 0)
+        strip = 0
+        if version == 4:
+            byte = data[at]
+            at, strip = at + 1, byte & 127
+            while byte & 128:
+                byte = data[at]
+                at, strip = at + 1, ((strip + 1) << 7) | (byte & 127)
+        end = data.find(b"\0", at)
+        if end < 0:
+            break
+        name = (last[:len(last) - strip] if version == 4 else b"") + data[at:end]
+        at = end + 1 if version == 4 else start + ((end - start + 8) & ~7)
+        last = name
+        out.append(name.decode("utf-8", "replace"))
+    return out
+
+
+def check_tracked_notes(scan, roots):
+    for root in roots:
+        top = os.path.abspath(root)
+        while not os.path.isdir(os.path.join(top, ".git")) and os.path.dirname(top) != top:
+            top = os.path.dirname(top)
+        try:
+            with open(os.path.join(top, ".git", "index"), "rb") as f:
+                names = index_names(f.read(32 * MAX_READ))
+        except FileNotFoundError:
+            continue
+        except (OSError, IndexError):
+            scan.err("files", "the git index under %s could not be read" % top)
+            continue
+        inside = os.path.relpath(os.path.abspath(root), top).replace(os.sep, "/")
+        prefix = "" if inside == "." else inside + "/"
+        for name in names:
+            if not name.startswith(prefix) or not PRIVATE_NOTE.search(name) or CONVENTIONAL.match(name.rsplit("/", 1)[-1]):
+                continue
+            path = os.path.join(top, *name.split("/"))
+            here = os.path.exists(path)
+            if here and any(rx.search(os.path.basename(path)) for _, rx in PUBLIC_FILE_RULES):
+                continue      # already reported as a file in the web folder
+            scan.find("files", "LOW", path, "private-looking notes tracked in git inside a web folder%s" %
+                      ("" if here else " (not on disk now)"), folder=root)
+
+
+def check_web_secrets(scan, roots):
+    paths = []
+    for root in roots:
+        for base, dirs, files in scan.walk(root, "secrets", skip_hidden=False):
+            dirs[:] = [d for d in dirs if d != ".git" and d not in SKIP_DIRS]
+            paths += [os.path.join(base, name) for name in files]
+    for batch in batches(paths):
+        jobs, found = {}, []
+        for path in batch:
+            if scan.out_of_time("secrets"):
+                break
+            text = scan.read(path, "secrets")
+            if text:
+                key = "s:" + digest(text)
+                jobs[key] = ("secrets", (text,))
+                found.append((path, key))
+        scan.cache.warm(jobs, scan.deadline - time.monotonic())
+        for path, key in found:
+            if scan.out_of_time("secrets"):
+                return
+            for kind in scan.cache.one(key, jobs[key], scan):
+                scan.find("secrets", "HIGH", path, "looks like it contains a %s" % kind, file=path)
+
+
+# files a site is expected to hand out, when it shows that it means to
+CONVENTIONAL = re.compile(r"^(?:licen[cs]e|readme|changelog|notice|third[-_]party[-_]notices)(?:[._-][\w.\-]*)?\.(?:md|markdown)$", re.I)
+LINK = re.compile(r"""(?i)\b(?:href|src)\s*=\s*(?:"([^"]+)"|'([^']+)')""")
+
+
+def listed_in_manifest(scan, path, root):
+    """a .json index or a checksum list beside the file, or one folder up, names it"""
+    base_name = re.escape(os.path.basename(path))
+    named = re.compile(r'"(?:[^"\\\n]*/)?%s"' % base_name)
+    summed = re.compile(r"(?m)^[0-9a-fA-F]{40,128}[ \t]+\*?(?:[^\s]*/)?%s(?:[ \t]+\d+)?[ \t]*\r?$" % base_name)
+    here = os.path.dirname(path)
+    folders = [here] if os.path.normpath(here) == os.path.normpath(root) else [here, os.path.dirname(here)]
+    for folder in folders:
+        for other in sorted(glob.glob(os.path.join(glob.escape(folder), "*.json")))[:20]:
+            if named.search(scan.read(other, "files") or ""):
+                return True
+        for pat in ("SHA256SUMS*", "sha256sums*", "*.sha256", "RELEASES"):
+            for other in sorted(glob.glob(os.path.join(glob.escape(folder), pat)))[:20]:
+                if os.path.isfile(other) and summed.search(scan.read(other, "files") or ""):
+                    return True
+    return False
+
+
+def linked_files(scan, root):
+    """every file under this web folder that one of its own pages links to"""
+    found = set()
+    for base, dirs, files in scan.walk(root, "files"):
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+        for name in files:
+            if not name.lower().endswith((".html", ".htm")):
+                continue
+            for a, b in LINK.findall(scan.read(os.path.join(base, name), "files") or ""):
+                url = urllib.parse.urlsplit(a or b)
+                target = urllib.parse.unquote(url.path)
+                if url.scheme not in ("", "http", "https") or not target:
+                    continue
+                start = root if target.startswith("/") or url.netloc else base
+                found.add(os.path.normcase(os.path.normpath(os.path.join(start, target.lstrip("/")))))
+    return found
+
+
+def check_public_files(scan, roots):
+    for root in roots:
+        linked = None
+        for base, dirs, files in scan.walk(root, "files", skip_hidden=False):
+            keep = []
+            for d in dirs:
+                what = PUBLIC_DIRS.get(d.lower())
+                if not what and d.startswith(".") and d not in DOT_OK:
+                    what = "hidden folder"
+                if what:
+                    p = os.path.join(base, d)
+                    scan.find("files", "HIGH" if d in (".git", ".ssh") else "LOW", p, what + " in a web folder", file=p)
+                    if what == "notes folder" and os.path.isfile(os.path.join(p, "index.html")):
+                        scan.lower.add(("files", clean(p), what + " in a web folder"))   # a section of the site
+                elif d != ".well-known" and d not in SKIP_DIRS:
+                    keep.append(d)
+            dirs[:] = keep
+            for name in files:
+                what = next((w for w, rx in PUBLIC_FILE_RULES if rx.search(name)), None)
+                if not what and name.startswith(".") and name not in DOT_OK:
+                    what = "hidden file"
+                if what:
+                    high = what in ("environment file", "database or SQL file", "key or certificate store")
+                    p = os.path.join(base, name)
+                    scan.find("files", "HIGH" if high else "LOW", p, what + " in a web folder", file=p)
+                    if what in ("archive", "notes or markdown"):
+                        if linked is None:
+                            linked = linked_files(scan, root)
+                        if CONVENTIONAL.match(name) or os.path.normcase(os.path.normpath(p)) in linked or listed_in_manifest(scan, p, root):
+                            scan.lower.add(("files", clean(p), what + " in a web folder"))
+
+
+# ---------------------------------------------------------------- environment values
+
+def env_names(text):
+    """names given a non-empty value by .env, systemd, Dockerfile, compose or pm2 style files"""
+    names = set()
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith(("#", "//")):
+            continue
+        m = re.match(r"(?:export\s+|ENV\s+|-\s+)?['\"]?([A-Za-z_]\w*)['\"]?(?:\s*[=:]\s*|\s+(?=\S))(.*)$", s)
+        if m and m.group(2).strip().rstrip(",").strip() not in ("", "''", '""'):
+            names.add(m.group(1))
+        m = re.match(r"-\s+([A-Z_][A-Z0-9_]*)$", s)   # compose pass-through
+        if m:
+            names.add(m.group(1))
+    return names
+
+
+def code_reads(path, text):
+    """yield (name, has_fallback)"""
+    if path.endswith(".py"):
+        for m in PY_GET.finditer(text):
+            tail = text[m.end():m.end() + 40].lstrip()
+            yield m.group(1), m.group(2) == "," and not tail.startswith(("None", '""', "''")) or tail.startswith("or ")
+        for m in PY_INDEX.finditer(text):
+            yield m.group(1), False
+        return
+    for m in JS_READ.finditer(text):
+        tail = text[m.end():m.end() + 80].lstrip()
+        if tail.startswith("=") and not tail.startswith("=="):
+            continue   # the code sets it
+        fb = tail.startswith(("||", "??")) and not re.match(r"(\|\||\?\?)\s*(''|\"\"|``|null\b|undefined\b)", tail)
+        yield m.group(1) or m.group(2), fb
+    for m in JS_DESTRUCT.finditer(text):
+        for part in m.group(1).split(","):
+            n = re.match(r"\s*([A-Za-z_]\w*)", part)
+            if n:
+                yield n.group(1), "=" in part
+
+
+def app_of(path, root, cache):
+    d = os.path.dirname(path)
+    cur = d
+    while True:
+        if cur not in cache:
+            cache[cur] = any(os.path.isfile(os.path.join(cur, m)) for m in APP_MARKERS)
+        if cache[cur]:
+            return cur
+        parent = os.path.dirname(cur)
+        if os.path.normpath(cur) == os.path.normpath(root) or parent == cur:
+            return d
+        cur = parent
+
+
+def environment_for(scan, app, root, extra_files):
+    """(names that are set, whether any source of environment was found)"""
+    names, sources = set(), 0
+    files = list(extra_files)
+    cur = app
+    while True:
+        for pat in (".env", ".env.local", ".env.production", "ecosystem*.config.*", "docker-compose*.y*ml", "compose*.y*ml", "Dockerfile"):
+            files += glob.glob(os.path.join(glob.escape(cur), pat))
+        if os.path.normpath(cur) == os.path.normpath(root) or os.path.dirname(cur) == cur:
+            break
+        cur = os.path.dirname(cur)
+    mention = re.compile(re.escape(app) + r"(?![\w\-.])")
+    for unit in glob.glob(scan.sys_root + "/etc/systemd/system/*.service"):
+        text = scan.read(unit, "env")
+        if not text or not mention.search(text):
+            continue
+        sources += 1
+        for m in re.finditer(r"^\s*Environment=(.*)$", text, re.M):
+            names.update(n for n in re.findall(r"(?:^|\s|\")([A-Za-z_]\w*)=[^\s\"]", m.group(1)))
+        for m in re.finditer(r"^\s*EnvironmentFile=-?(\S+)", text, re.M):
+            files.append(scan.sys_root + m.group(1))
+    for f in files:
+        text = scan.read(f, "env")
+        if text is not None:
+            sources += 1
+            names |= env_names(text)
+    real = os.path.realpath(app)
+    for proc in glob.glob(scan.sys_root + "/proc/[0-9]*"):
+        try:
+            cwd = os.readlink(proc + "/cwd")
+        except OSError:
+            continue
+        if cwd != real and not cwd.startswith(real + os.sep):
+            continue
+        try:
+            with open(proc + "/environ", "rb") as f:
+                pairs = f.read(MAX_READ).split(b"\0")
+        except OSError:
+            scan.err("env", "the environment of a running program of %s could not be read (run as root)" % app)
+            continue
+        sources += 1
+        names.update(p.split(b"=", 1)[0].decode("utf-8", "replace") for p in pairs if b"=" in p and not p.endswith(b"="))
+    text = scan.read(scan.sys_root + "/etc/environment", "env")
+    if text:
+        names |= env_names(text)
+    return names, sources > 0
+
+
+def unused_typescript(scan, app, paths):
+    """every reader is a TypeScript file in a project with no TypeScript set-up, and nothing names that file"""
+    if not all(p.endswith((".ts", ".tsx")) for p in paths) or os.path.isfile(os.path.join(app, "tsconfig.json")):
+        return False
+    named = [re.compile(r"[/'\"\s]%s(?:\.[jt]sx?)?['\"\s]" % re.escape(os.path.splitext(os.path.basename(p))[0])) for p in paths]
+    for base, dirs, files in scan.walk(app, "env"):
+        dirs[:] = [d for d in dirs if d not in CODE_SKIP_DIRS]
+        for name in files:
+            path = os.path.join(base, name)
+            if path in paths or not name.endswith(CODE_EXT + (".json",)):
+                continue
+            text = scan.read(path, "env") or ""
+            if any(rx.search(text) for rx in named):
+                return False
+    return True
+
+
+def route_spans(path, text):
+    """[(first line, last line, route path)] of handlers written inside their route call"""
+    py = path.endswith(".py")
+    spans = []
+    for _, route, code, line, visible in coderules.routes(coderules.strip_comments(text, py), py):
+        if visible:
+            spans.append((line, line + code.count("\n"), route))
+    return spans
+
+
+def only_web_routes(scan, app, var, paths):
+    """the route paths, when every mention of the value in this application is inside a route handler; else None"""
+    routes = set()
+    mention = re.compile(r"\b%s\b" % re.escape(var))
+    for path in paths:
+        text = scan.read(path, "env") or ""
+        spans = route_spans(path, text)
+        clean_text = coderules.strip_comments(text, path.endswith(".py"))
+        for number, line in enumerate(clean_text.split("\n"), 1):
+            if not mention.search(line):
+                continue
+            inside = [r for a, b, r in spans if a <= number <= b]
+            if not inside or any(c in inside[-1] for c in "*{(+?") and not path.endswith(".py"):
+                return None
+            routes.add(inside[-1])
+    return sorted(routes) or None
+
+
+def check_env(scan, roots, extra_files, live=None):
+    apps, markers, readers, mentions = {}, {}, {}, {}
+    for root in roots:
+        for base, dirs, files in scan.walk(root, "env"):
+            dirs[:] = [d for d in dirs if d not in CODE_SKIP_DIRS]
+            for name in files:
+                if not name.endswith(CODE_EXT) or name.endswith((".min.js", ".d.ts")) or ".test." in name or ".spec." in name:
+                    continue
+                if scan.out_of_time("env"):
+                    break
+                path = os.path.join(base, name)
+                text = scan.read(path, "env")
+                if not text or ("env" not in text):
+                    continue
+                for var, fallback in code_reads(path, text):
+                    app = app_of(path, root, markers)
+                    mentions.setdefault((app, var), set()).add(path)
+                    reads = apps.setdefault((app, root), {})
+                    reads[var] = reads.get(var, True) and fallback
+                    if not fallback:
+                        readers.setdefault((app, var), set()).add(path)
+    for (app, root), reads in sorted(apps.items()):
+        have, known = environment_for(scan, app, root, extra_files)
+        unset = sorted(v for v, fb in reads.items() if not fb and v not in have and v not in BUILTIN_ENV)
+        if not unset:
+            continue
+        if not known:
+            # a folder that reads no secrets, or that nothing runs, needs no environment
+            if not any(SECRET_NAME.search(v) for v in unset) or (live and live.level(app)[0] == "dormant"):
+                continue
+            scan.err("env", "cannot tell what environment %s gets (no .env, service unit or running program found); add the file to VORWATCH_APP_ENV_FILES" % app)
+            continue
+        for v in unset:
+            if SECRET_NAME.search(v):
+                what = "%s is read with no fallback and nothing sets it" % v
+                scan.find("env", "HIGH", app, what, folder=app)
+                routes = only_web_routes(scan, app, v, mentions.get((app, v), set()))
+                if routes:
+                    scan.web_only[("env", "HIGH", app, clean(what))] = routes
+                if unused_typescript(scan, app, readers.get((app, v), set())):
+                    scan.lower.add(("env", clean(app), what))
+        other = [v for v in unset if not SECRET_NAME.search(v)]
+        if other:
+            what = "also unset: %s" % ", ".join(other[:20])
+            scan.find("env", "LOW", app, what, folder=app)
+            if all(unused_typescript(scan, app, readers.get((app, v), set())) for v in other):
+                scan.lower.add(("env", clean(app), clean(what)))
+
+
+# ---------------------------------------------------------------- code rules
+
+FLOW_TEXT = {
+    "sqli": ("request input is built into a database query", "HIGH"),
+    "nosqli": ("request input is built into a database $where script", "HIGH"),
+    "pathtraver": ("request input chooses a file path", "HIGH"),
+    "xpathi": ("request input is built into an XPath query", "HIGH"),
+    "ldapi": ("request input is built into an LDAP filter", "HIGH"),
+    "xss": ("request input is sent back as HTML, or auto escaping is bypassed", "MEDIUM"),
+    "redirect": ("request input chooses where to redirect", "MEDIUM"),
+    "ssrf": ("request input chooses the address this server calls", "HIGH"),
+    "ssti": ("request input is compiled as a template", "HIGH"),
+    "deserialization": ("request input is deserialized into objects", "HIGH"),
+    "xxe": ("XML parser resolves external entities", "HIGH"),
+    "trustbound": ("request input is stored in the session unchecked", "LOW"),
+    "weakrand": ("predictable random numbers make a secret value", "MEDIUM"),
+    "hash": ("weak hash (MD5 or SHA-1) is used", "LOW"),
+    "securecookie": ("cookie is sent without the secure flag", "LOW"),
+    "tls": ("certificate checks are off", "MEDIUM"),
+    "jwt": ("a token is accepted without a signature check", "HIGH"),
+    "debug": ("the debugger is open on every network address", "HIGH"),
+    "sshkey": ("unknown SSH host keys are accepted", "MEDIUM"),
+    "tempfile": ("a temporary file name can be taken by others", "LOW"),
+}
+
+
+def code_folders(scan, base, dirs, files):
+    """drops the folders whose code is not yours, and remembers each one so the report can say so"""
+    runtime = runtime_folders(base, dirs, files)
+    drop = set()
+    if runtime:
+        drop = set(runtime[1]) & set(dirs)
+        scan.skipped[base] = "%s runtime" % runtime[0]
+    for d in dirs:
+        if d in CODE_SKIP_DIRS:
+            scan.skipped[os.path.join(base, d)] = "build or test output"
+        elif d in SKIP_DIRS and d != "__pycache__":
+            scan.skipped[os.path.join(base, d)] = "installed packages"
+        elif d in exclude.VENDORED:
+            scan.skipped[os.path.join(base, d)] = "vendored code"
+            drop.add(d)
+    dirs[:] = [d for d in dirs if d not in CODE_SKIP_DIRS and d not in drop]
+
+
+def skipped_note(scan):
+    kinds = {}
+    for folder, why in sorted(scan.skipped.items()):
+        kinds.setdefault(why, []).append(folder)
+    return ", ".join("%d %s folder(s) (first: %s)" % (len(f), why, f[0]) for why, f in sorted(kinds.items()))
+
+
+def check_code(scan, roots, extra_files):
+    files, guarded, markers, envs, names_seen = [], set(), {}, {}, []
+    for root in roots:
+        for base, dirs, names in scan.walk(root, "code"):
+            # a copy of Python's own library (inside an SDK or a runtime) is not one of your applications
+            if "os.py" in names and re.fullmatch(r"python\d+(\.\d+)?", os.path.basename(base), re.I):
+                dirs[:] = []
+                continue
+            code_folders(scan, base, dirs, names)
+            names_seen += [os.path.join(base, n) for n in names if n.endswith(CODE_EXT)]
+            for name in names:
+                if name.endswith(CODE_EXT) and scan.left_out(os.path.join(base, name)):
+                    continue
+                if not name.endswith(CODE_EXT) or name.endswith((".min.js", ".d.ts")) or ".test." in name or ".spec." in name:
+                    continue
+                if scan.out_of_time("code"):
+                    break
+                path = os.path.join(base, name)
+                text = scan.read(path, "code")
+                if not text or len(text) > 600000 or not (coderules.worth_reading(path, text) or jsflow.worth_reading(path, text)):
+                    continue
+                app = app_of(path, root, markers)
+                if coderules.guarded_globally(text, path.endswith(".py")) and re.search(r"\bapp\.|before_request|Middleware", text):
+                    guarded.add(app)
+                files.append((path, app, root))
+    # a file added or removed can change what an import leads to
+    layout = digest("\n".join(sorted(names_seen)))
+    hashes = {}
+
+    def now(p):
+        if p not in hashes:
+            try:
+                with open(p, "rb") as f:
+                    hashes[p] = hashlib.sha256(f.read(jsflow.MAX_BYTES + 1)).hexdigest()
+            except OSError:
+                hashes[p] = ""
+        return hashes[p]
+
+    def rules_job(path, app):
+        text = scan.read(path, "code") or ""
+        return text, "r:%s:%s:%d" % (digest(text), path, app in guarded), ("rules", (path, text, app in guarded))
+
+    pending = list(files)
+    for batch in batches(pending):
+        if scan.out_of_time("code"):
+            break
+        scan.cache.warm({key: job for _, key, job in (rules_job(p, a) for p, a, _ in batch)}, scan.deadline - time.monotonic())
+
+    def followed(path, text):
+        """jsflow.check_project, kept until this file, a file it imports, or the list of files changes"""
+        if not jsflow.worth_reading(path, text):
+            return []
+        key = "j:%s:%s:%s" % (digest(text), path, layout)
+        kept = scan.cache.get(key)
+        if kept is not None and all(now(p) == h for p, h in kept[1].items()):
+            return kept[0]
+        linked = jsflow.Linked(path)
+        rows = [list(x) for x in jsflow.check_project(path, text, linked)]
+        scan.cache.put(key, [rows, {p: now(p) for p in linked.flows if p != path}])
+        return rows
+
+    for path, app, root in files:
+        if scan.out_of_time("code"):
+            return
+        text, key, job = rules_job(path, app)
+        said = set()
+        for rule, detail, line in scan.cache.one(key, job, scan):
+            said.add((line, "code" if rule == "injection" else rule))
+            where, sev, route = "%s:%d" % (path, line), "HIGH", None
+            if rule == "env-compare":
+                if app not in envs:
+                    envs[app] = environment_for(scan, app, root, extra_files)
+                if detail in envs[app][0]:
+                    sev = "LOW"
+                what = "%s is compared with the environment with no check that it is set%s" % (detail, " (it is set today)" if sev == "LOW" else "")
+                route = coderules.route_at(path, text, line)
+            elif rule == "injection":
+                what = "request input reaches %s as command or script text" % detail
+                route = coderules.route_at(path, text, line)
+            elif rule in FLOW_TEXT:
+                what, sev = FLOW_TEXT[rule]
+                route = coderules.route_at(path, text, line)
+            elif rule == "admin":
+                what, route = "admin route %s has no sign of an authentication check" % detail, detail
+            else:
+                what, route = "webhook route %s does not verify a signature" % detail, detail
+            scan.find("code", sev, where, what, folder=app, route=route)
+        # JavaScript and TypeScript data flow: what the rules above have not already said about this line
+        for rule, detail, line, where in followed(path, text):
+            if where == path and (line, "code" if rule == "injection" else rule) in said:
+                continue
+            what, sev = jsflow.message(rule, detail)
+            MORE_ADVICE[what] = ("a visitor or caller may be able to reach it", jsflow.ADVICE[rule])
+            scan.find("code", sev, "%s:%d" % (where, line), what, folder=app, route=coderules.route_at(path, text, line) if where == path else None)
+
+
+def check_custom(scan, roots, path):
+    """your own code rules (VORWATCH_CUSTOM_RULES), over the same folders as the built-in ones"""
+    if not path:
+        return
+    try:
+        rules = coderules.load_rules(path)
+    except ValueError as e:
+        scan.err("code", "your own rules were not run: %s" % str(e)[:160])
+        return
+    for root in roots:
+        for base, dirs, names in scan.walk(root, "code"):
+            code_folders(scan, base, dirs, names)
+            for name in sorted(names):
+                lang = next((l for l, ends in coderules.LANGS.items() if name.lower().endswith(ends)), None)
+                wanted = [r for r in rules if lang in r.compiled]
+                if not wanted or name.endswith((".min.js", ".d.ts")) or scan.out_of_time("code"):
+                    continue
+                file = os.path.join(base, name)
+                text = scan.read(file, "code")
+                if not text:
+                    continue
+                for rule in wanted:
+                    try:
+                        for line in rule.lines(text, lang):
+                            what = "%s [rule %s]" % (rule.message, rule.id)
+                            MORE_ADVICE[clean(what)] = (rule.why, rule.fix)
+                            scan.find("code", rule.severity, "%s:%d" % (file, line), what)
+                    except (coderules.Spent, RecursionError):
+                        scan.err("code", "%s was too costly for rule %s, so it was not checked" % (file, rule.id))
+
+
+def tree_key(scan, roots):
+    """one hash over every file under the roots and over these scripts, or None if that cannot be said for certain"""
+    total, seen = hashlib.sha256(), 0
+
+    def add(path):
+        one = hashlib.sha256()
+        with open(path, "rb") as f:
+            for block in iter(lambda: f.read(1 << 20), b""):
+                one.update(block)
+        total.update(("%s\0%s\0" % (path, one.hexdigest())).encode("utf-8", "surrogateescape"))
+
+    def stop(e):
+        raise e
+
+    try:
+        here = os.path.dirname(os.path.realpath(__file__))
+        for name in sorted(os.listdir(here)):
+            if name.startswith("vorwatch-"):
+                add(os.path.join(here, name))
+        total.update(("%s\0%r\0%s\0" % (sys.version, roots, os.environ.get("VORWATCH_EXCLUDE", ""))).encode("utf-8", "surrogateescape"))
+        for root in roots:
+            for base, dirs, names in os.walk(root, onerror=stop):
+                dirs[:] = sorted(d for d in dirs if d != ".git")
+                for name in sorted(names):
+                    path = os.path.join(base, name)
+                    seen += 1
+                    if seen > 300000 or time.monotonic() > scan.deadline:
+                        return None
+                    if os.path.isfile(path):   # never a pipe or a device
+                        add(path)
+    except OSError:
+        return None
+    return total.hexdigest()
+
+
+class CodeCache:
+    """results of the passes that only read files under the application folders, kept until any of those files changes"""
+
+    def __init__(self, scan, roots, ledger):
+        on = ledger and os.environ.get("VORWATCH_APP_CACHE", "true") != "false"
+        self.path = os.path.join(os.path.dirname(os.path.abspath(ledger)), "code-cache.json") if on else ""
+        self.key = tree_key(scan, roots) if on else None
+        self.data = {}
+        if self.key:
+            try:
+                with open(self.path, encoding="utf-8") as f:
+                    old = json.load(f)
+                if old.get("key") == self.key:
+                    self.data = old
+            except (OSError, ValueError, AttributeError):
+                pass
+
+    def get(self, part):
+        return self.data.get(part) if self.key else None
+
+    def put(self, part, value):
+        if not self.key:
+            return
+        self.data.update({"key": self.key, part: value})
+        try:
+            write_private(self.path, json.dumps(self.data))
+        except (OSError, ValueError):
+            pass
+
+
+def check_more(scan, roots, cache=None):
+    """the other languages (vorwatch-coderules-more)"""
+    global MORE
+    more = MORE = helper("vorwatch-coderules-more")
+    problem = more.self_test()
+    if problem:
+        scan.err("code", "self-test failed: " + problem)
+        return
+    kept = cache.get("more") if cache else None
+    if kept is not None:
+        for sev, where, what, folder, why, fix in kept:
+            MORE_ADVICE[what] = (why, fix)
+            scan.find("code", sev, where, what, folder=folder)
+        return
+    readers, markers = {}, {}
+    first, errors, whole = len(scan.finds), len(scan.errors), True
+    for root in roots:
+        todo = []
+        for base, dirs, names in scan.walk(root, "code"):
+            code_folders(scan, base, dirs, names)
+            for name in names:
+                lang = more.LANGS.get(os.path.splitext(name)[1].lower())
+                if not lang or name.endswith(("_test.go", "_spec.rb", "_test.rb", "_test.dart", "Test.java", "Tests.cs", "Test.kt")):
+                    continue
+                todo.append((os.path.join(base, name), lang))
+        for batch in batches(todo):
+            jobs, ready = {}, []
+            for path, lang in batch:
+                if scan.out_of_time("code"):
+                    return
+                text = scan.read(path, "code")
+                if not text or len(text) > 600000:
+                    continue
+                key = "l:%s:%s" % (lang, digest(text))
+                jobs[key] = ("lines", (text, lang))
+                ready.append((path, lang, text, key))
+            scan.cache.warm(jobs, scan.deadline - time.monotonic())
+            for path, lang, text, key in ready:
+                if scan.out_of_time("code"):
+                    return
+                lines = {(rule, line) for rule, line in scan.cache.one(key, jobs[key], scan)}
+                if lang in more.FOLLOWERS:
+                    name_, label = more.FOLLOWERS[lang]
+                    reader = readers.get(name_)
+                    if reader is None:
+                        reader = readers[name_] = more.Followed(name_)
+                        if reader.problem:
+                            scan.err("code", "self-test failed: " + reader.problem)
+                    app = app_of(path, root, markers)
+                    began = time.monotonic()
+                    got = reader.findings(app, path, text, lines, lang if label == "c" else label)
+                    whole = whole and time.monotonic() - began < 2.5   # a reader that ran out of time may find more next run
+                    for where, line, sev, what, why, fix in got:
+                        MORE_ADVICE[what] = (why, fix)
+                        scan.find("code", sev, "%s:%d" % (where, line), what, folder=app)
+                    continue
+                for rule, line in lines:
+                    sev, what, why, fix = more.INFO[rule]
+                    what = "%s [%s-%s]" % (what, lang, rule)
+                    MORE_ADVICE[what] = (why, fix)
+                    scan.find("code", sev, "%s:%d" % (path, line), what, folder=app_of(path, root, markers))
+    if cache and whole and not scan.stopped and len(scan.errors) == errors:
+        cache.put("more", [[f[1], f[2], f[3], scan.places[f][0]] + list(MORE_ADVICE[f[3]]) for f in scan.finds[first:]])
+
+
+def check_cross(scan, roots, cache=None):
+    """request input followed between functions and files, in its own process with a hard limit.
+    What it had no time for is said in the STAT line, so a small server is not alerted every day."""
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-taint")
+    if os.environ.get("VORWATCH_TAINT", "true") == "false" or not roots or not os.path.isfile(path):
+        return
+    budget = min(int(os.environ.get("VORWATCH_TAINT_SECONDS") or 20), int(scan.deadline - time.monotonic()) - 5)
+    rows = cache.get("cross") if cache else None
+    if rows is None:
+        if budget < 3:
+            scan.cross = "cross-file pass skipped, no time left"
+            return
+        try:
+            res = subprocess.run([sys.executable, "-I", path, "--json", "--seconds", str(budget)] + roots,
+                                 capture_output=True, text=True, errors="replace", timeout=budget + 5)
+            rows = json.loads(res.stdout)
+        except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+            scan.cross = "cross-file pass did not finish (%s)" % type(e).__name__
+            return
+        # a pass cut short by time or size is run again next time
+        if cache and not any(row[0] == "ERR" and re.search(r"limit|skipped|partly", row[2]) for row in rows):
+            cache.put("cross", rows)
+    seen = {os.path.normcase(os.path.normpath(f[2])) for f in scan.finds if f[0] == "code"}
+    for row in rows:
+        if row[0] == "FIND" and os.path.normcase(os.path.normpath(row[3])) not in seen:
+            what = "%s through another function" % row[4]
+            MORE_ADVICE[what] = ("a visitor can reach it", row[6])
+            scan.find("code", row[2], row[3], what)
+    gaps = [row[2] for row in rows if row[0] == "ERR"]
+    scan.cross = "cross-file pass: " + ("; ".join(gaps[:3]) if gaps else "complete")
+
+
+def check_external(scan, apps, live):
+    folders = []
+    for root in apps:
+        for base, dirs, files in scan.walk(root, "external"):
+            if any(m in files for m in APP_MARKERS) or ".git" in dirs:
+                folders.append(base)
+                dirs[:] = []
+    # running and reachable folders first; dormant ones are not worth the minute
+    order = {"public": 0, "local": 1, "unknown": 2}
+    levels = {f: live.level(f)[0] if live else "unknown" for f in folders}
+    folders = sorted((f for f in folders if levels[f] in order), key=lambda f: (order[levels[f]], f))
+    if not folders:
+        return
+    finds, scan.used, problems = engines.run_code(folders, scan.deadline, time.monotonic)
+
+    def same(path):
+        return os.path.normcase(os.path.abspath(path))
+
+    ours = {}   # path: [(line or 0, finding)]
+    for f in scan.finds:
+        if f[0] in ("secrets", "code"):
+            m = re.match(r"(.*?)(?::(\d+))?$", f[2])
+            ours.setdefault(same(m.group(1)), []).append((int(m.group(2) or 0), f))
+    added = {}
+    for folder, path, line, tool, rule, sev, secret in finds:
+        label = "%s (%s)" % (tool, rule)
+        match = [f for n, f in ours.get(same(path), [])
+                 if (f[0] == "secrets" and secret and n in (0, line)) or (f[0] == "code" and n == line and line)]
+        if match:   # ours stays; the other scanner is named beside it
+            scan.also.setdefault((match[0][0], match[0][2], match[0][3]), []).append(label)
+        else:
+            added.setdefault((folder, path, line, secret), []).append((sev, label))
+    for (folder, path, line, secret), got in added.items():
+        # secrets on one line are one secret; different code rules stay separate
+        for group in [got] if secret and line else [[g] for g in got]:
+            sev = min((s for s, _ in group), key=("HIGH", "MEDIUM", "LOW").index)
+            scan.find("external", sev, "%s:%d" % (path, line) if line else path,
+                      "reported by " + ", ".join(label for _, label in group), folder=folder)
+    for p in problems:
+        scan.err("external", p)
+
+
+# ---------------------------------------------------------------- ranking by exposure
+
+BACKUP_COPY = re.compile(r"(?i)(?:^|/)(?:backups?|bak|[^/]+\.bak|[^/]+[-_]backup[^/]*)/")
+
+
+def apply_context(scan, live, web, proof, logs):
+    """set each finding's severity from how exposed it is, and look for earlier requests; returns files proven served"""
+    ranked, served, proofs, wanted = [], 0, 0, {}
+    for f in scan.finds:
+        check, sev, where, what = f
+        folder, file, route = scan.places.get(f, (None, None, None))
+        note, new, patterns = "", sev, []
+        if file and web:
+            state, sentence = "untested", ""
+            if proof and proofs < MAX_PROOFS and not scan.out_of_time("proof"):
+                proofs += 1
+                state, sentence = context.prove(web, file)
+                if state == "served":
+                    new, note = "HIGH", sentence
+                    served += 1
+                    kind = what.replace(" in a web folder", "")
+                    if check == "files" and kind in ("archive", "notes or markdown") and web.publishes(file):
+                        new = "LOW"
+                        note += "; the web server is set to serve this file type from this folder, so it looks published on purpose"
+                elif state in ("blocked", "unrouted"):
+                    # a git credential on disk still matters if the code around it is live
+                    note = sentence
+                    if folder is None:
+                        new = "LOW"
+                elif web.servers:
+                    note = "not proven: " + sentence
+            target = context.probe_target(file)
+            isdir = os.path.isdir(file)
+            for url in {u[3] for u in web.urls(target or file)}:
+                path = urllib.parse.unquote(url)
+                # a flagged folder: anything asked for inside it counts
+                patterns.append("^" + re.escape(path[:path.rfind("/") + 1]) if isdir else "^" + re.escape(path) + "$")
+        exposure = "public"
+        if folder is not None and live and not note.startswith("PROVEN"):
+            exposure, sentence = live.level(folder)
+            new, note = context.rank(sev, exposure), sentence
+        if (folder is None or exposure == "unknown") and not note.startswith("PROVEN") and check in ("code", "env") and BACKUP_COPY.search(where.replace(os.sep, "/")):
+            new = "LOW" if sev == "HIGH" else sev
+            note = "a backup copy, and nothing seen runs it" + ("; " + note if note else "")
+        if logs and web and live and f in scan.web_only and new != "LOW":
+            since = context.unused_routes(web, live.proxied_ports(folder), scan.web_only[f])
+            if since:
+                new = "LOW"
+                note = "appears unused: no successful call to %s in the web logs since %s%s" % (
+                    ", ".join(scan.web_only[f]), since, "; " + note if note else "")
+        if route and (exposure == "public" or check == "admin") and context.route_pattern(route):
+            patterns = [context.route_pattern(route)]
+        g = (check, new, where, what)
+        if note.startswith("PROVEN"):
+            scan.exposure[g] = "served"
+        elif folder is not None and live:
+            scan.exposure[g] = exposure
+        elif file and web and state == "blocked":
+            scan.exposure[g] = "blocked"
+        else:
+            scan.exposure[g] = "unknown"
+        ranked.append(g)
+        scan.notes[g] = note
+        if check == "env" and scan.exposure[g] == "dormant":
+            scan.lower.add((check, where, what))   # nothing reads it until the folder runs; it is ranked again then
+        if patterns:
+            src = re.sub(r":\d+$", "", where)
+            since = os.path.getmtime(src) if os.path.exists(src) else None
+            wanted[g] = ("|".join(sorted(patterns)), since)
+    scan.finds = ranked
+    if logs and web and wanted:
+        scan.tries = context.tried(web, wanted)
+    return served
+
+
+# ---------------------------------------------------------------- proof of fix
+
+def key_of(check, where, what):
+    """stable across runs: line numbers and changing detail do not make a finding new"""
+    if check == "code":
+        where = re.sub(r":\d+$", "", where)
+    what = "also unset" if what.startswith("also unset") else what.replace(" (it is set today)", "")
+    return "\t".join((check, where, what))
+
+
+def day(ago):
+    return time.strftime("%Y-%m-%d", time.localtime(time.time() - ago * 86400))
+
+
+def update_ledger(path, finds, failed_checks, scanned, urls, allowed_now=lambda f: False):
+    """remember findings; one that is gone after a complete check of its place is fixed and verified"""
+    try:
+        with open(path, encoding="utf-8") as f:
+            ledger = json.load(f)
+    except FileNotFoundError:
+        ledger = {}
+    today = day(0)
+    now = {key_of(c, w, t): (c, s, w, t) for c, s, w, t in finds}
+    for key, (check, sev, where, what) in now.items():
+        old = ledger.get(key) or {}
+        first = today if old.get("fixed") else old.get("first", today)
+        ledger[key] = {"check": check, "sev": sev, "where": where, "what": what, "first": first, "fixed": None}
+    # allowed since it was recorded: forgotten, not "fixed"
+    for key in [k for k, e in ledger.items() if not e.get("fixed") and allowed_now((e["check"], e["sev"], e["where"], e["what"]))]:
+        del ledger[key]
+    for key, e in ledger.items():
+        # another scanner may simply not have run, so its findings are never called fixed
+        if key in now or e.get("fixed") or e["check"] in failed_checks or e["check"] == "external":
+            continue
+        place = re.sub(r":\d+$", "", e["where"])
+        if e["check"] == "admin":
+            if e["where"] not in urls:
+                continue          # no longer tested, so nothing is proven
+        elif e["check"] != "rootrun" and os.path.exists(place) and not any(context.inside(context.norm(place), r) for r in scanned):
+            continue              # the place is no longer scanned
+        e["fixed"] = today
+    for key in [k for k, e in ledger.items() if e.get("fixed") and e["fixed"] < day(365)]:
+        del ledger[key]
+    with open(path + ".new", "w", encoding="utf-8") as f:
+        json.dump(ledger, f)
+    os.replace(path + ".new", path)
+    return ["\t".join(("FIXED", e["check"], e["where"], e["what"], e["fixed"], e["first"]))
+            for _, e in sorted(ledger.items()) if e.get("fixed") and e["fixed"] >= day(30)]
+
+
+# ---------------------------------------------------------------- JSON export for the dashboard
+
+def write_private(path, text):
+    """replace a file that only its owner can read"""
+    tmp = path + ".new"
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def export_json(folder, scan, shown, fixed, ledger):
+    """app-scan.json is the latest result; app-history.jsonl gets one line of counts per scan. No secret values."""
+    try:
+        with open(ledger, encoding="utf-8") as f:
+            known = json.load(f)
+    except (OSError, ValueError):
+        known = {}
+    finds = []
+    for g in shown:
+        check, sev, where, what = g
+        why, fix = advice(what)
+        finds.append({"check": check, "sev": sev, "where": where, "what": what, "why": why, "fix": fix,
+                      "exposure": scan.exposure.get(g, "unknown"), "note": clean(scan.notes.get(g) or ""),
+                      "tried": clean(scan.tries.get(g) or ""),
+                      "first": (known.get(key_of(check, where, what)) or {}).get("first", "")})
+    done = [dict(zip(("check", "where", "what", "fixed", "first"), l.split("\t")[1:])) for l in fixed]
+    errors = [{"check": c, "message": m} for c, m in scan.errors]
+    now = int(time.time())
+    extra = [] if os.environ.get("VORWATCH_SHOW_EXTRA_TIER") == "true" else [x for x in finds if is_extra(x["note"])]
+    finds = [x for x in finds if x not in extra]
+    write_private(os.path.join(folder, "app-scan.json"),
+                  json.dumps({"version": 1, "time": now, "tested": scan.tested, "findings": finds, "fixed": done, "errors": errors,
+                              "extraTier": {"count": len(extra), "see": "vorwatch app --extra-tier", "findings": extra}}))
+    path = os.path.join(folder, "app-history.jsonl")
+    try:
+        with open(path, encoding="utf-8") as f:
+            history = f.read().splitlines()[-999:]
+    except FileNotFoundError:
+        history = []
+    count = {s: sum(1 for x in finds if x["sev"] == s) for s in ("HIGH", "MEDIUM", "LOW")}
+    history.append(json.dumps({"time": now, "high": count["HIGH"], "medium": count["MEDIUM"], "low": count["LOW"],
+                               "fixed": len(done), "errors": len(errors)}))
+    write_private(path, "\n".join(history) + "\n")
+
+
+# ---------------------------------------------------------------- admin URLs
+
+def anonymous_get(url, host_header, timeout):
+    """status code of one GET to a loopback address: no credentials, no redirects, no proxy"""
+    u = urllib.parse.urlsplit(url)
+    if u.scheme not in ("http", "https") or u.hostname not in ("localhost", "127.0.0.1", "::1"):
+        raise ValueError("only http(s) URLs on localhost, 127.0.0.1 or [::1] are requested")
+    if u.username or u.password:
+        raise ValueError("the URL contains credentials")
+    port = u.port or (443 if u.scheme == "https" else 80)
+    sock = socket.create_connection((u.hostname, port), timeout)
+    try:
+        if u.scheme == "https":
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE   # loopback: the certificate is for the public name
+            sock = ctx.wrap_socket(sock, server_hostname=host_header or u.hostname)
+        conn = http.client.HTTPConnection(u.hostname, port, timeout=timeout)
+        conn.sock = sock
+        path = (u.path or "/") + ("?" + u.query if u.query else "")
+        conn.request("GET", path, headers={"Host": host_header or u.netloc, "User-Agent": "vorwatch-appscan"})
+        return conn.getresponse().status
+    finally:
+        sock.close()
+
+
+def check_admin(scan, entries):
+    for entry in entries:
+        if scan.out_of_time("admin"):
+            return
+        url, _, host = entry.partition("|")
+        shown = url.split("?")[0] + (" (host %s)" % host if host else "")
+        shown = re.sub(r"//[^/@]*@", "//", shown)
+        try:
+            status = anonymous_get(url, host, 8)
+        except Exception as e:
+            scan.err("admin", "%s could not be tested (%s)" % (shown, str(e)[:80]))
+            continue
+        if 200 <= status < 300:
+            scan.find("admin", "HIGH", shown, "answers %d to a request without credentials" % status,
+                      route=urllib.parse.urlsplit(url).path or "/")
+        elif not (300 <= status < 400 or status in (401, 403)):
+            scan.err("admin", "%s could not be tested (answered %d, expected a refusal)" % (shown, status))
+
+
+# ---------------------------------------------------------------- self-test
+
+def write(base, rel, text):
+    path = os.path.join(base, rel)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
+
+
+class Canary(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200 if self.path == "/open" else 401)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *a):
+        pass
+
+
+def self_test():
+    """returns {check: None if it works, else why not}. Canary strings are assembled so this file never matches."""
+    result = {}
+    tmp = tempfile.mkdtemp(prefix="vorwatch-appscan-")
+    bad, good = os.path.join(tmp, "bad"), os.path.join(tmp, "good")
+
+    def run(check, fn, root, *extra):
+        s = Scan(20, 1000, os.path.join(tmp, "nosys"))
+        fn(s, [root], *extra)
+        return s
+
+    def verdict(check, hit, quiet):
+        if hit.errors or quiet.errors:
+            result[check] = (hit.errors + quiet.errors)[0][1]
+        elif not hit.finds:
+            result[check] = "a planted problem was not found"
+        elif quiet.finds:
+            result[check] = "a clean example was flagged"
+        else:
+            result[check] = None
+
+    try:
+        token = "gh" + "p_" + "A1" * 18
+        write(bad, "s/.git/config", "[remote \"origin\"]\n url = https://" + token + "@host.invalid/a.git\n")
+        write(good, "s/.git/config", "[remote \"origin\"]\n url = git@host.invalid:a.git\n")
+        write(bad, "w/app.js", "var t = '" + token + "';\n")
+        write(good, "w/app.js", "var t = getToken();\n")
+        hit = run("secrets", check_git, bad)
+        web = run("secrets", check_web_secrets, os.path.join(bad, "w"))
+        quiet = run("secrets", check_git, good)
+        q2 = run("secrets", check_web_secrets, os.path.join(good, "w"))
+        quiet.finds += q2.finds
+        quiet.errors += q2.errors + web.errors
+        if not web.finds:
+            hit.finds = []
+        verdict("secrets", hit, quiet)
+
+        write(bad, "e/package.json", "{}")
+        write(bad, "e/.env", "OTHER=1\n")
+        write(bad, "e/a.js", "if (x !== process.env.ADMIN_SECRET) deny();\n")
+        write(good, "e/package.json", "{}")
+        write(good, "e/.env", "ADMIN_SECRET=set\n")
+        write(good, "e/a.js", "if (x !== process.env.ADMIN_SECRET) deny();\n")
+        verdict("env", run("env", check_env, os.path.join(bad, "e"), []), run("env", check_env, os.path.join(good, "e"), []))
+
+        write(bad, "f/site.bak", "x")
+        write(good, "f/index.html", "x")
+        write(good, "f/.well-known/security.txt", "x")
+        verdict("files", run("files", check_public_files, os.path.join(bad, "f")), run("files", check_public_files, os.path.join(good, "f")))
+        write(bad, "r/etc/crontab", "* * * * * root /srv/job.sh\n")
+        write(bad, "r/srv/job.sh", "x")
+        write(good, "r/etc/crontab", "* * * * * nobody /srv/job.sh\n")
+        write(good, "r/srv/job.sh", "x")
+        as_user = lambda p: os.stat_result((0o100755, 0, 0, 1, 1000 if p.endswith("job.sh") else 0, 0, 0, 0, 0, 0))
+        hit, quiet = Scan(20, 1000, os.path.join(bad, "r")), Scan(20, 1000, os.path.join(good, "r"))
+        check_root_runs(hit, st=as_user)
+        check_root_runs(quiet, st=as_user)
+        verdict("rootrun", hit, quiet)
+        result["code"] = coderules.self_test() or jsflow.self_test()
+    except Exception as e:
+        for c in ("secrets", "env", "files", "code", "rootrun"):
+            result.setdefault(c, "%s: %s" % (type(e).__name__, str(e)[:80]))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    server = None
+    try:
+        server = http.server.HTTPServer(("127.0.0.1", 0), Canary)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        base = "http://127.0.0.1:%d" % server.server_address[1]
+        hit, quiet = Scan(20, 1), Scan(20, 1)
+        check_admin(hit, [base + "/open"])
+        check_admin(quiet, [base + "/closed"])
+        verdict("admin", hit, quiet)
+    except Exception as e:
+        result["admin"] = "%s: %s" % (type(e).__name__, str(e)[:80])
+    finally:
+        if server:
+            server.shutdown()
+            server.server_close()
+    for check, test in (("context", test_context), ("proof", test_proof)):
+        tmp = tempfile.mkdtemp(prefix="vorwatch-appscan-")
+        try:
+            result[check] = test(tmp)
+        except Exception as e:
+            result[check] = "%s: %s" % (type(e).__name__, str(e)[:80])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    return result
+
+
+def test_context(tmp):
+    write(tmp, "srv/live/app.js", "x")
+    write(tmp, "srv/old/app.js", "x")
+    write(tmp, "proc/7/cmdline", "node\0app.js\0")
+    write(tmp, "proc/7/cwd", os.path.join(tmp, "srv", "live"))
+    write(tmp, "proc/7/fd/3", "socket:[55]")
+    write(tmp, "proc/net/tcp", "head\n 0: 00000000:0BB8 00000000:0000 0A 0 0 0 0 0 55\n")
+    keep = os.environ.pop("VORWATCH_DOCKER", None)
+    try:
+        live = context.Live(tmp)
+    finally:
+        if keep is not None:
+            os.environ["VORWATCH_DOCKER"] = keep
+    got = [live.level(os.path.join(tmp, "srv", d))[0] for d in ("live", "old")]
+    return None if got == ["public", "dormant"] else "ranking is wrong (%s)" % ", ".join(got)
+
+
+class Site(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        ok = self.path == "/open.env"
+        self.send_response(200 if ok else 403)
+        self.send_header("Content-Length", "3" if ok else "0")
+        self.end_headers()
+        if ok:
+            self.wfile.write(b"A=1")
+
+    def log_message(self, *a):
+        pass
+
+
+def test_proof(tmp):
+    server = http.server.HTTPServer(("127.0.0.1", 0), Site)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        write(tmp, "site/open.env", "A=1")
+        write(tmp, "site/shut.env", "A=1")
+        web = context.Web(os.path.join(tmp, "nosys"))
+        web.servers = [{"names": ["canary.invalid"], "listens": [(server.server_address[1], False)],
+                        "maps": [("/", context.norm(os.path.join(tmp, "site")), False)]}]
+        got = [context.prove(web, os.path.join(tmp, "site", n))[0] for n in ("open.env", "shut.env")]
+        return None if got == ["served", "blocked"] else "served/blocked is wrong (%s)" % ", ".join(got)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+# ---------------------------------------------------------------- main
+
+def web_roots_from_config(sys_root):
+    roots = []
+    for pat in ("/etc/nginx/nginx.conf", "/etc/nginx/conf.d/*.conf", "/etc/nginx/sites-enabled/*", "/etc/apache2/sites-enabled/*", "/etc/httpd/conf.d/*.conf"):
+        for f in glob.glob(sys_root + pat):
+            try:
+                text = open(f, errors="replace").read(MAX_READ)
+            except OSError:
+                continue
+            roots += re.findall(r"^\s*(?:root|alias|DocumentRoot)\s+[\"']?(/[^;\"'\s$]+)", text, re.M)
+    roots.append("/var/www")
+    return [sys_root + r for r in roots if os.path.isdir(sys_root + r) and r != "/"]
+
+
+def outermost(paths):
+    out = []
+    for p in sorted({os.path.realpath(p) for p in paths}, key=len):
+        if not any(p == o or p.startswith(o + os.sep) for o in out):
+            out.append(p)
+    return out
+
+
+def existing(scan, check, value):
+    found = []
+    for p in value.split():
+        if os.path.isdir(p):
+            found.append(p)
+        else:
+            scan.err(check, "configured folder %s does not exist or cannot be opened" % p)
+    return found
+
+
+def allowed(path):
+    if not path or not os.path.exists(path):
+        return [], None
+    try:
+        with open(path, encoding="utf-8") as f:
+            return [l.strip() for l in f if l.strip() and not l.startswith("#")], None
+    except (OSError, UnicodeError):
+        return [], "the allowlist %s could not be read" % path
+
+
+def tier_of(scan, f, texts):
+    if (f[0], f[2], f[3]) in scan.lower:
+        return "extra"
+    m = re.match(r"^(.*):(\d+)$", f[2]) if f[0] == "code" else None
+    if not m:
+        return "default"
+    if m.group(1) not in texts:
+        try:
+            with open(m.group(1), encoding="utf-8", errors="replace") as h:
+                texts[m.group(1)] = h.read(1024 * 1024).split("\n")
+        except OSError:
+            texts[m.group(1)] = []
+    if jsflow.EXTRA_MARK in f[3]:
+        return "extra"
+    return coderules.tier(m.group(1), int(m.group(2)), f[3], texts[m.group(1)])
+
+
+STDIO_SERVER = re.compile(r"\bStdioServerTransport\b")
+LISTENS = re.compile(r"\.listen\(|createServer\(|\bSSEServerTransport\b|HTTPServerTransport\b")
+
+
+def stdio_only(path):
+    """True for an MCP server that only talks over stdio, and for a file only such a server loads"""
+    folder, base = os.path.split(path)
+    name = os.path.splitext(base)[0]
+    wanted = re.compile(r"""(?:require\(|import\(|from)\s*['"]\./%s(?:\.[cm]?js)?['"]""" % re.escape(name))
+    texts = {}
+    try:
+        for other in sorted(os.listdir(folder))[:200]:
+            if other.endswith((".js", ".cjs", ".mjs", ".ts")):
+                with open(os.path.join(folder, other), encoding="utf-8", errors="replace") as h:
+                    texts[other] = h.read(600000)
+    except OSError:
+        return False
+    own = texts.get(base, "")
+    users = [t for n, t in texts.items() if n != base and wanted.search(t)]
+    if LISTENS.search(own) or any(LISTENS.search(t) or not STDIO_SERVER.search(t) for t in users):
+        return False
+    return bool(users) or bool(STDIO_SERVER.search(own))
+
+
+def lower_stdio(scan):
+    """a page load chosen by the AI tool that runs a stdio server is real, but no visitor can send it"""
+    for i, f in enumerate(scan.finds):
+        m = re.match(r"^(.*):\d+$", f[2])
+        if f[0] != "code" or f[1] != "HIGH" or not f[3].endswith("[headless browser]") or not m or not stdio_only(m.group(1)):
+            continue
+        new = (f[0], "MEDIUM") + f[2:]
+        note = scan.notes.pop(f, None)
+        scan.notes[new] = "reached by the AI tool that runs this server over stdio, not by web visitors" + ("; " + note if note and note != "-" else "")
+        if f in scan.tries:
+            scan.tries[new] = scan.tries.pop(f)
+        scan.finds[i] = new
+
+
+def is_extra(note):
+    return str(note).startswith("extra tier")
+
+
+def scan_all(ledger=""):
+    """returns the report lines"""
+    env = os.environ.get
+    out = []
+    tests = self_test()
+    for c in CHECKS:
+        if tests.get(c, "not run") is None:
+            out.append("OK\tself-test %s" % c)
+        else:
+            out.append("ERR\t%s\tself-test failed: %s" % (c, clean(tests.get(c, "not run"))))
+    works = {c for c in CHECKS if tests.get(c, "not run") is None}
+
+    sys_root = env("VORWATCH_SYS_ROOT", "")
+    scan = Scan(int(env("VORWATCH_APP_TIMEOUT") or 300), int(env("VORWATCH_APP_MAX_FILES") or 200000), sys_root)
+    web_conf = live = None
+    try:
+        web_conf = context.Web(sys_root)
+        if "context" in works:
+            live = context.Live(sys_root, web_conf)
+            for p in sorted(set(live.problems)):
+                scan.err("context", p + ", so severity was not lowered for folders that look unused")
+    except Exception as e:
+        scan.err("context", "what is running could not be worked out: %s: %s" % (type(e).__name__, str(e)[:80]))
+
+    scan.cache = FileCache(ledger)
+    apps_cfg = env("VORWATCH_APP_DIRS", "")
+    if apps_cfg:
+        apps = existing(scan, "env", apps_cfg)
+    else:
+        apps = [sys_root + d for d in ("/srv", "/opt", "/var/www", "/home", "/root") if os.path.isdir(sys_root + d)]
+
+    web_cfg = env("VORWATCH_WEB_ROOTS", "")
+    if web_cfg == "none":
+        web = []
+    elif web_cfg:
+        web = existing(scan, "files", web_cfg)
+    else:
+        web = web_roots_from_config(sys_root)
+    web, apps = outermost(web), outermost(apps)
+    if not web and web_cfg != "none":
+        scan.err("files", "no web folder found, so public files and web secrets were not checked (set VORWATCH_WEB_ROOTS, or \"none\")")
+    if not apps:
+        scan.err("env", "no application folder found (set VORWATCH_APP_DIRS)")
+
+    urls_cfg = env("VORWATCH_ADMIN_URLS", "").split()
+    if not urls_cfg:
+        scan.err("admin", "no admin URLs are configured, so none were tested (set VORWATCH_ADMIN_URLS, or \"none\")")
+
+    cache = None
+
+    def code_cache():
+        nonlocal cache
+        cache = cache or CodeCache(scan, apps, ledger)
+        return cache
+
+    # quick checks first, so a slow folder tree cannot starve them
+    jobs = [
+        ("admin", lambda: check_admin(scan, [u for u in urls_cfg if u != "none"])),
+        ("files", lambda: check_public_files(scan, web)),
+        ("secrets", lambda: check_web_secrets(scan, web)),
+        ("secrets", lambda: check_git(scan, outermost(apps + web))),
+        ("files", lambda: check_tracked_notes(scan, web)),
+        ("secrets", lambda: check_env_modes(scan, apps, web=web)),
+        ("rootrun", lambda: check_root_runs(scan)),
+        ("env", lambda: check_env(scan, apps, env("VORWATCH_APP_ENV_FILES", "").split(), live)),
+        ("code", lambda: check_code(scan, apps, env("VORWATCH_APP_ENV_FILES", "").split())),
+        ("code", lambda: check_more(scan, apps, code_cache())),
+        ("code", lambda: check_custom(scan, apps, env("VORWATCH_CUSTOM_RULES", ""))),
+        ("code", lambda: check_cross(scan, apps, code_cache())),
+    ]
+    for check, job in jobs:
+        if check not in works:
+            continue
+        try:
+            job()
+        except Exception as e:
+            scan.err(check, "the check crashed: %s: %s" % (type(e).__name__, str(e)[:80]))
+
+    scan.cache.save(scan.stopped)
+    if env("VORWATCH_APP_EXTERNAL", "true") != "false":
+        try:
+            check_external(scan, apps, live)
+        except Exception as e:
+            scan.err("external", "the check crashed: %s: %s" % (type(e).__name__, str(e)[:80]))
+    scan.tested = {"web": len(web), "apps": len(apps), "admin": len([u for u in urls_cfg if u != "none"])}
+    served = 0
+    failed_checks = {c for c, _ in scan.errors}   # before ranking: a proof that ran out of time does not undo a scan
+    try:
+        proof = env("VORWATCH_APP_PROOF", "true") != "false" and "proof" in works
+        # proof requests are quick and loopback only: give them their own few seconds
+        scan.deadline = max(scan.deadline, time.monotonic() + 15)
+        scan.files_left = max(scan.files_left, 1)
+        served = apply_context(scan, live, web_conf, proof, env("VORWATCH_APP_LOGS", "true") != "false")
+    except Exception as e:
+        scan.err("context", "ranking crashed: %s: %s" % (type(e).__name__, str(e)[:80]))
+
+    allow, problem = allowed(env("VORWATCH_APP_ALLOW", ""))
+    if problem:
+        scan.err("files", problem)
+    lower_stdio(scan)
+    matches = lambda f: any(fnmatch.fnmatchcase("%s %s %s" % (f[0], f[2], f[3]), g) for g in allow)
+    fixed = []
+    if ledger:
+        try:
+            urls = set()
+            for entry in urls_cfg:
+                url, _, host = entry.partition("|")
+                urls.add(re.sub(r"//[^/@]*@", "//", url.split("?")[0] + (" (host %s)" % host if host else "")))
+            fixed = update_ledger(ledger, [f for f in scan.finds if not matches(f)], failed_checks, [context.norm(p) for p in web + apps], urls, matches)
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            scan.err("app", "the record of earlier findings could not be used, so fixes are not tracked (%s)" % str(e)[:80])
+
+    shown, hidden, count, texts = [], 0, {}, {}
+    order = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
+    for f in sorted(set(scan.finds), key=lambda f: (order[f[1]], f[0], f[2], f[3])):
+        line = "%s %s %s" % (f[0], f[2], f[3])
+        if any(fnmatch.fnmatchcase(line, g) for g in allow):
+            hidden += 1
+            continue
+        key = (f[0], tier_of(scan, f, texts))   # the extra tier never takes a default result's place
+        count[key] = count.get(key, 0) + 1
+        if count[key] <= MAX_PER_CHECK:   # HIGH sorts before LOW
+            shown.append(f)
+            if key[1] == "extra":
+                note = scan.notes.get(f)
+                scan.notes[f] = coderules.EXTRA_NOTE + ("; " + note if note and note != "-" else "")
+    for f in shown:
+        also = scan.also.get((f[0], f[2], f[3]))
+        if also:
+            note = scan.notes.get(f)
+            scan.notes[f] = (note + "; " if note and note != "-" else "") + "same line also reported by " + ", ".join(sorted(set(also)))
+        why, fix = advice(f[3])
+        out.append("\t".join(("FIND",) + f + (why, fix, clean(scan.notes.get(f) or "-"), clean(scan.tries.get(f) or "-"))))
+    for (c, tier), n in count.items():
+        if n > MAX_PER_CHECK:
+            out.append("FIND\t%s\tLOW\t-\t%d more %s finding(s) not listed\tonly the first %d are shown\tfix those, then run again\t%s\t-"
+                       % (c, n - MAX_PER_CHECK, c, MAX_PER_CHECK, coderules.EXTRA_NOTE if tier == "extra" else "-"))
+    out += fixed
+    if ledger:
+        try:
+            export_json(os.path.dirname(os.path.abspath(ledger)), scan, shown, fixed, ledger)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+            scan.err("app", "the results for the dashboard could not be saved (%s)" % str(e)[:80])
+    for c, m in scan.errors:
+        out.append("ERR\t%s\t%s" % (c, m))
+    left = sorted((p, w) for p, w in scan.excluded.items() if w)
+    for path, why in left[:50]:
+        out.append("STAT\tcode rules skipped %s: %s" % (clean(path), why))
+    if len(left) > 50:
+        out.append("STAT\tcode rules skipped %d more file(s), not listed" % (len(left) - 50))
+    out.append("STAT\t%d web folder(s), %d application folder(s), %d admin URL(s), %d allowlisted, %d file(s) proven served%s" %
+               (len(web), len(apps), len([u for u in urls_cfg if u != "none"]), hidden, served,
+                (", also ran " + " and ".join(scan.used) if scan.used else "") + ("; " + scan.cross if scan.cross else "")
+                + ("; code not read in " + skipped_note(scan) if scan.skipped else "")))
+    return out
+
+
+# ---------------------------------------------------------------- text output and changes since last run
+
+def main(argv):
+    def option(name):
+        return argv[argv.index(name) + 1] if name in argv[:-1] else ""
+
+    text, only_new, snapshot = "--text" in argv, "--new" in argv, option("--snapshot")
+    gc.set_threshold(50000, 20, 20)   # large syntax trees: the default passes cost more than they free
+    lines = scan_all(option("--ledger"))
+    if option("--raw"):   # the same results for Vorwatch's own files, whatever is printed
+        with open(option("--raw"), "w", encoding="utf-8", newline="\n") as f:
+            f.write("".join(l + "\n" for l in lines))
+    rows = [l.split("\t") for l in lines]
+    finds = [r for r in rows if r[0] == "FIND"]
+    errors = [r for r in rows if r[0] == "ERR"]
+    old, gone = {}, []
+    if snapshot:
+        try:
+            with open(snapshot, encoding="utf-8") as f:
+                old = dict(l.rstrip("\n").rsplit("\t", 1) for l in f if l.count("\t") >= 3)
+        except FileNotFoundError:
+            pass
+        now = {key_of(r[1], r[3], r[4]): r[2] for r in finds}
+        fresh = [r for r in finds if old.get(key_of(r[1], r[3], r[4])) != r[2]]
+        if errors:   # a partial scan cannot say something went away
+            now = dict(old, **now)
+        else:
+            gone = [k for k in old if k not in now]
+        try:
+            with open(snapshot, "w", encoding="utf-8") as f:
+                f.write("".join("%s\t%s\n" % kv for kv in sorted(now.items())))
+        except OSError as e:
+            errors.append(["ERR", "app", "the list of earlier findings could not be saved (%s)" % e])
+        if only_new:
+            finds = fresh
+    if not text:
+        print("\n".join(lines))
+        return 0
+    held = 0
+    if "--extra-tier" not in argv and os.environ.get("VORWATCH_SHOW_EXTRA_TIER") != "true":
+        held = sum(1 for r in finds if is_extra(r[7]))
+        finds = [r for r in finds if not is_extra(r[7])]
+    for _, check, sev, where, what, why, fix, note, tries in finds:
+        print("  %-6s %s - %s: %s%s" % (sev, check, where, what, "" if note == "-" else "  [%s]" % note))
+        print("         why it matters: %s" % why)
+        print("         how to fix:     %s" % fix)
+        if tries != "-":
+            print("         has anyone tried it: %s" % tries)
+    for _, check, where, what, when, first in (r for r in rows if r[0] == "FIXED"):
+        print("  FIXED  %s - %s: %s (verified %s, first seen %s)" % (check, where, what, when, first))
+    if only_new:
+        for k in sorted(gone):
+            print("  GONE   %s" % k.replace("\t", " - "))
+    for r in errors:
+        print("  NOT CHECKED  %s: %s" % (r[1], r[2]))
+    for r in rows:
+        if r[0] == "STAT":
+            print("checked: " + r[1])
+    if held:
+        print("%d more result(s) in the extra tier (lower precision, not shown). See them: vorwatch app --extra-tier" % held)
+    if not finds and not errors:
+        print("  nothing new since the last run" if only_new and old else
+              "  nothing in the default tier" if held else "  nothing found")
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # file, advisory and model text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    if set(sys.argv[1:]) & {"--help", "-h"}:
+        print(__doc__)
+        sys.exit(0)
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Exception as e:
+        print("ERR\tapp\tthe application scan crashed: %s: %s" % (type(e).__name__, str(e)[:80]))
+        sys.exit(1 if "--text" in sys.argv else 0)

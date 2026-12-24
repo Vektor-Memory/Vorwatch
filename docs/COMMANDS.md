@@ -1,0 +1,196 @@
+# Commands
+
+Most commands read `/etc/vorwatch/vorwatch.conf` first. `vorwatch help` prints the short list. Run them with `sudo` on a server, so they use the same data folder as root's cron job.
+
+## CVE history, fix commands and VEX
+
+```
+vorwatch history [--json|--csv]   found and gone dates per CVE and package
+vorwatch fix [CVE]                the upgrade command to copy; nothing is run
+vorwatch vex openvex|cyclonedx    VEX document for other tools
+```
+
+The history starts with the first completed package check after this version. `gone` means a completed check no longer
+finds it. `not_checked` means the latest run could not look. A command is printed only when a fixed version is known and
+the package name and version are plain; Debian and Ubuntu system packages record no fixed version, so none is printed.
+
+Each CVE is also marked `running` (a process had a file of the package loaded at the last check), `installed only` or
+`not known`. `installed only` is said only for compiled system packages when every process could be read, which normally
+needs the check to run as root. Interpreted libraries are `not known` unless a native part of them is loaded.
+
+VEX status is `affected` for an open match, `under_investigation` when the latest check could not look, and otherwise
+what you decided with `vorwatch triage` or in the dashboard. Not running never makes anything `not_affected`.
+Entries that are gone are left out.
+
+## Daily use
+
+| Command | What it does |
+|---|---|
+| `vorwatch baseline` | Record ports, processes and file hashes as known good |
+| `vorwatch check` | Run all checks, record alerts, send configured notices |
+| `vorwatch report [--range all\|today\|24h\|7d] [--json] [--email]` | Show results. `--email` sends instead of printing |
+| `vorwatch status` | Is the monitor itself set up |
+| `vorwatch install` | Add the cron jobs |
+| `vorwatch uninstall [--purge]` | Remove the cron jobs and installed files; `--purge` also deletes settings and data |
+| `vorwatch version` / `vorwatch help` | Version and usage |
+
+## Applications and software
+
+| Command | What it does |
+|---|---|
+| `vorwatch app [--new] [--extra-tier]` | What in your apps can be reached here, and how to fix it. `--new` shows changes only |
+| `vorwatch libs` | Check lockfiles and installed libraries against OSV.dev |
+| `vorwatch software` | Check installed tools and Docker images against end-of-life dates |
+| `vorwatch posture` | Server and container config, CI and git, risky dependencies, your sites, attack paths, a second secret pass, image and download integrity, and any cloud checks you switched on. Name-and-value secret guesses are in the extra tier (`vorwatch report --extra-tier`) |
+| `vorwatch quantum` | Post-quantum readiness of SSH and your https sites. Information only |
+| `vorwatch taint FOLDER... [--json] [--seconds N]` | Follow request input across files |
+| `vorwatch data PATH... [--web FOLDER] [--min N] [--json] [--seconds N]` | Find personal data and card numbers in files. Reports file and kind, never values |
+| `vorwatch image --pull IMAGE [--list] [--out F] [--platform OS/ARCH] [--dockerfile PATH]` | Fetch an image from a registry and scan it. Off until `vorwatch cloud on registry-pull`. Digests are checked; signatures are not. A remote registry cannot send the download to a loopback, private or metadata address (a registry on your own network may point back to itself) |
+| `vorwatch verify image IMAGE` | cosign signature, with `--key` or `--identity` and `--issuer`. Needs cosign and `vorwatch cloud on signature-verify`. Without cosign the image is reported as not verified |
+| `vorwatch verify release FILE` | The same, plus `--bundle B`, or `--signature S` with `--key`. Without cosign, a plain signature and public key are checked with openssl |
+| `vorwatch image IMAGE.tar [--list] [--dockerfile PATH]` | Packages in an image made with `docker save`, or an OCI layout tar (tried on test files only). `--list` makes no outside call. Fedora and Amazon Linux advisories need `vorwatch cloud on rpm-advisories`. CentOS system packages are not checked |
+| `vorwatch probe https://your-site` | Setup checks on a site listed in `VORWATCH_PROBE_SITES` |
+
+## Server
+
+| Command | What it does |
+|---|---|
+| `vorwatch iam` | Users, sudo rules, SSH keys, powerful groups |
+| `vorwatch iam cloud FILE.json...` | Read exported cloud IAM files. Nothing is called |
+| `vorwatch k8s files` / `vorwatch k8s live` | Check manifests and Terraform, or a cluster through your `kubectl` |
+| `vorwatch rules test FILE.json` / `vorwatch rules run FILE.json FOLDER` | [Your own code rules](RULES.md): test them, then run them |
+| `vorwatch tracee [LOG]` | Detections in the event log of Aqua Tracee, if you installed and run it ([setup](TRACEE.md)) |
+| `vorwatch runtime [SCAN...]` | Which programs listen, run as root, or run from deleted or temporary files |
+| `vorwatch rules` | Show addresses with many matching log lines |
+| `vorwatch rules --simulate FILE nginx\|ssh\|sudo` | Try the rules on an old log |
+| `vorwatch rules --explain ADDRESS` | Show the counted lines |
+
+## Results
+
+| Command | What it does |
+|---|---|
+| `vorwatch triage [SCAN...] [--json] [--top N] [--fail-on SEV]` | One ranked list. With no file, uses the latest results |
+| `vorwatch triage ignore ID --days N --reason "why"` | Set a finding aside for a time |
+| `vorwatch triage false-alarm ID --reason "why" [--report FILE]` | Mark a false alarm. With `--report`, also write a redacted file you can send yourself. Nothing is uploaded |
+| `vorwatch triage decide ID PACKAGE STATE --detail TEXT [--expires YYYY-MM-DD]` | Record a judgement (`not_affected`, `false_positive`, `resolved`, `accepted`, `in_triage`, `exploitable`) |
+| `vorwatch triage import-vex VEX.cdx.json` | Import VEX decisions |
+| `vorwatch confirm [SCAN...] [--yes]` | Does a finding's address answer? Listed loopback sites only; `--yes` makes the requests |
+| `vorwatch opinion FILE [--number N] [--out F] [--dry-run]` | Your model's second opinion and patch, to a new file, never applied |
+| `vorwatch evidence [SCAN...] [--format text\|md\|html] [--out F]` | Evidence report: summary, actions, findings, what was not checked, accepted risks |
+| `vorwatch evidence bundle [--out NEW_FOLDER] [--no-sbom]` | Action plan CSV (POA&M style), vulnerability handling log, SBOM, incident report template and a CIS, PCI DSS, CRA and DORA topic map. Helps gather evidence; shows no compliance. Exit 2 when something was not checked |
+| `vorwatch attest ARTIFACT [--source FOLDER] [--builder ID] [--build-type URI] [--out F] [--sign --key K]` | in-toto statement with SLSA provenance fields, written after the build (claims no SLSA level). Signed only with your installed cosign and your key, with no transparency-log upload |
+| `vorwatch slim [--all] [--json]` | Debian and Ubuntu: installed packages nothing depends on and no process uses. Suggestions only; nothing is removed. Run with sudo to see every process |
+| `vorwatch schedule add\|list\|test\|pause\|resume\|remove\|next` | Send the report daily, weekly, monthly, quarterly or by cron: email, Slack, Telegram, webhook or a folder |
+| `vorwatch import-strix RESULTS [--out F]` | Read Strix results as Vorwatch findings |
+| `vorwatch sbom [--out FILE] [--licences licences.txt] [--format cyclonedx\|spdx] [--image IMAGE.tar]` | CycloneDX 1.5 or SPDX 2.3 bill of materials and licences, of this machine or of a saved image. An installed Trivy adds the packages and licences it sees, marked as its own. `libs` and `image` also take its advisories, only from a database Trivy already has |
+| `vorwatch sarif FILE... [--base FOLDER] [--fail-on HIGH\|MEDIUM\|LOW]` | Convert findings to SARIF (writes to standard output) |
+| `vorwatch pr-comment FILE.sarif [--changed FILE] [--max N]` | Print pull-request comment text from SARIF. Posts nothing |
+| `vorwatch export json [FILE...]` / `vorwatch export syslog [FILE...]` | JSON lines, or send to syslog |
+| `vorwatch html [FILE] [--range R]` | One web page of the report |
+| `vorwatch inventory add SERVER sbom.cdx.json` | Store a server's SBOM |
+| `vorwatch inventory where NAME [--below V\|--version V]` | Where a library is used |
+| `vorwatch inventory policy RULES.json` | Check your own package rules |
+| `vorwatch inventory trend record SERVER FINDINGS` / `trend show [SERVER]` | Progress over time |
+
+## Several servers
+
+| Command | What it does |
+|---|---|
+| `vorwatch fleet [FILE]` | Ask each server in `/etc/vorwatch/fleet.conf` over SSH keys |
+| `vorwatch fleet export OUTFILE [--name NAME]` | Write one server's findings to a file you move yourself |
+| `vorwatch fleet view FOLDER [--json]` | Read the exported files. Set `VORWATCH_FLEET_KEY_FILE` to sign and verify them |
+
+## Model review of code (off until you turn it on)
+
+Your own model reads your code. Turn it on with `vorwatch cloud on ai-code`; a model on another machine also needs `vorwatch cloud on ai-code-remote`.
+
+| Command | What it does |
+|---|---|
+| `vorwatch ai-scan FOLDER` | List what would be sent, to whom, and the estimated cost. Sends nothing |
+| `vorwatch ai-scan FOLDER --show FILE` | Print the exact text that would be sent for one file. Sends nothing |
+| `vorwatch ai-scan FOLDER --send [--max-files N] [--max-usd X] [--json]` | Send it. At most 20 files and USD 1.00 a run unless you say otherwise |
+
+- Address, model and key: `VORWATCH_AI_URL` (OpenAI-compatible, default on this machine), `VORWATCH_AI_MODEL`, `VORWATCH_AI_KEY`.
+- Results are a separate tier in `ai-findings.json`. They raise no alerts and are not in `report`, `triage` or SARIF. Check each one.
+- Only line numbers and CWE numbers are taken from a reply. No text or command from the model is shown or run.
+- Code can contain text meant to mislead a model. It may hide a finding this way. The other checks are not affected.
+- Replies are kept in `ai-cache.json`, so an unchanged file is not sent again.
+- Not read: test, build and dependency folders, hidden files, files over 200 KB, and the later part of very long files.
+
+## Verify downloads (no outside calls)
+
+```
+vorwatch verify sha256 FILE EXPECTED_HEX
+vorwatch verify sums SHA256SUMS
+vorwatch verify gpg FILE SIGNATURE KEYRING FINGERPRINT
+vorwatch verify ssh FILE SIGNATURE ALLOWED_SIGNERS IDENTITY [NAMESPACE]
+vorwatch verify key FILE SIGNATURE PUBLIC_KEY.pem
+vorwatch verify watch LIST.json
+```
+
+## Setup and CI
+
+| Command | What it does |
+|---|---|
+| `vorwatch onboard [--out FOLDER] [--budget SECONDS]` | Find your apps, write a config to review, run a first scan |
+| `vorwatch ci [FOLDER] [--out DIR] [--fail-on SEV] [--online-libs]` | Scan a repository in CI and write SARIF and GitLab reports |
+| `vorwatch ci --setup github\|gitlab [FOLDER]` | Add the CI job and helpers to a repository |
+| `vorwatch ci --changed [--since REF]` | Scan only changed files |
+| `vorwatch ci --write-baseline F` / `--baseline F` | Record today's problems, then report only new ones |
+| `vorwatch ci --sbom` | Also write an SBOM and a VEX file (CycloneDX 1.5) |
+| `vorwatch ci --staged [FOLDER]` | What the hook runs: secrets in the lines being committed |
+| `vorwatch ci --comment` | Pull or merge request summary with your token in `VORWATCH_COMMENT_TOKEN`; off unless given (switch `pr-comment`) |
+| `vorwatch ci --install-hook [FOLDER]` | Git pre-commit hook that stops added secrets |
+| `vorwatch notify --test` | Test Slack, Telegram and the second webhook |
+| `vorwatch-notify-chat --test` | Test Discord, Teams, ntfy and PagerDuty |
+
+## Outside calls
+
+| Command | What it does |
+|---|---|
+| `vorwatch cloud list [--json]` | Every outside service, its switch, what is sent |
+| `vorwatch cloud on SERVICE` / `off SERVICE` | Change one switch (needs write access to `/etc/vorwatch`) |
+| `vorwatch cloud offline on\|off` | Block or allow all outside calls |
+| `vorwatch cloud ledger [--json]` | Calls that were recorded |
+| `vorwatch keycheck [--dry-run]` | Ask each found key's own provider whether it still works. Off until `cloud on key-check`; `--dry-run` sends nothing |
+| `vorwatch cloud cloudflare\|ct\|dns` | Check Cloudflare settings, certificate records, mail records |
+| `vorwatch cloud dkim` | Check DKIM keys (switch `dns-mail`) |
+| `vorwatch cloud firewall hetzner\|digitalocean` | Read your cloud firewall rules |
+| `vorwatch cloud aws\|azure\|gcp` | Read-only checks through your own cloud CLI |
+| `vorwatch cloud api aws\|azure\|gcp\|hetzner\|digitalocean` | Read-only account checks over the provider's API with your read-only key (switches `aws-api`, `azure-api`, `gcp-api`, `hetzner-account`, `do-account`; off by default). The Google Cloud API connects; the other providers have not been tried live |
+| `vorwatch cloud explain FINDINGS [--number N] [--dry-run]` | Ask your own model about one finding, redacted |
+
+## Line notes and active checks
+
+| Command | What it does |
+|---|---|
+| `vorwatch ci --annotate` | The `--comment` summary plus notes on added lines (20 at most), with `VORWATCH_COMMENT_TOKEN`; switch `pr-comment`. On GitLab the token needs the `api` scope. Tried from a PC against a private test repository, not inside GitHub Actions; GitLab not tried |
+| `VORWATCH_PROBE_ACTIVE=true` | `posture` also sends GET-only questions to your `VORWATCH_PROBE_URLS` sites (loopback only): open redirect, CORS, unescaped echo, debug pages. An app that changes data on GET would still do so |
+
+## Other scanners (`vorwatch engines`)
+
+`vorwatch engines` lists Trivy, Hadolint, Checkov, Gitleaks, Semgrep and Opengrep: which are installed, each licence, and the makers' install page. None is installed unless you ask, and none of their rules are shipped.
+
+`vorwatch engines install [name...] [--yes]` downloads Trivy, Hadolint, Gitleaks, gosec, Opengrep and/or Checkov (Linux amd64 and arm64; no name means all six). It first lists version, size, licence and source, then asks; `--yes` answers for scripts. Offline mode blocks it, and each download is recorded in the outside-call record.
+
+- Versions and SHA-256 checksums are pinned. A download that does not match is not installed.
+- They go to `VORWATCH_ENGINES_DIR` (default `~/.vorwatch/engines`, or under `VORWATCH_DIR`) and are used from there unless the command is already on `PATH`. A folder or program other users can change is not used.
+- Checkov goes into its own Python venv (needs Python 3.10+ and `venv`). Its wheel is checked; the dependencies pip adds are not pinned.
+- gosec still needs Go and `VORWATCH_GOSEC_ON=true`. Opengrep still needs your own rules. Semgrep is not offered.
+- Run it as the same user that runs Vorwatch, or set `VORWATCH_ENGINES_DIR` for both.
+
+- Trivy, Hadolint and Checkov add Dockerfile and Terraform results to `check` and `ci`. Gitleaks, Trivy (secrets) and Semgrep or Opengrep add results to `app`.
+- Their results name the engine and rule id, and are theirs, not Vorwatch rules. A result matching one of ours is noted on ours.
+- Semgrep and Opengrep run only with your own local rules (`VORWATCH_SEMGREP_CONFIG`). Rules from the Semgrep registry have their own licence, which forbids passing them on.
+- Rule ids are shown as written in your rule file, without the folder path Semgrep and Opengrep put in front.
+- Tried on Windows with Trivy 0.77.0, Hadolint 2.17.0, Checkov 3.4.16, Gitleaks 8.30.1, Semgrep 1.190.0 and Opengrep 2.2.0.
+- Not yet proven: `engines install` for Checkov, and merging results with the Trivy database.
+- Licences: Trivy and Checkov Apache-2.0, Hadolint GPL-3.0, Gitleaks MIT, Semgrep and Opengrep engines LGPL-2.1.
+
+## New software, API checks, rule explanations
+
+- `vorwatch newthings [--list]`: packages, editor extensions, MCP servers and skills new since last time. Also runs in `check`; alerts only.
+- `vorwatch api-check [--list]`: GET-only checks from your own OpenAPI file, against this machine or hosts you list. Off until `VORWATCH_API_CHECK=true`.
+- `vorwatch explain [RULE]`: a code rule with a bad and a fixed example.
+- `vorwatch posture` also reports known malware in editor extensions, GitHub Actions and requirements files.
+- Code rules skip vendored and generated files (and `VORWATCH_EXCLUDE`); the results name them.

@@ -1,0 +1,583 @@
+#!/usr/bin/env python3
+"""vorwatch-sbom: a CycloneDX 1.5 or SPDX 2.3 SBOM and a licence report.
+
+  vorwatch-sbom [--out FILE] [--licences FILE] [--format cyclonedx|spdx] [--image IMAGE.tar]
+
+No network. Without --image: lockfiles and installed package metadata on this machine. With --image: the system
+and library packages inside a `docker save` or OCI tar (needs vorwatch-imagescan and vorwatch-ociscan beside it).
+Package discovery is the same as vorwatch-libscan (needs that helper beside this one or in VORWATCH_BIN_DIR).
+Licences come from what is on disk; anything not found is listed as unknown. An installed Trivy adds the packages
+and licences it sees; those are marked "trivy".
+"""
+import base64
+import contextlib
+import glob
+import io
+import json
+import time
+import urllib.parse
+import uuid
+import importlib.machinery
+import importlib.util
+import os
+import re
+import sys
+
+sys.dont_write_bytecode = True
+_p = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-pcommon")
+_l = importlib.machinery.SourceFileLoader("vwp", _p)
+vwp = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwp", _l))
+_l.exec_module(vwp)
+
+PURL = {"npm": "npm", "PyPI": "pypi", "Go": "golang", "crates.io": "cargo", "Packagist": "composer",
+        "RubyGems": "gem", "Maven": "maven", "NuGet": "nuget",
+        "Pub": "pub", "Hex": "hex", "SwiftURL": "swift", "ConanCenter": "conan", "Julia": "julia"}
+STRONG = re.compile(r"(?i)\b(AGPL|SSPL|(?<!L)GPL)|GNU (Affero )?General Public")
+WEAK = re.compile(r"(?i)\b(LGPL|MPL|EPL|CDDL)|Lesser General Public|Mozilla Public")
+
+
+# SPDX identifiers that are recognised; other text is kept as a licence name
+SPDX = set("""0BSD AFL-3.0 AGPL-1.0-only AGPL-3.0 AGPL-3.0-only AGPL-3.0-or-later Apache-1.1 Apache-2.0 Artistic-1.0
+Artistic-2.0 BlueOak-1.0.0 BSD-1-Clause BSD-2-Clause BSD-3-Clause BSD-4-Clause BSL-1.0 CC-BY-3.0 CC-BY-4.0
+CC-BY-SA-4.0 CC0-1.0 CDDL-1.0 CDDL-1.1 curl EPL-1.0 EPL-2.0 EUPL-1.2 GPL-1.0-only GPL-1.0-or-later GPL-2.0 GPL-2.0-only
+GPL-2.0-or-later GPL-3.0 GPL-3.0-only GPL-3.0-or-later ISC LGPL-2.0-only LGPL-2.0-or-later LGPL-2.1 LGPL-2.1-only
+LGPL-2.1-or-later LGPL-3.0 LGPL-3.0-only LGPL-3.0-or-later MIT MIT-0 MPL-1.1 MPL-2.0 MS-PL OFL-1.1 OpenSSL PostgreSQL
+PSF-2.0 Python-2.0 Ruby SSPL-1.0 Unicode-DFS-2016 Unlicense Vim WTFPL X11 Zlib ZPL-2.1""".split())
+ALIASES = {"apache 2.0": "Apache-2.0", "apache 2": "Apache-2.0", "apache license 2.0": "Apache-2.0", "apache-2": "Apache-2.0",
+           "apache license, version 2.0": "Apache-2.0", "apache software license": "Apache-2.0", "expat": "MIT",
+           "the apache software license, version 2.0": "Apache-2.0", "mit license": "MIT", "the mit license": "MIT",
+           "new bsd license": "BSD-3-Clause", "bsd 3-clause": "BSD-3-Clause", "bsd-3": "BSD-3-Clause",
+           "bsd 2-clause": "BSD-2-Clause", "isc license": "ISC", "mozilla public license 2.0 (mpl 2.0)": "MPL-2.0",
+           "gplv2": "GPL-2.0-only", "gplv2+": "GPL-2.0-or-later", "gplv3": "GPL-3.0-only", "gplv3+": "GPL-3.0-or-later",
+           "gpl-2": "GPL-2.0-only", "gpl-2+": "GPL-2.0-or-later", "gpl-3": "GPL-3.0-only", "gpl-3+": "GPL-3.0-or-later",
+           "lgpl-2.1+": "LGPL-2.1-or-later", "lgpl-2": "LGPL-2.0-only", "lgpl-2+": "LGPL-2.0-or-later",
+           "lgpl-3": "LGPL-3.0-only", "lgpl-3+": "LGPL-3.0-or-later", "public-domain": "public domain"}
+LICENCE_FILES = ("LICENSE", "LICENSE.md", "LICENSE.txt", "LICENCE", "LICENCE.md", "COPYING", "LICENSE-MIT", "LICENSE-APACHE")
+TEXTS = (("AGPL-3.0", r"GNU AFFERO GENERAL PUBLIC LICENSE\s+Version 3"), ("LGPL-3.0", r"GNU LESSER GENERAL PUBLIC LICENSE\s+Version 3"),
+         ("LGPL-2.1", r"GNU LESSER GENERAL PUBLIC LICENSE\s+Version 2\.1"), ("GPL-3.0", r"GNU GENERAL PUBLIC LICENSE\s+Version 3"),
+         ("GPL-2.0", r"GNU GENERAL PUBLIC LICENSE\s+Version 2"), ("Apache-2.0", r"Apache License\s+Version 2\.0"),
+         ("MPL-2.0", r"Mozilla Public License,? [Vv]ersion 2\.0"), ("Unlicense", r"free and unencumbered software released into the public domain"),
+         ("MIT", r"Permission is hereby granted, free of charge, to any person obtaining a copy"),
+         ("ISC", r"Permission to use, copy, modify, and(/or)? distribute this software for any purpose"),
+         ("BSD-3-Clause", r"Redistribution and use in source and binary forms[\s\S]*(endorse or promote|Neither the name)"),
+         ("BSD-2-Clause", r"Redistribution and use in source and binary forms"))
+OS_PURL = {"Debian": ("deb", "debian"), "Ubuntu": ("deb", "ubuntu"), "Alpine": ("apk", "alpine"), "Wolfi": ("apk", "wolfi"),
+           "Chainguard": ("apk", "chainguard"), "Rocky Linux": ("rpm", "rocky"), "AlmaLinux": ("rpm", "alma"),
+           "Red Hat": ("rpm", "redhat"), "openSUSE": ("rpm", "opensuse"), "SUSE": ("rpm", "sles"), "Fedora": ("rpm", "fedora"),
+           "Amazon Linux": ("rpm", "amazon"), "openEuler": ("rpm", "openeuler"), "Mageia": ("rpm", "mageia")}
+
+
+def spdx_name(value):
+    """the SPDX identifier or expression for a licence as written, or the text unchanged"""
+    by_case = {i.lower(): i for i in SPDX}
+
+    def one(part):
+        low = part.strip().lower()
+        return ALIASES.get(low) or by_case.get(low) or part.strip()
+
+    whole = one(value)
+    if whole != value.strip() or whole in SPDX:
+        return whole
+    return "".join(t if t in (" AND ", " OR ", " WITH ") else one(t) for t in re.split(r"( AND | OR | WITH )", value.strip("() ")))
+
+
+def expression(value):
+    """True when the text is made of recognised identifiers joined by AND, OR, WITH"""
+    parts = re.split(r" (?:AND|OR|WITH) ", value)
+    return len(parts) > 1 and all(p.strip("() ") in SPDX for p in parts)
+
+
+def classify(text):
+    """the licence of a LICENSE file, from its own wording; "" when not sure"""
+    head = re.sub(r"[ \t]+", " ", text[:6000])
+    for name, pattern in TEXTS:
+        if re.search(pattern, head):
+            return name
+    return ""
+
+
+def folder_licence(run, folder):
+    for name in LICENCE_FILES:
+        found = classify(run.read(os.path.join(folder, name), "sbom") or "")
+        if found:
+            return found
+    return ""
+
+
+def cached_licence(run, eco, name, version, homes):
+    """from the package caches of Go, Cargo, Maven, NuGet and RubyGems"""
+    if not all(re.match(r"^(?!.*\.\.)[\w@.+:/\-]+$", x) for x in (name, version)):
+        return ""
+    for home in homes:
+        if eco == "Go":
+            escaped = re.sub(r"[A-Z]", lambda m: "!" + m.group(0).lower(), name)
+            found = folder_licence(run, os.path.join(home, "go", "pkg", "mod", "%s@v%s" % (escaped, version)))
+        elif eco == "crates.io":
+            found = ""
+            for path in glob.glob(os.path.join(glob.escape(home), ".cargo", "registry", "src", "*", "%s-%s" % (name, version))):
+                m = re.search(r'(?m)^license\s*=\s*"([^"]+)"', run.read(os.path.join(path, "Cargo.toml"), "sbom") or "")
+                found = m.group(1).replace("/", " OR ") if m else folder_licence(run, path)
+        elif eco == "Maven" and ":" in name:
+            group, artifact = name.split(":", 1)
+            pom = os.path.join(home, ".m2", "repository", *group.split("."), artifact, version, "%s-%s.pom" % (artifact, version))
+            found = " OR ".join(re.findall(r"<license>\s*<name>([^<]+)</name>", run.read(pom, "sbom") or ""))
+        elif eco == "NuGet":
+            low = name.lower()
+            spec = run.read(os.path.join(home, ".nuget", "packages", low, version.lower(), low + ".nuspec"), "sbom") or ""
+            m = re.search(r'<license type="expression">([^<]+)</license>', spec)
+            found = m.group(1) if m else ""
+        elif eco == "RubyGems":
+            found = ""
+            for path in glob.glob(os.path.join(glob.escape(home), ".gem", "ruby", "*", "specifications", "%s-%s.gemspec" % (name, version))):
+                m = re.search(r"\.licenses\s*=\s*\[([^\]]*)\]", run.read(path, "sbom") or "")
+                found = " OR ".join(re.findall(r'"([^"]+)"', m.group(1))) if m else ""
+        else:
+            return ""
+        if found:
+            return vwp.clean(found)[:100]
+    return ""
+
+
+def key_of(eco, name):
+    return eco, re.sub(r"[-_.]+", "-", name).lower() if eco == "PyPI" else name
+
+
+def purl(eco, name, version):
+    family, _, release = eco.partition(":")
+    if family in OS_PURL:
+        kind, space = OS_PURL[family]
+        distro = "%s-%s" % (space, release.split(":")[0].lstrip("v")) if release else space
+        return "pkg:%s/%s/%s@%s?distro=%s" % (kind, space, urllib.parse.quote(name, safe="+"),
+                                              urllib.parse.quote(version, safe=":~+"), urllib.parse.quote(distro))
+    if eco == "PyPI":
+        name = key_of(eco, name)[1]
+    if eco == "Maven":
+        name = name.replace(":", "/", 1)
+    return "pkg:%s/%s@%s" % (PURL[eco], urllib.parse.quote(name, safe="/"), urllib.parse.quote(version, safe=""))
+
+
+def text_of(value):
+    if isinstance(value, dict):
+        value = value.get("type")
+    if isinstance(value, list):
+        value = " OR ".join(t for t in (text_of(v) for v in value) if t)
+    return vwp.clean(value).strip()[:100] if isinstance(value, str) else ""
+
+
+def metadata_licence(text):
+    head = text.split("\n\n", 1)[0]
+    for pattern in (r"(?m)^License-Expression: (.+)$", r"(?m)^License: (?!UNKNOWN)(.{1,80})$"):
+        m = re.search(pattern, head)
+        if m:
+            return m.group(1).strip()
+    found = re.findall(r"(?m)^Classifier: License :: (?:OSI Approved :: )?(.+)$", head)
+    return " OR ".join(found)[:100]
+
+
+def licences_on_disk(run, sources, roots, libscan):
+    """{(eco, name): licence} from lockfiles, node_modules and dist-info folders"""
+    out = {}
+
+    def note(eco, name, value):
+        if name and value:
+            out.setdefault(key_of(eco, str(name)), value)
+
+    def load(path):
+        try:
+            d = json.loads(run.read(path, "sbom") or "{}")
+            return d if isinstance(d, dict) else {}
+        except ValueError:
+            run.err("sbom", "%s is not valid JSON" % path)
+            return {}
+
+    for path in sorted(sources):
+        base = os.path.basename(path)
+        if base in ("package-lock.json", "npm-shrinkwrap.json"):
+            for key, meta in (load(path).get("packages") or {}).items():
+                if key and isinstance(meta, dict):
+                    note("npm", meta.get("name") or key.split("node_modules/")[-1], text_of(meta.get("license")))
+        elif base == "composer.lock":
+            d = load(path)
+            for p in (d.get("packages") or []) + (d.get("packages-dev") or []):
+                note("Packagist", p.get("name"), text_of(p.get("license")))
+    for root in roots + [d for d in libscan.GLOBAL_NPM if os.path.isdir(d)]:
+        for d, _, files in run.walk(root, "sbom", skip={".git", ".cache", "backups"}):
+            if "package.json" in files and "node_modules" in d:
+                j = load(os.path.join(d, "package.json"))
+                said = text_of(j.get("license") or j.get("licenses"))
+                note("npm", j.get("name"), said if said and not said.startswith("SEE LICENSE") else folder_licence(run, d) or said)
+            if d.endswith(".dist-info") and "METADATA" in files:
+                t = run.read(os.path.join(d, "METADATA"), "sbom") or ""
+                m = re.search(r"(?m)^Name: (.+)$", t)
+                note("PyPI", m.group(1).strip() if m else "", metadata_licence(t))
+    return out
+
+
+def discover(run, lib, roots):
+    """{(eco, name, version): source} using libscan's own parsers"""
+    lib.ROOTS, lib.DEPTH = roots, run.depth
+    noise = io.StringIO()
+    packages = {}
+    with contextlib.redirect_stdout(noise):
+        for path in lib.walk_lockfiles():
+            if run.late("sbom"):
+                break
+            packages.update(lib.parse_file(path))
+        if not os.environ.get("VORWATCH_PAR_NO_PIP"):  # testing: leave this machine's own packages out
+            packages.update(lib.npm_global())
+            packages.update(lib.pip_installed())
+            packages.update(lib.dist_infos())
+    for line in noise.getvalue().splitlines():
+        if line.startswith(("ERR\t", "GAP\t")):
+            run.err("sbom", line[4:])
+    return packages
+
+
+def graph(run, sources):
+    """({purl: {purl it depends on}}, {purl: [hash]}) from package-lock.json and Cargo.lock"""
+    edges, hashes = {}, {}
+    for path in sorted(sources):
+        base = os.path.basename(path)
+        if base in ("package-lock.json", "npm-shrinkwrap.json"):
+            try:
+                pk = json.loads(run.read(path, "sbom") or "{}").get("packages") or {}
+                refs = {k: purl("npm", m.get("name") or k.split("node_modules/")[-1], str(m["version"]))
+                        for k, m in pk.items() if k and isinstance(m, dict) and m.get("version") and not m.get("link")}
+                for key, ref in refs.items():
+                    meta = pk[key]
+                    m = re.match(r"^(sha1|sha256|sha384|sha512)-([A-Za-z0-9+/=]+)", str(meta.get("integrity") or ""))
+                    if m:
+                        hashes[ref] = [{"alg": "SHA-%s" % m.group(1)[3:], "content": base64.b64decode(m.group(2)).hex()}]
+                    for name in list(meta.get("dependencies") or {}) + list(meta.get("optionalDependencies") or {}):
+                        at = key      # node resolution: the nearest node_modules upward
+                        while True:
+                            want = (at + "/" if at else "") + "node_modules/" + name
+                            if want in refs:
+                                edges.setdefault(ref, set()).add(refs[want])
+                                break
+                            if not at:
+                                break
+                            at = at.rpartition("/node_modules/")[0]
+            except (ValueError, AttributeError, TypeError, KeyError):
+                run.err("sbom", "%s could not be read for its dependency links" % path)
+        elif base == "Cargo.lock":
+            blocks = []
+            for block in (run.read(path, "sbom") or "").split("[[package]]")[1:]:
+                name, version = re.search(r'(?m)^name = "([^"]+)"', block), re.search(r'(?m)^version = "([^"]+)"', block)
+                wanted = re.search(r"(?ms)^dependencies = \[(.*?)^\]", block)
+                digest = re.search(r'(?m)^checksum = "([0-9a-f]{64})"', block)
+                if name and version:
+                    ref = purl("crates.io", name.group(1), version.group(1))
+                    blocks.append((name.group(1), version.group(1), ref, re.findall(r'"([^"]+)"', wanted.group(1)) if wanted else []))
+                    if digest:
+                        hashes[ref] = [{"alg": "SHA-256", "content": digest.group(1)}]
+            for _name, _version, ref, wanted in blocks:
+                for entry in wanted:
+                    parts = entry.split(" ")
+                    hit = [r for n, v, r, _w in blocks if n == parts[0] and (len(parts) < 2 or v == parts[1])]
+                    if len(hit) == 1:
+                        edges.setdefault(ref, set()).add(hit[0])
+    return edges, hashes
+
+
+def licence_of(component):
+    for item in component.get("licenses") or []:
+        lic = item.get("license") or {}
+        return item.get("expression") or lic.get("id") or lic.get("name") or ""
+    return ""
+
+
+def build(packages, licences, subject="vorwatch scan", edges=None, hashes=None, trivy=()):
+    components, systems = [], set()
+    for eco, name, version in sorted(packages):
+        ref = purl(eco, name, version)
+        c = {"type": "library", "bom-ref": ref, "name": name, "version": version, "purl": ref}
+        lic = licences.get(key_of(eco, name))
+        if lic:
+            lic = spdx_name(lic)
+            c["licenses"] = [{"license": {"id": lic}} if lic in SPDX else {"expression": lic} if expression(lic)
+                             else {"license": {"name": lic}}]
+        if (hashes or {}).get(ref):
+            c["hashes"] = hashes[ref]
+        if (eco, name, version) in trivy:
+            c["properties"] = [{"name": "vorwatch:found-by", "value": "trivy"}]
+        if eco.partition(":")[0] in OS_PURL:
+            systems.add((OS_PURL[eco.partition(":")[0]][1], eco.partition(":")[2].split(":")[0].lstrip("v")))
+        components.append(c)
+    refs = {c["bom-ref"] for c in components}
+    needed = {r for targets in (edges or {}).values() for r in targets}
+    root = "vorwatch-subject"
+    dependencies = [{"ref": root, "dependsOn": sorted(refs - needed)}]
+    dependencies += [{"ref": r, "dependsOn": sorted(t & refs)} for r, t in sorted((edges or {}).items()) if r in refs]
+    components += [{"type": "operating-system", "bom-ref": "os:%s-%s" % s_, "name": s_[0], "version": s_[1]} for s_ in sorted(systems)]
+    return {"bomFormat": "CycloneDX", "specVersion": "1.5", "serialNumber": "urn:uuid:%s" % uuid.uuid4(), "version": 1,
+            "metadata": {"timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                         "tools": {"components": [{"type": "application", "name": "vorwatch-sbom"}]},
+                         "component": {"type": "application", "bom-ref": root, "name": vwp.clean(subject)[:200]}},
+            "components": components, "dependencies": dependencies}
+
+
+def spdx_document(bom):
+    """the same content as SPDX 2.3 JSON"""
+    subject = bom["metadata"]["component"]["name"]
+    packages = [{"SPDXID": "SPDXRef-root", "name": subject, "downloadLocation": "NOASSERTION", "filesAnalyzed": False}]
+    ids, extracted = {"vorwatch-subject": "SPDXRef-root"}, {}
+    for n, c in enumerate(bom["components"]):
+        ids[c["bom-ref"]] = ident = "SPDXRef-Package-%d" % n
+        lic = licence_of(c)
+        if lic and not (lic in SPDX or expression(lic)):
+            ref = extracted.setdefault(lic, "LicenseRef-%d" % (len(extracted) + 1))
+            lic = ref
+        p = {"SPDXID": ident, "name": c["name"], "versionInfo": c["version"], "downloadLocation": "NOASSERTION",
+             "filesAnalyzed": False, "licenseConcluded": "NOASSERTION", "licenseDeclared": lic or "NOASSERTION",
+             "copyrightText": "NOASSERTION"}
+        if c.get("purl"):
+            p["externalRefs"] = [{"referenceCategory": "PACKAGE-MANAGER", "referenceType": "purl", "referenceLocator": c["purl"]}]
+        else:
+            p["primaryPackagePurpose"] = "OPERATING-SYSTEM"
+        if c.get("hashes"):
+            p["checksums"] = [{"algorithm": h["alg"].replace("-", ""), "checksumValue": h["content"]} for h in c["hashes"]]
+        if c.get("properties"):
+            p["comment"] = "found by trivy"
+        packages.append(p)
+    links = [{"spdxElementId": "SPDXRef-DOCUMENT", "relationshipType": "DESCRIBES", "relatedSpdxElement": "SPDXRef-root"}]
+    linked = set()
+    for d in bom["dependencies"]:
+        for target in d["dependsOn"]:
+            linked.add(ids[target])
+            links.append({"spdxElementId": ids[d["ref"]], "relationshipType": "DEPENDS_ON", "relatedSpdxElement": ids[target]})
+    links += [{"spdxElementId": "SPDXRef-root", "relationshipType": "CONTAINS", "relatedSpdxElement": p["SPDXID"]}
+              for p in packages[1:] if p["SPDXID"] not in linked]
+    doc = {"spdxVersion": "SPDX-2.3", "dataLicense": "CC0-1.0", "SPDXID": "SPDXRef-DOCUMENT", "name": subject,
+           "documentNamespace": "urn:uuid:%s" % uuid.uuid4(),
+           "creationInfo": {"created": bom["metadata"]["timestamp"], "creators": ["Tool: vorwatch-sbom"]},
+           "packages": packages, "relationships": links}
+    if extracted:
+        doc["hasExtractedLicensingInfos"] = [{"licenseId": ref, "name": text, "extractedText": text}
+                                             for text, ref in extracted.items()]
+    return doc
+
+
+JUSTIFICATIONS = ("code_not_present", "code_not_reachable", "requires_configuration", "requires_dependency",
+                  "requires_environment", "protected_by_compiler", "protected_at_runtime", "protected_at_perimeter",
+                  "protected_by_mitigating_control")
+STATES = ("resolved", "resolved_with_pedigree", "exploitable", "in_triage", "false_positive", "not_affected")
+
+
+def vex(entries, finds, packages, decisions, applies):
+    """(CycloneDX 1.5 VEX, how many advisory findings could not be tied to a package)"""
+    ecos = {}
+    for eco, name, version in packages:
+        ecos[(key_of(eco, name)[1].lower(), version)] = (eco, name)
+    for f in finds:
+        if f.get("eco") in PURL and f["package"]:
+            ecos[(f["package"], f["version"])] = (f["eco"], f["package"])
+    vulns, refs, left = [], {}, 0
+    for e in entries:
+        if not e["vuln_ids"]:
+            continue
+        hit = ecos.get((e["package"], e["version"])) if e["version"] else None
+        if not hit:
+            left += 1
+            continue
+        ref = purl(hit[0], hit[1], e["version"])
+        refs[ref] = {"type": "library", "bom-ref": ref, "name": hit[1], "version": e["version"], "purl": ref}
+        for vid in e["vuln_ids"]:
+            mine = {"ids": [vid], "package": e["package"], "version": e["version"], "eco": hit[0]}
+            chosen = None
+            for d in decisions:      # the last one that applies wins, as in triage
+                if applies(d, mine, {e["id"]}):
+                    chosen = d
+            if chosen and chosen.get("expires") and chosen["expires"] < time.strftime("%Y-%m-%d"):
+                chosen = None
+            state = chosen["state"] if chosen else "in_triage"
+            analysis = {"state": "exploitable" if state == "accepted" else state}
+            if state == "accepted":     # CycloneDX has no "accepted": it is exploitable and will not be fixed yet
+                analysis["response"] = ["will_not_fix"]
+            if chosen and chosen.get("justification") and state == "not_affected":
+                analysis["justification"] = chosen["justification"]
+            if chosen and chosen.get("detail"):
+                analysis["detail"] = vwp.clean(chosen["detail"])[:500]
+            vulns.append({"id": vid, "affects": [{"ref": ref}], "analysis": analysis})
+    return {"bomFormat": "CycloneDX", "specVersion": "1.5", "serialNumber": "urn:uuid:%s" % uuid.uuid4(), "version": 1,
+            "metadata": {"timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())},
+            "components": [refs[r] for r in sorted(refs)], "vulnerabilities": vulns}, left
+
+
+def check_bom(doc):
+    """what the CycloneDX 1.5 format requires and this tool writes; [] when fine. Not the full JSON schema."""
+    wrong = []
+    if doc.get("bomFormat") != "CycloneDX":
+        wrong.append("bomFormat must be CycloneDX")
+    if doc.get("specVersion") != "1.5":
+        wrong.append("specVersion must be 1.5")
+    if not isinstance(doc.get("version"), int) or doc["version"] < 1:
+        wrong.append("version must be a whole number from 1")
+    if not re.match(r"^urn:uuid:[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$", str(doc.get("serialNumber", ""))):
+        wrong.append("serialNumber must be a urn:uuid")
+    refs = set()
+    for c in doc.get("components") or []:
+        if not c.get("type") or not c.get("name"):
+            wrong.append("a component needs a type and a name")
+        if c.get("bom-ref") and c["bom-ref"] in refs:
+            wrong.append("bom-ref %s is used twice" % c["bom-ref"])
+        refs.add(c.get("bom-ref"))
+        for item in c.get("licenses") or []:
+            lic = item.get("license")
+            if lic is not None and not (lic.get("id") or lic.get("name")):
+                wrong.append("a licence needs an id or a name")
+    return wrong
+
+
+def check_vex(doc):
+    """the format plus the minimum a VEX statement needs: an id, what it affects and a state"""
+    wrong = check_bom(doc)
+    refs = {c.get("bom-ref") for c in doc.get("components") or []}
+    for v in doc.get("vulnerabilities") or []:
+        a = v.get("analysis") or {}
+        if not v.get("id"):
+            wrong.append("a vulnerability needs an id")
+        if not v.get("affects") or any(x.get("ref") not in refs for x in v["affects"]):
+            wrong.append("%s must name a listed component in affects" % v.get("id"))
+        if a.get("state") not in STATES:
+            wrong.append("%s has no valid analysis state" % v.get("id"))
+        if "justification" in a and a["justification"] not in JUSTIFICATIONS:
+            wrong.append("%s has an unknown justification" % v.get("id"))
+    return wrong
+
+
+def report(bom):
+    groups = {}
+    listed = [c for c in bom["components"] if c["type"] == "library"]
+    for c in listed:
+        lic = licence_of(c) or "unknown"
+        groups.setdefault(lic, []).append("%s %s%s" % (c["name"], c["version"], " (seen by trivy)" if c.get("properties") else ""))
+    lines = ["Licence report: %d package(s), %d licence(s). Not legal advice." % (len(listed), len(groups))]
+    for lic, names in sorted(groups.items(), key=lambda g: (-len(g[1]), g[0])):
+        choice = " OR " in lic and not all(STRONG.search(p) for p in lic.split(" OR "))
+        mark = "  [check: unknown]" if lic == "unknown" else "  [check: strong copyleft]" if STRONG.search(lic) and not choice \
+            else "  [note: weak copyleft]" if WEAK.search(lic) else ""
+        lines.append("  %5d  %s%s" % (len(names), lic, mark))
+        if mark:
+            lines += ["           " + n for n in names[:20]]
+            if len(names) > 20:
+                lines.append("           and %d more (see the SBOM)" % (len(names) - 20))
+    return "\n".join(lines) + "\n"
+
+
+def write_private(path, text):
+    fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(path + ".tmp", path)
+
+
+def from_trivy(run, engines, target, kind, packages, licences, system=""):
+    """add the packages and licences an installed Trivy sees; returns the set it alone listed"""
+    seen, _vulns, note = engines.trivy_inventory(target, kind)
+    if note:
+        run.stats.append(note)
+    mine = {engines.same_package(e, n, v) for e, n, v in packages}
+    only = set()
+    for p in seen:
+        eco = system if p["eco"] == "OS" else p["eco"]
+        if not eco or not (eco in PURL or eco.partition(":")[0] in OS_PURL):
+            continue
+        if engines.same_package(eco, p["name"], p["version"]) not in mine:
+            key = (eco, p["name"], p["version"])
+            mine.add(engines.same_package(*key))
+            packages[key] = p["where"]
+            only.add(key)
+        if p["licence"]:
+            licences.setdefault(key_of(eco, p["name"]), p["licence"])
+    return only
+
+
+def image_packages(run, path):
+    """(packages, licences, operating system) inside an image tar"""
+    ociscan = vwp.load("vorwatch-ociscan")
+    scan_ = ociscan.scan
+    scan_.LICENCES.clear()
+    scan_.SOURCE_OF.clear()
+    notes = set()
+    files, _image, notes_read, _origin, _history = ociscan.read_any(path)
+    packages = {k: v[0] for k, v in scan_.packages(files, notes_read).items()}
+    for note in sorted(notes | notes_read):
+        run.err("sbom", note)
+    system = scan_.release(files)
+    for (eco, name), value in list(scan_.LICENCES.items()):     # dpkg copyright is filed under the installed name
+        if eco == "copyright":
+            scan_.LICENCES.setdefault(("OS", scan_.SOURCE_OF.get(name, name)), value)
+    licences = {key_of(system if eco == "OS" else eco, name): value
+                for (eco, name), value in scan_.LICENCES.items() if eco != "copyright" and (eco != "OS" or system)}
+    return packages, licences, system
+
+
+def scan(run):
+    def option(name, default):
+        return sys.argv[sys.argv.index(name) + 1] if name in sys.argv[:-1] else default
+
+    engines, image = vwp.load("vorwatch-engines"), option("--image", "")
+    edges, hashes = {}, {}
+    if image:
+        try:
+            packages, licences, system = image_packages(run, image)
+        except Exception as e:     # a crash must never look like an empty image
+            run.err("sbom", "the image could not be read (%s: %s), so no SBOM was written" % (type(e).__name__, str(e)[:120]))
+            return
+        only = from_trivy(run, engines, image, "image", packages, licences, system)
+        subject = os.path.basename(image)
+    else:
+        lib, roots = vwp.load("vorwatch-libscan"), run.roots("sbom")
+        packages = discover(run, lib, roots)
+        sources = set(packages.values())
+        licences = licences_on_disk(run, sources, roots, lib)
+        edges, hashes = graph(run, sources)
+        only = set()
+        for root in roots:
+            only |= from_trivy(run, engines, root, "fs", packages, licences)
+        homes = [os.path.expanduser("~")] + roots
+        for eco, name, version in packages:
+            if key_of(eco, name) not in licences and not run.late("sbom"):
+                found = cached_licence(run, eco, name, version, homes)
+                if found:
+                    licences[key_of(eco, name)] = found
+        subject = ", ".join(roots) or "this machine"
+    if not packages:
+        run.err("sbom", "no packages were found, so no SBOM was written")
+        return
+    bom = build(packages, licences, subject, edges, hashes, only)
+    wrong = check_bom(bom)
+    if wrong:
+        run.err("sbom", "no SBOM was written: %s" % "; ".join(wrong[:3]))
+        return
+    spdx = option("--format", "cyclonedx") == "spdx"
+    out, lic = option("--out", "sbom.spdx.json" if spdx else "sbom.cdx.json"), option("--licences", "licences.txt")
+    write_private(out, json.dumps(spdx_document(bom) if spdx else bom, indent=1))
+    write_private(lic, report(bom))
+    listed = [c for c in bom["components"] if c["type"] == "library"]
+    known = sum(1 for c in listed if "licenses" in c)
+    run.stats.append("%d component(s), %d with a known licence, written to %s and %s" % (len(listed), known, out, lic))
+
+
+def self_test():
+    bom = build({("npm", "@a/b", "1.0.0"): "x", ("PyPI", "Foo_Bar", "2"): "y"}, {("npm", "@a/b"): "GPL-3.0"})
+    if sorted(c["purl"] for c in bom["components"]) != ["pkg:npm/%40a/b@1.0.0", "pkg:pypi/foo-bar@2"]:
+        return "package addresses were built wrongly"
+    text = report(bom)
+    if "strong copyleft" not in text or "unknown" not in text:
+        return "the licence report missed a planted licence"
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # file, advisory and model text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    a = sys.argv[1:]
+    if not set(a) & {"--help", "-h"} and (len(a) % 2 or not set(a[::2]) <= {"--out", "--licences", "--image", "--format"}
+                                         or any(v.startswith("-") for v in a[1::2])
+                                         or any(k == "--format" and v not in ("cyclonedx", "spdx") for k, v in zip(a[::2], a[1::2]))):
+        print("usage: vorwatch sbom [--out FILE] [--licences FILE] [--format cyclonedx|spdx] [--image TAR]. Nothing was done.",
+              file=sys.stderr)
+        sys.exit(2)
+    vwp.main("sbom", self_test, scan)

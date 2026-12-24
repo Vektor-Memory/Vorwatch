@@ -1,0 +1,458 @@
+#!/usr/bin/env python3
+"""vorwatch-cloudapi aws|azure|gcp|hetzner|digitalocean: read-only cloud account checks over the provider's API.
+
+No vendor command line is needed. Alert only: nothing is ever changed. Off until turned on:
+  vorwatch-cloud on aws-api | azure-api | gcp-api | hetzner-account | do-account
+Every call is checked against the switch and offline mode, and written to the ledger before it is made.
+Credentials are your own, read only, and come from the environment (never the command line):
+  aws          VORWATCH_AWS_ACCESS_KEY_ID, VORWATCH_AWS_SECRET_ACCESS_KEY, VORWATCH_AWS_SESSION_TOKEN (if temporary),
+               VORWATCH_AWS_REGIONS (default us-east-1)          identity: SecurityAudit
+  azure        VORWATCH_AZURE_TOKEN (az account get-access-token), VORWATCH_AZURE_SUBSCRIPTION (id)     role: Reader
+  gcp          VORWATCH_GCP_TOKEN (gcloud auth print-access-token), VORWATCH_GCP_PROJECT     Viewer + Security Reviewer
+  hetzner      VORWATCH_HETZNER_TOKEN      servers without backups (firewalls: vorwatch-firewall)
+  digitalocean VORWATCH_DO_TOKEN           droplets without backups, databases without trusted sources
+"""
+import datetime
+import hashlib
+import hmac
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.parse
+import xml.etree.ElementTree as ET
+
+sys.dont_write_bytecode = True
+
+
+def _load(name):
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), name)
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), path)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+posture = _load("vorwatch-cloudposture")   # the rules for AWS, Azure and Google are shared with the CLI route
+firewall = _load("vorwatch-firewall")
+cloud, vwp = posture.cloud, posture.vwp
+MAX_PAGES = 20
+ARM, GCE = "management.azure.com", "compute.googleapis.com"
+
+
+# ---------------------------------------------------------------- AWS Signature Version 4
+
+def sign(method, url, headers, body, key_id, secret, region, service, amz_date):
+    """the Authorization header value; every header given here is signed, plus host"""
+    u = urllib.parse.urlsplit(url)
+    pairs = sorted(urllib.parse.parse_qsl(u.query, keep_blank_values=True))
+    query = "&".join("%s=%s" % (_quote(k), _quote(v)) for k, v in pairs)
+    signed = dict({k.lower(): " ".join(str(v).split()) for k, v in headers.items()}, host=u.netloc)
+    names = ";".join(sorted(signed))
+    request = "\n".join([method, u.path or "/", query, "".join("%s:%s\n" % (k, signed[k]) for k in sorted(signed)),
+                         names, hashlib.sha256(body).hexdigest()])
+    day = amz_date[:8]
+    scope = "%s/%s/%s/aws4_request" % (day, region, service)
+    to_sign = "\n".join(["AWS4-HMAC-SHA256", amz_date, scope, hashlib.sha256(request.encode()).hexdigest()])
+    key = ("AWS4" + secret).encode()
+    for part in (day, region, service, "aws4_request"):
+        key = hmac.new(key, part.encode(), hashlib.sha256).digest()
+    signature = hmac.new(key, to_sign.encode(), hashlib.sha256).hexdigest()
+    return "AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s" % (key_id, scope, names, signature)
+
+
+def _quote(value):
+    return urllib.parse.quote(value, safe="-_.~")
+
+
+def xml(data):
+    """XML answer to dicts: repeated item/member elements become lists, namespaces are dropped"""
+    if b"<!DOCTYPE" in data or b"<!ENTITY" in data:
+        raise ValueError("unexpected XML")
+
+    def walk(node):
+        kids = list(node)
+        if not kids:
+            return (node.text or "").strip()
+        out = {}
+        for k in kids:
+            out.setdefault(k.tag.rsplit("}", 1)[-1], []).append(walk(k))
+        return {tag: v if len(v) > 1 else v[0] for tag, v in out.items()}
+
+    return walk(ET.fromstring(data))
+
+
+def many(node, tag):
+    """the list under <node><tag>..</tag></node>, whether it held none, one or several"""
+    value = node.get(tag) if isinstance(node, dict) else None
+    if value in (None, ""):
+        return []
+    return value if isinstance(value, list) else [value]
+
+
+def error_code(e):
+    """only the provider's short error code; its message can name accounts or resources"""
+    try:
+        text = e.read(65536).decode("utf-8", "replace")
+    except (OSError, AttributeError, ValueError):
+        text = ""
+    if "explicit deny in a service control policy" in text:
+        return "BLOCKED_BY_ORG_POLICY: your AWS organisation policy refuses this, so your own permissions cannot allow it"
+    if re.search(r'"reason"\s*:\s*"(?:SERVICE_DISABLED|accessNotConfigured)"', text):
+        return "SERVICE_DISABLED: this Google service is switched off in the project"
+    if re.search(r'"status"\s*:\s*"PERMISSION_DENIED"', text):
+        return "PERMISSION_DENIED: the token lacks a read role, or this Google service is switched off in the project"
+    m = re.search(r"<Code>([A-Za-z0-9.]+)</Code>", text) or \
+        re.search(r'"(?:__type|code|status)"\s*:\s*"(?:[\w.]+#)?([A-Za-z_]+)"', text)
+    return m.group(1) if m else "HTTP %d" % e.code
+
+
+# ---------------------------------------------------------------- the three rule-sharing providers
+
+class Api:
+    """answers the same questions as posture.Cli, from the API, in the shape the CLI would give"""
+    service = ""
+
+    def __init__(self, run):
+        self.run = run
+
+    def send(self, url, what, headers, method="GET", body=None, raw=False):
+        if method != "GET" and not (url.endswith(":getIamPolicy") or
+                                    headers.get("X-Amz-Target", "").endswith(".DescribeTrails")):
+            raise ValueError("only reading is allowed")
+        return cloud.call(self.service, url, "read-only: " + what, dict(headers, **{"User-Agent": "vorwatch"}),
+                          body, raw=raw, method=method)
+
+    def get(self, command, extra=(), label="", absent=()):
+        if self.run.late("cloud"):
+            return None
+        ok, why = cloud.allowed(self.service)
+        if not ok:
+            self.run.err("cloud", why)
+            return None
+        what = label or command
+        try:
+            return self.answer(command, list(extra), what)
+        except urllib.error.HTTPError as e:
+            code = error_code(e)
+            if code in absent:
+                return {}
+            self.run.err("cloud", "%s could not be read (%s)" % (what, code))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, ET.ParseError) as e:
+            self.run.err("cloud", "%s could not be read (%s)" % (what, type(e).__name__))
+        return None
+
+    def cut(self, what):
+        self.run.err("cloud", "the list of %s is longer than %d pages, so not all of it was checked" % (what, MAX_PAGES))
+
+
+class Aws(Api):
+    service = "aws-api"
+
+    def __init__(self, run, key_id, secret, session):
+        Api.__init__(self, run)
+        self.key_id, self.secret, self.session = key_id, secret, session
+        self.bucket_region = {}
+
+    def aws(self, host, service, region, query=(), what="", headers=None, method="GET", body=None, path="/"):
+        url = "https://%s%s" % (host, path)
+        if query:
+            url += "?" + "&".join("%s=%s" % (_quote(k), _quote(v)) for k, v in query)
+        data = b"" if body is None else json.dumps(body).encode()   # the same bytes cloud.call sends
+        h = dict(headers or {})
+        h["X-Amz-Date"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        if service == "s3":
+            h["X-Amz-Content-Sha256"] = hashlib.sha256(data).hexdigest()
+        if self.session:
+            h["X-Amz-Security-Token"] = self.session
+        h["Authorization"] = sign(method, url, h, data, self.key_id, self.secret, region, service, h["X-Amz-Date"])
+        return self.send(url, what, h, method, body, raw=True)
+
+    def pages(self, what, host, service, region, params, result, token_in, token_out):
+        """every page of a Query API list, as the parsed result element of each"""
+        token = None
+        for _ in range(MAX_PAGES):
+            d = xml(self.aws(host, service, region, params + ([(token_in, token)] if token else []), what))
+            d = d[result] if result else d
+            yield d
+            token = d.get(token_out)
+            if not token or d.get("IsTruncated") == "false":
+                return
+        self.cut(what)
+
+    def iam(self, action, what, extra=()):
+        return self.pages(what, "iam.amazonaws.com", "iam", "us-east-1",
+                          [("Action", action), ("Version", "2010-05-08")] + list(extra), action + "Result", "Marker", "Marker")
+
+    def answer(self, command, extra, what):
+        option = dict(zip(extra[::2], extra[1::2]))
+        region = option.get("--region", "us-east-1")
+        if command == "sts get-caller-identity":
+            d = xml(self.aws("sts.amazonaws.com", "sts", "us-east-1",
+                             [("Action", "GetCallerIdentity"), ("Version", "2011-06-15")], what))
+            return {"Account": d["GetCallerIdentityResult"]["Account"]}
+        if command == "s3control get-public-access-block":
+            account = option["--account-id"]
+            d = xml(self.aws("%s.s3-control.us-east-1.amazonaws.com" % account, "s3", "us-east-1", what=what,
+                             headers={"X-Amz-Account-Id": account}, path="/v20180820/configuration/publicAccessBlock"))
+            return {"PublicAccessBlockConfiguration": {k: v == "true" for k, v in (d or {}).items()}}
+        if command == "s3api list-buckets":
+            out, token = [], None
+            for _ in range(MAX_PAGES):
+                q = [("max-buckets", "1000")] + ([("continuation-token", token)] if token else [])
+                d = xml(self.aws("s3.amazonaws.com", "s3", "us-east-1", q, what))
+                for b in many(d.get("Buckets") or {}, "Bucket"):
+                    self.bucket_region[b["Name"]] = b.get("BucketRegion") or "us-east-1"
+                    out.append({"Name": b["Name"]})
+                token = d.get("ContinuationToken")
+                if not token:
+                    break
+            else:
+                self.cut(what)
+            return {"Buckets": out}
+        if command == "s3api get-bucket-policy-status":
+            name = option["--bucket"]
+            at = self.bucket_region.get(name, "us-east-1")
+            if not re.match(r"^[a-z0-9\-]+$", at):
+                raise ValueError("bad region")
+            d = xml(self.aws("s3.%s.amazonaws.com" % at, "s3", at, [("policyStatus", "")], what, path="/" + name))
+            return {"PolicyStatus": {"IsPublic": str(d.get("IsPublic")).lower() == "true"}}
+        if command == "iam get-account-summary":
+            d = next(self.iam("GetAccountSummary", what))
+            return {"SummaryMap": {e["key"]: int(e["value"]) for e in many(d.get("SummaryMap") or {}, "entry")}}
+        if command == "iam list-users":
+            return {"Users": [u for d in self.iam("ListUsers", what) for u in many(d.get("Users") or {}, "member")]}
+        if command == "iam list-access-keys":
+            return {"AccessKeyMetadata": [k for d in self.iam("ListAccessKeys", what, [("UserName", option["--user-name"])])
+                                          for k in many(d.get("AccessKeyMetadata") or {}, "member")]}
+        if command == "ec2 describe-security-groups":
+            groups = []
+            for d in self.pages(what, "ec2.%s.amazonaws.com" % region, "ec2", region,
+                                [("Action", "DescribeSecurityGroups"), ("Version", "2016-11-15")], "", "NextToken", "nextToken"):
+                for g in many(d.get("securityGroupInfo") or {}, "item"):
+                    rules = []
+                    for p in many(g.get("ipPermissions") or {}, "item"):
+                        rule = {"IpProtocol": p.get("ipProtocol"),
+                                "IpRanges": [{"CidrIp": r.get("cidrIp")} for r in many(p.get("ipRanges") or {}, "item")],
+                                "Ipv6Ranges": [{"CidrIpv6": r.get("cidrIpv6")} for r in many(p.get("ipv6Ranges") or {}, "item")]}
+                        for ours, theirs in (("FromPort", "fromPort"), ("ToPort", "toPort")):
+                            if theirs in p:
+                                rule[ours] = int(p[theirs])
+                        rules.append(rule)
+                    groups.append({"GroupId": g.get("groupId"), "IpPermissions": rules})
+            return {"SecurityGroups": groups}
+        if command == "rds describe-db-instances":
+            return {"DBInstances": [
+                {"DBInstanceIdentifier": i.get("DBInstanceIdentifier"), "PubliclyAccessible": i.get("PubliclyAccessible") == "true"}
+                for d in self.pages(what, "rds.%s.amazonaws.com" % region, "rds", region,
+                                    [("Action", "DescribeDBInstances"), ("Version", "2014-10-31")],
+                                    "DescribeDBInstancesResult", "Marker", "Marker")
+                for i in many(d.get("DBInstances") or {}, "DBInstance")]}
+        if command == "cloudtrail describe-trails":
+            d = self.aws("cloudtrail.%s.amazonaws.com" % region, "cloudtrail", region, what=what, method="POST", body={},
+                         headers={"Content-Type": "application/x-amz-json-1.1",
+                                  "X-Amz-Target": "com.amazonaws.cloudtrail.v20131101.CloudTrail_20131101.DescribeTrails"})
+            return {"trailList": json.loads(d.decode("utf-8"))["trailList"]}
+        raise ValueError("command is not known")
+
+
+class Bearer(Api):
+    def __init__(self, run, token):
+        Api.__init__(self, run)
+        self.headers = {"Authorization": "Bearer " + token}
+
+
+class Azure(Bearer):
+    service = "azure-api"
+    LISTS = {"network nsg list": ("Microsoft.Network/networkSecurityGroups", "2026-03-01"),
+             "storage account list": ("Microsoft.Storage/storageAccounts", "2026-09-01"),
+             "sql server list": ("Microsoft.Sql/servers", "2025-01-01")}
+
+    def answer(self, command, extra, what):
+        kind, version = self.LISTS[command]
+        url = "https://%s/subscriptions/%s/providers/%s?api-version=%s" % (ARM, extra[1], kind, version)
+        out = []
+        for _ in range(MAX_PAGES):
+            d = self.send(url, what, self.headers)
+            out += [flat(x) for x in d["value"]]
+            url = d.get("nextLink")
+            if not url:
+                return out
+            if urllib.parse.urlsplit(url).scheme != "https" or urllib.parse.urlsplit(url).netloc != ARM:
+                raise ValueError("the next page is on another host, so the token was not sent")
+        self.cut(what)
+        return out
+
+
+def flat(item):
+    """az shows the members of "properties" beside the name; the REST answer nests them"""
+    out = dict(item, **(item.get("properties") or {}))
+    if "securityRules" in out:
+        out["securityRules"] = [flat(r) for r in out["securityRules"] or []]
+    if "supportsHttpsTrafficOnly" in out:
+        out["enableHttpsTrafficOnly"] = out["supportsHttpsTrafficOnly"]
+    return out
+
+
+class Gcp(Bearer):
+    service = "gcp-api"
+
+    def listing(self, url, what):
+        out, token = [], None
+        for _ in range(MAX_PAGES):
+            page = url + (("&" if "?" in url else "?") + "pageToken=" + _quote(token) if token else "")
+            d = self.send(page, what, self.headers)
+            if not isinstance(d, dict) or "error" in d:
+                raise ValueError("not a list")
+            out += d.get("items") or []
+            token = d.get("nextPageToken")
+            if not token:
+                return out
+        self.cut(what)
+        return out
+
+    def answer(self, command, extra, what):
+        if command == "projects get-iam-policy":
+            return self.send("https://cloudresourcemanager.googleapis.com/v1/projects/%s:getIamPolicy" % extra[0],
+                             what, dict(self.headers, **{"Content-Type": "application/json"}), "POST", {})
+        project = extra[1]
+        if command == "compute firewall-rules list":
+            return self.listing("https://%s/compute/v1/projects/%s/global/firewalls" % (GCE, project), what)
+        if command == "storage buckets list":
+            found = self.listing("https://storage.googleapis.com/storage/v1/b?project=" + project, what)
+            return [{"name": b.get("name"),
+                     "public_access_prevention": (b.get("iamConfiguration") or {}).get("publicAccessPrevention")} for b in found]
+        if command == "sql instances list":
+            return self.listing("https://sqladmin.googleapis.com/v1/projects/%s/instances" % project, what)
+        raise ValueError("command is not known")
+
+
+def secret_value(run, variable, needed=True):
+    value = os.environ.get(variable, "").strip()
+    if value and re.match(r"^[A-Za-z0-9_\-.~+/=]{8,}$", value):
+        return value
+    if value or needed:
+        run.err("cloud", "%s is not set or is not a key or token" % variable)
+    return ""
+
+
+def check_aws(run):
+    key_id = secret_value(run, "VORWATCH_AWS_ACCESS_KEY_ID")
+    secret = secret_value(run, "VORWATCH_AWS_SECRET_ACCESS_KEY")
+    if key_id and secret:
+        posture.check_aws(Aws(run, key_id, secret, secret_value(run, "VORWATCH_AWS_SESSION_TOKEN", False)), run)
+
+
+def check_azure(run):
+    token = secret_value(run, "VORWATCH_AZURE_TOKEN")
+    if not re.match(r"^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$", os.environ.get("VORWATCH_AZURE_SUBSCRIPTION", "")):
+        run.err("cloud", "set VORWATCH_AZURE_SUBSCRIPTION to your subscription id")
+    elif token:
+        posture.check_azure(Azure(run, token), run)
+
+
+def check_gcp(run):
+    token = secret_value(run, "VORWATCH_GCP_TOKEN")
+    if token:
+        posture.check_gcp(Gcp(run, token), run)   # it validates VORWATCH_GCP_PROJECT before any call
+
+
+# ---------------------------------------------------------------- Hetzner and DigitalOcean: beyond the firewalls
+
+def check_hetzner(run):
+    token, base = firewall.setup(run, "VORWATCH_HETZNER_TOKEN", "VORWATCH_HETZNER_API_BASE", "https://api.hetzner.cloud/v1")
+    if not token:
+        return
+    servers = firewall.fetch(run, "hetzner-account", base, "servers", "servers", token,
+                             lambda d: bool(((d.get("meta") or {}).get("pagination") or {}).get("next_page")))
+    if servers is None:
+        return
+    for s in servers:
+        if "backup_window" in s and not s["backup_window"]:
+            run.find("cloud", "LOW", "Hetzner server " + firewall.name_of(s), "provider backups are not enabled",
+                     "a deleted or broken server may not be recoverable", "enable backups, or check that you back it up elsewhere")
+    run.stats.append("Hetzner: backups of %d server(s)" % len(servers))
+
+
+def check_digitalocean(run):
+    token, base = firewall.setup(run, "VORWATCH_DO_TOKEN", "VORWATCH_DO_API_BASE", "https://api.digitalocean.com/v2")
+    if not token:
+        return
+
+    def more(d):
+        return bool(((d.get("links") or {}).get("pages") or {}).get("next"))
+
+    droplets = firewall.fetch(run, "do-account", base, "droplets", "droplets", token, more)
+    for d in droplets or []:
+        if "features" in d and "backups" not in (d["features"] or []):
+            run.find("cloud", "LOW", "DigitalOcean droplet " + firewall.name_of(d), "provider backups are not enabled",
+                     "a destroyed or broken droplet may not be recoverable", "enable backups, or check that you back it up elsewhere")
+    databases = firewall.fetch(run, "do-account", base, "databases", "databases", token, more)
+    read = 0
+    for db in (databases or [])[:100]:
+        uid, where = str(db.get("id", "")), "DigitalOcean database " + firewall.name_of(db)
+        if not re.match(r"^[0-9a-fA-F\-]{8,64}$", uid):
+            run.err("cloud", "a database id could not be read")
+            continue
+        try:
+            answer = firewall.vwc.call("do-account", "%s/databases/%s/firewall" % (base, uid),
+                                       "token, to read database trusted sources",
+                                       {"Authorization": "Bearer " + token, "User-Agent": "vorwatch"})
+            rules = answer["rules"]
+            values = [str(r.get("value")) for r in rules]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+            why = "HTTP %d" % e.code if isinstance(e, urllib.error.HTTPError) else type(e).__name__
+            run.err("cloud", "trusted sources of %s could not be read (%s)" % (where, why))
+            continue
+        read += 1
+        if not rules:
+            run.find("cloud", "MEDIUM", where, "no trusted sources are set", "it accepts connections from any address",
+                     "limit it to your droplets or addresses")
+        elif any(v.endswith("/0") for v in values):
+            run.find("cloud", "HIGH", where, "a trusted source is the whole internet", "only the password protects it",
+                     "remove the rule that ends in /0")
+    if len(databases or []) > 100:
+        run.err("cloud", "only the first 100 databases were checked")
+    if droplets is not None and databases is not None:
+        run.stats.append("DigitalOcean: backups of %d droplet(s), trusted sources of %d database(s)" % (len(droplets), read))
+
+
+PROVIDERS = {"aws": ("aws-api", check_aws), "azure": ("azure-api", check_azure), "gcp": ("gcp-api", check_gcp),
+             "hetzner": ("hetzner-account", check_hetzner), "digitalocean": ("do-account", check_digitalocean)}
+
+
+def self_test():
+    # the signature published in AWS's Signature Version 4 worked example (IAM ListUsers)
+    got = sign("GET", "https://iam.amazonaws.com/?Action=ListUsers&Version=2010-05-08",
+               {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "X-Amz-Date": "20150830T123600Z"},
+               b"", "AKIDEXAMPLE", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY", "us-east-1", "iam", "20150830T123600Z")
+    if not got.endswith("Signature=5d672d79c15b13162d9279b0855cfba6789a8edb4c82c400e06b5924a6f2b5d7"):
+        return "request signing gave a wrong signature"
+
+
+def main(argv):
+    if len(argv) != 1 or argv[0] not in PROVIDERS:
+        sys.stderr.write(__doc__)
+        return 2
+    os.environ.setdefault("VORWATCH_PAR_TIMEOUT", "300")
+    service, check = PROVIDERS[argv[0]]
+
+    def scan(run):
+        ok, why = cloud.allowed(service)
+        if ok:
+            check(run)
+        else:
+            run.stats.append("not run: " + why)
+
+    vwp.main("cloud", self_test, scan)
+    return 0
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # file, advisory and model text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

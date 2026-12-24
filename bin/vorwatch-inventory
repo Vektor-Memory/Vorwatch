@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+"""vorwatch-inventory: where is a library used, which packages break your rules, and is it getting better.
+
+  vorwatch-inventory add SERVER sbom.cdx.json        store a server's CycloneDX SBOM (from vorwatch-sbom or another tool)
+  vorwatch-inventory where NAME [--below V|--version V]
+  vorwatch-inventory policy RULES.json [--findings SERVER=libs-findings.txt ...]
+  vorwatch-inventory trend record SERVER LIBS_FINDINGS
+  vorwatch-inventory trend show [SERVER]
+
+Rules: [{"name": "...", "level": "HIGH|MEDIUM|LOW", one or more of: "package": "npm:log*", "below": "2.0.0",
+"licence": ["AGPL*"], "licence_unknown": true, "severity": "HIGH"}]. All conditions of a rule must hold.
+No network. SBOMs are copied over by you (scp); nothing is collected for you.
+"""
+import fnmatch
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import sys
+import time
+
+sys.dont_write_bytecode = True
+_p = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-triage")
+_l = importlib.machinery.SourceFileLoader("vwt", _p)
+vwt = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwt", _l))
+_l.exec_module(vwt)
+vwp = vwt.vwp
+STALE_DAYS = 7
+KEYS = {"name", "level", "package", "below", "licence", "licence_unknown", "severity"}
+
+
+def folder():
+    return os.path.join(vwt.home(), "inventory")
+
+
+def version_key(v):
+    """comparable key, or None when the version is not a number series"""
+    m = re.match(r"^[vV]?(\d+(?:\.\d+)*)([-+.~]?[A-Za-z][\w.\-+~]*|-\d[\w.\-+]*|\+[\w.\-]+)?$", str(v))
+    if not m:
+        return None
+    nums = [int(x) for x in m.group(1).split(".")]
+    while len(nums) > 1 and nums[-1] == 0:
+        nums.pop()
+    tail = (m.group(2) or "").lower()
+    pre = re.match(r"^[-.~]?(alpha|beta|rc|pre|preview|dev|a|b|snapshot|m)(?![a-z])", tail) or re.match(r"^-\d", tail)
+    return tuple(nums), 0 if pre else 1
+
+
+def below(v, limit):
+    a, b = version_key(v), version_key(limit)
+    return None if a is None or b is None else a < b
+
+
+def components(bom):
+    """[(package, version, licences)]"""
+    if not isinstance(bom, dict) or bom.get("bomFormat") != "CycloneDX" or not isinstance(bom.get("components"), list):
+        raise ValueError("not a CycloneDX JSON SBOM")
+    out, stack = [], list(bom["components"])
+    while stack:
+        c = stack.pop()
+        if not isinstance(c, dict):
+            continue
+        stack += c.get("components") or []
+        p = vwt.from_purl(c.get("purl", ""))
+        name = p[0] if p else "?:%s" % c.get("name")
+        lics = []
+        for entry in c.get("licenses") or []:
+            x = entry.get("license") or {}
+            text = x.get("id") or x.get("name") or entry.get("expression")
+            if text:
+                lics.append(str(text))
+        out.append((vwp.clean(name), vwp.clean(c.get("version") or (p[1] if p else "")), lics))
+    return out
+
+
+def read_bom(path):
+    with open(path, "rb") as f:
+        data = f.read(50 * 1024 * 1024 + 1)
+    if len(data) > 50 * 1024 * 1024:
+        raise ValueError("larger than 50 MB")
+    bom = json.loads(data.decode("utf-8-sig"))
+    return bom, components(bom)
+
+
+def servers(run):
+    """[(server, components)]"""
+    out = []
+    try:
+        names = sorted(n for n in os.listdir(folder()) if n.endswith(".json"))
+    except OSError:
+        names = []
+    if not names:
+        run.err("inventory", "no SBOMs stored yet (vorwatch-inventory add SERVER sbom.cdx.json)")
+    for n in names:
+        path = os.path.join(folder(), n)
+        try:
+            out.append((n[:-5], read_bom(path)[1]))
+            age = (time.time() - os.path.getmtime(path)) / 86400
+            if age > STALE_DAYS:
+                run.err("inventory", "the SBOM of %s is %d days old" % (n[:-5], age))
+        except (OSError, ValueError, AttributeError, TypeError) as e:
+            run.err("inventory", "%s could not be read (%s)" % (n, e))
+    return out
+
+
+def name_matches(pattern, package):
+    """a pattern with a colon matches ecosystem:name, else the name alone"""
+    target = package if ":" in pattern else package.partition(":")[2]
+    return fnmatch.fnmatchcase(target.lower(), pattern.lower())
+
+
+def licence_hit(lics, patterns):
+    """True only if every choice the package offers is on the list ("A OR B" lets you pick B)"""
+    def denied(expr):
+        choices = [c for c in re.split(r"(?i)\s+OR\s+", expr.strip("() ")) if c]
+        return bool(choices) and all(
+            any(fnmatch.fnmatchcase(part.strip("() ").lower(), p.lower())
+                for part in re.split(r"(?i)\s+AND\s+", c) for p in patterns) for c in choices)
+    return any(denied(x) for x in lics)
+
+
+def rule_problem(r):
+    if not isinstance(r, dict) or not r.get("name") or r.get("level") not in ("HIGH", "MEDIUM", "LOW"):
+        return "a rule needs a name and a level of HIGH, MEDIUM or LOW"
+    if set(r) - KEYS:
+        return "rule %s has unknown keys: %s" % (r["name"], ", ".join(sorted(set(r) - KEYS)))
+    if not set(r) - {"name", "level"}:
+        return "rule %s has no condition" % r["name"]
+    if "below" in r and (version_key(r["below"]) is None or "package" not in r):
+        return "rule %s: below needs a package and a plain version" % r["name"]
+    if "licence" in r and not isinstance(r["licence"], list):
+        return "rule %s: licence must be a list" % r["name"]
+    if "severity" in r and r["severity"] not in vwt.SEV:
+        return "rule %s: unknown severity" % r["name"]
+    return None
+
+
+def check_policy(run, rules, inventory, findings):
+    """findings: {server: {(package, version): worst severity number, 0 = unrated}}"""
+    good = []
+    for r in rules:
+        why = rule_problem(r)
+        if why:
+            run.err("policy", why)
+        else:
+            good.append(r)
+    for server, comps in inventory:
+        for r in good:
+            if "severity" in r and server not in findings:
+                run.err("policy", "rule %s was not checked on %s: no findings file" % (r["name"], server))
+                continue
+            for package, version, lics in comps:
+                if "package" in r and not name_matches(r["package"], package):
+                    continue
+                if "licence" in r and not licence_hit(lics, r["licence"]):
+                    continue
+                if r.get("licence_unknown") and lics:
+                    continue
+                if "severity" in r:
+                    sev = findings[server].get((package, version))
+                    if sev == 0:
+                        run.err("policy", "%s %s on %s has an unrated advisory, so severity rules cannot judge it"
+                                % (package, version, server))
+                    if not sev or sev < vwt.SEV[r["severity"]]:
+                        continue
+                if "below" in r:
+                    low = below(version, r["below"])
+                    if low is None:
+                        run.err("policy", "%s %r on %s could not be compared with %s" % (package, version, server, r["below"]))
+                    if not low:
+                        continue
+                run.find("policy", r["level"], server, "%s %s breaks rule %s" % (package, version, vwp.clean(r["name"])),
+                         "you set this rule", "upgrade, replace or remove it, or change the rule")
+
+
+def findings_of(path, run):
+    out = {}
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            x = line.rstrip("\r\n").split("\t")
+            if x[0] == "ERR":
+                run.err("policy", "the library scan in %s was incomplete" % path)
+            if x[0] == "FIND" and len(x) >= 8:
+                key = vwt.package_key("%s:%s" % (x[1], x[2])), x[3]
+                out[key] = max(out.get(key, 0), vwt.SEV.get(x[5], 0))
+    return out
+
+
+def trend_rows(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return [json.loads(x) for x in f if x.strip()]
+    except FileNotFoundError:
+        return []
+
+
+def trend_record(server, path, ledger):
+    """one row per server per day. A failed or partial scan is not recorded: it would look like an improvement."""
+    with open(path, encoding="utf-8", errors="replace") as f:
+        lines = [x.rstrip("\r\n").split("\t") for x in f]
+    if not any(x[0] in ("STAT", "FIND") for x in lines) or any(x[0] == "ERR" for x in lines):
+        return "the scan was empty or incomplete, so it was not recorded"
+    finds = list({(x[1], x[2], x[3], x[4]): x for x in lines if x[0] == "FIND" and len(x) >= 8}.values())
+    row = {"day": time.strftime("%Y-%m-%d"), "server": server, "advisories": len(finds),
+           "packages": len({(x[1], x[2], x[3]) for x in finds}),
+           "serious": sum(vwt.SEV.get(x[5], 0) >= 3 for x in finds),
+           "unrated": sum(x[5] not in vwt.SEV for x in finds),
+           "fixable": sum(x[6] not in ("no fix listed", "detail not fetched") for x in finds)}
+    rows = [r for r in trend_rows(ledger) if (r["server"], r["day"]) != (server, row["day"])]
+    vwt.save(ledger, "".join(json.dumps(r) + "\n" for r in (rows + [row])[-5000:]))
+    return None
+
+
+def trend_show(ledger, wanted):
+    last = {}
+    for r in trend_rows(ledger):
+        if wanted and r["server"] != wanted[0]:
+            continue
+        p = last.get(r["server"])
+        cells = ["%s %d%s" % (k, r[k], " (%+d)" % (r[k] - p[k]) if p else "")
+                 for k in ("advisories", "packages", "serious", "unrated", "fixable")]
+        print("TREND\t%s\t%s\t%s" % (r["day"], r["server"], "\t".join(cells)))
+        last[r["server"]] = r
+
+
+def server_name(name):
+    if not re.match(r"^[A-Za-z0-9][\w.\-]{0,63}$", name):
+        raise ValueError("server names use letters, digits, dot, dash and underscore")
+    return name
+
+
+def main(args):
+    cmd = args.pop(0) if args else ""
+    run = vwp.Run()
+    ledger = os.path.join(vwt.home(), "library-trend.jsonl")
+    try:
+        if cmd == "add" and len(args) == 2:
+            path = os.path.join(folder(), server_name(args[0]) + ".json")
+            bom, comps = read_bom(args[1])
+            vwt.save(path, json.dumps(bom))
+            print("stored %d component(s) for %s" % (len(comps), args[0]))
+        elif cmd == "where" and args:
+            low, exact = vwt.option(args, "--below"), vwt.option(args, "--version")
+            if low and version_key(low) is None:
+                raise ValueError("--below needs a plain version")
+            hits, inventory = 0, servers(run)
+            for server, comps in inventory:
+                for package, version in sorted({(p, v) for p, v, _ in comps}):
+                    if not name_matches(args[0], package) or (exact and version != exact):
+                        continue
+                    mark = ""
+                    if low:
+                        is_low = below(version, low)
+                        if is_low is False:
+                            continue
+                        mark = "" if is_low else "\tversion not comparable, check by hand"
+                    print("USE\t%s\t%s\t%s%s" % (server, package, version, mark))
+                    hits += 1
+            run.stats.append("%d use(s) across %d server(s)" % (hits, len(inventory)))
+        elif cmd == "policy" and args:
+            findings = {}
+            while "--findings" in args[:-1]:
+                server, _, path = vwt.option(args, "--findings").partition("=")
+                findings[server] = findings_of(path, run)
+            with open(args[0], encoding="utf-8") as f:
+                rules = json.load(f)
+            if not isinstance(rules, list) or not rules:
+                raise ValueError("the rules file must be a list with at least one rule")
+            inventory = servers(run)
+            check_policy(run, rules, inventory, findings)
+            run.stats.append("%d rule(s), %d server(s)" % (len(rules), len(inventory)))
+        elif cmd == "trend" and len(args) == 3 and args[0] == "record":
+            why = trend_record(server_name(args[1]), args[2], ledger)
+            if why:
+                run.err("trend", why)
+        elif cmd == "trend" and args[:1] == ["show"]:
+            trend_show(ledger, args[1:])
+        else:
+            print(__doc__)
+            return 2
+    except (OSError, ValueError, AttributeError, TypeError, KeyError) as e:
+        run.err("inventory", vwp.clean(e))
+    run.emit()
+    return 1 if run.errors and cmd in ("add", "trend") else 0
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # file, advisory and model text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

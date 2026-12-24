@@ -1,0 +1,998 @@
+#!/usr/bin/env python3
+"""vorwatch-iacrules: more Terraform and Dockerfile rules, loaded by vorwatch-confscan.
+
+Written from the AWS, Azure and Google Cloud provider documentation (argument names and defaults) and from
+Docker's Dockerfile reference and build best practices. Rules marked extra (hardening choices that are often
+intended) are in the extra tier: always reported with that note, listed by --extra-tier or VORWATCH_SHOW_EXTRA_TIER=true.
+
+Terraform values are followed through variable defaults, *.tfvars, locals and module blocks with a local source.
+Remote modules are followed only when "terraform init" has already downloaded them (.terraform/modules). Nothing is fetched.
+Values set outside the files (command line, environment, computed expressions) are not known.
+"""
+import glob
+import json
+import ipaddress
+import os
+import re
+import sys
+
+sys.dont_write_bytecode = True
+
+R = {}   # key: (severity, what, why, fix)
+EXTRA = set()
+
+
+def rule(key, sev, what, why, fix, extra=False):
+    R[key] = (sev, what + (" (extra tier)" if extra else ""), why, fix)
+    if extra:
+        EXTRA.add(key)
+    return key
+
+
+# ------------------------------------------------------------ a small HCL reader
+
+class Block:
+    def __init__(self, name, labels, line):
+        self.name, self.labels, self.line = name, labels, line
+        self.attrs, self.blocks = {}, []   # attrs: name -> (raw value, line)
+
+    def find(self, path):
+        """[(value, line)] for an attribute or block path such as "settings/ip_configuration/ipv4_enabled" """
+        head, _, rest = path.partition("/")
+        kids = [b for b in self.blocks if b.name == head or (b.name == "dynamic" and b.labels[:1] == [head])]
+        if rest:
+            return [hit for b in kids for hit in (b.content() or b).find(rest)]
+        out = [(b, b.line) for b in kids]
+        if head in self.attrs:
+            out.append(self.attrs[head])
+        return out
+
+    def content(self):
+        if self.name == "dynamic":
+            return next((b for b in self.blocks if b.name == "content"), None)
+        return self
+
+
+TOKEN = re.compile(r'[ \t\r\n,;]+|#[^\n]*|//[^\n]*|/\*.*?\*/', re.S)
+NAME = re.compile(r'"(?:\\.|[^"\\\n])*"|[\w.\-]+')
+HEREDOC = re.compile(r'<<-?\s*"?(\w+)"?[^\n]*\n')
+
+
+def _skip(text, i):
+    while True:
+        m = TOKEN.match(text, i)
+        if not m:
+            return i
+        i = m.end()
+
+
+def _value(text, i):
+    """end of the expression that starts at i: a newline, comma or } outside brackets and strings"""
+    depth, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == '"':
+            i += 1
+            while i < n and text[i] not in '"\n':
+                i += 2 if text[i] == "\\" else 1
+        elif c == "<" and HEREDOC.match(text, i):
+            m = HEREDOC.match(text, i)
+            end = re.compile(r"(?m)^[ \t]*%s[ \t]*$" % m.group(1)).search(text, m.end())
+            i = end.end() if end else n
+            continue
+        elif c == "#" or text.startswith("//", i):
+            if depth == 0:
+                return i
+            i = text.find("\n", i)
+            i = n if i < 0 else i
+            continue
+        elif c in "([{":
+            depth += 1
+        elif c in ")]}":
+            if depth == 0:
+                return i
+            depth -= 1
+        elif c in "\n," and depth == 0:
+            return i
+        i += 1
+    return n
+
+
+def parse(text):
+    root = Block("", [], 1)
+    stack, i, n = [root], 0, len(text)
+    line, at = 1, 0
+    while True:
+        i = _skip(text, i)
+        if i >= n:
+            return root
+        line, at = line + text.count("\n", at, i), i
+        if text[i] == "}":
+            if len(stack) > 1:
+                stack.pop()
+            i += 1
+            continue
+        m = NAME.match(text, i)
+        if not m:
+            i = _value(text, i + 1)
+            continue
+        name, i = m.group(0).strip('"'), m.end()
+        j = re.compile(r"[ \t]*").match(text, i).end()
+        if text[j:j + 1] in ("=", ":"):
+            start = _skip(text, j + 1)
+            i = _value(text, start)
+            stack[-1].attrs[name] = (text[start:i].strip(), line)
+            continue
+        labels = []
+        while True:
+            lab = NAME.match(text, j)
+            if not lab:
+                break
+            labels.append(lab.group(0).strip('"'))
+            j = re.compile(r"[ \t]*").match(text, lab.end()).end()
+        if text[j:j + 1] == "{" and len(stack) < 40:
+            block = Block(name, labels, line)
+            stack[-1].blocks.append(block)
+            stack.append(block)
+            i = j + 1
+
+
+# ------------------------------------------------------------ Terraform rules, as a table
+
+def _s(v):
+    return v.strip().strip('"') if isinstance(v, str) else ""
+
+
+CHECKS = []   # (resource types, mode, path, argument, key)
+
+
+def tf(types, mode, path, arg, sev, what, why, fix, extra=False):
+    """mode: need (absent), on (absent or false), off (written false), bad (written and matches arg),
+    unless (absent or does not match arg)"""
+    key = rule("tf%03d" % len(CHECKS), sev, what, why, fix, extra)
+    CHECKS.append((tuple(types.split()), mode, path, arg, key))
+
+
+def table_findings(res):
+    kind = res.labels[0]
+    for types, mode, path, arg, key in CHECKS:
+        if kind not in types:
+            continue
+        found = res.find(path)
+        if mode in ("need", "on", "unless") and not found:
+            yield key, res.line
+        for value, line in found:
+            v = _s(value)
+            if (mode == "on" and v == "false") or (mode == "off" and v == "false") or \
+                    (mode == "bad" and re.search(arg, v)) or \
+                    (mode == "unless" and not v.startswith(("var.", "local.", "module.")) and not re.search(arg, v)):
+                yield key, line
+
+
+LOCKED = ("The data stays readable to anyone who gets the disk or a copy", "turn encryption on")
+OWNKEY = ("you cannot control, rotate or withdraw a key the provider holds for you", "set your own KMS or Key Vault key if policy asks for it")
+NET = ("it can be reached from the public internet", "turn public access off and use a private endpoint")
+LOG = ("there is less to look at after an incident", "turn the setting on")
+HARD = ("a recommended protection is not in use", "set it as the provider documentation shows")
+
+# ---- AWS
+tf("aws_db_instance", "need", "storage_encrypted", "", "MEDIUM", "a database is not encrypted at rest", *LOCKED)
+tf("aws_docdb_cluster aws_neptune_cluster aws_rds_cluster", "need", "storage_encrypted", "", "MEDIUM", "a database cluster is not encrypted at rest", *LOCKED)
+tf("aws_db_instance aws_rds_cluster", "off", "iam_database_authentication_enabled", "", "LOW", "IAM database sign-in is off", "long lived passwords are the only way in", "set iam_database_authentication_enabled = true")
+tf("aws_db_instance aws_rds_cluster", "need", "iam_database_authentication_enabled", "", "LOW", "IAM database sign-in is not set", "long lived passwords are the only way in", "set iam_database_authentication_enabled = true", True)
+tf("aws_db_instance", "on", "multi_az", "", "LOW", "a database runs in one zone only", "one zone failing takes it down", "set multi_az = true", True)
+tf("aws_lb aws_alb", "on", "enable_deletion_protection", "", "LOW", "a load balancer can be deleted by mistake", "one wrong apply removes it", "set enable_deletion_protection = true", True)
+tf("aws_qldb_ledger", "off", "deletion_protection", "", "LOW", "a ledger has deletion protection off", "one wrong apply removes it", "set deletion_protection = true")
+tf("aws_qldb_ledger", "bad", "permissions_mode", r"^ALLOW_ALL$", "MEDIUM", "a ledger lets every user do everything in it", "access is not limited by table or action", "use STANDARD")
+tf("aws_athena_workgroup", "need", "configuration/result_configuration/encryption_configuration", "", "MEDIUM", "query results are not set to be encrypted", *LOCKED)
+tf("aws_athena_database", "need", "encryption_configuration", "", "MEDIUM", "query results are not set to be encrypted", *LOCKED)
+tf("aws_codebuild_project", "bad", "artifacts/encryption_disabled", r"^true$", "MEDIUM", "build output is not encrypted", *LOCKED)
+tf("aws_codebuild_project", "bad", "secondary_artifacts/encryption_disabled", r"^true$", "MEDIUM", "build output is not encrypted", *LOCKED)
+tf("aws_ebs_volume", "need", "encrypted", "", "MEDIUM", "a disk is not encrypted", *LOCKED)
+tf("aws_launch_configuration", "need", "root_block_device/encrypted", "", "LOW", "root disk encryption is not set", *LOCKED, extra=True)
+tf("aws_elasticsearch_domain aws_opensearch_domain", "on", "node_to_node_encryption/enabled", "", "MEDIUM", "traffic between search nodes is not encrypted", "it can be read inside the network", "set node_to_node_encryption enabled = true")
+tf("aws_elasticsearch_domain aws_opensearch_domain", "bad", "domain_endpoint_options/tls_security_policy", r"TLS-1-[01]-", "MEDIUM", "a search domain accepts old TLS", "old TLS versions have known weaknesses", "require TLS 1.2")
+tf("aws_cloudfront_distribution", "bad", "viewer_certificate/minimum_protocol_version", r"^(SSLv3|TLSv1(_2016)?|TLSv1\.1_2016)$", "MEDIUM", "a distribution accepts old TLS", "old TLS versions have known weaknesses", "use TLSv1.2_2021")
+tf("aws_api_gateway_domain_name", "unless", "security_policy", r"TLS_?1_[23]|TLS13", "MEDIUM", "an API domain accepts old TLS", "the default policy allows TLS 1.0", "set security_policy = \"TLS_1_2\"")
+tf("aws_apigatewayv2_domain_name", "unless", "domain_name_configuration/security_policy", r"TLS_1_[23]", "MEDIUM", "an API domain accepts old TLS", "old TLS versions have known weaknesses", "set security_policy = \"TLS_1_2\"")
+tf("aws_ecr_repository", "on", "image_scanning_configuration/scan_on_push", "", "LOW", "images are not scanned when pushed", "known flaws go unnoticed", "set scan_on_push = true")
+tf("aws_ecr_repository", "unless", "image_tag_mutability", r"^IMMUTABLE", "LOW", "image tags can be overwritten", "a tag can later point at different code", "set image_tag_mutability = \"IMMUTABLE\"", True)
+tf("aws_kinesis_stream", "unless", "encryption_type", r"^KMS$", "MEDIUM", "a stream is not encrypted", *LOCKED)
+tf("aws_dynamodb_table", "on", "point_in_time_recovery/enabled", "", "LOW", "a table has no point in time recovery", "deleted or damaged rows cannot be restored", "set point_in_time_recovery enabled = true", True)
+tf("aws_dynamodb_table", "need", "server_side_encryption/kms_key_arn", "", "LOW", "a table uses the provider's encryption key", *OWNKEY, extra=True)
+tf("aws_subnet", "bad", "map_public_ip_on_launch", r"^true$", "LOW", "new machines in a subnet get a public address", "they are reachable unless a rule stops it", "set map_public_ip_on_launch = false")
+tf("aws_instance aws_launch_template", "bad", "associate_public_ip_address", r"^true$", "LOW", "a machine gets a public address", *NET, extra=True)
+tf("aws_instance aws_launch_template aws_launch_configuration", "unless", "metadata_options/http_tokens", r"^required$", "LOW", "the instance metadata token is not required", "a web request flaw can read the machine's credentials", "set http_tokens = \"required\"", True)
+tf("aws_transfer_server", "unless", "endpoint_type", r"^VPC", "MEDIUM", "a file transfer server has a public endpoint", "anyone can try to sign in", "set endpoint_type = \"VPC\"")
+tf("aws_lambda_function", "unless", "tracing_config/mode", r"^Active$", "LOW", "function tracing is off", *LOG, extra=True)
+tf("aws_docdb_cluster_parameter_group", "bad", "parameter/value", r"^disabled$", "LOW", "database auditing or TLS is disabled", *LOG)
+tf("aws_docdb_cluster", "need", "enabled_cloudwatch_logs_exports", "", "LOW", "database logs are not exported", *LOG, extra=True)
+tf("aws_config_configuration_aggregator", "off", "account_aggregation_source/all_regions", "", "LOW", "configuration records skip some regions", *LOG)
+tf("aws_config_configuration_aggregator", "need", "account_aggregation_source/all_regions", "", "LOW", "configuration records are not set to cover all regions", *LOG, extra=True)
+tf("aws_security_group_rule aws_vpc_security_group_ingress_rule aws_vpc_security_group_egress_rule", "need", "description", "", "LOW", "a firewall rule has no description", "nobody can tell later why it exists", "add a description", True)
+for _types, _path in (("aws_cloudtrail", "kms_key_id"), ("aws_backup_vault", "kms_key_arn"), ("aws_ebs_snapshot_copy", "kms_key_id"),
+                      ("aws_ebs_volume", "kms_key_id"), ("aws_fsx_lustre_file_system aws_fsx_ontap_file_system aws_fsx_windows_file_system", "kms_key_id"),
+                      ("aws_imagebuilder_component", "kms_key_id"), ("aws_kinesis_stream", "kms_key_id"), ("aws_redshift_cluster", "kms_key_id"),
+                      ("aws_s3_object aws_s3_bucket_object", "kms_key_id"), ("aws_sagemaker_domain", "kms_key_id"),
+                      ("aws_cloudwatch_log_group", "kms_key_id"), ("aws_codebuild_project", "encryption_key"),
+                      ("aws_workspaces_workspace", "volume_encryption_key"), ("aws_ecr_repository", "encryption_configuration/kms_key"),
+                      ("azurerm_managed_disk", "disk_encryption_set_id"), ("azurerm_kubernetes_cluster", "disk_encryption_set_id"),
+                      ("azurerm_cosmosdb_account", "key_vault_key_id"), ("azurerm_batch_account", "key_vault_reference"),
+                      ("google_bigtable_instance", "cluster/kms_key_name"), ("google_pubsub_topic", "kms_key_name"),
+                      ("google_spanner_database", "encryption_config/kms_key_name"), ("google_artifact_registry_repository", "kms_key_name"),
+                      ("google_bigquery_table", "encryption_configuration/kms_key_name"),
+                      ("google_vertex_ai_metadata_store", "encryption_spec/kms_key_name"),
+                      ("google_dataproc_cluster", "cluster_config/encryption_config/kms_key_name")):
+    tf(_types, "need", _path, "", "LOW", "no customer managed encryption key is set", *OWNKEY, extra=True)
+tf("aws_workspaces_workspace", "on", "workspace_properties/root_volume_encryption_enabled", "", "MEDIUM", "a workspace system disk is not encrypted", *LOCKED)
+tf("aws_workspaces_workspace", "on", "root_volume_encryption_enabled", "", "MEDIUM", "a workspace system disk is not encrypted", *LOCKED)
+tf("aws_workspaces_workspace", "on", "user_volume_encryption_enabled", "", "MEDIUM", "a workspace user disk is not encrypted", *LOCKED)
+
+# ---- Azure
+APPS = ("azurerm_app_service azurerm_linux_web_app azurerm_windows_web_app azurerm_function_app "
+        "azurerm_linux_function_app azurerm_windows_function_app")
+tf(APPS, "on", "https_only", "", "MEDIUM", "a web app accepts plain HTTP", "sign-ins and data can be read on the way", "set https_only = true")
+tf(APPS, "bad", "site_config/min_tls_version", r"^1\.[01]$", "MEDIUM", "a web app accepts old TLS", "old TLS versions have known weaknesses", "require 1.2")
+tf(APPS, "bad", "site_config/minimum_tls_version", r"^1\.[01]$", "MEDIUM", "a web app accepts old TLS", "old TLS versions have known weaknesses", "require 1.2")
+tf(APPS, "bad", "site_config/remote_debugging_enabled", r"^true$", "MEDIUM", "remote debugging is on", "it is a second way into the running app", "turn it off")
+tf(APPS, "on", "site_config/http2_enabled", "", "LOW", "HTTP/2 is not enabled", *HARD, extra=True)
+tf(APPS, "need", "identity", "", "LOW", "the app has no managed identity", "it needs stored passwords to reach other services", "add an identity block", True)
+tf(APPS, "on", "auth_settings/enabled", "", "LOW", "platform sign-in is not enabled", *HARD, extra=True)
+tf(APPS, "on", "logs/detailed_error_messages_enabled", "", "LOW", "detailed error logging is off", *LOG, extra=True)
+tf(APPS, "on", "logs/failed_request_tracing_enabled", "", "LOW", "failed request tracing is off", *LOG, extra=True)
+PUBLIC = ("azurerm_cosmosdb_account azurerm_mariadb_server azurerm_mysql_server azurerm_postgresql_server azurerm_mssql_server "
+          "azurerm_search_service azurerm_iothub azurerm_container_registry azurerm_kusto_cluster")
+tf(PUBLIC, "bad", "public_network_access_enabled", r"^true$", "MEDIUM", "a data service allows public network access", *NET)
+tf(PUBLIC, "need", "public_network_access_enabled", "", "LOW", "public network access is left at its default (on)", *NET, extra=True)
+tf("azurerm_data_factory", "on", "public_network_enabled", "", "LOW", "a data factory allows public network access", *NET)
+tf("azurerm_data_factory", "need", "github_configuration", "", "LOW", "a data factory is not kept in version control", *HARD, extra=True)
+tf("azurerm_cosmosdb_account", "on", "is_virtual_network_filter_enabled", "", "LOW", "no network filter on a database account", *NET, extra=True)
+tf("azurerm_cosmosdb_account", "on", "access_key_metadata_writes_enabled", "", "LOW", "account keys can change database metadata", *HARD, extra=True)
+tf("azurerm_mysql_server azurerm_postgresql_server azurerm_mariadb_server", "off", "ssl_enforcement_enabled", "", "MEDIUM", "a database accepts unencrypted connections", "passwords and data can be read on the way", "set ssl_enforcement_enabled = true")
+tf("azurerm_mysql_server azurerm_postgresql_server", "on", "infrastructure_encryption_enabled", "", "LOW", "double encryption is off", *HARD, extra=True)
+tf("azurerm_mysql_server azurerm_postgresql_server", "on", "threat_detection_policy/enabled", "", "LOW", "database threat detection is off", *LOG, extra=True)
+tf("azurerm_mariadb_server azurerm_mysql_server", "on", "geo_redundant_backup_enabled", "", "LOW", "backups are kept in one region", "a region failure can lose them", "turn geo redundant backup on", True)
+tf("azurerm_mssql_server", "bad", "minimum_tls_version", r"^(1\.[01]|Disabled)$", "MEDIUM", "a database accepts old TLS", "old TLS versions have known weaknesses", "require 1.2")
+tf("azurerm_storage_account", "unless", "min_tls_version", r"^TLS1_[23]$", "LOW", "storage does not state a current TLS floor", "older providers default to TLS 1.0", "set min_tls_version = \"TLS1_2\"", True)
+tf("azurerm_storage_account", "need", "allow_nested_items_to_be_public", "", "LOW", "containers in this account can be made public", "one setting can expose files", "set allow_nested_items_to_be_public = false", True)
+tf("azurerm_key_vault", "on", "purge_protection_enabled", "", "LOW", "a key vault can be purged", "deleted keys and secrets cannot be recovered", "set purge_protection_enabled = true")
+tf("azurerm_key_vault", "off", "soft_delete_enabled", "", "MEDIUM", "key vault soft delete is off", "deletion is final", "turn soft delete on")
+tf("azurerm_key_vault", "unless", "network_acls/default_action", r"^Deny$", "LOW", "a key vault accepts any network", *NET, extra=True)
+tf("azurerm_key_vault_secret azurerm_key_vault_key", "need", "expiration_date", "", "LOW", "a secret or key never expires", "a leaked one stays usable", "set expiration_date", True)
+tf("azurerm_key_vault_secret", "need", "content_type", "", "LOW", "a secret has no content type", *HARD, extra=True)
+tf("azurerm_kubernetes_cluster", "need", "api_server_access_profile", "", "LOW", "the cluster API is not limited to known addresses", *NET, extra=True)
+tf("azurerm_kubernetes_cluster", "need", "api_server_authorized_ip_ranges", "", "LOW", "no authorised address range for the cluster API", *NET, extra=True)
+tf("azurerm_kubernetes_cluster", "on", "azure_policy_enabled", "", "LOW", "the Azure Policy add-on is off", *HARD, extra=True)
+tf("azurerm_linux_virtual_machine azurerm_windows_virtual_machine azurerm_linux_virtual_machine_scale_set azurerm_windows_virtual_machine_scale_set",
+   "on", "encryption_at_host_enabled", "", "LOW", "encryption at host is off", *HARD, extra=True)
+tf("azurerm_linux_virtual_machine_scale_set", "off", "disable_password_authentication", "", "MEDIUM", "machines allow password sign-in over SSH", "passwords can be guessed", "use SSH keys")
+tf("azurerm_network_interface", "bad", "enable_ip_forwarding", r"^true$", "LOW", "a network card forwards traffic", "it can be used to route around rules", "turn it off unless it is a router")
+tf("azurerm_automation_variable_bool azurerm_automation_variable_string azurerm_automation_variable_int azurerm_automation_variable_datetime",
+   "on", "encrypted", "", "MEDIUM", "an automation variable is not encrypted", *LOCKED)
+tf("azurerm_data_lake_store", "off", "encryption_state", "", "MEDIUM", "a data lake is not encrypted", *LOCKED)
+tf("azurerm_data_lake_store", "bad", "encryption_state", r"^Disabled$", "MEDIUM", "a data lake is not encrypted", *LOCKED)
+tf("azurerm_kusto_cluster", "on", "disk_encryption_enabled", "", "LOW", "cluster disk encryption is off", *LOCKED)
+tf("azurerm_kusto_cluster", "on", "double_encryption_enabled", "", "LOW", "double encryption is off", *HARD, extra=True)
+tf("azurerm_monitor_log_profile", "bad", "retention_policy/days", r"^([1-9]|[1-9]\d|[12]\d\d|3[0-5]\d|36[0-4])$", "LOW", "activity logs are kept under a year", *LOG, extra=True)
+tf("azurerm_network_watcher_flow_log", "bad", "retention_policy/days", r"^([1-9]|[1-8]\d)$", "LOW", "flow logs are kept under 90 days", *LOG, extra=True)
+tf("azurerm_security_center_contact", "need", "phone", "", "LOW", "the security contact has no phone number", *HARD, extra=True)
+tf("azurerm_security_center_contact", "off", "alert_notifications", "", "LOW", "security alerts are not sent", *LOG)
+tf("azurerm_security_center_subscription_pricing", "bad", "tier", r"^Free$", "LOW", "Defender for Cloud is on the free tier", *HARD, extra=True)
+tf("azurerm_synapse_workspace", "on", "managed_virtual_network_enabled", "", "LOW", "a workspace has no managed network", *NET, extra=True)
+tf("azurerm_frontdoor_firewall_policy", "bad", "mode", r"^Detection$", "LOW", "the web firewall only records attacks", "it blocks nothing", "set mode = \"Prevention\"")
+tf("azurerm_service_fabric_cluster", "unless", "fabric_settings/parameters/value", r"EncryptAndSign", "LOW", "cluster traffic protection is not EncryptAndSign", *HARD, extra=True)
+
+# ---- Google Cloud
+SQL = "google_sql_database_instance"
+tf(SQL, "bad", "settings/ip_configuration/ipv4_enabled", r"^true$", "MEDIUM", "a database has a public address", *NET)
+tf(SQL, "off", "settings/ip_configuration/require_ssl", "", "MEDIUM", "a database accepts unencrypted connections", "passwords and data can be read on the way", "require SSL")
+tf(SQL, "bad", "settings/ip_configuration/ssl_mode", r"^ALLOW_UNENCRYPTED", "MEDIUM", "a database accepts unencrypted connections", "passwords and data can be read on the way", "use ENCRYPTED_ONLY")
+tf(SQL, "off", "settings/backup_configuration/enabled", "", "LOW", "database backups are off", "lost data cannot be restored", "enable backups")
+tf("google_compute_instance google_compute_instance_template", "need", "shielded_instance_config", "", "LOW", "shielded VM options are not set", *HARD, extra=True)
+tf("google_compute_instance google_compute_instance_template", "off", "shielded_instance_config/enable_integrity_monitoring", "", "LOW", "integrity monitoring is off", *LOG)
+tf("google_compute_instance google_compute_instance_template", "need", "network_interface/access_config", "", "LOW", "", "", "", True)
+CHECKS.pop()   # absence is the safe case; presence is handled below
+tf("google_compute_instance google_compute_instance_template", "bad", "network_interface/access_config", "", "LOW", "a machine gets a public address", *NET, extra=True)
+tf("google_compute_instance google_compute_instance_template", "bad", "metadata", r"enable-oslogin\"?\s*[=:]\s*\"?(false|FALSE)", "LOW", "OS Login is switched off", "SSH keys are not tied to accounts", "enable OS Login")
+tf("google_compute_ssl_policy", "unless", "min_tls_version", r"^TLS_1_[23]$", "MEDIUM", "a load balancer accepts old TLS", "the default is TLS 1.0", "set min_tls_version = \"TLS_1_2\"")
+GKE = "google_container_cluster"
+tf(GKE, "bad", "enable_legacy_abac", r"^true$", "HIGH", "a cluster uses legacy permissions", "they grant far more than needed", "use RBAC only")
+tf(GKE, "bad", "logging_service", r"^none$", "MEDIUM", "cluster logging is off", *LOG)
+tf(GKE, "bad", "master_auth/username", r".", "MEDIUM", "a cluster has password sign-in", "a static password can leak", "leave username empty")
+tf(GKE, "bad", "master_auth/client_certificate_config/issue_client_certificate", r"^true$", "MEDIUM", "a cluster issues client certificates", "they cannot be withdrawn", "turn it off")
+tf(GKE, "need", "private_cluster_config", "", "LOW", "cluster nodes are not private", *NET, extra=True)
+tf(GKE, "off", "private_cluster_config/enable_private_nodes", "", "LOW", "cluster nodes are not private", *NET)
+tf(GKE, "need", "master_authorized_networks_config", "", "LOW", "the cluster API is not limited to known addresses", *NET, extra=True)
+tf(GKE, "need", "network_policy", "", "LOW", "no network policy on the cluster", "every pod can reach every other", "enable network_policy", True)
+tf(GKE, "off", "network_policy/enabled", "", "LOW", "cluster network policy is off", "every pod can reach every other", "enable it")
+tf(GKE, "need", "ip_allocation_policy", "", "LOW", "the cluster does not use alias addresses", *HARD, extra=True)
+tf(GKE, "need", "pod_security_policy_config", "", "LOW", "no pod security policy setting", *HARD, extra=True)
+tf(GKE, "on", "enable_shielded_nodes", "", "LOW", "shielded nodes are not stated", *HARD, extra=True)
+tf("google_container_node_pool " + GKE, "bad", "node_config/metadata", r"disable-legacy-endpoints\"?\s*[=:]\s*\"?false", "MEDIUM", "old metadata endpoints are enabled", "a web request flaw can read node credentials", "set disable-legacy-endpoints = true")
+tf("google_container_node_pool " + GKE, "bad", "node_config/image_type", r"^(?!COS|var\.|local\.)", "LOW", "nodes do not use Container-Optimized OS", *HARD, extra=True)
+tf("google_container_node_pool " + GKE, "off", "node_config/shielded_instance_config/enable_integrity_monitoring", "", "LOW", "node integrity monitoring is off", *LOG)
+tf("google_compute_subnetwork", "need", "log_config", "", "LOW", "flow logs are off for a subnet", *LOG, extra=True)
+tf("google_compute_subnetwork", "need", "private_ip_google_access", "", "LOW", "private Google access is not set", *HARD, extra=True)
+tf("google_storage_bucket", "need", "logging", "", "LOW", "bucket access logging is not set", *LOG, extra=True)
+tf("google_cloudbuild_worker_pool", "off", "worker_config/no_external_ip", "", "LOW", "build workers have public addresses", *NET)
+tf("google_cloudbuild_worker_pool", "need", "worker_config/no_external_ip", "", "LOW", "build workers get public addresses by default", *NET, extra=True)
+tf("google_dataflow_job", "unless", "ip_configuration", r"^WORKER_IP_PRIVATE$", "LOW", "job workers have public addresses", *NET, extra=True)
+tf("google_data_fusion_instance", "on", "private_instance", "", "LOW", "a Data Fusion instance is not private", *NET)
+tf("google_dataproc_cluster", "on", "cluster_config/gce_cluster_config/internal_ip_only", "", "LOW", "cluster machines can get public addresses", *NET, extra=True)
+tf("google_notebooks_instance google_workbench_instance", "on", "no_public_ip", "", "LOW", "a notebook has a public address", *NET)
+RISKY_ROLE = r"roles/(iam\.serviceAccount(TokenCreator|User|KeyAdmin)|owner)$"
+tf("google_organization_iam_member google_organization_iam_binding google_folder_iam_member google_folder_iam_binding",
+   "bad", "role", RISKY_ROLE, "HIGH", "a role that can act as other accounts is granted over an organisation or folder", "it reaches every project below", "grant it on one service account only")
+tf("google_project_iam_member google_project_iam_binding", "bad", "member", r"-compute@developer\.gserviceaccount\.com|@appspot\.gserviceaccount\.com",
+   "MEDIUM", "a default service account is given a project role", "every machine using it inherits the rights", "use a dedicated service account")
+
+# ---- more resources (provider documentation: argument names and defaults)
+tf("aws_efs_file_system", "need", "encrypted", "", "MEDIUM", "a file system is not encrypted", *LOCKED)
+tf("aws_ami", "on", "ebs_block_device/encrypted", "", "LOW", "a machine image disk is not encrypted", *LOCKED, extra=True)
+tf("aws_launch_configuration", "off", "ebs_block_device/encrypted", "", "MEDIUM", "a disk is not encrypted", *LOCKED)
+tf("aws_elasticache_replication_group", "off", "at_rest_encryption_enabled", "", "MEDIUM", "a cache is not encrypted at rest", *LOCKED)
+tf("aws_elasticache_replication_group", "off", "transit_encryption_enabled", "", "MEDIUM", "cache traffic is not encrypted", "it can be read inside the network", "set transit_encryption_enabled = true")
+tf("aws_elasticache_replication_group", "need", "transit_encryption_enabled", "", "LOW", "cache traffic encryption is not set", "it can be read inside the network", "set transit_encryption_enabled = true", True)
+tf("aws_sqs_queue", "off", "sqs_managed_sse_enabled", "", "LOW", "queue encryption is switched off", *LOCKED, extra=True)
+tf("aws_sns_topic", "need", "kms_master_key_id", "", "LOW", "a topic is not encrypted at rest", *LOCKED, extra=True)
+tf("aws_eks_cluster", "need", "encryption_config", "", "LOW", "cluster secrets have no KMS envelope encryption", *OWNKEY, extra=True)
+tf("aws_eks_cluster", "need", "enabled_cluster_log_types", "", "LOW", "control plane logs are not exported", *LOG, extra=True)
+tf("aws_db_instance aws_rds_cluster", "bad", "backup_retention_period", r"^0$", "MEDIUM", "automated database backups are off", "lost data cannot be restored", "keep at least 7 days")
+tf("aws_db_instance aws_rds_cluster", "need", "deletion_protection", "", "LOW", "a database can be deleted by mistake", "one wrong apply removes it", "set deletion_protection = true", True)
+tf("aws_kms_key", "off", "enable_key_rotation", "", "LOW", "key rotation is off", "one key protects all data for good", "set enable_key_rotation = true")
+tf("aws_lb aws_alb", "need", "access_logs", "", "LOW", "load balancer access logs are not kept", *LOG, extra=True)
+tf("aws_api_gateway_stage aws_apigatewayv2_stage", "need", "access_log_settings", "", "LOW", "API access logs are not kept", *LOG, extra=True)
+tf("aws_cloudtrail", "need", "enable_log_file_validation", "", "LOW", "trail log files are not validated", *LOG, extra=True)
+tf("aws_iam_account_password_policy", "bad", "minimum_password_length", r"^([0-9]|1[0-3])$", "LOW", "short account passwords are allowed", "they are easier to guess", "require 14 or more")
+tf("azurerm_storage_container", "bad", "container_access_type", r"^(blob|container)$", "HIGH", "a storage container is public", "anyone can read its files", "set container_access_type = \"private\"")
+tf("azurerm_storage_account", "unless", "network_rules/default_action", r"^Deny$", "LOW", "a storage account accepts any network", *NET, extra=True)
+tf("azurerm_redis_cache", "bad", "enable_non_ssl_port", r"^true$", "MEDIUM", "a cache accepts unencrypted connections", "passwords and data can be read on the way", "keep the non-TLS port off")
+tf("azurerm_redis_cache", "bad", "non_ssl_port_enabled", r"^true$", "MEDIUM", "a cache accepts unencrypted connections", "passwords and data can be read on the way", "keep the non-TLS port off")
+tf("azurerm_redis_cache", "bad", "minimum_tls_version", r"^1\.[01]$", "MEDIUM", "a cache accepts old TLS", "old TLS versions have known weaknesses", "require 1.2")
+tf("azurerm_kubernetes_cluster", "off", "role_based_access_control_enabled", "", "HIGH", "cluster role based access control is off", "every account can do everything", "turn it on")
+tf("azurerm_kubernetes_cluster", "on", "local_account_disabled", "", "LOW", "local cluster accounts are allowed", "they bypass directory sign-in", "set local_account_disabled = true", True)
+tf("azurerm_linux_virtual_machine", "off", "disable_password_authentication", "", "MEDIUM", "a machine allows password sign-in over SSH", "passwords can be guessed", "use SSH keys")
+tf("azurerm_mssql_database", "off", "transparent_data_encryption_enabled", "", "MEDIUM", "a database is not encrypted", *LOCKED)
+tf("google_storage_bucket", "on", "uniform_bucket_level_access", "", "LOW", "a bucket uses per object permissions", "single files can be made public unnoticed", "set uniform_bucket_level_access = true", True)
+tf("google_kms_crypto_key", "need", "rotation_period", "", "LOW", "a key is never rotated", "one key protects all data for good", "set rotation_period", True)
+tf("google_compute_instance google_compute_instance_template", "bad", "can_ip_forward", r"^true$", "LOW", "a machine may forward traffic", "it can be used to route around rules", "turn it off unless it is a router", True)
+tf("google_compute_instance google_compute_instance_template", "bad", "metadata", r"serial-port-enable\"?\s*[=:]\s*\"?(true|TRUE)", "MEDIUM", "the serial console is enabled", "it is reachable without firewall rules", "remove serial-port-enable")
+tf("google_project", "off", "auto_create_network", "", "LOW", "", "", "", True)
+CHECKS.pop()   # false is the safe value
+tf("google_cloudfunctions_function", "bad", "ingress_settings", r"^ALLOW_ALL$", "LOW", "a function accepts traffic from anywhere", *NET, extra=True)
+
+# ---- written weak values (provider documentation)
+SECRET_WORD = r"(?:PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|ACCESS_KEY)"
+OPENDOOR = ("anyone who finds the address can call it", "require IAM or token authorisation")
+for _a in ("block_public_acls", "block_public_policy", "ignore_public_acls", "restrict_public_buckets"):
+    tf("aws_s3_bucket_public_access_block", "off", _a, "", "HIGH", "a bucket public access block is switched off", "a policy or ACL can then expose files", "set all four settings to true")
+for _b in ("default_cache_behavior", "ordered_cache_behavior"):
+    tf("aws_cloudfront_distribution", "bad", _b + "/viewer_protocol_policy", r"^allow-all$", "MEDIUM", "a distribution accepts plain HTTP", "data can be read on the way", "use redirect-to-https")
+tf("aws_lambda_function_url", "bad", "authorization_type", r"^NONE$", "HIGH", "a function URL needs no sign-in", *OPENDOOR)
+tf("aws_api_gateway_method", "bad", "authorization", r"^NONE$", "LOW", "an API method needs no sign-in", *OPENDOOR)
+tf("aws_apigatewayv2_route", "bad", "authorization_type", r"^NONE$", "LOW", "an API route needs no sign-in", *OPENDOOR)
+tf("aws_msk_cluster", "bad", "encryption_info/encryption_in_transit/client_broker", r"PLAINTEXT", "MEDIUM", "a message broker accepts unencrypted clients", "messages can be read on the way", "set client_broker = \"TLS\"")
+tf("aws_sagemaker_notebook_instance", "bad", "direct_internet_access", r"^Enabled$", "MEDIUM", "a notebook has direct internet access", *NET)
+tf("aws_sagemaker_notebook_instance", "bad", "root_access", r"^Enabled$", "LOW", "notebook users have root access", *HARD)
+tf("aws_ebs_encryption_by_default", "off", "enabled", "", "MEDIUM", "default disk encryption is switched off", *LOCKED)
+tf("aws_dax_cluster", "bad", "cluster_endpoint_encryption_type", r"^NONE$", "MEDIUM", "cache traffic is not encrypted", "it can be read inside the network", "use TLS")
+tf("aws_dax_cluster", "off", "server_side_encryption/enabled", "", "MEDIUM", "a cache is not encrypted at rest", *LOCKED)
+tf("aws_cloudtrail", "off", "is_multi_region_trail", "", "LOW", "a trail covers one region only", *LOG)
+tf("aws_cloudtrail", "off", "enable_logging", "", "MEDIUM", "a trail has logging switched off", *LOG)
+tf("aws_lb aws_alb", "off", "drop_invalid_header_fields", "", "LOW", "a load balancer passes on invalid headers", "they can be used to smuggle requests", "set drop_invalid_header_fields = true")
+tf("aws_ecs_task_definition", "bad", "volume/efs_volume_configuration/transit_encryption", r"^DISABLED$", "MEDIUM", "file system traffic is not encrypted", "it can be read on the way", "set transit_encryption = \"ENABLED\"")
+tf("aws_ecs_task_definition", "bad", "container_definitions", r"(?i)name\\?\"?\s*[=:]\s*\\?\"(?!\w*(?:_FILE|_PATH|_ARN|_NAME)\\?\")\w*" + SECRET_WORD + r"\w*\\?\"\s*,\s*\\?\"?value\\?\"?\s*[=:]\s*\\?\"[^\"$\\]{3,}", "HIGH", "a secret is written into a task definition", "anyone who can read the task or the repository has it", "use the secrets block with a secret manager")
+tf("aws_ecs_task_definition", "bad", "container_definitions", r"\bprivileged\\?\"?\s*[=:]\s*true\b", "HIGH", "a task container runs privileged", "it can take over the host", "remove privileged")
+tf("aws_instance aws_launch_template aws_launch_configuration", "bad", "user_data", r"(?i)" + SECRET_WORD + r"=(?![$\\\s])[\"']?[^\s\"'$]{4,}", "HIGH", "a secret is written into machine start-up data", "anyone who can read the machine settings has it", "fetch it from a secret manager at start")
+tf("aws_iam_user_login_profile", "off", "password_reset_required", "", "LOW", "a new user need not change the first password", "whoever created it knows it", "set password_reset_required = true")
+for _a in ("https_traffic_only_enabled", "enable_https_traffic_only"):
+    tf("azurerm_storage_account", "off", _a, "", "MEDIUM", "a storage account accepts plain HTTP", "keys and data can be read on the way", "allow HTTPS only")
+for _a in ("allow_blob_public_access", "allow_nested_items_to_be_public"):
+    tf("azurerm_storage_account", "bad", _a, r"^true$", "MEDIUM", "containers in this account can be made public", "one setting can expose files", "set it to false")
+tf("azurerm_storage_account azurerm_postgresql_flexible_server", "bad", "public_network_access_enabled", r"^true$", "LOW", "a data service allows public network access", *NET)
+tf(APPS, "bad", "site_config/ftps_state", r"^AllAllowed$", "MEDIUM", "a web app accepts plain FTP", "the publishing password can be read on the way", "use FtpsOnly or Disabled")
+tf(APPS, "bad", "site_config/cors/allowed_origins", r"\"\*\"", "MEDIUM", "a web app lets any website call it", "another site can read responses in a visitor's browser", "list your own origins")
+tf("azurerm_app_service", "off", "client_cert_enabled", "", "LOW", "client certificates are not required", *HARD, extra=True)
+tf("azurerm_virtual_machine", "off", "os_profile_linux_config/disable_password_authentication", "", "MEDIUM", "a machine allows password sign-in over SSH", "passwords can be guessed", "use SSH keys")
+tf("azurerm_application_gateway", "off", "enable_http2", "", "LOW", "HTTP/2 is not enabled", *HARD, extra=True)
+tf("azurerm_container_registry", "bad", "admin_enabled", r"^true$", "MEDIUM", "a registry has a shared admin account", "its password cannot be traced to a person", "use directory accounts")
+tf("azurerm_container_registry", "bad", "anonymous_pull_enabled", r"^true$", "MEDIUM", "a registry allows pulls without sign-in", "anyone can download your images", "turn anonymous pull off")
+tf("google_storage_bucket", "bad", "public_access_prevention", r"^(inherited|unspecified)$", "LOW", "public access prevention is not enforced", "a later grant can make files public", "set it to enforced")
+tf("google_compute_instance google_compute_instance_template", "bad", "service_account/scopes", r"cloud-platform\"|\"https://www\.googleapis\.com/auth/cloud-platform", "LOW", "a machine has the all-access API scope", "a flaw on it gets every right of its account", "grant only the scopes needed")
+tf("google_compute_instance google_compute_instance_template", "bad", "metadata", r"block-project-ssh-keys\"?\s*[=:]\s*\"?(false|FALSE)", "LOW", "project-wide SSH keys are accepted", "one key opens every machine", "set block-project-ssh-keys = true")
+tf("google_compute_project_metadata google_compute_project_metadata_item", "bad", "metadata", r"enable-oslogin\"?\s*[=:]\s*\"?(false|FALSE)", "LOW", "OS Login is switched off", "SSH keys are not tied to accounts", "enable OS Login")
+tf("google_dns_managed_zone", "bad", "dnssec_config/default_key_specs/algorithm", r"^rsasha1$", "MEDIUM", "DNSSEC signs with SHA-1", "SHA-1 is broken", "use rsasha256 or better")
+tf("google_dns_managed_zone", "bad", "dnssec_config/state", r"^off$", "LOW", "DNSSEC is switched off", "DNS answers can be forged", "turn it on")
+tf("google_compute_subnetwork", "off", "private_ip_google_access", "", "LOW", "private Google access is off", *HARD, extra=True)
+tf("google_container_cluster", "off", "enable_intranode_visibility", "", "LOW", "traffic between pods on one node is not logged", *LOG, extra=True)
+tf("google_container_cluster", "bad", "enable_kubernetes_alpha", r"^true$", "LOW", "a cluster runs alpha features", *HARD)
+for _a in ("auto_upgrade", "auto_repair"):
+    tf("google_container_node_pool", "off", "management/" + _a, "", "LOW", "node upgrade or repair is switched off", "nodes fall behind on fixes", "set it to true")
+# written weak values, more resources (provider documentation)
+for _t in ("aws_s3_bucket", "aws_s3_bucket_acl"):
+    tf(_t, "bad", "acl", r"^authenticated-read$", "HIGH", "a bucket is readable by any AWS account", "anyone with an account of their own can read it", "use private")
+SEARCH = "aws_elasticsearch_domain aws_opensearch_domain"
+tf(SEARCH, "off", "encrypt_at_rest/enabled", "", "MEDIUM", "a search domain is not encrypted at rest", *LOCKED)
+tf(SEARCH, "off", "domain_endpoint_options/enforce_https", "", "MEDIUM", "a search domain accepts plain HTTP", "data can be read on the way", "set enforce_https = true")
+tf("aws_msk_cluster", "off", "encryption_info/encryption_in_transit/in_cluster", "", "MEDIUM", "broker to broker traffic is not encrypted", "it can be read inside the network", "set in_cluster = true")
+tf("aws_api_gateway_method_settings", "off", "settings/cache_data_encrypted", "", "MEDIUM", "cached API responses are not encrypted", *LOCKED)
+tf("aws_kinesis_firehose_delivery_stream", "off", "server_side_encryption/enabled", "", "MEDIUM", "a delivery stream is not encrypted", *LOCKED)
+tf("aws_neptune_cluster", "off", "iam_database_authentication_enabled", "", "LOW", "IAM database sign-in is off", "long lived passwords are the only way in", "set iam_database_authentication_enabled = true")
+GLUE = "aws_glue_data_catalog_encryption_settings"
+tf(GLUE, "bad", "data_catalog_encryption_settings/encryption_at_rest/catalog_encryption_mode", r"^DISABLED$", "MEDIUM", "the data catalog is not encrypted", *LOCKED)
+tf(GLUE, "off", "data_catalog_encryption_settings/connection_password_encryption/return_connection_password_encrypted", "", "MEDIUM", "connection passwords are returned unencrypted", "they can be read by anyone who can read the catalog", "set it to true")
+for _b, _a in (("cloudwatch_encryption", "cloudwatch_encryption_mode"), ("job_bookmarks_encryption", "job_bookmarks_encryption_mode"),
+               ("s3_encryption", "s3_encryption_mode")):
+    tf("aws_glue_security_configuration", "bad", "encryption_configuration/%s/%s" % (_b, _a), r"^DISABLED$", "MEDIUM", "job data is not encrypted", *LOCKED)
+tf("aws_db_instance aws_rds_cluster_instance", "bad", "ca_cert_identifier", r"^rds-ca-(2015|2019)$", "LOW", "a database uses an expired certificate authority", "clients cannot verify the server", "use a current rds-ca certificate authority")
+tf("aws_load_balancer_policy", "bad", "policy_attribute/name", r"^Protocol-(SSLv3|TLSv1(\.1)?)$|DES|RC4|MD5", "LOW", "a load balancer policy names an old protocol or weak cipher", "check it is switched off", "use a current predefined security policy")
+tf("aws_lambda_permission", "bad", "principal", r"^\*$", "HIGH", "anyone may call a function", "any AWS account can run it", "name the calling service or account")
+tf("aws_lambda_permission", "bad", "action", r"^lambda:\*$", "MEDIUM", "a permission gives every function action", "the caller can also change the function", "grant lambda:InvokeFunction only")
+tf("aws_iam_access_key", "bad", "user", r"^root$", "HIGH", "an access key is made for the root user", "it cannot be limited", "use a role or a separate user")
+tf("aws_db_security_group aws_redshift_security_group", "bad", "ingress/cidr", r"^(0\.0\.0\.0|::)/0$", "HIGH", "a database security group allows every address", "anyone can try to sign in", "allow only your own addresses")
+tf("azurerm_postgresql_server azurerm_mysql_server", "bad", "ssl_minimal_tls_version_enforced", r"^TLS1_[01]$", "MEDIUM", "a database accepts old TLS", "old TLS versions have known weaknesses", "require TLS1_2")
+tf("google_compute_instance google_compute_instance_template", "off", "shielded_instance_config/enable_secure_boot", "", "LOW", "secure boot is switched off", *HARD)
+tf("google_compute_instance google_compute_instance_template", "off", "shielded_instance_config/enable_vtpm", "", "LOW", "the virtual TPM is switched off", *HARD)
+tf("google_project_iam_member google_project_iam_binding", "bad", "role", r"roles/iam\.serviceAccount(TokenCreator|User|KeyAdmin|Admin)$", "MEDIUM", "a role that can act as other accounts is granted over a project", "it reaches every service account in it", "grant it on one service account only")
+PARAM = rule("tf-ssm-plain", "MEDIUM", "a parameter that names a secret is stored unencrypted", "anyone with read access sees it", "use type = \"SecureString\"")
+
+# ------------------------------------------------------------ Terraform rules that need more than one value
+
+ADMIN = rule("tf-admin", "HIGH", "a policy allows any action on any resource", "whoever holds it controls the account", "list the actions and resources needed")
+WIDE = rule("tf-wild", "MEDIUM", "a policy allows every action of a service", "it grants more than the task needs", "list the actions needed")
+ANYONE = rule("tf-anyone", "HIGH", "a policy lets anyone in, with no condition", "any AWS account can use it", "name the principals or add a condition")
+ESC = rule("tf-escalate", "MEDIUM", "a policy lets its holder raise their own rights on any resource", "a small foothold becomes control", "limit the resource to named roles or users")
+CREDS = rule("tf-creds", "MEDIUM", "a policy hands out credentials or reads secrets on any resource", "one leaked key gives many more", "name the resources", True)
+SRC = rule("tf-lambda-src", "MEDIUM", "a service may call a function from any account", "another customer's resource can trigger it", "set source_arn or source_account")
+ACL_ALL = rule("tf-nacl-all", "HIGH", "a network ACL allows all ports from the internet", "it filters nothing", "allow only the ports needed")
+OPEN_PORT = rule("tf-open-port", "MEDIUM", "a sensitive port is open to the whole internet", "anyone can try to log in", "limit the source addresses")
+OPEN_WEB = rule("tf-open-any", "LOW", "a port other than 80 or 443 is open to the internet", "check this is meant to be public", "limit the source addresses", True)
+RS_TLS = rule("tf-redshift-ssl", "MEDIUM", "the warehouse does not require SSL", "passwords and data can be read on the way", "set require_ssl to true")
+FLAG = rule("tf-dbflag", "LOW", "a database logging or safety flag is set the weak way", "there is less to look at after an incident", "set the flag as Cloud SQL recommends")
+
+HTTP_LB = rule("tf-lb-http", "LOW", "a load balancer forwards plain HTTP", "sign-ins and data can be read on the way", "redirect to HTTPS", True)
+EKS_OPEN = rule("tf-eks-open", "MEDIUM", "the cluster API is public to every address", "anyone can try to sign in", "set public_access_cidrs or turn public access off")
+EKS_DEF = rule("tf-eks-default", "LOW", "the cluster API is public by default", "anyone can try to sign in", "set endpoint_public_access = false or limit public_access_cidrs", True)
+DB_ALL = rule("tf-dbfw-all", "HIGH", "a database firewall allows every address", "anyone can try to sign in", "allow only your own addresses")
+DB_AZ = rule("tf-dbfw-azure", "LOW", "a database firewall allows all Azure services", "that includes other customers' machines", "allow only your own addresses", True)
+ALLUSERS = rule("tf-allusers", "MEDIUM", "a resource is granted to everyone", "no sign-in, or any Google account, is enough", "grant it to named accounts")
+S3_NOBLOCK = rule("tf-s3-noblock", "LOW", "a bucket has no public access block in this module", "a later policy or ACL could make it public", "add aws_s3_bucket_public_access_block", True)
+VPC_NOLOG = rule("tf-vpc-nolog", "LOW", "a network has no flow log in this module", "there is less to look at after an incident", "add aws_flow_log", True)
+
+SENSITIVE = (22, 3389, 3306, 5432, 6379, 9200, 11211, 27017, 5984, 2375)
+PRIVATE = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8",
+                                           "169.254.0.0/16", "100.64.0.0/10", "fc00::/7", "fe80::/10", "::1/128")]
+CIDR = re.compile(r"\"([0-9a-fA-F.:]+/\d{1,3})\"")
+
+
+def internet(text):
+    """True when the text names a range covering a large part of the public internet (0.0.0.0/0, ::/0, /1 halves)"""
+    for c in CIDR.findall(text):
+        try:
+            net = ipaddress.ip_network(c, strict=False)
+        except ValueError:
+            continue
+        same = [p for p in PRIVATE if p.version == net.version]
+        if any(net.subnet_of(p) for p in same):
+            continue
+        # very wide, or a range written around a private block that spills into public addresses
+        if net.prefixlen < (8 if net.version == 4 else 16) or any(net.overlaps(p) for p in same):
+            return True
+    return False
+ESCALATE = ("iam:passrole", "iam:createpolicyversion", "iam:setdefaultpolicyversion", "iam:attachuserpolicy", "iam:attachrolepolicy",
+            "iam:attachgrouppolicy", "iam:putuserpolicy", "iam:putrolepolicy", "iam:putgrouppolicy", "iam:updateassumerolepolicy",
+            "iam:createaccesskey", "iam:createloginprofile", "iam:updateloginprofile", "iam:addusertogroup")
+SECRETS = ("sts:assumerole", "secretsmanager:getsecretvalue", "ssm:getparameter", "ssm:getparameters", "ecr:getauthorizationtoken",
+           "s3:getobject", "rds:copydbsnapshot",
+           "sts:getsessiontoken", "sts:getfederationtoken", "ec2:getpassworddata", "iam:createaccesskey")
+IDENTITIES = re.compile(r"^arn:[^:]*:iam::[^:]*:(?:user|role|group|policy)/\*$")
+STRINGS = re.compile(r"\"([^\"\n]*)\"")
+
+
+def strings(v):
+    return STRINGS.findall(v) if isinstance(v, str) else []
+
+
+def judge(actions, resources, principal, condition):
+    """findings for one Allow statement; actions and resources are lists of strings"""
+    everywhere = "*" in resources
+    low = [a.lower() for a in actions]
+    if "*" in actions and everywhere:
+        yield ADMIN
+    elif "*" in actions or any(a.endswith(":*") for a in low):
+        yield WIDE
+    if principal and not condition:
+        yield ANYONE
+    # every user, role or policy of an account is as good as everything for taking over that account
+    identities = any(IDENTITIES.search(r) for r in resources)
+    if not condition and (everywhere or identities):
+        if set(low) & set(ESCALATE):
+            yield ESC
+    if everywhere and not condition:
+        if set(low) & set(SECRETS):
+            yield CREDS
+
+
+def objects(text):
+    """each {...} in a JSON or jsonencode policy that has an Effect of its own"""
+    stack = []
+    for i, c in enumerate(text):
+        if c == "{":
+            stack.append(i)
+        elif c == "}" and stack:
+            part = text[stack.pop():i + 1]
+            if len(part) < 4000 and re.search(r"\bEffect\b", part) and not re.search(r"\bStatement\b", part):
+                yield part
+
+
+def listed(part, name):
+    m = re.search(r"\b%s\"?\s*[=:]\s*(\[[^\]]*\]|\"[^\"\n]*\")" % name, part)
+    return strings(m.group(1)) if m else []
+
+
+def policy_text(value, line):
+    for part in objects(value):
+        if not re.search(r"\bEffect\"?\s*[=:]\s*\"Allow\"", part):
+            continue
+        principal = re.search(r"\bPrincipal\"?\s*[=:]\s*(?:\"\*\"|\[[^\]]*\"\*\"|\{[^{}]*\"\*\")", part)
+        for key in judge(listed(part, "Action"), listed(part, "Resource"), principal, "Condition" in part):
+            yield key, line + value.count("\n", 0, max(0, value.find(part)))
+
+
+def policy_document(block):
+    for st in block.find("statement"):
+        s = st[0].content() if isinstance(st[0], Block) else None
+        if s is None or _s(s.attrs.get("effect", ('"Allow"', 0))[0]) != "Allow":
+            continue
+        principal = any("*" in strings(p.attrs.get("identifiers", ("", 0))[0]) for p, _ in s.find("principals") if isinstance(p, Block))
+        for key in judge(strings(s.attrs.get("actions", ("", 0))[0]), strings(s.attrs.get("resources", ("", 0))[0]),
+                         principal, bool(s.find("condition"))):
+            yield key, s.line
+
+
+def number(block, name):
+    m = re.match(r"\"?(-?\d+)\"?$", block.attrs.get(name, ("", 0))[0])
+    return int(m.group(1)) if m else None
+
+
+def port_keys(lo, hi, every):
+    if every or (lo is not None and hi is not None and lo <= 0 and hi >= 65535):
+        return [OPEN_WEB]
+    if lo is None or hi is None:
+        return []
+    if any(lo <= p <= hi for p in SENSITIVE):
+        return [OPEN_PORT]
+    return [] if (lo, hi) in ((80, 80), (443, 443)) else [OPEN_WEB]
+
+
+def open_rules(res):
+    kind = res.labels[0]
+    if kind in ("aws_network_acl", "aws_default_network_acl", "aws_network_acl_rule"):
+        rules = [res] if kind == "aws_network_acl_rule" else [b for b, _ in res.find("ingress") if isinstance(b, Block)]
+        for r in rules:
+            cidr = r.attrs.get("cidr_block", r.attrs.get("ipv6_cidr_block", ("", 0)))[0]
+            action = _s(r.attrs.get("action", r.attrs.get("rule_action", ("", 0)))[0])
+            if action != "allow" or _s(r.attrs.get("egress", ("", 0))[0]) == "true" or not internet(cidr):
+                continue
+            every = _s(r.attrs.get("protocol", ("", 0))[0]) in ("-1", "all")
+            if every:
+                yield ACL_ALL, r.line
+            for key in port_keys(number(r, "from_port"), number(r, "to_port"), False):
+                yield key, r.line
+    elif kind.startswith("aws_") and ("security_group" in kind):
+        rules = [b for b, _ in res.find("ingress") if isinstance(b, Block)] if kind.endswith("security_group") else [res]
+        for r in rules:
+            if _s(r.attrs.get("type", ("", 0))[0]) == "egress" or "egress_rule" in kind:
+                continue
+            if not internet(" ".join(v for k, (v, _) in r.attrs.items() if k.startswith(("cidr", "ipv6_cidr")))):
+                continue
+            every = any(_s(r.attrs.get(k, ("", 0))[0]) == "-1" for k in ("protocol", "ip_protocol"))
+            for key in port_keys(number(r, "from_port"), number(r, "to_port"), every):
+                yield key, r.line      # sensitive ports are also found by t-open in vorwatch-confscan
+    elif kind == "google_compute_firewall":
+        if not internet(res.attrs.get("source_ranges", ("", 0))[0]) or _s(res.attrs.get("direction", ("", 0))[0]) == "EGRESS":
+            return
+        for allow, line in res.find("allow"):
+            if not isinstance(allow, Block):
+                continue
+            raw = allow.attrs.get("ports", ("", 0))[0]
+            ports = strings(raw) or re.findall(r"(?<![\w.])\d+(?![\w.])", raw)     # ports = [3306] without quotes
+            if not ports:
+                if _s(allow.attrs.get("protocol", ("", 0))[0]) != "icmp":
+                    yield OPEN_PORT, line
+                continue
+            for p in ports:
+                m = re.match(r"(\d+)(?:-(\d+))?$", p)
+                if m:
+                    for key in port_keys(int(m.group(1)), int(m.group(2) or m.group(1)), False):
+                        yield key, line
+
+
+def more_rules(res):
+    kind = res.labels[0]
+    yield from open_rules(res)
+    if kind == "aws_lambda_permission":
+        principal = _s(res.attrs.get("principal", ("", 0))[0])
+        if principal.endswith(".amazonaws.com") and not {"source_arn", "source_account", "principal_org_id"} & set(res.attrs):
+            yield SRC, res.line
+    elif kind == "aws_redshift_parameter_group":
+        need = [p for p, _ in res.find("parameter") if isinstance(p, Block) and _s(p.attrs.get("name", ("", 0))[0]) == "require_ssl"]
+        if not need or _s(need[0].attrs.get("value", ("", 0))[0]) == "false":
+            yield RS_TLS, res.line
+    elif kind == SQL:
+        weak = {"local_infile": "on", "log_checkpoints": "off", "log_connections": "off", "log_disconnections": "off",
+                "log_min_duration_statement": None, "contained database authentication": "on", "cross db ownership chaining": "on",
+                "external scripts enabled": "on", "remote access": "on", "skip_show_database": "off"}
+        for flag, line in res.find("settings/database_flags"):
+            if isinstance(flag, Block):
+                name, value = (_s(flag.attrs.get(k, ("", 0))[0]) for k in ("name", "value"))
+                if name in weak and (value == weak[name] or (name == "log_min_duration_statement" and value != "-1")):
+                    yield FLAG, line
+    yield from related_values(res)
+    for name, (value, line) in res.attrs.items():
+        if "policy" in name and "Effect" in value:
+            yield from policy_text(value, line)
+
+
+def val(block, name):
+    return _s(block.attrs.get(name, ("", 0))[0])
+
+
+def sub(res, path):
+    return [(b, line) for b, line in res.find(path) if isinstance(b, Block)]
+
+
+def related_values(res):
+    kind = res.labels[0]
+    if kind in ("aws_lb_listener", "aws_alb_listener") and val(res, "protocol") == "HTTP":
+        actions = sub(res, "default_action")
+        if actions and not any(val(a, "type") == "redirect" for a, _ in actions):
+            yield HTTP_LB, res.line
+    elif kind == "aws_eks_cluster":
+        for cfg, line in sub(res, "vpc_config"):
+            public, cidrs = val(cfg, "endpoint_public_access"), cfg.attrs.get("public_access_cidrs", ("", 0))[0]
+            if public != "false" and (not cidrs or internet(cidrs)):
+                yield (EKS_OPEN if public == "true" or cidrs else EKS_DEF), line
+    elif kind in ("azurerm_network_security_rule", "azurerm_network_security_group"):
+        for r in ([res] if kind.endswith("_rule") else [b for b, _ in sub(res, "security_rule")]):
+            src = (val(r, "source_address_prefix"), r.attrs.get("source_address_prefixes", ("", 0))[0])
+            if val(r, "direction") != "Inbound" or val(r, "access") != "Allow" or not (
+                    src[0] in ("*", "Internet", "Any") or internet('"%s" %s' % src)):
+                continue
+            ports = [val(r, "destination_port_range")] + strings(r.attrs.get("destination_port_ranges", ("", 0))[0])
+            ports = [x.strip() for p in ports for x in p.split(",")]     # "22, 80-90" is also written
+            for p in ports:
+                m = re.match(r"(\d+)(?:-(\d+))?$", p)
+                if p == "*":
+                    yield OPEN_PORT, r.line
+                elif m:
+                    for key in port_keys(int(m.group(1)), int(m.group(2) or m.group(1)), False):
+                        yield key, r.line
+    elif re.match(r"azurerm_(mssql|sql|mysql|mysql_flexible_server|postgresql|postgresql_flexible_server|mariadb|redis)_firewall_rule$", kind):
+        lo, hi = (val(res, a + "_ip_address" if a + "_ip_address" in res.attrs else a + "_ip") for a in ("start", "end"))
+        if lo == "0.0.0.0" and hi == "255.255.255.255":
+            yield DB_ALL, res.line
+        elif lo == hi == "0.0.0.0":
+            yield DB_AZ, res.line
+    elif kind == "aws_ssm_parameter":
+        if val(res, "type") == "String" and re.search("(?i)" + SECRET_WORD, val(res, "name")):
+            yield PARAM, res.line
+    elif kind == SQL:
+        for n, line in sub(res, "settings/ip_configuration/authorized_networks"):
+            if internet(n.attrs.get("value", ("", 0))[0]):
+                yield DB_ALL, line
+    elif kind.startswith("google_") and kind.endswith(("_iam_member", "_iam_binding")):
+        if re.search(r"\"all(?:Users|AuthenticatedUsers)\"", " ".join(v for v, _ in res.attrs.values())):
+            yield ALLUSERS, res.line
+    elif kind == "google_bigquery_dataset":
+        for a, line in sub(res, "access"):
+            if val(a, "special_group") == "allAuthenticatedUsers" or val(a, "iam_member") == "allUsers":
+                yield ALLUSERS, line
+
+
+# ------------------------------------------------------------ variables, locals, modules
+
+REF = re.compile(r"\$\{\s*(var|local)\.([\w\-]+)\s*\}|(?<![\w.\-])(var|local)\.([\w\-]+)(?![\w\-.\[])")
+
+
+def values(roots, args=None):
+    """{("var"|"local", name): expression text} from variable defaults, locals and the given arguments"""
+    out = {}
+    for root in roots:
+        for b in root.blocks:
+            if b.name == "variable" and b.labels and "default" in b.attrs:
+                out["var", b.labels[0]] = b.attrs["default"][0]
+            elif b.name == "locals":
+                for name, (value, _) in b.attrs.items():
+                    out["local", name] = value
+    for name, value in (args or {}).items():
+        out["var", name] = value
+    return out
+
+
+def expand(value, known, depth=0):
+    """replace references to known variables and locals; anything else is left as written"""
+    if depth > 3 or ("var." not in value and "local." not in value) or len(value) > 20000:
+        return value
+    whole = REF.fullmatch(value.strip().strip('"')) if value.strip()[:3] == '"${' else REF.fullmatch(value.strip())
+
+    def one(m):
+        found = known.get((m.group(1) or m.group(3), m.group(2) or m.group(4)))
+        if found is None or len(found) > 4000:
+            return m.group(0)
+        found = expand(found, known, depth + 1)
+        return found.strip().strip('"') if m.group(1) else found
+
+    if whole:
+        found = known.get((whole.group(1) or whole.group(3), whole.group(2) or whole.group(4)))
+        return value if found is None else expand(found, known, depth + 1)
+    return REF.sub(one, value)
+
+
+def resolve(block, known):
+    """a copy of the block with references replaced; line numbers are kept"""
+    new = Block(block.name, block.labels, block.line)
+    new.attrs = {k: (expand(v, known), line) for k, (v, line) in block.attrs.items()}
+    new.blocks = [resolve(b, known) for b in block.blocks]
+    return new
+
+
+def folder(path, cache={}):
+    """(parsed .tf files of a folder, tfvars values), read once per run"""
+    path = os.path.abspath(path)
+    if path not in cache:
+        roots, tfvars, names = [], {}, []
+        for pattern in ("*.tf", "terraform.tfvars", "*.auto.tfvars"):
+            names += sorted(glob.glob(os.path.join(glob.escape(path), pattern)))[:200]
+        for name in names:
+            try:
+                if not os.path.isfile(name) or os.path.getsize(name) > 1000000:
+                    continue
+                with open(name, encoding="utf-8", errors="replace") as f:
+                    root = parse(f.read().replace("\r\n", "\n"))
+            except OSError:
+                continue
+            if name.endswith(".tf"):
+                roots.append(root)
+            else:
+                tfvars.update({k: v for k, (v, _) in root.attrs.items()})
+        cache[path] = roots, tfvars
+    return cache[path]
+
+
+def resource_findings(res):
+    if res.name == "resource" and len(res.labels) == 2:
+        return [*table_findings(res), *more_rules(res)]
+    if res.name == "data" and res.labels[:1] == ["aws_iam_policy_document"]:
+        return list(policy_document(res))
+    return []
+
+
+UNPINNED = rule("tf-module-pin", "LOW", "a remote module is not pinned to a version or commit",
+                "its next change reaches your infrastructure without review", "set version, or add ?ref= with a tag or commit", True)
+
+
+def unpinned(source, block):
+    if source.startswith(("./", "../", "/")) or not source:
+        return False
+    if source.startswith(("git::", "git@", "github.com/", "bitbucket.org/", "hg::")):
+        return "ref=" not in source and "rev=" not in source
+    # a registry address is namespace/name/provider, with an optional host in front
+    return bool(re.match(r"^(?:[\w\-]+\.[\w.\-]+/)?[\w\-]+/[\w\-]+/[\w\-]+(?://.*)?$", source)) and "version" not in block.attrs
+
+
+def downloaded(here, name):
+    """the folder "terraform init" put a remote module in, if it did and it stays inside this project"""
+    try:
+        with open(os.path.join(here, ".terraform", "modules", "modules.json"), encoding="utf-8") as f:
+            entries = json.loads(f.read(1000000))["Modules"]
+        found = next(os.path.join(here, m["Dir"]) for m in entries if m["Key"] == name)
+        inside = os.path.realpath(found).startswith(os.path.realpath(here) + os.sep)
+        return found if inside and os.path.isdir(found) else ""
+    except (OSError, ValueError, KeyError, TypeError, StopIteration):
+        return ""
+
+
+def module_findings(block, known, here):
+    """what a module block's own arguments cause inside a module, reported on the module block"""
+    source = _s(block.attrs.get("source", ("", 0))[0])
+    local = source.startswith(("./", "../"))
+    if unpinned(source, block):
+        yield UNPINNED, block.line
+    target = os.path.join(here, source) if local else downloaded(here, block.labels[0] if block.labels else "")
+    if not target:
+        return
+    roots = folder(target)[0]
+    args = {k: expand(v, known) for k, (v, _) in block.attrs.items() if k not in ("source", "version", "providers", "count", "for_each")}
+    before, after = values(roots), values(roots, args)
+    for root in roots:
+        for res in root.blocks:
+            was = {k for k, _ in resource_findings(resolve(res, before))}
+            for key, _ in resource_findings(resolve(res, after)):
+                if key not in was:
+                    yield key, block.line
+
+
+def companions(resources, roots):
+    """findings for a resource that lacks a related resource anywhere in the same folder"""
+    others = [b for root in roots for b in root.blocks if b.name == "resource" and len(b.labels) == 2]
+    for res in resources:
+        kind, name = res.labels
+        if kind == "aws_s3_bucket":
+            ref = re.compile(r"\baws_s3_bucket\.%s\." % re.escape(name))
+            if not any(o.labels[0] == "aws_s3_account_public_access_block" or (
+                    o.labels[0] == "aws_s3_bucket_public_access_block" and ref.search(o.attrs.get("bucket", ("", 0))[0])) for o in others):
+                yield S3_NOBLOCK, res.line
+        elif kind == "aws_vpc":
+            if not any(o.labels[0] == "aws_flow_log" for o in others):
+                yield VPC_NOLOG, res.line
+
+
+def terraform(text, path=None):
+    seen = set()
+    own = parse(text)
+    here = os.path.dirname(os.path.abspath(path)) if path else None
+    roots, tfvars = folder(here) if here else ([], {})
+    known = values(roots + [own], tfvars)
+    resources = [b for b in own.blocks if b.name == "resource" and len(b.labels) == 2]
+    for key, line in companions(resources, roots + [own]):
+        yield key, line
+    for res in own.blocks:
+        if res.name == "module" and here:
+            found = list(module_findings(res, known, here))
+        else:
+            found = resource_findings(resolve(res, known))
+        for key, line in found:
+            if (key, line) not in seen:
+                seen.add((key, line))
+                yield key, line
+
+
+# ------------------------------------------------------------ Dockerfile (docs.docker.com: reference and best practices)
+
+SOCK = rule("d-sock", "HIGH", "the Docker socket is declared as a volume", "the container could control the whole server", "remove it")
+PORT = rule("d-port", "LOW", "EXPOSE names a port that does not exist", "the image metadata is wrong", "use a port from 1 to 65535")
+SUDO = rule("d-sudo", "LOW", "a build step uses sudo", "it hides which user runs, and signals do not pass through well", "switch with USER instead")
+TWICE = rule("d-twice", "LOW", "CMD, ENTRYPOINT or HEALTHCHECK is given more than once in a stage", "only the last one takes effect", "keep one")
+RELDIR = rule("d-reldir", "LOW", "WORKDIR uses a relative path", "where it lands depends on the base image", "use an absolute path", True)
+STALE = rule("d-apt-update", "LOW", "apt-get update runs in its own step", "a cached index makes later installs fetch old packages", "join update and install in one RUN")
+UPGRADE = rule("d-upgrade", "LOW", "the build upgrades every package", "builds stop being repeatable", "use a newer base image instead", True)
+LISTS = rule("d-apt-lists", "LOW", "package lists are left in the image", "the image is larger than needed", "remove /var/lib/apt/lists/* in the same RUN", True)
+RECO = rule("d-recommends", "LOW", "recommended packages are installed too", "more software means more to patch", "add --no-install-recommends", True)
+CACHE = rule("d-cache", "LOW", "a package cache is left in the image", "the image is larger than needed", "use --no-cache, --no-cache-dir or clean in the same RUN", True)
+WORKDIR = rule("d-cd", "LOW", "a step changes folder with cd", "WORKDIR is clearer and persists", "use WORKDIR", True)
+PIPEFAIL = rule("d-pipefail", "LOW", "a pipe in RUN can hide a failure", "only the last command's result counts", "add SHELL with -o pipefail", True)
+SHELLFORM = rule("d-shellform", "LOW", "CMD or ENTRYPOINT uses the shell form", "stop signals reach the shell, not the program", "use the JSON array form", True)
+ADDCOPY = rule("d-add", "LOW", "ADD is used for local files", "ADD also unpacks and downloads", "use COPY", True)
+MAINT = rule("d-maintainer", "LOW", "MAINTAINER is deprecated", "tools may ignore it", "use a LABEL", True)
+PLATFORM = rule("d-platform", "LOW", "FROM fixes the platform", "the image cannot be built natively elsewhere", "leave --platform to the build command", True)
+
+TLS_OFF = rule("d-tls", "MEDIUM", "certificate checks are switched off", "a download or request can be tampered with on the way", "keep verification on and add the right CA certificate")
+SIGN_OFF = rule("d-sig", "MEDIUM", "package signature checks are switched off", "a changed package installs without notice", "trust the repository key instead")
+PASSWD = rule("d-passwd", "HIGH", "a password is set inside the build", "everyone with the image can recover it", "create accounts without a password, or set it at run time")
+UNSAFE = rule("d-unsafe", "MEDIUM", "a build step runs without isolation", "it can reach the build machine or its network", "remove --security=insecure and --network=host")
+URLCRED = rule("d-urlcred", "HIGH", "a password is written in a URL", "it stays in the image history", "use a build secret")
+HTTPGET = rule("d-http", "MEDIUM", "a build step downloads over plain HTTP", "the file can be changed on the way", "use https, or verify a checksum")
+HOSTKEY = rule("d-hostkey", "MEDIUM", "SSH host key checks are switched off", "the build can be pointed at another server", "add the server's key to known_hosts")
+SETUID = rule("d-setuid", "MEDIUM", "a file is given the setuid bit", "whoever runs it gets its owner's rights", "remove the setuid bit")
+TLS_PATTERNS = re.compile(r"""\bcurl\b[^;&|\n]*?\s(?:--insecure\b|(?-i:-[a-jl-zA-JL-Z]*k[a-zA-Z]*)(?=\s|$))"""
+                          r"""|\bwget\b[^;&|\n]*--no-check-certificate|\bNODE_TLS_REJECT_UNAUTHORIZED[= ]+["']?0\b"""
+                          r"""|\bPYTHONHTTPSVERIFY[= ]+["']?0\b|\bGIT_SSL_NO_VERIFY[= ]+["']?(?:1|true)\b"""
+                          r"""|http\.sslverify[= ]+["']?false|strict-ssl[= ]+["']?false|--trusted-host\b""", re.I)
+SIGN_PATTERNS = re.compile(r"--allow-unauthenticated|--allow-insecure-repositories|--force-yes\b|\[[^\]\n]*trusted=yes|--allow-untrusted|--nogpgcheck|gpgcheck=0|--nosignature|--no-gpg-checks")
+def unsafe_step(word, args):
+    """findings for one instruction that do not depend on the others"""
+    if word in ("RUN", "ENV", "ARG"):
+        if TLS_PATTERNS.search(args):
+            yield TLS_OFF
+    if word in ("RUN", "ENV", "ARG", "ADD"):
+        if re.search(r"\b(?:https?|ftp|git)://[^\s/:@'\"$]+:[^\s/@'\"$]{3,}@", args):
+            yield URLCRED
+    if word != "RUN":
+        return
+    if SIGN_PATTERNS.search(args):
+        yield SIGN_OFF
+    # an address on this machine or a one-word name on the build network is not a download from outside
+    if re.search(r"\b(?:curl|wget)\b[^;&|\n]*\shttp://(?!localhost|127\.|\[::1\]|0\.0\.0\.0)[\w\-]+\.[\w.\-]+", args) \
+            and not re.search(r"\b(?:sha\d+sum|gpg\s+(?:--\S+\s+)*--verify)\b", args):
+        yield HTTPGET
+    if re.search(r"(?:--(?:extra-)?index-url|\bpip[23]?\b[^;&|]*\s-i|\bnpm\b[^;&|]*\sregistry|--registry)[= ]+[\"']?http://(?!localhost|127\.|\[::1\]|0\.0\.0\.0)[\w\-]+\.[\w.\-]+", args):
+        yield HTTPGET
+    if re.search(r"StrictHostKeyChecking[= ]+[\"']?no\b", args, re.I):
+        yield HOSTKEY
+    if re.search(r"\bchmod\s+(?:-\S+\s+)*(?:[ugoa]*u[ugoa]*\+[rwxXt]*s|0?[4-7][0-7]{3})(?=\s)", args):
+        yield SETUID
+    if re.search(r"\becho\b[^|;&]*:[^|;&$]+\|\s*chpasswd\b|\becho\s+[^|;&$-][^|;&$]*\|\s*passwd\s+--stdin|\buser(?:add|mod)\b[^;&|]*\s(?:-p|--password)\s+[^$\s]", args):
+        yield PASSWD
+    if re.match(r"\s*(?:--\S+\s+)*--(?:security=insecure|network=host)\b", args):
+        yield UNSAFE
+
+
+INSTRUCTION = re.compile(r"^[ \t]*([A-Za-z]+)[ \t]+(.*)$", re.M)
+
+
+def instructions(text):
+    """(INSTRUCTION, arguments, line) with continuation lines joined and here-document bodies kept with their step"""
+    lines, i = text.split("\n"), 0
+    while i < len(lines):
+        start, parts = i, []
+        while i < len(lines):
+            s = lines[i].rstrip()
+            i += 1
+            if s.lstrip().startswith("#"):
+                if not parts:
+                    start = i       # a finding is on the instruction, not on the comment above it
+                continue
+            if s.endswith("\\"):
+                parts.append(s[:-1])
+                continue
+            parts.append(s)
+            break
+        whole = " ".join(parts)
+        tag = re.search(r"<<-?[\"']?([A-Za-z_]\w*)", whole)
+        if tag:
+            while i < len(lines) and lines[i].strip() != tag.group(1):
+                whole += " ; " + lines[i]
+                i += 1
+            i += 1
+        m = re.match(r"\s*([A-Za-z]+)\s+(.*)", whole)
+        if m:
+            yield m.group(1).upper(), m.group(2), start + 1
+
+
+def docker_findings(text):
+    seen, pipefail, pip_kept = set(), False, False
+    for word, args, line in instructions(text):
+        for key in unsafe_step(word, args):
+            yield key, line
+        if word == "ENV" and "PIP_NO_CACHE_DIR" in args:
+            pip_kept = True     # holds from here to the end of this stage
+        if word == "FROM":
+            seen, pipefail, pip_kept = set(), False, False
+            if re.search(r"--platform=(?!\$)", args):
+                yield PLATFORM, line
+        elif word in ("CMD", "ENTRYPOINT", "HEALTHCHECK"):
+            if word in seen:
+                yield TWICE, line
+            seen.add(word)
+            if word != "HEALTHCHECK" and not args.lstrip().startswith("["):
+                yield SHELLFORM, line
+        elif word == "SHELL":
+            pipefail = "pipefail" in args
+        elif word == "MAINTAINER":
+            yield MAINT, line
+        elif word == "WORKDIR" and not args.startswith(("/", "$", "\"/", "C:", "c:", "\\")):
+            yield RELDIR, line
+        elif word == "ADD" and not re.search(r"https?://|git@|\.git\b|\.(tar|t[gbx]z|gz|bz2|xz)(\s|\"|$)", args):
+            yield ADDCOPY, line
+        elif word == "EXPOSE":
+            if any(not 0 < int(p) <= 65535 for p in re.findall(r"(?<![\w$.{-])(\d+)(?:/\w+)?(?![\w.}])", args)):
+                yield PORT, line
+        elif word == "VOLUME" and "docker.sock" in args:
+            yield SOCK, line
+        elif word == "RUN":
+            if re.search(r"(?:^|[;&|]\s*)sudo\s", args):
+                yield SUDO, line
+            apt = re.search(r"\bapt(?:-get)?\b[^;&|]*\sinstall\b", args)
+            if re.search(r"\bapt(?:-get)?\b[^;&|]*\supdate\b", args) and not re.search(r"\binstall\b|upgrade", args):
+                yield STALE, line
+            if re.search(r"\b(?:apt|apt-get|yum|dnf|zypper|apk)\b(?:\s+-\S+)*\s+(?:dist-|full-)?upgrade\b|\b(?:yum|dnf|zypper)\b(?:\s+-\S+)*\s+update\b", args):
+                yield UPGRADE, line
+            if apt and "/var/lib/apt/lists" not in args and "--mount=type=cache" not in args:
+                yield LISTS, line
+            if apt and "--no-install-recommends" not in args:
+                yield RECO, line
+            if "--mount=type=cache" not in args and (
+                    (re.search(r"\bpip[23]?\s+install\b", args) and "--no-cache-dir" not in args and "PIP_NO_CACHE_DIR" not in args and not pip_kept)
+                    or (re.search(r"\bapk\b[^;&|]*\sadd\b", args) and "--no-cache" not in args and "/var/cache/apk" not in args)
+                    or (re.search(r"\b(yum|dnf)\b[^;&|]*\sinstall\b", args) and not re.search(r"\b(yum|dnf)\b[^;&|]*\sclean\b", args))
+                    or (re.search(r"\bzypper\b[^;&|]*\s(install|in)\b", args) and not re.search(r"\bzypper\b[^;&|]*\s(clean|cc)\b", args))):
+                yield CACHE, line
+            if re.match(r"(?:--\S+\s+)*cd\s", args):
+                yield WORKDIR, line
+            if not pipefail and "pipefail" not in args and re.search(r"(?<!\|)\|(?!\|)", re.sub(r"'[^']*'|\"[^\"]*\"", "", args)):
+                yield PIPEFAIL, line
+
+
+def dockerfile(text):
+    yield from docker_findings(text)

@@ -1,0 +1,468 @@
+#!/usr/bin/env python3
+"""vorwatch-schedule: send the evidence report when you choose. It reads findings; it changes nothing but its own files.
+
+  vorwatch schedule add NAME [--every daily|weekly|monthly|quarterly] [--day mon,thu | 1,15] [--time 08:00]
+                             [--cron "M H DOM MON DOW"] [--tz local|UTC|Area/City]
+                             [--to ADDRESS[:summary|full|technical[:html|text|md]]]... [--channel email,slack,telegram,webhook,folder]
+                             [--folder DIR] [--min-severity critical|high|medium|low] [--only-new] [--only-if-findings]
+                             [--project FOLDER]
+                             [--quiet 22:00-07:00] [--replace]
+  vorwatch schedule list | next [NAME] | pause NAME | resume NAME | remove NAME
+  vorwatch schedule test NAME [--dry-run]    send it now (marks nothing as sent), or only show what would go
+  vorwatch schedule run                      send what is due; 'vorwatch check' calls this every 15 minutes
+
+A missed time is sent once, at the next run. Urgent alerts are not part of schedules: they keep going out as they happen.
+Email, Slack, Telegram and webhook follow their 'vorwatch cloud' switches and offline mode, and every call is recorded.
+Exit: 0 done, 1 could not do it, 2 wrong use.
+"""
+import datetime
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import sys
+import time
+import urllib.parse
+
+sys.dont_write_bytecode = True
+
+
+def _load(name):
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), name)
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), path)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+rv = _load("vorwatch-review")
+DAYS = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")
+CHANNELS = ("email", "slack", "telegram", "webhook", "folder")
+CONTENT = ("summary", "full", "technical")
+FORMATS = ("html", "text", "md")
+ADDRESS = re.compile(r"^[^@\s,<>\"':]+@[^@\s,<>\"':]+\.[^@\s,<>\"':]+$")
+
+
+def path_of(name):
+    return os.path.join(rv.state_dir(), name)
+
+
+def load(name, kind):
+    """a damaged file is an error, so it is never overwritten or half obeyed"""
+    try:
+        with open(path_of(name), encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return kind()
+    if not isinstance(data, kind):
+        raise ValueError("%s cannot be used" % name)
+    return data
+
+
+def save(name, data):
+    os.makedirs(rv.state_dir(), exist_ok=True)
+    fd = os.open(path_of(name) + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=1)
+    os.replace(path_of(name) + ".tmp", path_of(name))
+
+
+# ---------------------------------------------------------------- times
+
+def cron_field(text, low, high, names=()):
+    out = set()
+    for part in text.lower().split(","):
+        span, _, step = part.partition("/")
+        for n, word in enumerate(names):
+            span = span.replace(word, str(n + low))
+        if span == "*":
+            a, b = low, high
+        else:
+            a, _, b = span.partition("-")
+            a = int(a)
+            b = int(b) if b else (high if step else a)
+        if not (low <= a <= b <= high) or (step and int(step) < 1):
+            raise ValueError("'%s' is not a valid cron field" % text)
+        out.update(range(a, b + 1, int(step or 1)))
+    return out
+
+
+def parse_cron(expr):
+    f = expr.split()
+    if len(f) != 5:
+        raise ValueError("a cron expression has five fields")
+    months = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+    dow = {d % 7 for d in cron_field(f[4], 0, 7, DAYS)}
+    return (cron_field(f[0], 0, 59), cron_field(f[1], 0, 23), cron_field(f[2], 1, 31), cron_field(f[3], 1, 12, months),
+            dow, f[2] != "*", f[4] != "*")
+
+
+def day_fits(c, d):
+    _, _, dom, months, dow, by_dom, by_dow = c
+    a, b = d.day in dom, d.isoweekday() % 7 in dow
+    return d.month in months and ((a or b) if by_dom and by_dow else a and b)
+
+
+def zone(name):
+    if name == "local":
+        return None
+    if name.upper() == "UTC":
+        return datetime.timezone.utc
+    try:
+        import zoneinfo
+        return zoneinfo.ZoneInfo(name)
+    except (ImportError, KeyError, ValueError, OSError):
+        raise ValueError("the timezone '%s' is not known here; use local, UTC or Area/City" % name)
+
+
+def stamp(day, hour, minute, tz):
+    return datetime.datetime(day.year, day.month, day.day, hour, minute, tzinfo=tz).timestamp()
+
+
+def slot(cron, tz, now, ahead=False):
+    """the latest time at or before now that the schedule names (ahead: the first one after now), or None"""
+    c, z = parse_cron(cron), zone(tz)
+    today = datetime.datetime.fromtimestamp(now, z).date()
+    for n in range(-1, 800):
+        d = today + datetime.timedelta(days=n if ahead else -n)
+        if not day_fits(c, d):
+            continue
+        times = (stamp(d, h, m, z) for h in sorted(c[1], reverse=not ahead) for m in sorted(c[0], reverse=not ahead))
+        for t in times:
+            if (t > now) if ahead else (t <= now):
+                return t
+    return None
+
+
+def quiet(s, now):
+    if not s.get("quiet"):
+        return False
+    a, b = s["quiet"].split("-")
+    at = datetime.datetime.fromtimestamp(now, zone(s["tz"])).strftime("%H:%M")
+    return a <= at < b if a <= b else at >= a or at < b
+
+
+def shown(t, tz):
+    return datetime.datetime.fromtimestamp(t, zone(tz)).strftime("%a %Y-%m-%d %H:%M %Z").strip() if t else "never"
+
+
+# ---------------------------------------------------------------- sending
+
+def within(path, folder):
+    return (os.path.normpath(path) + os.sep).startswith(os.path.normpath(folder).rstrip(os.sep) + os.sep)
+
+
+def trend(folder):
+    """one sentence from the saved project history, about this folder and below"""
+    points = []
+    try:
+        with open(path_of("projects-history.jsonl"), encoding="utf-8", errors="replace") as f:
+            for line in f.read().split("\n")[-60:]:
+                try:
+                    p = json.loads(line)
+                    got = [v for k, v in p["projects"].items() if within(k, folder)]
+                    points.append((p["time"], sum(v[0] + v[1] for v in got), sum(v[2] for v in got)))
+                except (ValueError, KeyError, TypeError, IndexError):
+                    continue
+    except OSError:
+        pass
+    if len(points) < 2:
+        return "No trend yet."
+    a, b = points[0], points[-1]
+    day = datetime.datetime.fromtimestamp(a[0]).strftime("%Y-%m-%d")
+    return "Since %s: critical and high %d to %d, medium %d to %d." % (day, a[1], b[1], a[2], b[2])
+
+
+def chosen(s, seen):
+    """(blocks, finding keys) after the severity and only-new choices"""
+    floor = rv.LEVELS.index(s["min_severity"]) if s.get("min_severity") else len(rv.LEVELS)
+
+    def keep(f):
+        rank = rv.LEVELS.index(f["sev"]) if f["sev"] in rv.LEVELS else 0
+        inside = not s.get("project") or within(f["path"], s["project"])
+        return inside and rank <= floor and not (s.get("only_new") and rv.key_of(f) in seen)
+
+    try:
+        blocks, _, finds = rv.model([], keep)
+        if s.get("project"):
+            blocks = blocks[:1] + [("p", "Only findings under %s. %s" % (rv.plain(s["project"]), trend(s["project"])))] + blocks[1:]
+    except ValueError as e:
+        blocks, finds = [("title", "Vorwatch evidence report"), ("p", "No findings report: %s." % rv.plain(e))], []
+    return blocks, [rv.key_of(f) for f in finds]
+
+
+def message(blocks):
+    """the short notice for chat channels and webhooks: summary and top actions only"""
+    return rv.to_text(rv.cut(blocks, "summary"))[:3500]
+
+
+def deliver(s, channel, blocks):
+    cloud = rv.vwg.load("vorwatch-cloud")
+    host = os.uname().nodename if hasattr(os, "uname") else "server"
+    subject = "Vorwatch report: %s - %s" % (s["name"], host)
+    if channel == "email":
+        problems = []
+        for r in s.get("to") or []:
+            try:
+                rv.post_email(rv.mail_body(rv.cut(blocks, r["content"]), [r["address"]], subject, r["format"]))
+            except PermissionError as e:
+                problems.append(str(e))
+            except Exception as e:   # a header or address error would quote the API key
+                code = getattr(e, "code", None)
+                problems.append("HTTP %d" % code if isinstance(code, int) else type(e).__name__)
+        if problems:
+            if len(problems) == len(s["to"]):
+                raise ValueError(problems[0])
+            sys.stderr.write("%d recipient(s) not sent: %s\n" % (len(problems), rv.plain(problems[0], 200)))
+    elif channel == "folder":
+        folder = s["folder"]
+        name = "vorwatch-%s-%s" % (s["name"], time.strftime("%Y%m%dT%H%M%S", time.gmtime()))
+        for ext, fmt in (("html", "html"), ("md", "md"), ("txt", "text")):
+            rv.write_new(os.path.join(folder, "%s.%s" % (name, ext)), rv.FORMATS[fmt](blocks))
+    else:
+        env = os.environ.get
+        headers, body = {"Content-Type": "application/json", "User-Agent": "vorwatch"}, None
+        if channel == "slack":
+            url = env("VORWATCH_SLACK_WEBHOOK_URL")
+            # Slack reads <...> as links and mentions
+            body = {"text": message(blocks).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")}
+            service = "slack"
+        elif channel == "telegram":
+            token, chat = env("VORWATCH_TELEGRAM_BOT_TOKEN"), env("VORWATCH_TELEGRAM_CHAT_ID")
+            base = env("VORWATCH_TELEGRAM_API_BASE") or "https://api.telegram.org"
+            if urllib.parse.urlsplit(base).hostname not in cloud.LOOPBACK + ("api.telegram.org",):
+                raise ValueError("the Telegram address was changed to another host, so the token was not sent")
+            url = "%s/bot%s/sendMessage" % (base, token) if token and chat else ""
+            body = {"chat_id": chat, "text": message(blocks), "disable_web_page_preview": True}
+            service = "telegram"
+        else:
+            url = env("VORWATCH_ALERT_WEBHOOK_URL")
+            if env("VORWATCH_ALERT_WEBHOOK_TOKEN"):
+                headers["Authorization"] = "Bearer " + env("VORWATCH_ALERT_WEBHOOK_TOKEN")
+            body = {"server": host, "schedule": s["name"], "report": message(blocks)}
+            service = "alert-webhook"
+        if not url:
+            raise ValueError("%s is not set up in vorwatch.conf" % channel)
+        try:
+            cloud.call(service, url, "scheduled report summary: finding titles and file paths", headers, body, raw=True)
+        except PermissionError:
+            raise
+        except Exception as e:   # only the kind of error: library messages can quote the address, which holds a secret
+            code = getattr(e, "code", None)
+            raise ValueError("HTTP %d" % code if isinstance(code, int) else type(e).__name__)
+
+
+def send(s, seen):
+    """(sent channels, failures, finding keys, why nothing was sent)"""
+    blocks, keys = chosen(s, seen)
+    if s.get("only_if_findings") and not keys:
+        return [], [], keys, "no findings to report"
+    done, failed = [], []
+    for channel in s["channels"]:
+        try:
+            deliver(s, channel, blocks)
+            done.append(channel)
+        except Exception as e:   # one channel must not stop the others
+            failed.append("%s: %s" % (channel, rv.plain(e, 160)))
+    return done, failed, keys, ""
+
+
+def run(now):
+    schedules = load("schedules.json", list)
+    if not schedules:
+        return 0
+    lock = path_of("schedules.lock")
+    try:
+        if time.time() - os.path.getmtime(lock) > 3600:
+            os.remove(lock)
+    except OSError:
+        pass
+    try:
+        os.close(os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    except FileExistsError:
+        return 0
+    code = 0
+    try:
+        state = load("schedules-state.json", dict)
+        for s in schedules:
+            try:
+                name = s["name"]
+                before = state.get(name) or {}
+                due = slot(s["cron"], s["tz"], now)
+                if s.get("paused") or due is None or due <= before.get("last", s["added"]) or quiet(s, now):
+                    continue
+                # written first: a run that stops half way must not send the same report again
+                state[name] = dict(before, last=due)
+                save("schedules-state.json", state)
+                seen = set(before.get("seen") or [])
+                done, failed, keys, skipped = send(s, seen)
+                if failed and not done:
+                    state[name] = before   # nothing arrived, so it is tried again at the next run
+                    code = 1
+                elif done:
+                    state[name]["seen"] = sorted(seen | set(keys))[-5000:]
+                save("schedules-state.json", state)
+                print("%s: %s" % (name, skipped or "sent to %s" % (", ".join(done) or "nothing")))
+                for f in failed:
+                    sys.stderr.write("%s not sent: %s\n" % (name, f))
+            except (KeyError, TypeError, ValueError, AttributeError, OSError) as e:
+                sys.stderr.write("a schedule cannot be used: %s\n" % rv.plain(e, 160))
+                code = 1
+    finally:
+        os.remove(lock)
+    return code
+
+
+# ---------------------------------------------------------------- commands
+
+def build(name, opts, flags):
+    if not re.match(r"^[A-Za-z0-9_\-]{1,40}$", name):
+        raise ValueError("a name is up to 40 letters, digits, - or _")
+    at = opts.get("--time", ["08:00"])[-1]
+    if not re.match(r"^([01]\d|2[0-3]):[0-5]\d$", at):
+        raise ValueError("--time is HH:MM")
+    every = opts.get("--every", ["weekly"])[-1]
+    days = opts.get("--day", [""])[-1].lower()
+    hm = "%d %d" % (int(at[3:]), int(at[:2]))
+    if "--cron" in opts:
+        cron = opts["--cron"][-1]
+    elif every == "daily":
+        cron = "%s * * %s" % (hm, days or "*")
+    elif every == "weekly":
+        cron = "%s * * %s" % (hm, days or "mon")
+    elif every == "monthly":
+        cron = "%s %s * *" % (hm, days or "1")
+    elif every == "quarterly":
+        cron = "%s %s 1,4,7,10 *" % (hm, days or "1")
+    else:
+        raise ValueError("--every is daily, weekly, monthly or quarterly")
+    try:
+        parse_cron(cron)
+    except ValueError:
+        raise ValueError("--day or --cron was not understood (days are mon to sun, or 1 to 31 for monthly): %s" % cron)
+    tz = opts.get("--tz", ["local"])[-1]
+    zone(tz)
+    to = []
+    for entry in opts.get("--to", []):
+        address, content, fmt = (entry.split(":") + ["", ""])[:3]
+        content, fmt = content or "full", fmt or "html"
+        if not ADDRESS.match(address) or content not in CONTENT or fmt not in FORMATS:
+            raise ValueError("--to is ADDRESS[:summary|full|technical[:html|text|md]]")
+        to.append({"address": address, "content": content, "format": fmt})
+    channels = [c for x in opts.get("--channel", []) for c in x.split(",")] or (["email"] if to else [])
+    if not channels or any(c not in CHANNELS for c in channels):
+        raise ValueError("give --to, or --channel with: " + ", ".join(CHANNELS))
+    if "email" in channels and not to:
+        default = [x.strip() for x in os.environ.get("VORWATCH_EMAIL_TO", "").split(",") if x.strip()]
+        if not default:
+            raise ValueError("email needs --to (or VORWATCH_EMAIL_TO)")
+        to = [{"address": a, "content": "full", "format": "html"} for a in default]
+    folder = opts.get("--folder", [""])[-1]
+    if "folder" in channels and not folder:
+        raise ValueError("the folder channel needs --folder")
+    floor = opts.get("--min-severity", [""])[-1].upper()
+    if floor and floor not in rv.LEVELS:
+        raise ValueError("--min-severity is critical, high, medium or low")
+    hours = opts.get("--quiet", [""])[-1]
+    if hours and not re.match(r"^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d$", hours):
+        raise ValueError("--quiet is HH:MM-HH:MM")
+    return {"name": name, "cron": cron, "tz": tz, "to": to, "channels": channels,
+            "folder": os.path.abspath(folder) if folder else "", "min_severity": floor, "quiet": hours,
+            "project": os.path.abspath(opts["--project"][-1]) if opts.get("--project") else "",
+            "only_new": "--only-new" in flags, "only_if_findings": "--only-if-findings" in flags, "paused": False,
+            "added": time.time()}
+
+
+def describe(s, now):
+    extra = [x for x in ((s.get("min_severity") or "").lower() and s["min_severity"].lower() + "+",
+                         s.get("only_new") and "new only", s.get("only_if_findings") and "only with findings",
+                         s.get("project") and "project " + s["project"],
+                         s.get("quiet") and "quiet " + s["quiet"]) if x]
+    lines = ["%s  [%s]  cron '%s' %s" % (s["name"], "paused" if s.get("paused") else "on", s["cron"], s["tz"]),
+             "  next: %s" % ("paused" if s.get("paused") else shown(slot(s["cron"], s["tz"], now, ahead=True), s["tz"])),
+             "  by: %s%s" % (", ".join(s["channels"]), "  (%s)" % ", ".join(extra) if extra else "")]
+    lines += ["  to: %s (%s, %s)" % (r["address"], r["content"], r["format"]) for r in s.get("to") or []]
+    return "\n".join(lines)
+
+
+def main(argv):
+    values = ("--every", "--day", "--time", "--cron", "--tz", "--to", "--channel", "--folder", "--min-severity", "--quiet",
+              "--project")
+    switches = ("--only-new", "--only-if-findings", "--replace", "--dry-run")
+    args, opts, flags = [], {}, set()
+    it = iter(argv)
+    for a in it:
+        if a in values:
+            opts.setdefault(a, []).append(next(it, ""))
+        elif a in switches:
+            flags.add(a)
+        elif a.startswith("-"):
+            sys.stderr.write(__doc__)
+            return 2
+        else:
+            args.append(a)
+    cmd, name, now = (args[0] if args else "list"), (args[1] if len(args) > 1 else ""), time.time()
+    try:
+        if cmd == "run":
+            return run(now)
+        schedules = load("schedules.json", list)
+        mine = [s for s in schedules if s.get("name") == name]
+        if cmd == "add" and name:
+            if mine and "--replace" not in flags:
+                raise ValueError("there is already a schedule called %s; add --replace" % name)
+            new = build(name, opts, flags)
+            save("schedules.json", [s for s in schedules if s.get("name") != name] + [new])
+            print(describe(new, now))
+            print("It is sent by 'vorwatch check' (every 15 minutes once 'vorwatch install' has run).")
+            return 0
+        if cmd in ("list", "next"):
+            for s in mine if name else schedules:
+                print(describe(s, now))
+            if not (mine if name else schedules):
+                print("no schedule%s. The weekly digest set by 'vorwatch install' is separate and unchanged." %
+                      (" called " + name if name else "s"))
+            return 0
+        if cmd in ("pause", "resume", "remove", "test"):
+            if not mine:
+                raise ValueError("there is no schedule called %s" % (name or "(no name given)"))
+            s = mine[0]
+            if cmd == "test":
+                if "--dry-run" in flags:
+                    blocks, keys = chosen(s, set((load("schedules-state.json", dict).get(name) or {}).get("seen") or []))
+                    print(describe(s, now))
+                    print("\n%d finding(s) would be reported.\n\n%s" % (len(keys), message(blocks)))
+                    return 0
+                done, failed, _, skipped = send(s, set())
+                print(skipped or "sent to: %s" % (", ".join(done) or "nothing"))
+                for f in failed:
+                    sys.stderr.write("not sent: %s\n" % f)
+                return 1 if failed else 0
+            if cmd == "remove":
+                schedules.remove(s)
+            else:
+                s["paused"] = cmd == "pause"
+                if cmd == "resume":
+                    s["added"] = now
+                    state = load("schedules-state.json", dict)
+                    state.setdefault(name, {})["last"] = now   # times that passed while paused are not sent
+                    save("schedules-state.json", state)
+            save("schedules.json", schedules)
+            if cmd == "remove":
+                state = load("schedules-state.json", dict)
+                state.pop(name, None)
+                save("schedules-state.json", state)
+            print("%s: %sd" % (name, cmd))
+            return 0
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        sys.stderr.write("could not do it: %s\n" % rv.plain(e, 200))
+        return 1
+    sys.stderr.write(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # file, advisory and model text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,2244 @@
+#!/usr/bin/env python3
+"""vorwatch-javaflow: follows values through Java code, from where they come in to where they do harm.
+
+A small Java reader and evaluator, standard library only. It knows constants (so a branch that can never run is
+not followed), lists and maps by position and key, string builders, project classes and their helpers, the usual
+escaping and checking calls, and a few settings that are wrong whatever the input is. Nothing is compiled or run.
+
+A file it cannot read is left to the simple rules in vorwatch-coderules-more.
+"""
+import functools
+import os
+import re
+import stat
+import sys
+import tempfile
+import time
+
+COVERS = ("command", "sql", "file", "xss", "redirect")      # the simple rules this replaces for a file it can read
+INFO = {
+    "command": ("high", "a value from outside reaches a system command", "someone can run their own commands on the server", "pass fixed commands, or check the value against an allowed list"),
+    "sql": ("high", "a value from outside is built into a database query", "someone can read or change the database", "use query parameters"),
+    "pathtraver": ("high", "a value from outside chooses a file path", "someone can reach files outside the intended folder", "keep only the file name, or check the full path stays inside the folder"),
+    "xss": ("medium", "a value from outside is written into a web page unescaped", "someone can run script in another person's browser", "escape it for HTML before writing it"),
+    "redirect": ("medium", "a value from outside chooses where the visitor is sent", "people can be sent to a fake site", "allow only known addresses"),
+    "header": ("medium", "a value from outside is put into a response header", "someone can forge headers or cookies", "remove line breaks or check against an allowed list"),
+    "ldapi": ("high", "a value from outside is built into a directory (LDAP) filter", "someone can see or match entries they should not", "encode it for LDAP, or use filter arguments"),
+    "xpathi": ("high", "a value from outside is built into an XPath query", "someone can read other parts of the document", "use XPath variables"),
+    "trustbound": ("medium", "a value from outside is stored in the session as if it were trusted", "later code will believe it", "check it before storing it"),
+    "crypto": ("medium", "a weak or outdated cipher is used", "the protected data can be recovered", "use AES-GCM or ChaCha20-Poly1305"),
+    "hash": ("medium", "a broken hash (MD5 or SHA-1) is used", "collisions or passwords can be worked out", "use SHA-256, or bcrypt/scrypt/Argon2 for passwords"),
+    "weakrand": ("medium", "a predictable random number generator is used near something secret", "tokens can be guessed", "use java.security.SecureRandom"),
+    "securecookie": ("medium", "a cookie is sent without the Secure flag", "it can travel over plain HTTP", "call setSecure(true)"),
+    "cleartext": ("medium", "a password travels over an unencrypted connection", "anyone on the network can read or swap it", "use TLS (HTTPS or SSLSocket)"),
+    "format": ("medium", "a value from outside is used as a format string", "it can crash the request or print other arguments", "pass it as an argument to a fixed format"),
+    "divzero": ("low", "a divisor can be zero", "the request or thread fails with an exception", "check the divisor before dividing"),
+    "intoverflow": ("low", "arithmetic on a value from outside has no upper bound", "the number can wrap round and pass later checks", "check the limit first, or use Math.addExact / multiplyExact"),
+    "nullderef": ("low", "a value that is null here is used", "a NullPointerException is thrown", "give it a value, or check for null before use"),
+}
+
+# ---------------------------------------------------------------- reading Java
+
+TOKEN = re.compile(r'''(?P<ws>[ \t\r\f]+)|(?P<nl>\n)|(?P<com>//[^\n]*|/\*.*?(?:\*/|\Z))|(?P<text>"""(?:\\.|.)*?""")
+|(?P<str>"(?:\\.|[^"\\\n])*")|(?P<chr>'(?:\\.|[^'\\\n])+')|(?P<num>(?:0[xXbB][0-9a-fA-F_]+|\d[\d_]*(?:\.\d*)?(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?)[lLfFdD]?)
+|(?P<id>[A-Za-z_$\u0080-\uffff][\w$]*)|(?P<op>>>>=|<<=|>>=|\.\.\.|->|::|\+\+|--|&&|\|\||==|!=|<=|>=|\+=|-=|\*=|/=|%=|&=|\|=|\^=|<<|[-+*/%&|^!~=<>?:;,.(){}\[\]@])''', re.S | re.X)
+
+PRIMITIVE = {"int", "long", "short", "byte", "char", "boolean", "float", "double", "void"}
+MODIFIERS = {"public", "private", "protected", "static", "final", "abstract", "native", "synchronized", "transient", "volatile", "strictfp", "default", "sealed", "non"}
+LEVELS = {"||": 1, "&&": 2, "|": 3, "^": 4, "&": 5, "==": 6, "!=": 6, "<": 7, ">": 7, "<=": 7, ">=": 7, "instanceof": 7,
+          "<<": 8, ">>": 8, ">>>": 8, "+": 9, "-": 9, "*": 10, "/": 10, "%": 10}
+
+
+class Bad(Exception):
+    pass
+
+
+def tokens(text):
+    out, line, at, end = [], 1, 0, len(text)
+    while at < end:
+        m = TOKEN.match(text, at)
+        if not m:
+            raise Bad("unreadable character at line %d" % line)
+        kind = m.lastgroup
+        if kind not in ("ws", "nl", "com"):
+            out.append((kind, m.group(), line, at))
+        line += m.group().count("\n")
+        at = m.end()
+    out.append(("eof", "", line, end))
+    out.append(("eof", "", line, end))
+    return out
+
+
+class Method:
+    def __init__(self, name, cls, params, body, line, mods, rtype, notes):
+        self.name, self.cls, self.params, self.body, self.line = name, cls, params, body, line
+        self.mods, self.rtype, self.notes = mods, rtype, notes
+
+
+class Cls:
+    def __init__(self, name, path, bases, outer):
+        self.name, self.path, self.bases, self.outer = name, path, bases, outer
+        self.fields, self.methods, self.inits, self.written = {}, {}, [], set()
+        self.abstract, self.start, self.end = False, 0, 0
+
+
+class Parser:
+    def __init__(self, text, path):
+        self.t, self.i, self.path, self.classes, self.imports = tokens(text), 0, path, [], {}
+        self.writes = None
+
+    def peek(self, k=0):
+        return self.t[self.i + k][1]
+
+    def kind(self, k=0):
+        return self.t[self.i + k][0]
+
+    def line(self):
+        return self.t[self.i][2]
+
+    def next(self):
+        tok = self.t[self.i]
+        if tok[0] == "eof":
+            raise Bad("the file ends early")
+        self.i += 1
+        return tok[1]
+
+    def take(self, s):
+        if self.t[self.i][1] == s:
+            self.i += 1
+            return True
+        return False
+
+    def need(self, s):
+        if not self.take(s):
+            raise Bad("expected %s at line %d, saw %s" % (s, self.line(), self.peek()))
+
+    def name(self):
+        if self.kind() != "id":
+            raise Bad("expected a name at line %d" % self.line())
+        return self.next()
+
+    def qualified(self):
+        parts = [self.name()]
+        while self.peek() == "." and self.kind(1) == "id":
+            self.i += 1
+            parts.append(self.name())
+        return ".".join(parts)
+
+    def skip_pair(self, opening, closing):
+        self.need(opening)
+        depth = 1
+        while depth:
+            s = self.next()
+            depth += (s == opening) - (s == closing)
+
+    def annotations(self):
+        found = []
+        while True:
+            if self.peek() == "@" and self.peek(1) != "interface":
+                self.i += 1
+                found.append(self.qualified().rsplit(".", 1)[-1])
+                if self.peek() == "(":
+                    self.skip_pair("(", ")")
+            elif self.peek() in MODIFIERS and self.kind() == "id" and not (self.peek() == "default" and self.peek(1) in (":", "->")):
+                found.append(self.next())
+                if found[-1] == "non" and self.take("-"):
+                    self.next()
+            else:
+                return found
+
+    def type_args(self):
+        if self.peek() != "<":
+            return
+        depth = 0
+        while True:
+            s = self.next()
+            if s == "<":
+                depth += 1
+            elif s in (">", ">>", ">>>"):
+                depth -= len(s)
+            elif s == "<<":
+                depth += 2
+            elif s not in (",", ".", "?", "&", "[", "]", "@", "extends", "super") and self.t[self.i - 1][0] != "id":
+                raise Bad("not a type argument")
+            if depth <= 0:
+                return
+
+    def type(self):
+        """the simple name of a type, with [] kept"""
+        while self.peek() == "@":
+            self.i += 1
+            self.qualified()
+        name = self.name()
+        self.type_args()
+        while self.peek() == "." and (self.kind(1) == "id" or self.peek(1) == "@"):
+            self.i += 1
+            while self.take("@"):
+                self.qualified()
+            name = self.name()
+            self.type_args()
+        while self.peek() == "[" and self.peek(1) == "]":
+            self.i += 2
+            name += "[]"
+        if self.take("..."):
+            name += "[]"
+        return name
+
+    # ---- declarations
+
+    def unit(self):
+        while self.kind() != "eof":
+            mods = self.annotations()
+            if self.peek() in ("package", "import"):
+                word = self.next()
+                static = self.take("static")
+                name = self.qualified()
+                if self.take("."):
+                    self.need("*")
+                elif word == "import" and not static:
+                    self.imports[name.rsplit(".", 1)[-1]] = name
+                self.need(";")
+            elif self.peek() in ("class", "interface", "enum", "record", "@"):
+                self.declaration(mods, None)
+            elif not self.take(";"):
+                raise Bad("unexpected %s at line %d" % (self.peek(), self.line()))
+        return self.classes
+
+    def declaration(self, mods, outer):
+        start = self.line()
+        word = self.next()
+        if word == "@":
+            word = self.next()
+        name = self.name()
+        self.type_args()
+        header = []
+        if word == "record":
+            header = self.parameters()
+        bases = []
+        while self.peek() != "{":
+            if self.take("extends") or self.take("implements") or self.take("permits") or self.take(","):
+                bases.append(self.type())
+            else:
+                self.next()
+        cls = Cls(name, self.path, bases, outer)
+        cls.abstract, cls.start = "abstract" in mods or word == "interface", start
+        for ptype, pname, _ in header:
+            cls.fields[pname] = (ptype, None, [])
+        self.classes.append(cls)
+        self.body(cls, word == "enum")
+        return cls
+
+    def body(self, cls, is_enum=False):
+        self.need("{")
+        saved, self.writes = self.writes, cls.written
+        if is_enum:
+            while self.kind() == "id" or self.peek() == "@":
+                self.annotations()
+                self.name()
+                if self.peek() == "(":
+                    self.skip_pair("(", ")")
+                if self.peek() == "{":
+                    self.skip_pair("{", "}")
+                if not self.take(","):
+                    break
+            self.take(";")
+        while not self.take("}"):
+            if self.take(";"):
+                continue
+            if self.peek() == "{" or (self.peek() == "static" and self.peek(1) == "{"):
+                self.take("static")
+                cls.inits.append(self.block())
+                continue
+            line = self.line()
+            mods = self.annotations()
+            if self.peek() in ("class", "interface", "enum", "@") or (self.peek() == "record" and self.kind(1) == "id"):
+                self.declaration(mods, cls)
+                self.writes = cls.written
+                continue
+            self.type_args()
+            if self.kind() == "id" and self.peek(1) == "(":
+                rtype, name = None, self.next()
+            elif self.kind() == "id" and self.peek(1) == "{" and self.peek() == cls.name:
+                rtype, name = None, self.next()     # a compact record constructor
+            else:
+                rtype, name = self.type(), self.name()
+            if self.peek() == "(" or (rtype is None and self.peek() == "{"):
+                params = self.parameters() if self.peek() == "(" else []
+                while self.peek() not in ("{", ";"):
+                    self.next()
+                body = self.block() if self.peek() == "{" else (self.next() and None)
+                cls.methods.setdefault(name, []).append(Method(name, cls, params, body, line, mods, rtype, mods))
+                continue
+            while True:
+                extra = ""
+                while self.take("["):
+                    self.need("]")
+                    extra += "[]"
+                init = None
+                if self.take("="):
+                    init = self.array_init(rtype) if self.peek() == "{" else self.expr()
+                cls.fields[name] = (rtype + extra, init, mods)
+                if not self.take(","):
+                    break
+                name = self.name()
+            self.need(";")
+        cls.end = self.t[self.i - 1][2]
+        self.writes = saved
+
+    def parameters(self):
+        self.need("(")
+        out = []
+        while not self.take(")"):
+            notes = self.annotations()
+            ptype = self.type()
+            while self.take("|"):
+                self.type()
+            name = self.name()
+            if name != "this" and self.take("."):
+                self.next()
+            while self.take("["):
+                self.need("]")
+                ptype += "[]"
+            out.append((ptype, name, notes))
+            self.take(",")
+        return out
+
+    # ---- statements
+
+    def block(self):
+        line = self.line()
+        self.need("{")
+        out = []
+        while not self.take("}"):
+            out.append(self.statement())
+        return ("block", line, out)
+
+    def statement(self):
+        line, s = self.line(), self.peek()
+        if s == "{":
+            return self.block()
+        if s == ";":
+            self.i += 1
+            return ("block", line, [])
+        if s == "if":
+            self.i += 1
+            cond = self.paren()
+            then = self.statement()
+            other = self.statement() if self.take("else") else None
+            return ("if", line, cond, then, other)
+        if s == "while":
+            self.i += 1
+            cond = self.paren()
+            return ("loop", line, [], cond, [], self.statement())
+        if s == "do":
+            self.i += 1
+            body = self.statement()
+            self.need("while")
+            cond = self.paren()
+            self.need(";")
+            return ("loop", line, [], cond, [], body)
+        if s == "for":
+            return self.for_statement()
+        if s == "return":
+            self.i += 1
+            value = None if self.peek() == ";" else self.expr()
+            self.need(";")
+            return ("return", line, value)
+        if s == "throw":
+            self.i += 1
+            value = self.expr()
+            self.need(";")
+            return ("throw", line, value)
+        if s in ("break", "continue") or (s == "yield" and self.peek(1) not in ("=", "(", ".")):
+            self.i += 1
+            value = None
+            if s == "yield":
+                value = self.expr()
+            elif self.kind() == "id":
+                self.i += 1
+            self.need(";")
+            return (s, line, value)
+        if s == "try":
+            return self.try_statement()
+        if s == "switch":
+            node = self.switch()
+            return node
+        if s == "synchronized" and self.peek(1) == "(":
+            self.i += 1
+            self.paren()
+            return self.block()
+        if s == "assert":
+            while self.next() != ";":
+                pass
+            return ("block", line, [])
+        if self.kind() == "id" and self.peek(1) == ":":
+            self.i += 2
+            return self.statement()
+        mods = self.annotations()
+        if self.peek() in ("class", "interface", "enum") or (self.peek() == "record" and self.kind(1) == "id"):
+            saved = self.writes
+            self.declaration(mods, None)
+            self.writes = saved
+            return ("block", line, [])
+        decl = self.local(";")
+        if decl:
+            return decl
+        value = self.expr()
+        self.need(";")
+        return ("expr", line, value)
+
+    def local(self, closer):
+        start, line = self.i, self.line()
+        if self.kind() != "id":
+            return None
+        try:
+            vtype = self.type()
+            if self.kind() != "id" or self.peek(1) not in ("=", ";", ",", "[", ":"):
+                raise Bad("not a declaration")
+        except Bad:
+            self.i = start
+            return None
+        out = []
+        while True:
+            name, t = self.name(), vtype
+            while self.take("["):
+                self.need("]")
+                t += "[]"
+            init = None
+            if self.take("="):
+                init = self.array_init(t) if self.peek() == "{" else self.expr()
+            out.append((t, name, init))
+            if not self.take(","):
+                break
+        if closer:
+            if self.peek() == ":":
+                return ("vars", line, out)
+            self.need(closer)
+        return ("vars", line, out)
+
+    def for_statement(self):
+        line = self.line()
+        self.i += 1
+        self.need("(")
+        self.annotations()
+        init, start = [], self.i
+        if self.peek() != ";":
+            decl = self.local("")
+            if decl and self.take(":"):
+                source = self.expr()
+                self.need(")")
+                return ("each", line, decl[2][0][0], decl[2][0][1], source, self.statement())
+            if decl:
+                init.append(decl)
+            else:
+                init.append(("expr", line, self.expr()))
+                while self.take(","):
+                    init.append(("expr", line, self.expr()))
+        self.need(";")
+        cond = None if self.peek() == ";" else self.expr()
+        self.need(";")
+        step = []
+        while self.peek() != ")":
+            step.append(("expr", line, self.expr()))
+            self.take(",")
+        self.need(")")
+        return ("loop", line, init, cond, step, self.statement())
+
+    def try_statement(self):
+        line = self.line()
+        self.i += 1
+        res = []
+        if self.take("("):
+            while not self.take(")"):
+                self.annotations()
+                decl = self.local("")
+                res.append(decl if decl else ("expr", line, self.expr()))
+                self.take(";")
+        body = self.block()
+        catches, final = [], None
+        while self.take("catch"):
+            self.need("(")
+            self.annotations()
+            self.type()
+            while self.take("|"):
+                self.type()
+            name = self.name()
+            self.need(")")
+            catches.append((name, self.block()))
+        if self.take("finally"):
+            final = self.block()
+        return ("try", line, res, body, catches, final)
+
+    def switch(self):
+        line = self.line()
+        self.i += 1
+        value = self.paren()
+        self.need("{")
+        cases, arrow = [], False
+        while not self.take("}"):
+            labels = []
+            if self.take("default"):
+                labels.append(None)
+            else:
+                self.need("case")
+                while True:
+                    labels.append(self.ternary())
+                    if not self.take(","):
+                        break
+                if self.take("default"):
+                    labels.append(None)
+            body = []
+            if self.take("->"):
+                arrow = True
+                if self.peek() == "{":
+                    body.append(self.block())
+                elif self.peek() == "throw":
+                    body.append(self.statement())
+                else:
+                    body.append(("yield", self.line(), self.expr()))
+                    self.need(";")
+            else:
+                self.need(":")
+                while self.peek() not in ("case", "}") and not (self.peek() == "default" and self.peek(1) in (":", "->")):
+                    body.append(self.statement())
+            cases.append((labels, body))
+        return ("switch", line, value, cases, arrow)
+
+    # ---- expressions
+
+    def paren(self):
+        self.need("(")
+        e = self.expr()
+        self.need(")")
+        return e
+
+    def array_init(self, atype):
+        line = self.line()
+        self.need("{")
+        items = []
+        while not self.take("}"):
+            items.append(self.array_init(atype) if self.peek() == "{" else self.expr())
+            self.take(",")
+        return ("array", line, items)
+
+    def expr(self):
+        line = self.line()
+        if (self.kind() == "id" and self.peek(1) == "->") or (self.peek() == "(" and self.is_lambda()):
+            return self.lambda_()
+        left = self.ternary()
+        op = self.peek()
+        if op == ">" and self.peek(1) == ">=":
+            self.i += 1
+            op = ">>="
+        if op in ("=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", ">>>="):
+            self.i += 1
+            value = self.array_init(None) if self.peek() == "{" else self.expr()
+            self.wrote(left)
+            return ("assign", line, op, left, value)
+        return left
+
+    def wrote(self, target):
+        if self.writes is not None:
+            if target[0] == "name":
+                self.writes.add(target[2])
+            elif target[0] == "field":
+                self.writes.add(target[3])
+
+    def is_lambda(self):
+        depth, k = 0, self.i
+        while True:
+            s = self.t[k][1]
+            if s == "(":
+                depth += 1
+            elif s == ")":
+                depth -= 1
+                if not depth:
+                    return self.t[k + 1][1] == "->"
+            elif self.t[k][0] == "eof":
+                return False
+            k += 1
+
+    def lambda_(self):
+        line, names = self.line(), []
+        if self.take("("):
+            last = None
+            while True:
+                s = self.next()
+                if s in (",", ")"):
+                    if last:
+                        names.append(last)
+                    if s == ")":
+                        break
+                elif self.t[self.i - 1][0] == "id":
+                    last = s
+        else:
+            names.append(self.next())
+        self.need("->")
+        body = self.block() if self.peek() == "{" else ("return", line, self.expr())
+        return ("lambda", line, names, body)
+
+    def ternary(self):
+        line = self.line()
+        cond = self.binary(1)
+        if self.take("?"):
+            a = self.expr() if self.lambda_ahead() else self.ternary()
+            self.need(":")
+            b = self.expr() if self.lambda_ahead() else self.ternary()
+            return ("cond", line, cond, a, b)
+        return cond
+
+    def lambda_ahead(self):
+        return (self.kind() == "id" and self.peek(1) == "->") or (self.peek() == "(" and self.is_lambda())
+
+    def binary(self, level):
+        left = self.unary()
+        while True:
+            op, width = self.peek(), 1
+            if op == ">" and self.peek(1) in (">", ">=") and self.t[self.i + 1][3] == self.t[self.i][3] + 1:
+                if self.peek(1) == ">=":
+                    return left
+                op, width = ">>", 2
+                if self.peek(2) == ">" and self.t[self.i + 2][3] == self.t[self.i][3] + 2:
+                    op, width = ">>>", 3
+            prec = LEVELS.get(op)
+            if prec is None or prec < level:
+                return left
+            line = self.line()
+            self.i += width
+            if op == "instanceof":
+                self.take("final")
+                kind = self.type()
+                bound = None
+                if self.kind() == "id" and self.peek() != "instanceof":
+                    bound = self.next()
+                elif self.peek() == "(":
+                    self.skip_pair("(", ")")
+                left = ("instanceof", line, left, kind, bound)
+                continue
+            left = ("bin", line, op, left, self.binary(prec + 1))
+
+    def unary(self):
+        line, s = self.line(), self.peek()
+        if s in ("!", "~", "-", "+"):
+            self.i += 1
+            return ("un", line, s, self.unary())
+        if s in ("++", "--"):
+            self.i += 1
+            target = self.unary()
+            self.wrote(target)
+            return ("assign", line, "+=" if s == "++" else "-=", target, ("lit", line, 1))
+        if s == "(":
+            cast = self.try_cast()
+            if cast:
+                return cast
+        return self.postfix()
+
+    def try_cast(self):
+        start, line = self.i, self.line()
+        self.i += 1
+        try:
+            kind = self.type()
+            while self.take("&"):
+                self.type()
+            self.need(")")
+        except Bad:
+            self.i = start
+            return None
+        nk, ns = self.kind(), self.peek()
+        if kind.rstrip("[]") in PRIMITIVE or ns in ("(", "!", "~") or (nk in ("id", "str", "num", "chr", "text") and ns != "instanceof"):
+            if ns == "(" and self.is_lambda() or (nk == "id" and self.peek(1) == "->"):
+                return self.lambda_()
+            return ("cast", line, kind, self.unary())
+        self.i = start
+        return None
+
+    def arguments(self):
+        self.need("(")
+        out = []
+        while not self.take(")"):
+            out.append(self.expr())
+            if not self.take(","):
+                self.need(")")
+                break
+        return out
+
+    def primary(self):
+        line, kind, s = self.line(), self.kind(), self.peek()
+        if kind == "str":
+            self.i += 1
+            return ("lit", line, unescape(s[1:-1]))
+        if kind == "text":
+            self.i += 1
+            return ("lit", line, s[3:-3])
+        if kind == "chr":
+            self.i += 1
+            return ("lit", line, unescape(s[1:-1]))
+        if kind == "num":
+            self.i += 1
+            return ("lit", line, number(s))
+        if s == "(":
+            return self.paren()
+        if s == "switch":
+            node = self.switch()
+            return ("switchx", line, node)
+        if s == "new":
+            return self.creation()
+        if s in ("true", "false", "null"):
+            self.i += 1
+            return ("lit", line, {"true": True, "false": False, "null": None}[s])
+        name = self.name()
+        if self.peek() == "(":
+            return ("call", line, None, name, self.arguments())
+        if self.peek() == "<":                              # List<String>::new and the like
+            start = self.i
+            try:
+                self.type_args()
+                if self.peek() != "::":
+                    self.i = start
+            except Bad:
+                self.i = start
+        return ("name", line, name)
+
+    def creation(self):
+        line = self.line()
+        self.need("new")
+        self.annotations()
+        kind = self.name()
+        self.type_args()
+        while self.take("."):
+            kind = self.name()
+            self.type_args()
+        if self.peek() == "[":
+            while self.take("["):
+                if self.peek() != "]":
+                    self.expr()
+                self.need("]")
+            if self.peek() == "{":
+                return self.array_init(kind)
+            return ("new", line, kind + "[]", [], None)
+        args = self.arguments()
+        anon = None
+        if self.peek() == "{":
+            anon = Cls(kind, self.path, [kind], None)
+            anon.start = line
+            saved = self.writes
+            self.classes.append(anon)
+            anon.name = "%s$%d" % (kind, len(self.classes))
+            self.body(anon)
+            self.writes = saved
+        return ("new", line, kind, args, anon)
+
+    def postfix(self):
+        node = self.primary()
+        while True:
+            line, s = self.line(), self.peek()
+            if s == ".":
+                self.i += 1
+                self.type_args()
+                if self.peek() == "new":
+                    node = self.creation()
+                    continue
+                name = self.name()
+                if self.peek() == "(":
+                    node = ("call", line, node, name, self.arguments())
+                else:
+                    node = ("field", line, node, name)
+            elif s == "[":
+                self.i += 1
+                if self.take("]"):                          # String[].class, int[]::new
+                    continue
+                index = self.expr()
+                self.need("]")
+                node = ("index", line, node, index)
+            elif s == "::":
+                self.i += 1
+                self.type_args()
+                self.next()
+                node = ("lambda", line, [], ("return", line, node))
+            elif s in ("++", "--"):
+                self.i += 1
+                self.wrote(node)
+                node = ("assign", line, "+=" if s == "++" else "-=", node, ("lit", line, 1))
+            else:
+                return node
+
+
+ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "0": "\0", "s": " "}
+
+
+def unescape(s):
+    if "\\" not in s:
+        return s
+    return re.sub(r"\\(u+[0-9a-fA-F]{4}|.)", lambda m: chr(int(m.group(1).lstrip("u"), 16)) if m.group(1)[0] == "u" and len(m.group(1)) > 4 else ESCAPES.get(m.group(1), m.group(1)), s)
+
+
+def number(s):
+    s = s.replace("_", "")
+    try:
+        if s[:2].lower() in ("0x", "0b"):
+            return int(s.rstrip("lL"), 0)
+        if any(c in s for c in ".eEfFdD"):
+            return float(s.rstrip("fFdDlL"))
+        return int(s.rstrip("lL"), 10)
+    except ValueError:
+        return UNK
+
+
+# ---------------------------------------------------------------- values
+
+UNK = object()
+ALL = frozenset(("sql", "cmd", "path", "xss", "ldap", "xpath", "redirect", "header", "trust", "src"))
+# what stays with a value once it is a number: may be zero, has no upper bound, came from a predictable generator
+NUMTAGS = frozenset(("num", "ovf", "rand"))
+MORE = frozenset(("num", "ovf", "lpath"))      # followed for Java only
+CLEAN = frozenset()
+FOLDER = frozenset(("folder",))       # a fixed text that ends like a folder path
+# what comes from this machine (settings, files, its own database): dangerous in a command or query, but choosing
+# a path with it is ordinary, so it does not count there
+LOCAL = ALL - {"path"}
+
+
+class V:
+    __slots__ = ("taint", "const", "type", "items", "map", "obj", "cls", "flags")
+
+    def __init__(self, taint=CLEAN, const=UNK, type=None, items=None, map=None, obj=None, cls=None, flags=None):
+        self.taint, self.const, self.type, self.items, self.map = taint, const, type, items, map
+        self.obj, self.cls, self.flags = obj, cls, flags
+
+    def all(self, depth=0):
+        """everything this value carries, its contents included"""
+        t = self.taint
+        if depth < 3:
+            for v in self.items or ():
+                t |= v.all(depth + 1)
+            for v in (self.map or {}).values():
+                t |= v.all(depth + 1)
+        return t
+
+
+def merge(a, b):
+    if a is b:
+        return a
+    const = a.const if a.const is not UNK and type(a.const) is type(b.const) and a.const == b.const else UNK
+    items = None
+    if a.items is not None or b.items is not None:
+        x, y = a.items or [], b.items or []
+        items = [merge(p, q) for p, q in zip(x, y)] + x[len(y):] + y[len(x):]
+    mp = None
+    if a.map is not None or b.map is not None:
+        mp = dict(a.map or {})
+        for k, v in (b.map or {}).items():
+            mp[k] = merge(mp[k], v) if k in mp else v
+    flags = None
+    if a.flags or b.flags:
+        flags = dict(a.flags or {})
+        for k, v in (b.flags or {}).items():
+            if flags.get(k, v) != v:
+                flags[k] = False
+    return V(a.taint | b.taint, const, a.type or b.type, items, mp, a.obj if a.obj is not None else b.obj, a.cls or b.cls, flags)
+
+
+def join(envs):
+    out = dict(envs[0])
+    for env in envs[1:]:
+        for k, v in env.items():
+            out[k] = merge(out[k], v) if k in out else v
+    return out
+
+
+# ---------------------------------------------------------------- what the library calls mean
+
+ESCAPERS = (
+    (re.compile(r"(?i)^(encodefor(html|htmlattribute|javascript|css|xml|xmlattribute)|escapehtml\d*|htmlescape|forhtml\w*|forjavascript\w*|escapeecmascript|escapejava(script)?|sanitizehtml)$"), frozenset(("xss", "header"))),
+    (re.compile(r"(?i)^(escapexml\d*|encodeforxml\w*|forxml\w*)$"), frozenset(("xss", "xpath"))),
+    (re.compile(r"(?i)^(encodeforsql|escapesql)$"), frozenset(("sql",))),
+    (re.compile(r"(?i)^(encodeforldap|encodefordn|filterencode|escapeldap\w*|encodefilter)$"), frozenset(("ldap",))),
+    (re.compile(r"(?i)^(encodeforxpath)$"), frozenset(("xpath",))),
+    (re.compile(r"(?i)^(encodeforurl)$"), frozenset(("xss", "header", "redirect", "path"))),
+    (re.compile(r"(?i)^(encodeforos)$"), frozenset(("cmd",))),
+)
+@functools.lru_cache(maxsize=20000)
+def escaped_by(name):
+    """what a call of this name makes harmless, or None. Asked millions of times for the same few names"""
+    for pattern, kinds in ESCAPERS:
+        if pattern.match(name):
+            return kinds
+    return None
+
+
+NUMERIC = re.compile(r"^(int|long|short|byte|float|double|boolean|Integer|Long|Short|Byte|Float|Double|Boolean|BigInteger|BigDecimal|UUID)$")
+CLEANING = {"parseInt", "parseLong", "parseShort", "parseByte", "parseFloat", "parseDouble", "parseBoolean", "length", "size", "indexOf", "lastIndexOf",
+            "equals", "equalsIgnoreCase", "hashCode", "compareTo", "isEmpty", "isBlank", "matches", "contains", "startsWith", "endsWith",
+            "intValue", "longValue", "ordinal", "getFD", "getChannel", "exists", "isFile", "isDirectory", "canRead", "getClass", "digest", "getSimpleName"}
+REQUEST_SOURCES = {"getParameter", "getParameterValues", "getParameterMap", "getParameterNames", "getHeader", "getHeaders", "getHeaderNames",
+                   "getCookies", "getQueryString", "getInputStream", "getReader", "getRequestURI", "getRequestURL", "getPathInfo", "getParts", "getPart"}
+LOCAL_SOURCES = {"getenv", "getProperty"}
+SQL_CALLS = {"execute", "executeQuery", "executeUpdate", "executeLargeUpdate", "addBatch", "prepareStatement", "prepareCall", "createQuery",
+             "createNativeQuery", "createSQLQuery", "queryForObject", "queryForList", "queryForMap", "queryForRowSet", "queryForInt", "queryForLong",
+             "query", "update", "batchUpdate"}
+SQL_CLEAR = {"executeQuery", "prepareStatement", "prepareCall", "createNativeQuery", "createSQLQuery", "executeLargeUpdate"}
+SQL_RECEIVER = re.compile(r"(?i)statement|stmt|connection|^conn|jdbc|entitymanager|^em$|hibernate|session$|^db$|database|queryrunner")
+PATH_NEW = {"File", "FileInputStream", "FileOutputStream", "FileReader", "FileWriter", "RandomAccessFile", "PrintStream", "ZipFile", "JarFile"}
+PATH_STATIC = {"Paths": {"get"}, "Path": {"of"}, "Files": {"newInputStream", "newOutputStream", "readAllBytes", "readAllLines", "readString",
+                                                        "write", "writeString", "delete", "deleteIfExists", "newBufferedReader", "newBufferedWriter",
+                                                        "createFile", "createDirectory", "createDirectories", "lines", "copy", "move", "newByteChannel"}}
+WRITERS = {"print", "println", "printf", "format", "write", "append"}
+ANNOTATED = {"RequestParam", "PathVariable", "RequestBody", "RequestHeader", "CookieValue", "QueryParam", "PathParam", "FormParam", "HeaderParam",
+             "MatrixParam", "ModelAttribute", "RequestPart"}
+PLAIN_TYPES = {"String", "StringBuilder", "StringBuffer", "Object", "Scanner", "Math", "Integer", "System", "Runtime", "Cipher", "MessageDigest",
+               "Properties", "List", "ArrayList", "LinkedList", "Vector", "Map", "HashMap", "LinkedHashMap", "Hashtable", "TreeMap", "File", "Cookie",
+               "Random", "WeakRandom", "SecureRandom", "Statement", "Connection", "PreparedStatement", "CallableStatement", "ResultSet", "HttpSession",
+               "HttpServletRequest", "HttpServletResponse", "PrintWriter", "BufferedReader", "InputStreamReader", "Socket", "ServerSocket",
+               "URL", "URLConnection", "URLDecoder", "URLEncoder", "Arrays", "Collections", "Thread", "Long", "Boolean", "Character", "Objects"}
+WEAK_CIPHER = re.compile(r"(?i)^(des|desede|tripledes|3des|rc2|rc4|arcfour|blowfish|pbewithmd5anddes|pbewithsha1anddesede)(/|$)|/ecb/")
+WEAK_HASH = re.compile(r"(?i)^(md2|md4|md5|sha-?1)$")
+SECRETISH = re.compile(r"(?i)token|passw|secret|session|nonce|salt|csrf|otp|rememberme|cookie|api_?key|auth|captcha|verification")
+FORMAT_SPEC = re.compile(r"%(?!%|n)")
+
+
+class Frame:
+    __slots__ = ("env", "cls", "method", "exits", "returns", "jumps", "conts", "yields", "path")
+
+    def __init__(self, env, cls, method):
+        self.env, self.cls, self.method, self.path = env, cls, method, cls.path
+        self.exits, self.returns, self.jumps, self.conts, self.yields = [], [], [], [], []
+
+
+# ---------------------------------------------------------------- the project
+
+class Project:
+    """the Java files under one folder, read when something in them is needed"""
+
+    def __init__(self, root, read=None):
+        self.root, self.names, self.parsed, self.properties = os.path.abspath(root), None, {}, None
+        self.read = read or self.read_inside
+        self.heirs, self.kin, self.folders, self.found = {}, {}, {}, {}
+
+    def read_inside(self, path):
+        """the text of a plain file; None for a pipe, a device, or a link that leads out of the folder"""
+        return read_text(path) if inside(path, self.root) else None
+
+    def index(self):
+        if self.names is not None:
+            return
+        self.names, self.props = {}, []
+        skip = {".git", "node_modules", "target", "build", "out", "test", "tests"}
+        count = 0
+        for base, dirs, names in os.walk(self.root):
+            dirs[:] = sorted(d for d in dirs if d.lower() not in skip)
+            for name in sorted(names):
+                if name.endswith(".java"):
+                    self.names.setdefault(name[:-5], []).append(os.path.join(base, name))
+                    count += 1
+                elif name.endswith(".properties"):
+                    self.props.append(os.path.join(base, name))
+            if count > 20000:
+                break
+
+    def file(self, path, text=None):
+        """(classes, imports) or a Bad"""
+        if path not in self.parsed:
+            path = os.path.abspath(path)
+        if path not in self.parsed:
+            try:
+                if text is None:
+                    text = self.read(path)
+                if text is None or len(text) > 600000:
+                    raise Bad("not read")
+                p = Parser(text, path)
+                p.unit()
+                self.parsed[path] = (p.classes, p.imports)
+                for c in p.classes:
+                    for b in c.bases:
+                        self.heirs.setdefault(b.rstrip("[]"), []).append(c)
+            except (Bad, RecursionError, IndexError) as e:
+                self.parsed[path] = Bad(str(e)[:80])
+            if len(self.parsed) > 1800:
+                for key in list(self.parsed)[:300]:
+                    del self.parsed[key]
+                self.heirs, self.kin, self.found = {}, {}, {}
+        return self.parsed[path]
+
+    def find(self, name, near):
+        """the class of that name a file at near would mean"""
+        key = (name, near)
+        if key not in self.found:
+            self.found[key] = self.look(name, near)
+        return self.found[key]
+
+    def look(self, name, near):
+        got = self.parsed.get(near)
+        if isinstance(got, tuple):
+            for c in got[0]:
+                if c.name == name:
+                    return c
+        self.index()
+        paths = self.names.get(name)
+        if not paths:
+            return None
+        if len(paths) > 1:
+            here = os.path.dirname(near)
+            wanted = got[1].get(name, "").replace(".", os.sep) + ".java" if isinstance(got, tuple) else ""
+            paths = sorted(paths, key=lambda p: (not (wanted and p.endswith(os.sep + wanted)), os.path.dirname(p) != here, len(p)))
+        parsed = self.file(paths[0])
+        if isinstance(parsed, tuple):
+            for c in parsed[0]:
+                if c.name == name:
+                    return c
+
+    def implementations(self, cls):
+        """subclasses of an interface or abstract class: from files already read, and files beside it whose name starts alike"""
+        key = (cls.path, cls.name)
+        if key not in self.kin:
+            self.index()
+            here = os.path.dirname(cls.path)
+            stem = re.sub(r"(_base|Base|Interface|Abstract)$", "", cls.name)
+            if here not in self.folders:
+                try:
+                    self.folders[here] = sorted(n for n in os.listdir(here) if n.endswith(".java"))
+                except OSError:
+                    self.folders[here] = []
+            for name in [n for n in self.folders[here] if stem and n.startswith(stem) and n[:-5] != cls.name][:12]:
+                self.file(os.path.join(here, name))
+            self.kin[key] = [c for c in self.heirs.get(cls.name, []) if not c.abstract][:4]
+        return self.kin[key]
+
+    def property(self, key):
+        self.index()
+        if self.properties is None:
+            self.properties = {}
+            for path in self.props[:200]:
+                for line in (self.read(path) or "").splitlines():
+                    k, sep, val = line.partition("=")
+                    if sep and not k.lstrip().startswith(("#", "!")):
+                        self.properties.setdefault(k.strip(), set()).add(val.strip())
+        values = self.properties.get(key)
+        return next(iter(values)) if values and len(values) == 1 else None
+
+
+def read_text(path):
+    """the text of a plain file, else None. Opening a pipe would wait for ever and a device may never end"""
+    try:
+        handle = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        try:
+            if not stat.S_ISREG(os.fstat(handle).st_mode):
+                return None
+            f = open(handle, encoding="utf-8", errors="replace", closefd=False)
+            return f.read(600001)
+        finally:
+            os.close(handle)
+    except OSError:
+        return None
+
+
+def inside(path, root):
+    """a plain path, or a link that stays under root"""
+    real = os.path.realpath(path)
+    if os.path.normcase(real) == os.path.normcase(os.path.abspath(path)):
+        return True
+    top = os.path.normcase(os.path.realpath(root))
+    return os.path.normcase(real).startswith(os.path.join(top, ""))
+
+
+# ---------------------------------------------------------------- following values
+
+# a file with none of these has nothing that can start or end a flow, and is not read
+WORTH = re.compile(r"\b(?:execute\w*|addBatch|prepare(?:Statement|Call)|create\w*Query|query\w*|batchUpdate|getRuntime|ProcessBuilder|FileInputStream|FileOutputStream|"
+                   r"FileReader|FileWriter|RandomAccessFile|Paths|Files|File\s*\(|search|XPath\w*|selectNodes|selectSingleNode|getWriter|getOutputStream|sendError|sendRedirect|"
+                   r"setHeader|addHeader|Cookie|setAttribute|putValue|getInstance|Random|random|DigestUtils|getParameter\w*|getHeader\w*|getQueryString|getCookies|"
+                   r"printf|format|MAX_VALUE|getPassword|Socket|null|nextInt|nextLong|nextDouble|getInputStream|getenv|getProperty|readLine|RequestParam|PathVariable|RequestBody|RequestHeader|QueryParam|PathParam|FormParam|HeaderParam|CookieValue)\b|=\s*0(?:\.0)?[fFdD]?\s*;")
+
+
+# a file that has none of these has no input or output of its own: only the checks that need neither run on it,
+# and they follow calls less deeply
+BUSY = re.compile(r"\b(?:execute\w*|addBatch|prepare(?:Statement|Call)|create\w*Query|query\w*|batchUpdate|getRuntime|ProcessBuilder|FileInputStream|FileOutputStream|"
+                   r"FileReader|FileWriter|RandomAccessFile|Paths|Files|File\s*\(|search|XPath\w*|selectNodes|selectSingleNode|getWriter|getOutputStream|sendError|sendRedirect|"
+                   r"setHeader|addHeader|Cookie|setAttribute|putValue|getInstance|Random|random|DigestUtils|getParameter\w*|getHeader\w*|getQueryString|getCookies|"
+                   r"getInputStream|getenv|getProperty|readLine|RequestParam|PathVariable|RequestBody|RequestHeader|QueryParam|PathParam|FormParam|HeaderParam|CookieValue)\b")
+
+
+LIGHT = 2
+
+# ... or that sets a local to zero or null on a line of its own and hands it on: the flaw may be several calls away
+HANDED = re.compile(r"^[ \t]*(\w+)\s*=\s*(?:0(?:\.0)?[fFdD]?|null)\s*;(?=[\s\S]*?(?:[(,=]\s*\1\s*[,);]|return\s+\1\b))", re.M)
+
+
+class Spent(Exception):
+    pass
+
+
+class Flow:
+    def __init__(self, project, local_sources=True, budget=12000):
+        self.p, self.local_sources, self.budget = project, local_sources, budget
+        self.finds, self.stack, self.steps, self.depth = set(), [], 0, 4
+        self.secretish = False
+        # the checks below the shared ones are for Java; the C and C# readers build on this class and have their own
+        self.java = type(self) is Flow
+        self.outside = ALL | MORE if self.java else ALL
+        self.machine = LOCAL | MORE if self.java else LOCAL
+
+    def scan_file(self, path, text=None, seconds=4.0):
+        """set of (rule, path, line), or None when the file cannot be read as Java"""
+        self.finds = set()
+        if text is None:
+            text = self.p.read(os.path.abspath(path))
+        if text is None:
+            return None
+        if not WORTH.search(text):
+            return self.finds
+        parsed = self.p.file(path, text)
+        if not isinstance(parsed, tuple):
+            return None
+        self.depth = 4 if not self.java or BUSY.search(text) or HANDED.search(text) else LIGHT
+        self.web = "HttpServlet" in text or "@RestController" in text or "@Controller" in text
+        lines = text.split("\n")
+        deadline = time.monotonic() + seconds
+        for cls in parsed[0]:
+            for group in cls.methods.values():
+                for m in group:
+                    if m.body is None or time.monotonic() > deadline:
+                        continue
+                    self.steps, self.stack = 0, []
+                    next_line = min([x.line for g in cls.methods.values() for x in g if x.line > m.line] + [cls.end + 1])
+                    self.secretish = bool(SECRETISH.search("\n".join(lines[m.line - 1:next_line - 1])))
+                    env = {}
+                    for ptype, name, notes in m.params:
+                        v = V(type=ptype)
+                        if ANNOTATED.intersection(notes) and not NUMERIC.match(ptype):
+                            v.taint = self.outside
+                        env[name] = v
+                    try:
+                        self.run_method(m, env)
+                    except (Spent, RecursionError):
+                        pass
+        return self.finds
+
+    def secret_here(self, fr, line):
+        """the generator's own line or method name speaks of something secret"""
+        text = (self.p.read(fr.path) or "").split("\n")
+        return bool(SECRETISH.search(fr.method.name) or 0 < line <= len(text) and SECRETISH.search(text[line - 1]))
+
+    def report(self, rule, fr, line):
+        self.finds.add((rule, fr.path, line))
+
+    def run_method(self, method, env):
+        """returns (the value returned, the environment at the end)"""
+        fr = Frame(env, method.cls, method)
+        self.stack.append(method)
+        try:
+            alive = self.exec(method.body, fr)
+        finally:
+            self.stack.pop()
+        ends = fr.exits + ([fr.env] if alive else [])
+        out = join(ends) if ends else fr.env
+        value = V()
+        if fr.returns:
+            value = fr.returns[0]
+            for v in fr.returns[1:]:
+                value = merge(value, v)
+        return value, out
+
+    def invoke(self, method, args, this, fr):
+        """run a project method with these values; this is the object V or None when it is the current one"""
+        if method.body is None or len(self.stack) > self.depth or self.stack.count(method) > 1:
+            return None
+        same = this is None
+        env = {}
+        for k, v in fr.env.items():
+            if "." in k and (same or not k.startswith("this.")):
+                env[k] = v
+        if not same and this.obj is not None:
+            for k, v in this.obj.items():
+                env["this." + k] = v
+        for i, (ptype, name, _) in enumerate(method.params):
+            a = args[i] if i < len(args) else V()
+            if ptype.endswith("[]") and i == len(method.params) - 1 and len(args) > len(method.params):
+                a = V(items=args[i:])
+            if self.java and a.const is None and len(method.params) > 1:
+                a = V(a.taint, type=a.type)         # which overload gets it is not certain
+            if a.type is None:
+                a.type = ptype
+            env[name] = a
+        value, out = self.run_method(method, env)
+        for k, v in out.items():
+            if "." in k:
+                if k.startswith("this."):
+                    if same:
+                        fr.env[k] = v
+                    elif this.obj is not None:
+                        this.obj[k[5:]] = v
+                else:
+                    fr.env[k] = v
+        if value.type is None and method.rtype:
+            value.type = method.rtype
+        return value
+
+    # ---- statements. exec returns whether control can carry on past the statement
+
+    def exec(self, node, fr):
+        self.steps += 1
+        if self.steps > self.budget:
+            raise Spent()
+        kind = node[0]
+        if kind == "block":
+            for s in node[2]:
+                if not self.exec(s, fr):
+                    return False
+            return True
+        if kind == "expr":
+            self.eval(node[2], fr)
+            return True
+        if kind == "vars":
+            for vtype, name, init in node[2]:
+                v = self.eval(init, fr) if init is not None else V(const=None if not self.java else UNK)
+                fr.env[name] = self.typed(v, vtype)
+            return True
+        if kind == "if":
+            return self.exec_if(node, fr)
+        if kind == "return":
+            if node[2] is not None:
+                fr.returns.append(self.eval(node[2], fr))
+            fr.exits.append(dict(fr.env))
+            return False
+        if kind == "throw":
+            self.eval(node[2], fr)
+            return False
+        if kind == "break":
+            fr.jumps.append(dict(fr.env))
+            return False
+        if kind == "continue":
+            fr.conts.append(dict(fr.env))
+            return False
+        if kind == "yield":
+            fr.yields.append(self.eval(node[2], fr))
+            fr.jumps.append(dict(fr.env))
+            return False
+        if kind == "loop":
+            return self.exec_loop(node, fr)
+        if kind == "each":
+            _, _, vtype, name, source, body = node
+            src = self.eval(source, fr)
+            item = V(taint=src.all())
+            for v in (src.items or []) + list((src.map or {}).values()):
+                item = merge(item, v)
+            item.const = UNK
+            return self.exec_loop(("loop", node[1], [], None, [], body), fr, (name, self.typed(item, vtype)))
+        if kind == "switch":
+            return self.exec_switch(node, fr)
+        if kind == "try":
+            return self.exec_try(node, fr)
+        return True
+
+    def typed(self, v, vtype):
+        if vtype == "var" or not vtype:
+            return v
+        if NUMERIC.match(vtype):
+            return V(v.taint & NUMTAGS if self.java else CLEAN, v.const, vtype)
+        if v.type is None or v.type in ("Object",):
+            v.type = vtype
+        return v
+
+    def exec_if(self, node, fr):
+        _, _, cond, then, other = node
+        c = self.eval(cond, fr).const
+        if c is True:
+            return self.exec(then, fr)
+        if c is False:
+            return self.exec(other, fr) if other else True
+        yes, no = self.guards(cond, fr)
+        before = dict(fr.env)
+        self.cleanse(yes, fr)
+        if self.java:
+            self.known_null(cond, fr)
+        a = self.exec(then, fr)
+        after_then = fr.env
+        fr.env = dict(before)
+        self.cleanse(no, fr)
+        b = self.exec(other, fr) if other else True
+        if a and b:
+            fr.env = join([after_then, fr.env])
+        elif a:
+            fr.env = after_then
+        return a or b
+
+    def known_null(self, cond, fr):
+        """inside if (x == null), x is null"""
+        if cond[0] == "bin" and cond[2] == "==" and cond[3][0] == "name" and cond[4][0] == "lit" and cond[4][2] is None:
+            v = fr.env.get(cond[3][2])
+            if v is not None:
+                fr.env[cond[3][2]] = V(const=None, type=v.type)
+
+    def bound_guards(self, cond):
+        """a comparison says something about a number: (proved when true, proved when false)"""
+        op, left, right = cond[2], cond[3], cond[4]
+        flip = {"<": ">", ">": "<", "<=": ">=", ">=": "<=", "==": "==", "!=": "!="}
+
+        def named(node):
+            while node[0] == "cast":
+                node = node[3]
+            if node[0] == "call" and node[3] == "abs" and len(node[4]) == 1:
+                return named(node[4][0])
+            return node[2] if node[0] == "name" else None
+
+        name = named(left)
+        if name is None:
+            name, left, right, op = named(right), right, left, flip[op]
+        if name is None:
+            return {}, {}
+        zero = right[0] == "lit" and right[2] == 0
+        low, high = frozenset(("num",)), frozenset(("ovf",))
+        if op == "!=":
+            return ({name: low}, {}) if zero else ({}, {})
+        if op == "==":
+            return ({}, {name: low}) if zero else ({name: low | high}, {})
+        if op in ("<", "<="):
+            return {name: high | low}, {}
+        return {name: low}, {name: high}
+
+    def cleanse(self, what, fr):
+        for name, kinds in what.items():
+            v = fr.env.get(name)
+            if v is not None:
+                if self.java and kinds >= ALL:
+                    kinds = kinds | MORE
+                fr.env[name] = V(v.taint - kinds, v.const, v.type, v.items, v.map, v.obj, v.cls, v.flags)
+
+    def guards(self, cond, fr):
+        """(names proved harmless when the condition holds, names proved harmless when it does not)"""
+        kind = cond[0]
+        if kind == "un" and cond[2] == "!":
+            a, b = self.guards(cond[3], fr)
+            return b, a
+        if kind == "bin" and cond[2] in ("&&", "||"):
+            a, b = self.guards(cond[3], fr)
+            c, d = self.guards(cond[4], fr)
+
+            def both(x, y):
+                return {k: x.get(k, CLEAN) | y.get(k, CLEAN) for k in set(x) | set(y)}
+            if not self.java:
+                return ({**a, **c}, {}) if cond[2] == "&&" else ({}, {**b, **d})
+            return (both(a, c), {}) if cond[2] == "&&" else ({}, both(b, d))
+        if self.java and kind == "bin" and cond[2] in ("==", "!=", "<", ">", "<=", ">="):
+            return self.bound_guards(cond)
+        if kind != "call":
+            return {}, {}
+        _, _, recv, name, args = cond
+        arg = args[0][2] if len(args) == 1 and args[0][0] == "name" else None
+        target = recv[2] if recv is not None and recv[0] == "name" else None
+        if name == "matches" and target in fr.env and len(args) == 1:
+            return {target: ALL}, {}
+        if name in ("matches", "find") and recv is not None and recv[0] == "call" and recv[3] == "matcher" and len(recv[4]) == 1 and recv[4][0][0] == "name" and name == "matches":
+            return {recv[4][0][2]: ALL}, {}
+        if name in ("isAlphanumeric", "isNumeric", "isAlpha", "isDigits") and arg:
+            return {arg: ALL}, {}
+        if name in ("contains", "containsKey") and arg and recv is not None:
+            holder = self.eval(recv, fr)
+            if (holder.items is not None or holder.map is not None or re.search(r"Set|List|Map|Collection", holder.type or "")) and not holder.all():
+                return {arg: ALL}, {}
+        if name in ("equals", "equalsIgnoreCase") and len(args) == 1:
+            if target in fr.env and args[0][0] == "lit":
+                return {target: ALL}, {}
+            if arg and recv is not None and recv[0] == "lit":
+                return {arg: ALL}, {}
+        if name in ("contains", "indexOf") and target and args and args[0][0] == "lit" and args[0][2] in ("..", "../", "/", "\\"):
+            return {}, {target: frozenset(("path",))}
+        if name == "startsWith" and target and args and (args[0][0] != "lit" or str(args[0][2]).startswith(("/", "http"))):
+            return {target: frozenset(("path", "redirect"))}, {}
+        return {}, {}
+
+    def exec_loop(self, node, fr, item=None):
+        _, _, init, cond, step, body = node
+        for s in init:
+            self.exec(s, fr)
+        if cond is not None and self.eval(cond, fr).const is False:
+            return True
+        outer_jumps, outer_conts = fr.jumps, fr.conts
+        ends = [dict(fr.env)] if cond is not None or item else []
+        for _ in range(2):
+            fr.jumps, fr.conts = [], []
+            if item:
+                fr.env[item[0]] = item[1]
+            alive = self.exec(body, fr)
+            nexts = fr.conts + ([fr.env] if alive else [])
+            ends.extend(fr.jumps)
+            if not nexts:
+                break
+            fr.env = join(nexts)
+            for s in step:
+                self.exec(s, fr)
+            if cond is not None:
+                self.eval(cond, fr)
+            ends.append(dict(fr.env))
+        fr.jumps, fr.conts = outer_jumps, outer_conts
+        if not ends:
+            return False
+        fr.env = join(ends)
+        return True
+
+    def exec_switch(self, node, fr):
+        _, _, value, cases, arrow = node
+        sel = self.eval(value, fr).const
+        start = None
+        if sel is not UNK:
+            fallback = None
+            for i, (labels, _body) in enumerate(cases):
+                for lab in labels:
+                    if lab is None:
+                        fallback = i
+                    elif self.eval(lab, fr).const == sel:
+                        start = i
+                if start is not None:
+                    break
+            if start is None:
+                start = fallback
+                if start is None:
+                    return True
+        outer, fr.jumps = fr.jumps, []
+        ends = []
+        before = dict(fr.env)
+        entries = [start] if start is not None else range(len(cases))
+        for i in entries:
+            fr.env = dict(before)
+            alive = True
+            for labels, body in cases[i:]:
+                for s in body:
+                    alive = self.exec(s, fr)
+                    if not alive:
+                        break
+                if not alive or arrow:
+                    break
+            if alive:
+                ends.append(fr.env)
+        ends.extend(fr.jumps)
+        fr.jumps = outer
+        if start is None and not any(None in labels for labels, _ in cases):
+            ends.append(before)
+        if not ends:
+            fr.env = before
+            return False
+        fr.env = join(ends)
+        return True
+
+    def exec_try(self, node, fr):
+        _, _, res, body, catches, final = node
+        for s in res:
+            self.exec(s, fr)
+        before = dict(fr.env)
+        alive = self.exec(body, fr)
+        ends = [fr.env] if alive else []
+        if catches:
+            seen = join([before, fr.env])
+            for name, handler in catches:
+                fr.env = dict(seen)
+                fr.env[name] = V()
+                if self.exec(handler, fr):
+                    ends.append(fr.env)
+        fr.env = join(ends) if ends else dict(fr.env)
+        if final:
+            if not self.exec(final, fr):
+                return False
+        return bool(ends)
+
+    # ---- expressions
+
+    def eval(self, node, fr):
+        self.steps += 1
+        if self.steps > self.budget:
+            raise Spent()
+        kind = node[0]
+        if kind == "lit":
+            folder = isinstance(node[2], str) and len(node[2]) > 1 and node[2].endswith(("/", "\\"))
+            return V(FOLDER if folder and self.java else CLEAN, node[2], "String" if isinstance(node[2], str) else None)
+        if kind == "name":
+            return self.lookup(node[2], fr)
+        if kind == "call":
+            return self.call(node, fr)
+        if kind == "bin":
+            return self.binary(node, fr)
+        if kind == "assign":
+            return self.assign(node, fr)
+        if kind == "field":
+            return self.field(node, fr)
+        if kind == "new":
+            return self.new(node, fr)
+        if kind == "cast":
+            v = self.eval(node[3], fr)
+            if node[2].rstrip("[]") in PRIMITIVE or NUMERIC.match(node[2]):
+                c = v.const
+                if node[2] == "char" and isinstance(c, int):
+                    c = chr(c & 0xffff)
+                return V(v.taint & NUMTAGS if self.java else CLEAN, c, node[2])
+            v.type = v.type if v.type and v.type != "Object" else node[2]
+            return v
+        if kind == "cond":
+            c = self.eval(node[2], fr).const
+            if c is True:
+                return self.eval(node[3], fr)
+            if c is False:
+                return self.eval(node[4], fr)
+            yes, no = self.guards(node[2], fr)
+            before = dict(fr.env)
+            self.cleanse(yes, fr)
+            a = self.eval(node[3], fr)
+            fr.env = dict(before)
+            self.cleanse(no, fr)
+            b = self.eval(node[4], fr)
+            fr.env = before
+            return merge(a, b)
+        if kind == "un":
+            v = self.eval(node[3], fr)
+            c, op = v.const, node[2]
+            try:
+                if op == "!" and isinstance(c, bool):
+                    return V(const=not c)
+                if op == "-" and isinstance(c, (int, float)):
+                    return V(const=-c)
+                if op == "~" and isinstance(c, int):
+                    return V(const=~c)
+            except (TypeError, ValueError):
+                pass
+            return V()
+        if kind == "index":
+            base = self.eval(node[2], fr)
+            self.java_deref(node[2], base, fr, node[1])
+            i = self.eval(node[3], fr).const
+            if base.items is not None and isinstance(i, int) and 0 <= i < len(base.items):
+                return base.items[i]
+            out = V(taint=base.all())
+            return out
+        if kind == "array":
+            return V(items=[self.eval(x, fr) for x in node[2]])
+        if kind == "instanceof":
+            v = self.eval(node[2], fr)
+            if self.java and v.const is None:
+                return V(const=False)                # null is not an instance of anything
+            if node[4]:
+                fr.env[node[4]] = v
+            if v.type == "String":
+                return V(const=node[3] in ("String", "Object", "CharSequence")) if node[3] in ("String", "InputStream") else V()
+            return V()
+        if kind == "lambda":
+            _, _, names, body = node
+            before = dict(fr.env)
+            for n in names:
+                fr.env[n] = V()
+            saved = fr.returns, fr.exits
+            fr.returns, fr.exits = [], []
+            self.exec(body, fr)
+            fr.returns, fr.exits = saved
+            fr.env = before
+            return V()
+        if kind == "switchx":
+            saved, fr.yields = fr.yields, []
+            self.exec_switch(node[2], fr)
+            got, fr.yields = fr.yields, saved
+            out = got[0] if got else V()
+            for v in got[1:]:
+                out = merge(out, v)
+            return out
+        return V()
+
+    def lookup(self, name, fr):
+        v = fr.env.get(name)
+        if v is not None:
+            return v
+        if name == "this":
+            return V(type=fr.cls.name, cls=fr.cls)
+        cls = fr.cls
+        while cls is not None:
+            v = self.member(cls, name, fr, cls is fr.cls)
+            if v is not None:
+                return v
+            cls = cls.outer
+        for base in fr.cls.bases:
+            parent = self.p.find(base, fr.path)
+            if parent and parent is not fr.cls:
+                v = self.member(parent, name, fr, False)
+                if v is not None:
+                    return v
+        return V(type=name, cls=None, const=UNK) if name[:1].isupper() else V()
+
+    def member(self, cls, name, fr, current):
+        """the value of a field of cls, or None when it has no such field"""
+        if name not in cls.fields:
+            return None
+        ftype, init, mods = cls.fields[name]
+        static = "static" in mods
+        key = "%s.%s" % (cls.name, name) if static or not current else "this." + name
+        if key in fr.env:
+            return fr.env[key]
+        v = V(type=ftype)
+        if init is not None and len(self.stack) < 8:
+            sub = Frame({}, cls, fr.method)
+            got = self.eval(init, sub)
+            # a value other methods change is not a constant
+            if "final" in mods or name not in cls.written:
+                v = self.typed(got, ftype)
+            else:
+                v = V(got.taint, UNK, ftype, got.items, got.map, got.obj, got.cls)
+        elif init is None and name not in cls.written and (NUMERIC.match(ftype) or ftype == "String") and cls.outer is None and "private" in mods:
+            v = V(const=False if ftype.lower() == "boolean" else (0 if ftype != "String" else None), type=ftype)
+        fr.env[key] = v
+        return v
+
+    def java_deref(self, node, value, fr, line):
+        if self.java and node[0] == "name" and value.const is None and node[2] in fr.env:
+            self.report("nullderef", fr, line)
+
+    def java_arith(self, op, a, b, divisor, fr, line):
+        if not self.java:
+            return
+        if op in ("/", "%") and divisor is not None:
+            zero = b.const is not UNK and not isinstance(b.const, (bool, str)) and b.const == 0
+            if (zero and divisor[0] == "name" and divisor[2] in fr.env) or ("num" in b.taint and NUMERIC.match(b.type or "")):
+                self.report("divzero", fr, line)
+        if op in ("+", "*") and not any(v.type == "String" or isinstance(v.const, str) for v in (a, b)):
+            if any("ovf" in v.taint and NUMERIC.match(v.type or "") for v in (a, b)):
+                self.report("intoverflow", fr, line)
+        if op == "+":
+            for text, other in ((a, b), (b, a)):
+                if (text.type == "String" or isinstance(text.const, str)) and "rand" in other.taint:
+                    self.report("weakrand", fr, line)
+
+    def field(self, node, fr):
+        _, line, base, name = node
+        if self.java and base[0] == "name" and name == "MAX_VALUE" and base[2] in ("Integer", "Long", "Short", "Byte"):
+            return V(type={"Integer": "int"}.get(base[2], base[2].lower()))
+        if base[0] == "name" and base[2] == "this":
+            v = self.member(fr.cls, name, fr, True)
+            return v if v is not None else fr.env.get("this." + name, V())
+        if base[0] == "name" and base[2] not in fr.env:
+            cls = self.class_named(base[2], fr)
+            if cls is not None and (name in cls.fields or "%s.%s" % (cls.name, name) in fr.env):
+                v = self.member(cls, name, fr, False)
+                if v is not None:
+                    return v
+            if base[2] == "System" and name == "in":
+                return V(self.outside, type="InputStream")
+        v = self.eval(base, fr)
+        self.java_deref(base, v, fr, line)
+        if name == "length":
+            return V(const=len(v.items) if v.items is not None else UNK)
+        if v.obj is not None and name in v.obj:
+            return v.obj[name]
+        return V(taint=v.taint)
+
+    def class_named(self, name, fr):
+        cls = fr.cls
+        while cls is not None:
+            if cls.name == name:
+                return cls
+            cls = cls.outer
+        if not name[:1].isupper() or name in PLAIN_TYPES or self.p.root is None:
+            return None
+        return self.p.find(name, fr.path)
+
+    def assign(self, node, fr):
+        _, line, op, target, value = node
+        v = self.eval(value, fr)
+        if op != "=":
+            old = self.eval(target, fr)
+            self.java_arith(op[:-1], old, v, value, fr, line)
+            v = self.combine(op[:-1], old, v)
+        if target[0] == "name":
+            name = target[2]
+            if name in fr.env:
+                fr.env[name] = self.typed(v, fr.env[name].type)
+                return v
+            cls = fr.cls
+            while cls is not None:
+                if name in cls.fields:
+                    ftype, _, mods = cls.fields[name]
+                    key = "%s.%s" % (cls.name, name) if "static" in mods or cls is not fr.cls else "this." + name
+                    fr.env[key] = self.typed(v, ftype)
+                    return v
+                cls = cls.outer
+            fr.env[name] = v
+        elif target[0] == "field":
+            base, name = target[2], target[3]
+            if base[0] == "name" and base[2] == "this":
+                fr.env["this." + name] = v
+            elif base[0] == "name" and base[2] not in fr.env and base[2][:1].isupper():
+                fr.env["%s.%s" % (base[2], name)] = v
+            else:
+                holder = self.eval(base, fr)
+                if holder.obj is not None:
+                    holder.obj[name] = v
+                elif v.taint:
+                    holder.taint |= v.taint
+        elif target[0] == "index":
+            base = self.eval(target[2], fr)
+            i = self.eval(target[3], fr).const
+            if base.items is not None and isinstance(i, int) and 0 <= i < len(base.items):
+                base.items = base.items[:i] + [v] + base.items[i + 1:]
+            else:
+                base.taint |= v.all()
+        return v
+
+    def binary(self, node, fr):
+        op = node[2]
+        a = self.eval(node[3], fr)
+        if op == "&&" and a.const is False:
+            return V(const=False)
+        if op == "||" and a.const is True:
+            return V(const=True)
+        b = self.eval(node[4], fr)
+        self.java_arith(op, a, b, node[4], fr, node[1])
+        return self.combine(op, a, b)
+
+    def combine(self, op, a, b):
+        x, y = a.const, b.const
+        known = x is not UNK and y is not UNK
+        if op == "+":
+            text = isinstance(x, str) or isinstance(y, str) or a.type == "String" or b.type == "String"
+            if text:
+                const = UNK
+                if known and not isinstance(x, bool) and not isinstance(y, bool) and x is not None and y is not None and len(str(x)) + len(str(y)) < 2000:
+                    const = str(x) + str(y)
+                out = a.all() | b.all()
+                # a file name from this machine joined onto a fixed folder is meant to stay inside that folder
+                if self.java and "folder" in a.all() and "lpath" in b.all():
+                    out |= {"path"}
+                return V(out - NUMTAGS - FOLDER if self.java else out, const, "String")
+        if op in ("==", "!=", "<", ">", "<=", ">=", "&&", "||"):
+            if not known:
+                return V()
+            try:
+                if isinstance(x, str) and len(x) == 1 and isinstance(y, int):
+                    x = ord(x)
+                if isinstance(y, str) and len(y) == 1 and isinstance(x, int):
+                    y = ord(y)
+                if op == "==":
+                    return V(const=x == y) if not isinstance(x, str) else V()
+                if op == "!=":
+                    return V(const=x != y) if not isinstance(x, str) else V()
+                return V(const={"<": lambda: x < y, ">": lambda: x > y, "<=": lambda: x <= y, ">=": lambda: x >= y,
+                                "&&": lambda: x and y, "||": lambda: x or y}[op]())
+            except TypeError:
+                return V()
+        if not known:
+            if self.java and op in ("+", "-", "*", "/", "%"):
+                kinds = (a.type, b.type)
+                wide = next((t for t in ("double", "float", "long") if t in kinds), a.type or b.type)
+                return V((a.taint | b.taint) & NUMTAGS, type=wide if NUMERIC.match(wide or "") else None)
+            return V()
+        try:
+            if isinstance(x, str) and len(x) == 1:
+                x = ord(x)
+            if isinstance(y, str) and len(y) == 1:
+                y = ord(y)
+            whole = isinstance(x, int) and isinstance(y, int)
+            if op == "+":
+                r = x + y
+            elif op == "-":
+                r = x - y
+            elif op == "*":
+                r = x * y
+            elif op == "/":
+                r = (abs(x) // abs(y)) * (1 if (x >= 0) == (y >= 0) else -1) if whole else x / y
+            elif op == "%":
+                r = x - y * ((abs(x) // abs(y)) * (1 if (x >= 0) == (y >= 0) else -1)) if whole else UNK
+            elif op in ("&", "|", "^"):
+                r = {"&": x & y, "|": x | y, "^": x ^ y}[op]
+            elif op in ("<<", ">>"):
+                r = x << (y & 63) if op == "<<" else x >> (y & 63)
+            else:
+                return V()
+            if isinstance(r, int) and not isinstance(r, bool):
+                r = (r + 2 ** 63) % 2 ** 64 - 2 ** 63
+            return V(const=r)
+        except (TypeError, ValueError, ZeroDivisionError, OverflowError):
+            return V()
+
+    # ---- making objects
+
+    def new(self, node, fr):
+        _, line, kind, args, anon = node
+        vals = [self.eval(a, fr) for a in args]
+        carried = CLEAN
+        for v in vals:
+            carried |= v.all()
+        if anon is not None:
+            for group in anon.methods.values():
+                for m in group:
+                    if m.body is not None and len(self.stack) < 6:
+                        env = {k: v for k, v in fr.env.items()}
+                        for ptype, pname, _ in m.params:
+                            env[pname] = V(type=ptype)
+                        anon.outer = fr.cls
+                        self.run_method(m, env)
+            return V(type=kind)
+        if kind.endswith("[]"):
+            return V(type=kind)
+        if self.java and kind in ("PrintWriter", "PrintStream", "BufferedWriter", "OutputStreamWriter", "DataOutputStream", "BufferedOutputStream", "ObjectOutputStream") \
+                and any(v.type == "PlainOut" for v in vals):
+            return V(carried, type="PlainOut")
+        if self.java and kind == "URL" and vals and str(vals[0].const).lower().startswith(("http:", "ftp:")):
+            return V(carried, type="PlainURL")
+        if self.java and kind in ("PasswordAuthentication", "KerberosKey") and len(vals) > 1 and "plain" in vals[1].all():
+            self.report("cleartext", fr, line)
+        if kind in PATH_NEW and vals and any("path" in v.taint for v in vals[:2]):
+            first = vals[0]
+            if not (kind in ("PrintStream",) and first.type not in (None, "String")):
+                self.report("pathtraver", fr, line)
+        if kind == "ProcessBuilder":
+            if "cmd" in carried:
+                self.report("command", fr, line)
+            return V(carried, type=kind, items=list(vals))
+        if kind in ("ArrayList", "LinkedList", "Vector", "Stack", "HashSet", "LinkedHashSet", "TreeSet", "ArrayDeque"):
+            items = []
+            if vals and vals[0].items is not None:
+                items = list(vals[0].items)
+            return V(carried if not items else CLEAN, type=kind, items=items)
+        if kind in ("HashMap", "LinkedHashMap", "Hashtable", "TreeMap", "ConcurrentHashMap"):
+            return V(type=kind, map=dict(vals[0].map) if vals and vals[0].map is not None else {})
+        if kind in ("StringBuilder", "StringBuffer"):
+            const = vals[0].const if vals and isinstance(vals[0].const, str) else ("" if not vals or isinstance(vals[0].const, int) else UNK)
+            return V(carried, const, kind)
+        if kind == "String":
+            return V(carried, vals[0].const if len(vals) == 1 and isinstance(vals[0].const, str) else UNK, "String")
+        if kind == "Cookie":
+            return V(carried, type="Cookie", flags={"secure": False})
+        if kind in ("FileInputStream", "FileReader") and self.local_sources:
+            return V(self.machine, type=kind)
+        if kind == "Random" and (self.web or self.secretish and (not self.java or self.secret_here(fr, line))):
+            self.report("weakrand", fr, line)
+        if self.java and kind == "Random":
+            return V(type="WeakRandom")
+        if NUMERIC.match(kind):
+            return V(type=kind)
+        cls = self.class_named(kind, fr) if kind not in PLAIN_TYPES else None
+        if cls is not None:
+            obj = V(type=cls.name, cls=cls, obj={})
+            ctors = [m for m in cls.methods.get(cls.name, []) if len(m.params) == len(vals)]
+            if ctors:
+                self.invoke(ctors[0], vals, obj, fr)
+            elif carried:
+                obj.taint = carried
+            return obj
+        return V(carried, type=kind)
+
+    # ---- calls
+
+    def methods_of(self, cls, name, count, fr, depth=0):
+        found = [m for m in cls.methods.get(name, []) if len(m.params) == count or (m.params and m.params[-1][0].endswith("[]") and count >= len(m.params) - 1)]
+        exact = [m for m in found if len(m.params) == count]
+        if exact:
+            found = exact
+        if found or depth > 3:
+            return found
+        for base in cls.bases:
+            parent = self.p.find(base, cls.path)
+            if parent and parent is not cls:
+                found = self.methods_of(parent, name, count, fr, depth + 1)
+                if found:
+                    return found
+        return []
+
+    def project_call(self, cls, name, vals, this, fr):
+        """the value of a call into the project, or None when there is no such method here"""
+        found = self.methods_of(cls, name, len(vals), fr)
+        if (not found or all(m.body is None for m in found)) and cls.abstract:
+            found = []
+            for impl in self.p.implementations(cls):
+                found += self.methods_of(impl, name, len(vals), fr)[:1]
+        found = [m for m in found if m.body is not None]
+        if not found:
+            return None
+        out = None
+        for m in found[:6]:
+            own = this
+            if this is not None and this.cls is not m.cls and this.obj is None:
+                own = V(obj={}, cls=m.cls)
+            got = self.invoke(m, vals, own, fr)
+            if got is None:
+                return None
+            out = got if out is None else merge(out, got)
+        return out
+
+    def call(self, node, fr):
+        _, line, recv, name, args = node
+        cls = None
+        if recv is None:
+            target = V()
+        elif recv[0] == "name" and recv[2] not in fr.env and recv[2][:1].isupper() and self.member(fr.cls, recv[2], fr, True) is None:
+            cls = self.class_named(recv[2], fr)
+            target = V(type=recv[2])
+        elif recv[0] == "field" and recv[3][:1].isupper() and recv[2][0] in ("name", "field"):
+            cls = self.class_named(recv[3], fr) if recv[3] not in PLAIN_TYPES else None
+            target = V(type=recv[3])
+        elif recv[0] == "name" and recv[2] == "super":
+            target = V()
+        else:
+            target = self.eval(recv, fr)
+        vals = [self.eval(a, fr) for a in args]
+        carried = CLEAN
+        for v in vals:
+            carried |= v.all()
+        if recv is not None:
+            self.java_deref(recv, target, fr, line)
+
+        kinds = escaped_by(name)
+        if kinds is not None:
+            return V(carried - kinds, type="String")
+
+        self.sinks(name, recv, target, vals, fr, line)
+        got = self.builtin(name, recv, target, vals, carried, fr)
+        if got is not None:
+            return got
+
+        owner = None
+        if recv is None:
+            owner = fr.cls
+            while owner is not None and name not in owner.methods and owner.outer is not None:
+                owner = owner.outer
+            this = None
+        elif cls is not None:
+            owner, this = cls, (None if cls is fr.cls else V(cls=cls, obj={}))
+        elif recv[0] == "name" and recv[2] == "this":
+            owner, this = fr.cls, None
+        elif recv[0] == "name" and recv[2] == "super":
+            owner = self.p.find(fr.cls.bases[0], fr.path) if fr.cls.bases else None
+            this = None
+        else:
+            owner, this = target.cls, target
+            if owner is None and target.type and target.type[:1].isupper() and target.type not in PLAIN_TYPES and not target.type.endswith("[]"):
+                owner = self.p.find(target.type, fr.path)
+        if owner is not None:
+            got = self.project_call(owner, name, vals, this, fr)
+            if got is not None:
+                return got
+        if name in CLEANING or (cls is not None and NUMERIC.match(cls.name)):
+            return V()
+        # anything not known: what went in may come out
+        out = V(carried | target.all())
+        if name in ("read", "readFully") and target.all():
+            for v in vals:
+                if v.const is UNK:
+                    v.taint |= target.all()
+        return out
+
+    def builtin(self, name, recv, target, vals, carried, fr):
+        rtype = target.type or ""
+        recv_name = recv[2] if recv is not None and recv[0] in ("name",) else (recv[3] if recv is not None and recv[0] == "field" else "")
+        if name in REQUEST_SOURCES and ("Request" in rtype or recv_name.lower() in ("request", "req", "httprequest", "servletrequest")):
+            return V(self.outside, type="String" if name == "getParameter" else None)
+        if name in ("getParameter", "getQueryString", "getCookies", "getParameterValues") and recv is not None and target.cls is None and not rtype:
+            return V(self.outside)
+        if "Socket" in rtype and (self.java and "SSL" not in rtype):
+            if name == "getInputStream":
+                return V(self.outside | {"plain"}, type="InputStream")
+            if name == "getOutputStream":
+                return V(type="PlainOut")
+        if self.java and rtype == "PlainURL" and name == "openStream":
+            return V(self.outside | {"plain"}, type="InputStream")
+        if rtype == "PlainURL" and name == "openConnection":
+            return V(type="PlainURLConnection")
+        if rtype == "PlainURLConnection" and name == "getInputStream":
+            return V(self.outside | {"plain"}, type="InputStream")
+        if self.java and name == "doFinal":
+            # what was encrypted on the wire did not travel in the clear
+            return V(carried - {"plain", "secret"})
+        if self.java and name == "getPassword":
+            return V(carried | target.all() | {"secret"})
+        if self.java and name in ("parseInt", "parseLong", "parseShort", "parseByte", "parseFloat", "parseDouble"):
+            kind = {"parseInt": "int"}.get(name, name[5:].lower())
+            return V(frozenset(("num", "ovf")) & carried, UNK, kind)
+        if self.java and name in ("nextInt", "nextLong", "nextDouble", "nextFloat") and not vals and rtype in ("Random", "WeakRandom", "SecureRandom", "ThreadLocalRandom"):
+            tags = {"num", "ovf"} if name in ("nextInt", "nextLong") else set()
+            if rtype == "WeakRandom":
+                tags.add("rand")
+            return V(frozenset(tags), type={"nextInt": "int"}.get(name, name[4:].lower()))
+        if self.java and name == "random" and rtype == "Math":
+            return V(frozenset(("rand",)), type="double")
+        if name in ("getInputStream", "openStream") and re.search(r"URL|Connection|Socket", rtype + recv_name, re.I):
+            return V(self.outside, type="InputStream")
+        if not self.java and "Socket" in rtype and name == "getInputStream":
+            return V(ALL, type="InputStream")
+        if rtype == "System" and name in LOCAL_SOURCES:
+            if name == "getProperty" and vals and vals[0].const in ("os.name", "line.separator", "file.separator", "java.version", "user.dir"):
+                return V(type="String")
+            return V(self.machine if self.local_sources else CLEAN, type="String")
+        if name == "getProperty" and vals and isinstance(vals[0].const, str):
+            found = self.p.property(vals[0].const)
+            if found is not None:
+                return V(const=found, type="String")
+            if "Properties" in rtype:
+                return V(self.machine if self.local_sources else CLEAN, type="String")
+        if name == "getString" and ("ResultSet" in rtype or recv_name in ("rs", "resultSet", "resultset")):
+            return V(self.machine if self.local_sources else CLEAN, type="String")
+        if name == "getWriter" or (name == "getOutputStream" and ("Response" in rtype or recv_name in ("response", "resp", "res"))):
+            if "Response" in rtype or recv_name.lower() in ("response", "resp", "res", "httpresponse"):
+                return V(type="ResponseWriter")
+        if name == "getSession":
+            return V(type="HttpSession")
+        if name in ("isSecure", "isCommitted"):
+            return V()
+        if rtype == "String" or isinstance(target.const, str) or rtype in ("StringBuilder", "StringBuffer"):
+            got = self.text_call(name, target, vals, carried)
+            if got is not None:
+                return got
+        if target.items is not None:
+            got = self.list_call(name, target, vals)
+            if got is not None:
+                return got
+        if target.map is not None:
+            got = self.map_call(name, target, vals)
+            if got is not None:
+                return got
+        if rtype == "Cookie":
+            if name == "setSecure" and vals:
+                target.flags = dict(target.flags or {}, secure=vals[0].const is not False)
+                return V()
+            if name in ("getValue", "getName"):
+                return V(target.taint, type="String")
+        if rtype in ("String", "Character", "Integer", "Long", "Math", "Objects", "Arrays", "Collections") and name in ("valueOf", "format", "join", "copyValueOf"):
+            const = UNK
+            if name == "valueOf" and len(vals) == 1 and isinstance(vals[0].const, (str, int)):
+                const = str(vals[0].const)
+            return V(carried, const, "String")
+        if rtype == "Arrays" and name == "asList":
+            return V(items=list(vals[0].items) if len(vals) == 1 and vals[0].items is not None else list(vals), type="List")
+        if rtype == "URLEncoder" and name == "encode":
+            return V(carried - {"xss", "header", "redirect", "path", "xpath", "ldap"}, type="String")
+        return None
+
+    def text_call(self, name, target, vals, carried):
+        const = target.const
+        if name in ("append", "insert"):
+            target.taint |= carried
+            if isinstance(const, str) and vals and isinstance(vals[-1].const, str) and name == "append" and len(const) < 2000:
+                target.const = const + vals[-1].const
+            else:
+                target.const = UNK
+            return target
+        if name in ("replace", "replaceAll", "replaceFirst"):
+            if target.type in ("StringBuilder", "StringBuffer"):
+                target.taint |= carried
+                target.const = UNK
+                return target
+            left = target.all()
+            if len(vals) == 2 and isinstance(vals[0].const, str):
+                what = vals[0].const
+                if what.startswith("[^") and name == "replaceAll":
+                    left = CLEAN
+                if what == "<" or (what.startswith("[") and "<" in what):
+                    left -= {"xss"}
+                if "'" in what:
+                    left -= {"sql", "xpath"}
+                if ".." in what or what in ("/", "\\", "\\.\\.", "[.]{2}"):
+                    left -= {"path"}
+                if "\n" in what or "\r" in what or "\\r" in what or "\\n" in what:
+                    left -= {"header"}
+            return V(left | (vals[-1].all() if vals else CLEAN), type="String")
+        if name == "toString" and not vals:
+            return V(target.all(), const, "String")
+        if isinstance(const, str) and all(v.const is not UNK for v in vals):
+            args = [v.const for v in vals]
+            try:
+                if name == "charAt":
+                    return V(const=const[args[0]]) if 0 <= args[0] < len(const) else V()
+                if name == "length":
+                    return V(const=len(const))
+                if name == "substring":
+                    return V(const=const[args[0]:args[1] if len(args) > 1 else len(const)], type="String")
+                if name in ("toUpperCase", "toLowerCase", "trim", "intern"):
+                    fn = {"toUpperCase": str.upper, "toLowerCase": str.lower, "trim": str.strip, "intern": str}[name]
+                    return V(const=fn(const), type="String")
+                if name == "equals":
+                    return V(const=const == args[0])
+                if name == "equalsIgnoreCase":
+                    return V(const=str(args[0]).lower() == const.lower())
+                if name == "indexOf" and len(args) == 1 and isinstance(args[0], str):
+                    return V(const=const.find(args[0]))
+            except (TypeError, IndexError, ValueError):
+                return V()
+        if name in CLEANING:
+            return V()
+        out = V(target.all() | carried, type="String")
+        if name in ("split", "toCharArray"):
+            out.type = None
+        return out
+
+    def list_call(self, name, target, vals):
+        items = target.items
+        i = vals[0].const if vals and isinstance(vals[0].const, int) and not isinstance(vals[0].const, bool) else None
+        if name in ("add", "addElement", "push", "offer", "addLast"):
+            if len(vals) == 2 and i is not None and 0 <= i <= len(items):
+                items.insert(i, vals[1])
+            elif vals:
+                if len(items) < 50:
+                    items.append(vals[-1])
+                else:
+                    target.taint |= vals[-1].all()
+            return V()
+        if name == "addAll" and vals:
+            items.extend((vals[-1].items or [])[:50])
+            target.taint |= vals[-1].taint
+            return V()
+        if name in ("remove", "removeFirst", "poll", "pop") and (i is not None or not vals):
+            at = i if i is not None else (len(items) - 1 if name == "pop" else 0)
+            if 0 <= at < len(items):
+                return items.pop(at)
+            return V(target.all())
+        if name in ("get", "elementAt"):
+            if i is not None and 0 <= i < len(items):
+                return merge(items[i], V(target.taint, items[i].const)) if target.taint else items[i]
+            return V(target.all())
+        if name in ("getFirst", "peek", "firstElement"):
+            return items[0] if items else V(target.all())
+        if name in ("getLast", "lastElement"):
+            return items[-1] if items else V(target.all())
+        if name in ("size",):
+            return V(const=len(items))
+        if name == "clear":
+            del items[:]
+            target.taint = CLEAN
+            return V()
+        return None
+
+    def map_call(self, name, target, vals):
+        mp = target.map
+        key = vals[0].const if vals and isinstance(vals[0].const, (str, int)) else UNK
+        if name in ("put", "putIfAbsent", "setProperty") and len(vals) == 2:
+            if key is UNK:
+                target.taint |= vals[1].all()
+            else:
+                mp[key] = vals[1]
+            return V()
+        if name in ("get", "getOrDefault", "remove", "getProperty"):
+            if key in mp:
+                return mp.pop(key) if name == "remove" else mp[key]
+            if key is UNK:
+                return V(target.all())
+            return vals[1] if len(vals) > 1 else V(target.taint)
+        if name == "clear":
+            mp.clear()
+            return V()
+        return None
+
+    def sinks(self, name, recv, target, vals, fr, line):
+        if recv is None:
+            return
+        rtype = target.type or ""
+        recv_name = recv[2] if recv[0] == "name" else (recv[3] if recv[0] in ("field", "call") else "")
+        first = vals[0].all() if vals else CLEAN
+        carried = CLEAN
+        for v in vals:
+            carried |= v.all()
+        if name in SQL_CALLS and "sql" in first:
+            if name in SQL_CLEAR or SQL_RECEIVER.search(rtype) or SQL_RECEIVER.search(recv_name):
+                self.report("sql", fr, line)
+        if name == "exec" and ("Runtime" in rtype or recv_name == "getRuntime") and "cmd" in carried:
+            self.report("command", fr, line)
+        if rtype == "ProcessBuilder" and name == "command" and "cmd" in carried:
+            self.report("command", fr, line)
+        if rtype == "ProcessBuilder" and name == "start" and "cmd" in target.all():
+            self.report("command", fr, line)
+        if name in PATH_STATIC.get(rtype, ()) and "path" in (carried if rtype != "Files" or name in ("copy", "move") else first):
+            self.report("pathtraver", fr, line)
+        if name in ("search",) and ("Context" in rtype or re.search(r"(?i)ctx|context|ldap|^dc$", recv_name)) and len(vals) > 1:
+            if "ldap" in (vals[0].all() | vals[1].all()):
+                self.report("ldapi", fr, line)
+        if name in ("evaluate", "compile", "evaluateExpression") and ("XPath" in rtype or re.search(r"(?i)^xp|xpath", recv_name)) and "xpath" in first:
+            self.report("xpathi", fr, line)
+        if name in ("selectNodes", "selectSingleNode") and "xpath" in first:
+            self.report("xpathi", fr, line)
+        if name in WRITERS and rtype == "ResponseWriter":
+            used = vals
+            if name in ("printf", "format") and len(vals) > 1:
+                fmt = next((v.const for v in vals[:2] if isinstance(v.const, str)), None)
+                if fmt is not None and not FORMAT_SPEC.search(fmt):
+                    used = vals[:-1]
+            if any("xss" in v.all() for v in used):
+                self.report("xss", fr, line)
+        if name == "sendError" and len(vals) > 1 and "xss" in vals[1].all() and re.search(r"(?i)^res|response", rtype + recv_name):
+            self.report("xss", fr, line)
+        if self.java and name in ("printf", "format") and vals and (rtype in ("String", "PrintStream", "PrintWriter", "Formatter") or recv_name in ("out", "err")):
+            fmt = vals[1] if len(vals) > 1 and vals[0].type == "Locale" else vals[0]
+            if "src" in fmt.taint and fmt.const is UNK:
+                self.report("format", fr, line)
+        if self.java and rtype == "DriverManager" and name == "getConnection" and len(vals) == 3 and "plain" in vals[2].all():
+            self.report("cleartext", fr, line)
+        if self.java and rtype == "PlainOut" and name in WRITERS | {"writeBytes", "writeObject"} and "secret" in carried:
+            self.report("cleartext", fr, line)
+        if self.java and name in ("valueOf", "toString") and rtype in ("String", "Integer", "Long", "Double") and len(vals) == 1 and "rand" in vals[0].all():
+            self.report("weakrand", fr, line)
+        if name == "sendRedirect" and "redirect" in first:
+            self.report("redirect", fr, line)
+        if name in ("setHeader", "addHeader") and "header" in carried and re.search(r"(?i)^res|response", rtype + recv_name):
+            self.report("header", fr, line)
+        if name == "addCookie" and vals:
+            if "header" in vals[0].all():
+                self.report("header", fr, line)
+            if vals[0].type == "Cookie" and vals[0].flags and vals[0].flags.get("secure") is False:
+                self.report("securecookie", fr, line)
+        if name in ("setAttribute", "putValue") and len(vals) == 2 and ("Session" in rtype or recv_name in ("session", "getSession")) and "trust" in carried:
+            self.report("trustbound", fr, line)
+        if name == "getInstance" and vals and isinstance(vals[0].const, str):
+            alg = vals[0].const
+            if rtype == "Cipher" and WEAK_CIPHER.search(alg):
+                self.report("crypto", fr, line)
+            elif rtype == "MessageDigest" and WEAK_HASH.match(alg):
+                self.report("hash", fr, line)
+        if rtype == "Math" and name == "random" and (self.secretish or self.web):
+            self.report("weakrand", fr, line)
+        if rtype == "DigestUtils" and re.match(r"(?i)(md2|md5|sha1)", name):
+            self.report("hash", fr, line)
+
+
+# ---------------------------------------------------------------- entry points
+
+def scan_file(path, root=None, text=None, project=None):
+    """set of (rule, path, line), or None when the file cannot be read as Java"""
+    project = project or Project(root or os.path.dirname(path))
+    return Flow(project).scan_file(path, text)
+
+
+PLANTED = """import javax.servlet.http.*;
+class A extends HttpServlet {
+  public void doGet(HttpServletRequest request, HttpServletResponse response) throws Exception {
+    String a = request.getParameter("a");
+    String b = 7 > 3 ? "fixed" : a;
+    java.sql.Statement st = db().createStatement();
+    st.executeQuery("select " + b);
+    st.executeQuery("select " + a);
+    java.security.MessageDigest.getInstance("MD5");
+  }
+}
+"""
+
+
+def self_test():
+    with tempfile.TemporaryDirectory(prefix="vorwatch-javaflow-") as tmp:
+        path = os.path.join(tmp, "A.java")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(PLANTED)
+        got = scan_file(path, tmp)
+    found = sorted((rule, line) for rule, _, line in got or ())
+    if found != [("hash", 9), ("sql", 8)]:
+        return "the Java flow rules did not find their planted problem"
+
+
+def main(argv):
+    if len(argv) != 1:
+        print("usage: vorwatch-javaflow FOLDER_OR_FILE")
+        return 2
+    target = argv[0]
+    files = [target] if os.path.isfile(target) else [os.path.join(b, n) for b, _, ns in os.walk(target) for n in ns
+                                                        if n.endswith(".java") and os.path.isfile(os.path.join(b, n)) and inside(os.path.join(b, n), target)]
+    project = Project(os.path.dirname(target) or "." if os.path.isfile(target) else target)
+    flow, out = Flow(project), set()
+    for path in sorted(files):
+        out |= flow.scan_file(path) or set()
+    for rule, path, line in sorted(out, key=lambda x: (x[1], x[2])):
+        print("%s:%d  %s  %s" % (path, line, rule, INFO[rule][1]))
+    print("%d finding(s) in %d Java file(s)" % (len(out), len(files)))
+    return 1 if out else 0
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # file, advisory and model text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

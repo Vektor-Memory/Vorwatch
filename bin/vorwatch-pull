@@ -1,0 +1,403 @@
+#!/usr/bin/env python3
+"""vorwatch-pull: fetch a container image from a registry (OCI distribution API) and scan it. Read only.
+
+  vorwatch-pull IMAGE [--list] [--dockerfile PATH] [--platform OS/ARCH] [--out FILE.tar]
+
+IMAGE is [registry/]repository[:tag][@sha256:HEX]; Docker Hub when no registry is named.
+Off until you turn it on: vorwatch cloud on registry-pull. Every manifest and layer is checked against
+its digest (this shows the download is what the registry named, not who built it). Nothing is run.
+  VORWATCH_PULL_MAX_MB       size limit of one image, default 2048
+  VORWATCH_REGISTRY_HOST     the only registry your sign-in below is sent to
+  VORWATCH_REGISTRY_TOKEN    a bearer token, or
+  VORWATCH_REGISTRY_USER and VORWATCH_REGISTRY_PASSWORD
+--out keeps the image as an OCI layout tar instead of scanning it.
+Exit: 0 done, 2 could not be fetched.
+"""
+import base64
+import hashlib
+import http.client
+import importlib.machinery
+import importlib.util
+import io
+import ipaddress
+import json
+import os
+import platform
+import re
+import socket
+import sys
+import tarfile
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+
+sys.dont_write_bytecode = True
+_l = importlib.machinery.SourceFileLoader("nx", os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-nxcommon"))
+nx = importlib.util.module_from_spec(importlib.util.spec_from_loader("nx", _l))
+_l.exec_module(nx)
+cloud = nx.cloud
+
+SERVICE = "registry-pull"
+HUB = "registry-1.docker.io"
+INDEX = ("application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json")
+MANIFEST = ("application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json")
+MAX_DOC = 4 * 1024 * 1024
+ARCH = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}
+DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+class PullError(Exception):
+    pass
+
+
+def parse(ref):
+    """(registry host, repository, tag or digest, pinned digest or None)"""
+    name, _, digest = ref.partition("@")
+    if digest and not DIGEST.match(digest):
+        raise PullError("only sha256 digests of 64 hex characters are accepted")
+    host, slash, rest = name.partition("/")
+    if not slash or not ("." in host or ":" in host or host == "localhost"):
+        host, rest = "docker.io", name
+    tag = ""
+    last = rest.rsplit("/", 1)[-1]
+    if ":" in last:
+        rest, tag = rest.rsplit(":", 1)
+    if host in ("docker.io", "index.docker.io", HUB):
+        host = HUB
+        if "/" not in rest:
+            rest = "library/" + rest
+    if not re.match(r"^[A-Za-z0-9.\-]+(:\d{1,5})?$", host):
+        raise PullError("the registry name is not valid")
+    if not re.match(r"^[a-z0-9]+([._\-]+[a-z0-9]+)*(/[a-z0-9]+([._\-]+[a-z0-9]+)*)*$", rest):
+        raise PullError("the repository name is not valid")
+    if tag and not re.match(r"^\w[\w.\-]{0,127}$", tag):
+        raise PullError("the tag is not valid")
+    return host, rest, digest or tag or "latest", digest or None
+
+
+def is_local(url):
+    return urllib.parse.urlsplit(url).hostname in cloud.LOOPBACK
+
+
+def public(address):
+    """True only for an address on the public internet"""
+    ip = ipaddress.ip_address(address.split("%")[0])
+    if ip.version == 6:
+        inner = ip.ipv4_mapped or ip.sixtofour
+        if not inner and ip in ipaddress.ip_network("64:ff9b::/96"):
+            inner = ipaddress.ip_address(int(ip) & 0xffffffff)
+        ip = inner or ip
+    # 168.63.129.16 is a cloud metadata service on a public looking address
+    return ip.is_global and not ip.is_multicast and str(ip) != "168.63.129.16"
+
+
+def resolve(host, port):
+    return [a[4][0] for a in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)]
+
+
+def internal(host, port=443):
+    """True when the name leads to any address that is not public; None when it cannot be resolved"""
+    try:
+        return not all([public(a) for a in resolve(host, port)])
+    except (OSError, ValueError):
+        return None
+
+
+REFUSED = "the registry pointed at a loopback, private or metadata address, which was refused"
+
+
+def connect_public(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None):
+    """connect only to addresses that were checked, so a name cannot change between check and use"""
+    host, port = address
+    found = resolve(host, port)
+    if not found or not all(public(a) for a in found):
+        raise PullError(REFUSED)
+    for n, a in enumerate(found):
+        try:
+            return socket.create_connection((a, port), timeout, source_address)
+        except OSError:
+            if n == len(found) - 1:
+                raise
+
+
+class Guarded(urllib.request.HTTPSHandler):
+    def __init__(self, trusted):
+        super().__init__()
+        self.trusted = trusted
+
+    def https_open(self, req):
+        def make(host, **kw):
+            c = http.client.HTTPSConnection(host, **kw)
+            # behind a proxy the connection goes to the proxy; check_url has looked at the name
+            if not req._tunnel_host and c.host.lower() != self.trusted:
+                c._create_connection = connect_public
+            return c
+        return self.do_open(make, req, context=getattr(self, "_context", None))
+
+
+def check_url(url, from_local, trusted=None):
+    """https outside this machine; a remote registry may not send us to this machine or an internal address.
+    trusted is the host of a registry that is itself on a private network."""
+    u = urllib.parse.urlsplit(url)
+    local = u.hostname in cloud.LOOPBACK
+    if local and not from_local:
+        raise PullError("the registry pointed at an address on this machine, which was refused")
+    if not (u.scheme == "https" or (u.scheme == "http" and local)) or u.username or u.password:
+        raise PullError("only https addresses are used outside this machine")
+    if not from_local and u.hostname != trusted and internal(u.hostname, u.port or 443):
+        raise PullError(REFUSED)
+
+
+class Redirect(urllib.request.HTTPRedirectHandler):
+    """blobs are often served from another host; the sign-in never goes with the redirect"""
+    def __init__(self, registry):
+        self.registry = registry
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self.registry.check(newurl, is_local(req.full_url))
+        self.registry.record(newurl)
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new and urllib.parse.urlsplit(newurl).netloc != urllib.parse.urlsplit(req.full_url).netloc:
+            for name in list(new.headers):
+                if name.lower() == "authorization":
+                    del new.headers[name]
+            new.unredirected_hdrs.pop("Authorization", None)
+        return new
+
+
+class Registry:
+    def __init__(self, host, repo):
+        ok, why = cloud.allowed(SERVICE)
+        if not ok:
+            raise PermissionError(why)
+        self.host, self.repo = host, repo
+        name = host.rsplit(":", 1)[0]
+        self.base = "%s://%s/v2/%s/" % ("http" if name in cloud.LOOPBACK else "https", host, repo)
+        self.recorded = set()
+        self.auth = None
+        self.name = (urllib.parse.urlsplit(self.base).hostname or "").lower()
+        # a registry you named on your own network may point back at itself
+        self.trusted = self.name if not is_local(self.base) and internal(self.name) else None
+        self.mine = os.environ.get("VORWATCH_REGISTRY_HOST", "").lower() in (
+            host.lower(), "docker.io" if host == HUB else host.lower())
+        token = os.environ.get("VORWATCH_REGISTRY_TOKEN", "")
+        if token and self.mine:
+            self.auth = "Bearer " + token
+
+    def opener(self, url):
+        handlers = [Redirect(self)] + ([urllib.request.ProxyHandler({})] if is_local(url) else [])
+        if not is_local(self.base):
+            handlers.append(Guarded(self.trusted))
+        return urllib.request.build_opener(*handlers)
+
+    def record(self, url):
+        host = urllib.parse.urlsplit(url).hostname
+        if host not in self.recorded:
+            cloud.record(SERVICE, host, "the name of the image to download: %s" % self.repo)
+            self.recorded.add(host)
+
+    def check(self, url, from_local):
+        check_url(url, from_local, self.trusted)
+
+    def request(self, url, headers):
+        self.check(url, is_local(self.base))
+        self.record(url)
+        req = urllib.request.Request(url, headers={k: v for k, v in headers.items() if k != "Authorization"})
+        if "Authorization" in headers:
+            req.add_unredirected_header("Authorization", headers["Authorization"])
+        return self.opener(url).open(req, timeout=60)
+
+    def sign_in(self, challenge):
+        user, password = os.environ.get("VORWATCH_REGISTRY_USER", ""), os.environ.get("VORWATCH_REGISTRY_PASSWORD", "")
+        basic = "Basic " + base64.b64encode(("%s:%s" % (user, password)).encode()).decode() if user and self.mine else None
+        kind, _, rest = challenge.partition(" ")
+        if kind.lower() == "basic" and basic:
+            self.auth = basic
+            return
+        fields = dict(re.findall(r'(\w+)="([^"]*)"', rest))
+        realm = fields.get("realm", "")
+        if kind.lower() != "bearer" or not realm:
+            raise PullError("the registry asks for a sign-in (see VORWATCH_REGISTRY_HOST in the help)")
+        url = realm + ("&" if "?" in realm else "?") + urllib.parse.urlencode(
+            {"service": fields.get("service", ""), "scope": "repository:%s:pull" % self.repo})
+        headers = {}
+        there, here = urllib.parse.urlsplit(realm).netloc, self.host
+        if basic and (there == here or (here == HUB and there == "auth.docker.io")):
+            headers["Authorization"] = basic
+        with self.request(url, headers) as r:
+            d = json.loads(r.read(MAX_DOC))
+        token = d.get("token") or d.get("access_token")
+        if not token:
+            raise PullError("the sign-in service gave no token")
+        self.auth = "Bearer " + token
+
+    def get(self, path, accept=None):
+        for attempt in (1, 2):
+            headers = {"Accept": accept} if accept else {}
+            if self.auth:
+                headers["Authorization"] = self.auth
+            try:
+                return self.request(self.base + path, headers)
+            except urllib.error.HTTPError as e:
+                if e.code == 401 and attempt == 1:
+                    self.sign_in(e.headers.get("WWW-Authenticate", ""))
+                    continue
+                words = {401: "access was refused", 403: "access was refused", 404: "it was not found",
+                         429: "the registry limit on downloads was reached"}
+                raise PullError("%s (HTTP %d)" % (words.get(e.code, "the registry answered with an error"), e.code))
+
+    def manifest(self, reference, pinned=None):
+        """(bytes, parsed, digest)"""
+        with self.get("manifests/" + reference, ", ".join(INDEX + MANIFEST)) as r:
+            data = r.read(MAX_DOC + 1)
+            said = r.headers.get("Docker-Content-Digest")
+        if len(data) > MAX_DOC:
+            raise PullError("a manifest is too large")
+        digest = "sha256:" + hashlib.sha256(data).hexdigest()
+        for expected in (pinned, said if said and said.startswith("sha256:") else None):
+            if expected and expected != digest:
+                raise PullError("a manifest does not match its digest")
+        return data, json.loads(data), digest
+
+    def blob(self, desc, f, limit):
+        digest, size = str(desc.get("digest", "")), desc.get("size")
+        if not DIGEST.match(digest) or not isinstance(size, int) or not 0 <= size <= limit:
+            raise PullError("a layer has no usable digest and size, or is over the size limit")
+        h, got = hashlib.sha256(), 0
+        with self.get("blobs/" + digest) as r:
+            for block in iter(lambda: r.read(1 << 20), b""):
+                got += len(block)
+                if got > size:
+                    raise PullError("a layer is larger than the manifest said")
+                h.update(block)
+                f.write(block)
+        if got != size or "sha256:" + h.hexdigest() != digest:
+            raise PullError("a layer does not match its digest")
+
+
+def max_bytes():
+    value = os.environ.get("VORWATCH_PULL_MAX_MB", "") or "2048"
+    if not value.isdigit():
+        raise PullError("VORWATCH_PULL_MAX_MB is not a number")
+    return int(value) * 1024 * 1024
+
+
+def choose(index, want):
+    system, _, arch = want.partition("/")
+    for d in index.get("manifests") or []:
+        p = d.get("platform") or {}
+        if p.get("os") == system and p.get("architecture") == arch:
+            return d
+    raise PullError("the image has no build for %s" % want)
+
+
+def pull(ref, out, want=None):
+    """writes an OCI layout tar to out; returns the digest the name resolved to and the number of platforms"""
+    host, repo, reference, pinned = parse(ref)
+    limit = max_bytes()
+    reg = Registry(host, repo)
+    data, doc, top = reg.manifest(reference, pinned)
+    platforms = 1
+    if "manifests" in doc:
+        real = [d for d in doc["manifests"] if (d.get("platform") or {}).get("os") != "unknown"]
+        platforms = len(real)
+        desc = choose(doc, want or "linux/" + ARCH.get(platform.machine().lower(), "amd64"))
+        if not DIGEST.match(str(desc.get("digest", ""))):
+            raise PullError("the image list has an unusable digest")
+        data, doc, digest = reg.manifest(desc["digest"], desc["digest"])
+    else:
+        digest = top
+    if not isinstance(doc.get("layers"), list) or not isinstance(doc.get("config"), dict):
+        raise PullError("this is not a container image manifest (very old formats are not read)")
+    blobs = [doc["config"]] + doc["layers"]
+    if len(blobs) > 1001:
+        raise PullError("the image lists more layers than the limit")
+    total = sum(b["size"] for b in blobs if isinstance(b.get("size"), int) and b["size"] > 0)
+    if total > limit:
+        raise PullError("the image is %d MB, over the %d MB limit (VORWATCH_PULL_MAX_MB)" % (total >> 20, limit >> 20))
+
+    def add(tar, name, content):
+        info = tarfile.TarInfo(name)
+        info.size = len(content)
+        tar.addfile(info, io.BytesIO(content))
+
+    index = {"schemaVersion": 2, "manifests": [{
+        "mediaType": doc.get("mediaType") or MANIFEST[0], "digest": digest, "size": len(data),
+        "annotations": {"org.opencontainers.image.ref.name": ref}}]}
+    # "x": never write over a file or through a link that is already there
+    with open(out, "xb") as target:
+        try:
+            with tarfile.open(fileobj=target, mode="w") as tar:
+                add(tar, "oci-layout", b'{"imageLayoutVersion":"1.0.0"}')
+                add(tar, "index.json", json.dumps(index).encode())
+                add(tar, "blobs/sha256/" + digest[7:], data)
+                seen = set()
+                for desc in blobs:
+                    if desc.get("digest") in seen:
+                        continue
+                    # a new file of our own with no name others can use
+                    with tempfile.TemporaryFile(dir=os.path.dirname(os.path.abspath(out))) as part:
+                        reg.blob(desc, part, limit)
+                        seen.add(desc["digest"])
+                        info = tarfile.TarInfo("blobs/sha256/" + desc["digest"][7:])
+                        info.size = part.tell()
+                        part.seek(0)
+                        tar.addfile(info, part)
+        except BaseException:
+            target.close()
+            os.remove(out)
+            raise
+    return top, platforms
+
+
+def clean(s):
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", str(s))[:200]
+
+
+def main(argv):
+    opts, rest, i = {}, [], 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("--out", "--platform", "--dockerfile") and i + 1 < len(argv):
+            opts[a] = argv[i + 1]
+            i += 1
+        elif a == "--list":
+            opts[a] = True
+        else:
+            rest.append(a)
+        i += 1
+    if len(rest) != 1 or rest[0].startswith("-"):
+        sys.stderr.write(__doc__)
+        return 2
+    try:
+        with tempfile.TemporaryDirectory(prefix="vwpull-") as tmp:
+            out = opts.get("--out") or os.path.join(tmp, "image.tar")
+            if os.path.lexists(out):
+                raise PullError("%s already exists" % out)
+            digest, platforms = pull(rest[0], out, opts.get("--platform"))
+            print("STAT\tpull\t%s\t%s, every blob matched its digest; signatures were not checked" % (clean(rest[0]), digest))
+            if platforms > 1:
+                print("STAT\tpull\t1\tof %d platforms was fetched" % platforms)
+            if "--out" in opts:
+                print("STAT\tpull\t1\timage saved to %s" % clean(out))
+                return 0
+            sys.stdout.flush()
+            scan = nx.load("vorwatch-ociscan").scan
+            args = [out] + (["--list"] if "--list" in opts else [])
+            if "--dockerfile" in opts:
+                args += ["--dockerfile", opts["--dockerfile"]]
+            return scan.main(args)
+    except PermissionError as e:
+        print("ERR\tnot pulled: %s" % clean(e))
+    except (PullError, OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError,
+            http.client.HTTPException) as e:
+        print("ERR\tthe image was not fetched, so it was not checked: %s" % clean(e))
+    return 2
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""vorwatch-verify: check that a file is the one its publisher made. Reads public keys only; makes no outside call.
+
+  vorwatch-verify sha256 FILE EXPECTED_HEX
+  vorwatch-verify sums SHA256SUMS                       every file listed, relative to the list's folder
+  vorwatch-verify gpg FILE SIGNATURE KEYRING FINGERPRINT      (needs gpgv)
+  vorwatch-verify ssh FILE SIGNATURE ALLOWED_SIGNERS IDENTITY [NAMESPACE]   (needs ssh-keygen 8.1+, namespace "file")
+  vorwatch-verify key FILE SIGNATURE PUBLIC_KEY.pem     openssl or `cosign sign-blob --key` signatures (needs openssl)
+  vorwatch-verify watch LIST.json                       check many files; for scheduled runs
+
+LIST.json: [{"file": "...", "sha256": "..."}, {"file": "...", "method": "gpg|ssh|key", "signature": "...", "key": "...",
+"signer": "fingerprint or identity", "namespace": "file"}]. Relative paths start at the list's folder.
+Exit: 0 verified, 1 does not match, 2 could not be checked. Keyless (Sigstore) signatures and provenance are not checked.
+A checksum from the same place as the file only shows the download was not damaged.
+"""
+import base64
+import binascii
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+class Unchecked(Exception):
+    pass
+
+
+class Mismatch(Exception):
+    pass
+
+
+def read(path, limit=1 << 20):
+    try:
+        with open(path, "rb") as f:
+            data = f.read(limit + 1)
+    except OSError as e:
+        raise Unchecked("%s could not be read (%s)" % (path, e.strerror))
+    if len(data) > limit:
+        raise Unchecked("%s is too large to be a key or signature" % path)
+    return data
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            for block in iter(lambda: f.read(1 << 20), b""):
+                h.update(block)
+    except OSError as e:
+        raise Unchecked("%s could not be read (%s)" % (path, e.strerror))
+    return h.hexdigest()
+
+
+def checksum(path, expected):
+    if not re.match(r"^[0-9a-fA-F]{64}$", str(expected)):
+        raise Unchecked("the expected value is not a SHA-256")
+    if sha256(path) != expected.lower():
+        raise Mismatch("the SHA-256 is different")
+
+
+def sums(listing):
+    """[(file, expected)]"""
+    base = os.path.dirname(os.path.abspath(listing))
+    out = []
+    for n, text in enumerate(read(listing, 8 << 20).decode("utf-8", "replace").splitlines(), 1):
+        if not text.strip() or text.startswith("#"):
+            continue
+        m = re.match(r"^([0-9a-fA-F]{64}) [ *](.+)$", text)
+        if not m:
+            raise Unchecked("line %d of %s is not a SHA-256 line" % (n, listing))
+        path = os.path.normpath(os.path.join(base, m.group(2)))
+        if not path.startswith(os.path.join(base, "")):
+            raise Unchecked("line %d names a file outside the list's folder" % n)
+        out.append((path, m.group(1)))
+    if not out:
+        raise Unchecked("%s lists no files" % listing)
+    return out
+
+
+def tool(name):
+    path = shutil.which(os.environ.get("VORWATCH_%s" % name.upper().replace("-", "_")) or name)
+    if not path:
+        raise Unchecked("%s is not installed" % name)
+    return path
+
+
+def run(argv, **kw):
+    try:
+        return subprocess.run(argv, capture_output=True, timeout=600, **kw)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Unchecked("%s did not run (%s)" % (os.path.basename(argv[0]), type(e).__name__))
+
+
+def dearmor(data):
+    if not data.lstrip().startswith(b"-----BEGIN PGP"):
+        return data
+    body = data.decode("ascii", "replace").replace("\r", "").split("\n\n", 1)
+    try:
+        return base64.b64decode("".join(l for l in body[-1].split("\n") if l and not l.startswith(("=", "-"))), validate=True)
+    except binascii.Error:
+        raise Unchecked("the armored key or signature could not be read")
+
+
+def gpg(path, signature, keyring, fingerprint):
+    fingerprint = fingerprint.replace(" ", "").upper()
+    if not re.match(r"^([0-9A-F]{40}|[0-9A-F]{64})$", fingerprint):
+        raise Unchecked("give the full key fingerprint")
+    exe = tool("gpgv")
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, data in (("ring", dearmor(read(keyring))), ("sig", read(signature))):
+            with open(os.path.join(tmp, name), "wb") as f:
+                f.write(data)
+        # relative names and the file on stdin also work with the gpgv that ships with Git for Windows
+        try:
+            with open(path, "rb") as f:
+                r = run([exe, "--status-fd", "1", "--keyring", "./ring", "sig", "-"], stdin=f, cwd=tmp)
+        except OSError as e:
+            raise Unchecked("%s could not be read (%s)" % (path, e.strerror))
+    status = [l.split()[1:] for l in r.stdout.decode("utf-8", "replace").splitlines() if l.startswith("[GNUPG:]")]
+    words = {s[0] for s in status}
+    valid = [s for s in status if s[0] == "VALIDSIG"]
+    if "BADSIG" in words:
+        raise Mismatch("the signature does not match the file")
+    if words & {"REVKEYSIG", "EXPKEYSIG", "EXPSIG"}:
+        raise Mismatch("the signature or its key is expired or revoked")
+    if r.returncode or "GOODSIG" not in words or not valid:
+        raise Unchecked("gpgv could not verify it (is the signer's key in the keyring?)")
+    if not any(fingerprint in (v[1], v[-1]) for v in valid):
+        raise Mismatch("it is signed by a different key")
+
+
+def ssh(path, signature, signers, identity, namespace="file"):
+    if identity.startswith("-") or namespace.startswith("-") or not identity or not namespace:
+        raise Unchecked("the identity or namespace is not valid")
+    for p in (signature, signers):
+        read(p)
+    try:
+        with open(path, "rb") as f:
+            r = run([tool("ssh-keygen"), "-Y", "verify", "-f", os.path.abspath(signers), "-I", identity, "-n", namespace,
+                     "-s", os.path.abspath(signature)], stdin=f)
+    except OSError as e:
+        raise Unchecked("%s could not be read (%s)" % (path, e.strerror))
+    if r.returncode:
+        if re.search(r"(?i)unknown option|illegal option|usage:", r.stderr.decode("utf-8", "replace")):
+            raise Unchecked("this ssh-keygen cannot verify signatures")
+        raise Mismatch("the signature does not verify for %s" % identity)
+
+
+def key(path, signature, public):
+    exe = tool("openssl")
+    if b"BEGIN PUBLIC KEY" not in read(public):
+        raise Unchecked("the public key is not a PEM public key")
+    raw = read(signature)
+    try:   # cosign writes base64
+        raw = base64.b64decode(b"".join(raw.split()), validate=True)
+    except binascii.Error:
+        pass
+    sha256(path)   # fails here, not as a "mismatch", when the file is unreadable
+    if run([exe, "pkey", "-pubin", "-in", os.path.abspath(public), "-noout"]).returncode:
+        raise Unchecked("openssl could not read the public key")
+    with tempfile.TemporaryDirectory() as tmp:
+        sig = os.path.join(tmp, "sig")
+        with open(sig, "wb") as f:
+            f.write(raw)
+        r = run([exe, "dgst", "-sha256", "-verify", os.path.abspath(public), "-signature", sig, os.path.abspath(path)])
+    if r.returncode:
+        if b"erification" in r.stdout + r.stderr:
+            raise Mismatch("the signature does not match the file and key")
+        raise Unchecked("openssl could not check this kind of signature (RSA and ECDSA with SHA-256 are supported)")
+
+
+METHODS = {"gpg": gpg, "ssh": ssh, "key": key}
+
+
+def entry(item, base):
+    def at(p):
+        return os.path.join(base, p)
+    if not isinstance(item, dict) or not isinstance(item.get("file"), str):
+        raise Unchecked("an entry has no file")
+    if "method" not in item:
+        return checksum(at(item["file"]), item.get("sha256", ""))
+    method = item["method"]
+    if method not in METHODS or not all(isinstance(item.get(k), str) for k in ("signature", "key")):
+        raise Unchecked("an entry is incomplete")
+    args = [at(item["file"]), at(item["signature"]), at(item["key"])]
+    if method != "key":
+        args.append(str(item.get("signer", "")))
+    if method == "ssh":
+        args.append(str(item.get("namespace", "file")))
+    METHODS[method](*args)
+
+
+def clean(s):
+    return re.sub(r"[\t\r\n]+", " ", str(s))
+
+
+def attempt(label, fn, *args):
+    try:
+        fn(*args)
+    except Mismatch as e:
+        print("FIND\tverify\tHIGH\t%s\t%s\tit may have been replaced or damaged\tdo not use it; get it again from the publisher" % (label, clean(e)))
+        return 1
+    except Unchecked as e:
+        print("ERR\tverify\t%s: %s" % (label, clean(e)))
+        return 2
+    print("OK\t%s" % label)
+    return 0
+
+
+def main(argv):
+    cmd, rest = (argv[0], argv[1:]) if argv else ("", [])
+    try:
+        if cmd == "sha256" and len(rest) == 2:
+            codes = [attempt(clean(rest[0]), checksum, *rest)]
+        elif cmd == "sums" and len(rest) == 1:
+            codes = [attempt(clean(p), checksum, p, x) for p, x in sums(rest[0])]
+        elif cmd in METHODS and (len(rest) == {"gpg": 4, "ssh": 4, "key": 3}[cmd] or cmd == "ssh" and len(rest) == 5):
+            codes = [attempt(clean(rest[0]), METHODS[cmd], *rest)]
+        elif cmd == "watch" and len(rest) == 1:
+            try:
+                items = json.loads(read(rest[0]).decode("utf-8"))
+                if not isinstance(items, list) or not items:
+                    raise ValueError
+            except ValueError:
+                raise Unchecked("the list is not a JSON list with entries")
+            base = os.path.dirname(os.path.abspath(rest[0]))
+            codes = [attempt(clean(i.get("file") if isinstance(i, dict) else "?"), entry, i, base) for i in items]
+        else:
+            sys.stderr.write(__doc__)
+            return 2
+    except Unchecked as e:
+        print("ERR\tverify\t%s" % clean(e))
+        return 2
+    return 1 if 1 in codes else max(codes)
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # file, advisory and model text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,377 @@
+#!/usr/bin/env python3
+"""vorwatch-dataclass: find personal data and card numbers lying in database dumps, logs and web files.
+Reports the file and the kind of data only. Values are never printed, stored or sent. No network.
+
+  vorwatch-dataclass PATH [...] [--web FOLDER]... [--min N] [--json] [--seconds N]
+
+--web marks folders a web server publishes: findings there are HIGH. --min is how many different people's
+records make a file worth reporting (default 5; cards, identity numbers and password hashes report from 1 to 3).
+Exit 0 clean, 1 findings, 2 something could not be checked.
+"""
+import bz2
+import gzip
+import json
+import lzma
+import os
+import re
+import sys
+import time
+
+DATA_EXT = (".sql", ".dump", ".csv", ".tsv", ".json", ".jsonl", ".ndjson", ".log", ".txt", ".xml", ".bak", ".old", ".sqlite", ".sqlite3",
+            ".db", ".yaml", ".yml", ".html", ".htm", ".php", ".js", ".ini", ".conf")
+PACKED = {".gz": gzip.open, ".bz2": bz2.open, ".xz": lzma.open}
+UNREADABLE = (".zip", ".7z", ".rar", ".zst", ".tgz", ".tar")
+SKIP = {".git", "node_modules", "vendor", "__pycache__", "site-packages", ".venv", "venv", "proc", "sys"}
+WEB_PARTS = re.compile(r"(^|/)(public|public_html|htdocs|wwwroot|www|static|uploads)(/|$)")
+MAX_FILE = 64 * 1024 * 1024          # bytes read from one file (after unpacking)
+CHUNK = 1 << 20
+OVERLAP = 256
+
+EMAIL = re.compile(r"(?<![\w.+-])([A-Za-z0-9._%+-]{1,64})@((?:[A-Za-z0-9-]{1,63}\.){1,6}[A-Za-z]{2,24})(?![\w-])")
+NOT_PEOPLE = re.compile(r"(?i)^(?:no-?reply|support|info|admin|contact|sales|hello|help|abuse|postmaster|webmaster|root|security|privacy|team|user|test)$")
+FAKE_HOST = re.compile(r"(?i)(?:^|\.)(?:example|test|invalid|localhost|local)(?:\.|$)|\.(?:png|jpe?g|gif|svg|webp|css|js)$|^(?:domain|email|yourdomain)\.")
+CARD = re.compile(r"(?<![\w.+/-])(?:\d[ -]?){12,18}\d(?![\w/-]|\.\w|\s?\d)")
+CARD_WORD = re.compile(r"(?i)card|\bpan\b|\bcc(?:_?num|_?no)?\b|visa|master|amex|paid|payment")
+# published test numbers that sit in code and fixtures everywhere
+TEST_CARDS = {"4111111111111111", "4242424242424242", "4012888888881881", "4000056655665556", "5555555555554444", "5105105105105100",
+              "2223003122003222", "5200828282828210", "378282246310005", "371449635398431", "6011111111111117", "6011000990139424",
+              "30569309025904", "38520000023237", "3530111333300000", "3566002020360505", "4000000000000002", "4222222222222"}
+SSN = re.compile(r"(?<![\w-])(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}(?![\w-])")
+SSN_WORD = re.compile(r"(?i)\bssn\b|social[ _-]?security")
+TFN = re.compile(r"(?i)(?:\btfn\b|tax[ _-]?file)[^\d\n]{0,20}(\d{3}[ -]?\d{3}[ -]?\d{3})(?!\d)")
+IBAN = re.compile(r"(?<![\w])[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?(?![\w])")
+HASH = re.compile(r"\$2[aby]\$\d\d\$[./A-Za-z0-9]{53}|\$argon2(?:id|i|d)\$v=\d+\$[^\s'\",]{20,}|\$[156]\$[./A-Za-z0-9]{1,16}\$[./A-Za-z0-9]{22,86}|pbkdf2_sha(?:1|256)\$\d+\$[^\s'\",]{20,}")
+BIRTH = re.compile(r"(?i)\b(?:date[ _-]?of[ _-]?birth|birth[ _-]?date|dob)\b")
+PHONE_FIELD = re.compile(r"(?i)\b(?:phone|mobile|msisdn)(?:[_-]?number)?\b")
+ADDRESS_FIELD = re.compile(r"(?i)\b(?:street[ _-]?address|home[ _-]?address|address[ _-]?line[ _-]?1|postcode|post[ _-]?code|zip[ _-]?code)\b")
+DUMP = re.compile(r"(?m)^(?:INSERT INTO|COPY \S+ \(|-- (?:MySQL|MariaDB|PostgreSQL) (?:database )?dump)")
+
+
+def luhn(digits):
+    total = 0
+    for i, c in enumerate(reversed(digits)):
+        n = int(c) * (2 if i % 2 else 1)
+        total += n - 9 if n > 9 else n
+    return total % 10 == 0
+
+
+def card(raw):
+    d = re.sub(r"[ -]", "", raw)
+    seps = set(re.findall(r"[ -]", raw))
+    if len(seps) > 1 or (seps and not re.fullmatch(r"(?:\d{4}[ -]){3}\d{1,7}|\d{4}[ -]\d{6}[ -]\d{5}", raw)):
+        return None
+    n = len(d)
+    known = (d[0] == "4" and n in (13, 16, 19)) or (n == 16 and (51 <= int(d[:2]) <= 55 or 2221 <= int(d[:4]) <= 2720)) or \
+            (n == 15 and d[:2] in ("34", "37")) or (n in (16, 19) and (d[:4] == "6011" or d[:2] == "65"))
+    if not known or d in TEST_CARDS or len(set(d)) < 4 or not luhn(d):
+        return None
+    return d
+
+
+def tfn(value):
+    d = [int(c) for c in re.sub(r"\D", "", value)]
+    return len(d) == 9 and len(set(d)) > 2 and sum(a * b for a, b in zip(d, (1, 4, 3, 7, 5, 8, 6, 9, 10))) % 11 == 0
+
+
+def iban(value):
+    s = value.replace(" ", "")
+    if not 15 <= len(s) <= 34:
+        return False
+    return int("".join(str(int(c, 36)) for c in s[4:] + s[:4])) % 97 == 1
+
+
+# total length of an IBAN per country (SWIFT IBAN registry)
+IBAN_LEN = {c[:2]: int(c[2:]) for c in (
+    "AD24 AE23 AL28 AT20 AZ28 BA20 BE16 BG22 BH22 BI27 BR29 BY28 CH21 CR22 CY28 CZ24 DE22 DJ27 DK18 DO28 EE20 EG29 "
+    "ES24 FI18 FK18 FO18 FR27 GB22 GE22 GI23 GL18 GR27 GT28 HR21 HU28 IE22 IL23 IQ23 IS26 IT27 JO30 KW30 KZ20 LB28 "
+    "LC32 LI21 LT20 LU20 LV21 LY25 MC27 MD24 ME22 MK19 MN20 MR27 MT31 MU30 NI28 NL18 NO15 OM23 PK24 PL28 PS29 PT25 "
+    "QA29 RO24 RS22 RU33 SA24 SC31 SD18 SE24 SI19 SK24 SM27 SO23 ST25 SV28 TL23 TN24 TR26 UA29 VA22 VG24 XK20").split()}
+
+
+def _weighted(digits, weights):
+    return sum(int(c) * w for c, w in zip(digits, weights))
+
+
+def nhs(d):
+    check = (11 - _weighted(d, range(10, 1, -1)) % 11) % 11
+    return check != 10 and check == int(d[9])
+
+
+def bsn(d):
+    return _weighted(d, (9, 8, 7, 6, 5, 4, 3, 2, -1)) % 11 == 0
+
+
+def dni(v):
+    number = v[:-1].replace("X", "0").replace("Y", "1").replace("Z", "2")
+    return "TRWAGMYFPDXBNJZSQVHLCKE"[int(number) % 23] == v[-1]
+
+
+def codice_fiscale(v):
+    odd = (1, 0, 5, 7, 9, 13, 15, 17, 19, 21, 2, 4, 18, 20, 11, 3, 6, 8, 12, 14, 16, 10, 22, 25, 24, 23)
+    total = 0
+    for i, c in enumerate(v[:15]):
+        n = int(c) if c.isdigit() else ord(c) - 65
+        total += odd[n] if i % 2 == 0 else n
+    return chr(65 + total % 26) == v[15]
+
+
+def cpf(value):
+    d = [int(c) for c in re.sub(r"\D", "", value)]
+    return len(set(d)) > 1 and all(sum(a * (n + 1 - i) for i, a in enumerate(d[:n])) * 10 % 11 % 10 == d[n] for n in (9, 10))
+
+
+def pesel(d):
+    month = int(d[2:4]) % 20
+    return 1 <= month <= 12 and 1 <= int(d[4:6]) <= 31 and (10 - _weighted(d, (1, 3, 7, 9, 1, 3, 7, 9, 1, 3)) % 10) % 10 == int(d[10])
+
+
+# dihedral group D5: 0-4 rotations, 5-9 reflections
+VERHOEFF_D = [[((i + j) % 5 + (5 if j >= 5 else 0)) if i < 5 else ((i - j) % 5 + (5 if j < 5 else 0)) for j in range(10)] for i in range(10)]
+VERHOEFF_P = [list(range(10)), [1, 5, 7, 6, 2, 8, 3, 0, 9, 4]]
+for _i in range(6):
+    VERHOEFF_P.append([VERHOEFF_P[1][x] for x in VERHOEFF_P[-1]])
+
+
+def aadhaar(value):
+    c = 0
+    for i, digit in enumerate(reversed(re.sub(r"\D", "", value))):
+        c = VERHOEFF_D[c][VERHOEFF_P[i % 8][int(digit)]]
+    return c == 0
+
+
+# (kind, number pattern, check, word the file must also hold or None when the shape alone is distinctive)
+NATIONAL = (
+    ("UK NHS numbers", r"(?<![\w-])\d{3}[ -]?\d{3}[ -]?\d{4}(?![\w-])", lambda v: nhs(re.sub(r"\D", "", v)), r"(?i)\bnhs"),
+    ("Dutch citizen service numbers", r"(?<![\w.-])\d{9}(?![\w-]|\.\w)", bsn, r"(?i)\bbsn|burgerservice"),
+    ("Spanish identity numbers", r"(?<![\w-])(?:\d{8}|[XYZ]\d{7})-?[A-HJ-NP-TV-Z](?![\w-])", lambda v: dni(v.replace("-", "")), r"(?i)\b(?:dni|nie|nif)(?![a-z])"),
+    ("Italian tax codes", r"(?<![\w])[A-Z]{6}\d{2}[A-EHLMPRST]\d{2}[A-Z]\d{3}[A-Z](?![\w])", codice_fiscale, None),
+    ("Brazilian tax numbers (CPF)", r"(?<![\w.-])\d{3}\.\d{3}\.\d{3}-\d{2}(?![\w-])", cpf, None),
+    ("Polish identity numbers (PESEL)", r"(?<![\w.-])\d{11}(?![\w-]|\.\w)", pesel, r"(?i)pesel"),
+    ("Canadian social insurance numbers", r"(?<![\w-])[1-79]\d{2}[ -]?\d{3}[ -]?\d{3}(?![\w-])", lambda v: luhn(re.sub(r"\D", "", v)),
+     r"(?i)social[ _-]?insurance|\bsin[_-]?(?:number|no)\b|(?-i:\bSIN\b)"),
+    ("Indian Aadhaar numbers", r"(?<![\w-])[2-9]\d{3}[ -]?\d{4}[ -]?\d{4}(?![\w-])", aadhaar, r"(?i)aadh?aar"),
+)
+NATIONAL = tuple((k, re.compile(rx), ok, re.compile(w) if w else None) for k, rx, ok, w in NATIONAL)
+
+HINTS = {"UK NHS numbers": ("nhs",), "Dutch citizen service numbers": ("bsn", "burgerservice"),
+         "Spanish identity numbers": ("dni", "nie", "nif"), "Polish identity numbers (PESEL)": ("pesel",),
+         "Canadian social insurance numbers": ("insurance", "sin"), "Indian Aadhaar numbers": ("aadh", "adhaar")}
+
+# +country numbers are recognised on sight; national layouts only in a file that names a phone field
+PHONE_INTL = re.compile(r"(?<![\w+.])\+(?!0)\d{1,3}(?:[ .-]?\(?\d{1,4}\)?){2,5}(?![\w])")
+PHONE_LOCAL = re.compile(r"(?<![\w+.-])(?:\(\d{3}\) ?\d{3}-\d{4}|\d{3}-\d{3}-\d{4}|0\d{2,4}[ -]\d{3,4}[ -]?\d{3,4})(?![\w-]|\.\w)")
+
+
+def phones(rx, text):
+    for m in rx.finditer(text):
+        d = re.sub(r"\D", "", m.group(0))
+        # 555-01xx is reserved for made-up numbers
+        if 8 <= len(d) <= 15 and len(set(d)) > 2 and not re.search(r"55501\d\d$", d):
+            yield d
+
+
+def inspect(text, seen):
+    """add this piece's matches to seen[kind]; values stay in memory only, as hashes"""
+    def add(kind, value):
+        bag = seen.setdefault(kind, set())
+        if len(bag) < 1000:
+            bag.add(hash(value))
+
+    if "@" in text:
+        for m in EMAIL.finditer(text):
+            if not NOT_PEOPLE.match(m.group(1)) and not FAKE_HOST.search(m.group(2)):
+                add("email addresses", m.group(0).lower())
+    for m in CARD.finditer(text):
+        number = card(m.group(0))
+        if number:
+            add("payment card numbers", number)
+            if CARD_WORD.search(text, max(0, m.start() - 60), m.start()):
+                add("card word", number)
+        elif m.group(0)[0] in "23456" and not re.search(r"[ -]", m.group(0)):
+            add("card-like numbers that fail the check", m.group(0))
+    if SSN_WORD.search(text):
+        for m in SSN.finditer(text):
+            add("US social security numbers", m.group(0))
+    for m in TFN.finditer(text):
+        if tfn(m.group(1)):
+            add("tax file numbers", m.group(1))
+    for m in IBAN.finditer(text):
+        value = m.group(0).replace(" ", "")
+        want = IBAN_LEN.get(value[:2])
+        # a spaced number can run into the next word: cut to the country's length
+        if want and len(value) >= want and iban(value[:want]):
+            add("bank account numbers (IBAN)", value[:want])
+    low = text.lower()
+    for kind, rx, ok, word in NATIONAL:
+        if word:
+            # a plain substring test first: a case-blind regex over every piece is slow
+            if any(part in low for part in HINTS[kind]) and word.search(text):
+                seen["word " + kind] = {1}
+            elif "word " + kind not in seen:
+                continue
+        for m in rx.finditer(text):
+            add(kind if ok(m.group(0)) else "failed " + kind, m.group(0))
+    for number in phones(PHONE_INTL, text):
+        add("phone numbers", number)
+    for number in phones(PHONE_LOCAL, text):
+        add("local phone numbers", number)
+    for m in HASH.finditer(text):
+        add("password hashes", m.group(0))
+    for kind, rx in (("birth dates (field name)", BIRTH), ("phone numbers (field name)", PHONE_FIELD), ("postal addresses (field name)", ADDRESS_FIELD)):
+        if rx.search(text):
+            seen.setdefault(kind, set()).add(1)
+    if DUMP.search(text):
+        seen["dump"] = {1}
+
+
+def scan_file(path, deadline):
+    """(seen, complete)"""
+    ext = os.path.splitext(path)[1].lower()
+    opener = PACKED.get(ext, open)
+    seen, done, tail = {}, 0, ""
+    with opener(path, "rb") as f:
+        while done < MAX_FILE:
+            if time.time() > deadline:
+                return seen, False
+            block = f.read(CHUNK)
+            if not block:
+                return seen, True
+            done += len(block)
+            # SQLite and custom dumps keep text as bytes between binary: blank the control bytes
+            piece = tail + re.sub(r"[\x00-\x08\x0b-\x1f]", " ", block.decode("utf-8", "replace"))
+            cut = piece.rfind("\n", max(0, len(piece) - OVERLAP))
+            cut = cut if cut > 0 and len(block) == CHUNK else len(piece)
+            inspect(piece[:cut], seen)
+            tail = piece[cut:]
+        inspect(tail, seen)
+        return seen, not f.read(1)
+
+
+def kinds(seen, minimum, is_data_file):
+    """[(kind, severity)] worth reporting"""
+    out = []
+    n = lambda k: len(seen.get(k, ()))
+    # order numbers and ids pass the card check one time in ten: many failures and no card word means ids
+    if n("card word") or (n("payment card numbers") and n("payment card numbers") >= n("card-like numbers that fail the check")):
+        out.append(("payment card numbers", "HIGH"))
+    for k in ("US social security numbers", "tax file numbers"):
+        if n(k):
+            out.append((k, "HIGH"))
+    if n("bank account numbers (IBAN)") >= 3:
+        out.append(("bank account numbers (IBAN)", "HIGH"))
+    if n("password hashes") >= 3:
+        out.append(("password hashes", "HIGH"))
+    for k, _, _, word in NATIONAL:
+        # as with cards: a tenth of any run of numbers passes a check digit, so most must pass
+        if n(k) and n(k) >= n("failed " + k) and (not word or n("word " + k)):
+            out.append((k, "HIGH"))
+    if is_data_file and len(seen.get("phone numbers", set()) | (seen.get("local phone numbers", set()) if n("phone numbers (field name)") else set())) >= minimum:
+        out.append(("phone numbers", "MEDIUM"))
+    people = n("email addresses") >= minimum
+    if people and is_data_file:
+        out.append(("email addresses", "MEDIUM"))
+    # a field name alone says little: it counts only in a dump that also holds people
+    if people and n("dump"):
+        out += [(k, "MEDIUM") for k in seen if k.endswith("(field name)") and not (k.startswith("phone") and ("phone numbers", "MEDIUM") in out)]
+    return out
+
+
+def candidates(root, problems):
+    if os.path.isfile(root):
+        yield root
+        return
+    for base, dirs, names in os.walk(root, onerror=lambda e: problems.append("cannot list %s" % e.filename)):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP)
+        for name in sorted(names):
+            path = os.path.join(base, name)
+            if not os.path.islink(path) and os.path.isfile(path):
+                yield path
+
+
+def safe_name(path):
+    """a file name can itself hold personal data"""
+    stem, ext = os.path.splitext(path)
+    path = EMAIL.sub("[email]", stem) + ext
+    for _, rx, ok, _ in NATIONAL:
+        path = rx.sub(lambda m: "[number]" if ok(m.group(0)) else m.group(0), path)
+    path = re.sub(r"\d(?:[ _-]?\d){8,}", "[number]", path)
+    return re.sub(r"[\x00-\x1f]", " ", path)
+
+
+def scan(paths, web=(), minimum=5, seconds=120):
+    """(findings [(path, kind, severity, published)], problems, files read)"""
+    deadline, found, problems, count, unread = time.time() + seconds, [], [], 0, 0
+    web = [os.path.abspath(w) for w in web]
+    for root in list(paths) + [w for w in web if w not in [os.path.abspath(p) for p in paths]]:
+        if not os.path.exists(root):
+            problems.append("%s does not exist" % safe_name(root))
+            continue
+        for path in candidates(root, problems):
+            if time.time() > deadline:
+                problems.append("stopped early: time limit")
+                return found, problems, count
+            name = os.path.basename(path).lower()
+            stem, ext = os.path.splitext(name)
+            inner = os.path.splitext(stem)[1] if ext in PACKED else ext
+            absolute = os.path.abspath(path)
+            published = any(absolute == w or absolute.startswith(w + os.sep) for w in web) or bool(WEB_PARTS.search(absolute.replace("\\", "/")))
+            rotated = re.search(r"\.log\.\d+$", name) or re.search(r"\.log[.-]\d+\.(?:gz|bz2|xz)$", name)
+            if ext in UNREADABLE:
+                if published and re.search(r"backup|dump|export|db|sql|data", name):
+                    problems.append("%s: archive in a web folder, contents not checked" % safe_name(path))
+                continue
+            if inner not in DATA_EXT and not rotated and ext not in PACKED:
+                continue
+            try:
+                seen, complete = scan_file(path, deadline)
+            except (OSError, EOFError, lzma.LZMAError, ValueError) as e:
+                unread += 1
+                if unread <= 10:
+                    problems.append("%s: not read (%s)" % (safe_name(path), type(e).__name__))
+                continue
+            count += 1
+            if not complete:
+                problems.append("%s: only the first part was checked" % safe_name(path))
+            # addresses in source code and pages are usually contacts, not records
+            data = inner not in (".js", ".html", ".htm", ".php", ".conf", ".ini", ".yaml", ".yml")
+            for kind, severity in kinds(seen, minimum, data):
+                found.append((path, kind, "HIGH" if published else severity, published))
+    if unread > 10:
+        problems.append("%d more files could not be read" % (unread - 10))
+    return found, problems, count
+
+
+def main(argv):
+    paths, web, opts, as_json = [], [], {"--min": "5", "--seconds": "120"}, False
+    it = iter(argv)
+    for a in it:
+        if a == "--json":
+            as_json = True
+        elif a == "--web":
+            web.append(next(it, ""))
+        elif a in opts:
+            opts[a] = next(it, "")
+        elif a.startswith("-"):
+            sys.stderr.write(__doc__)
+            return 2
+        else:
+            paths.append(a)
+    if not (paths or web) or not opts["--min"].isdigit() or not opts["--seconds"].isdigit():
+        sys.stderr.write(__doc__)
+        return 2
+    found, problems, count = scan(paths, web, max(1, int(opts["--min"])), int(opts["--seconds"]))
+    rows = [["FIND", "data", severity, safe_name(path), "file holds %s" % kind,
+             "it is in a web folder and may be downloadable" if published else "a copy of personal data to protect or remove",
+             "move it out of the web folder and restrict access" if published else "delete it if unused, else restrict access and encrypt backups"]
+            for path, kind, severity, published in found]
+    rows += [["ERR", "data", p] for p in problems[:30]]
+    rows.append(["OK", "data", "%d files checked" % count])
+    print(json.dumps(rows, indent=1) if as_json else "\n".join("\t".join(r) for r in rows))
+    return 2 if problems else 1 if found else 0
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # file, advisory and model text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

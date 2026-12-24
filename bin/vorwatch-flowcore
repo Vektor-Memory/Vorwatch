@@ -1,0 +1,902 @@
+#!/usr/bin/env python3
+"""vorwatch-flowcore: the value follower shared by vorwatch-goflow, -phpflow and -rbflow.
+
+Cuts a file into statements and functions, and follows values from request input (source) through assignments and
+calls to a dangerous call (sink), unless a check or encoder (sanitiser) is in the way. A call to a function or method
+of the same project is followed into it: what it does with the arguments and what it returns. Each value keeps three sets of rule names: from a visitor, not known to be fixed, and put together into text.
+A finding where the visitor's input is traced is reported under the rule name; one where the value is only not fixed
+gets "-maybe" and belongs to the extra tier. Nothing is compiled or run, standard library only.
+"""
+import os
+import re
+import sys
+
+sys.dont_write_bytecode = True   # no cache folder beside the installed scripts
+
+RULES = frozenset(("command", "sql", "code", "unsafe-load", "include", "file", "xss", "redirect", "ssrf"))
+NONE = frozenset()
+MAX_TEXT = 600000
+MAX_STATEMENT = 4000
+MAX_FILES, MAX_BYTES = 3000, 30000000     # how much of a project is indexed for calls between files
+MAX_DEPTH, MAX_CALLS = 4, 400             # calls followed: how deep, and how many for one file
+SKIP_DIRS = frozenset((".git", "node_modules", "vendor", "dist", "build", "test", "tests", "spec", "testdata", "tmp", "log", "coverage"))
+# names too many libraries define: never matched across files by the name alone
+COMMON = frozenset("""build create update delete destroy insert select execute query where write close start process handle
+perform render format parse fetch value values params count first last find find_by search order load save send""".split())
+EXITS = re.compile(r"\b(?:return|raise|throw|redirect_to|redirect|head|render|abort|exit|die|halt|panic|continue|next|break|wp_die|"
+                   r"wp_send_json_error|Error|Fatal\w*|Abort\w*)\b")
+CALL = re.compile(r"(?<![\w$>.:\\@])(?:(?P<new>new\s+)|(?P<recv>(?:\$|@{1,2})?[A-Za-z_]\w*(?:(?:::|\\)[A-Za-z_]\w*)*"
+                  r"(?:\.new(?:\([^()\n]*\))?)?)(?P<sep>\.|->|::))?(?P<name>[A-Za-z_]\w*[?!]?)(?P<open>\()?")
+
+INFO = {
+    "command": ("HIGH", "request input reaches a system command", "a visitor can run programs on the server", "pass fixed arguments as a list; never build a command line"),
+    "sql": ("HIGH", "a database query is built from input", "a visitor can read or change the database", "use placeholders and pass the value separately"),
+    "code": ("HIGH", "request input is run as code", "a visitor can take over the application", "remove the eval; map allowed names to functions"),
+    "unsafe-load": ("HIGH", "request input is turned back into objects", "crafted data can run code", "use JSON, or a safe loader"),
+    "include": ("HIGH", "request input chooses which file is included", "a visitor can load other files or code", "pick from a fixed list of names"),
+    "file": ("MEDIUM", "request input is used as a file path", "a visitor may read or write other files", "keep only the base name, or check the resolved folder"),
+    "xss": ("MEDIUM", "input is written into the page unescaped", "scripts can run in your users' browsers", "escape it for HTML"),
+    "redirect": ("MEDIUM", "request input chooses where to redirect", "your address can be used to send people to other sites", "redirect only to local paths or a fixed list"),
+    "ssrf": ("MEDIUM", "request input chooses which address the server fetches", "internal services can be reached through it", "allow only known hosts"),
+}
+for _k, (_s, _w, _y, _f) in list(INFO.items()):
+    INFO[_k + "-maybe"] = ("LOW", "a value that is not fixed reaches a risky call (%s); request input was not traced to it" % _k, _y, _f)
+
+
+class Value:
+    __slots__ = ("user", "dyn", "built")
+
+    def __init__(self, user=NONE, dyn=NONE, built=NONE):
+        self.user, self.dyn, self.built = user, dyn, built
+
+    def __or__(self, o):
+        return Value(self.user | o.user, self.dyn | o.dyn, self.built | o.built)
+
+    def without(self, cats):
+        return Value(self.user - cats, self.dyn - cats, self.built - cats)
+
+
+FIXED_VALUE = Value()
+UNKNOWN = Value(NONE, RULES)
+USER = Value(RULES, RULES)
+
+
+class Lang:
+    """what one language looks like; the engines fill this in"""
+    name = ""
+    line_comment = ("//",)
+    source = None            # regex over masked code: text that is request input
+    unknown = None           # regex: a value that is stored outside the program
+    not_source = None        # regex: looks like a source, is not
+    cleaners = ()            # [(regex matching the call or cast up to its "(" or "", set of rules made safe)]
+    sinks = ()               # [(rule, regex, picker, mode)]; mode: "user", "audit", "built"
+    keywords = frozenset()
+    variable = None          # regex with the names a statement reads
+    concat = None            # regex: text is being put together
+    extensions = ()
+    defines = None           # regex over source text: the names of the functions it defines
+    guards = ()              # [(regex with group x = the checked name, set of rules the check makes safe)]
+    scrub = None             # regex over code: everything but plain characters is removed
+    constructor = ""
+    outer_maps = False       # an unknown name that is indexed is a fixed table of the program
+    continues = None         # regex: the line goes on
+    leads = None             # regex: the line belongs to the one before
+
+    def parameters(self, head):
+        """[(name, Value)] for a function's first line, or None when it does not start a function"""
+        return None
+
+    def assignment(self, code, masked):
+        """([names], value text, adds) or None"""
+        return None
+
+    def names(self, masked):
+        return [m.group(0) for m in self.variable.finditer(masked)]
+
+    def prepare(self, flow, text):
+        pass
+
+    def container(self, masked):
+        """the class or module a line opens"""
+        m = re.match(r"\s*(?:(?:final|abstract|export)\s+)*(?:class|module|trait)\s+([\w:]+)", masked)
+        return m.group(1).split("::")[-1] if m else None
+
+    def creation(self, value):
+        """(class, where its arguments start or 0) when a value makes an object of a named class"""
+        return None
+
+    def extra(self, flow, unit, line, code, masked):
+        pass
+
+
+def mask(code, lang):
+    """same length, string contents blanked except what is interpolated into them; comments blanked"""
+    out = list(code)
+    i, n = 0, len(code)
+    while i < n:
+        c = code[i]
+        if c in "\"'`":
+            j = i + 1
+            interp = c != "'" and lang != "go"
+            while j < n and code[j] != c:
+                if code[j] == "\\" and not (c == "`" and lang == "go"):
+                    if j + 1 < n:
+                        out[j] = out[j + 1] = " "
+                    j += 2
+                    continue
+                if interp and (code.startswith("#{", j) and lang == "ruby" or code.startswith("{$", j) and lang == "php"):
+                    depth, k = 0, j + (1 if lang == "ruby" else 0)
+                    while k < n:
+                        depth += {"{": 1, "}": -1}.get(code[k], 0)
+                        k += 1
+                        if not depth:
+                            break
+                    inside = code[j + 2:k - 1] if lang == "ruby" else code[j + 1:k - 1]
+                    at = j + 2 if lang == "ruby" else j + 1
+                    out[at:at + len(inside)] = mask(inside, lang)     # a fixed string in there is not a name
+                    j = k
+                    continue
+                if interp and lang == "php" and code[j] == "$":
+                    m = re.compile(r"\$\w+(?:\[[^\]\n]*\]|->\w+)*").match(code, j)
+                    if m:
+                        j = m.end()
+                        continue
+                if code[j] != "\n":
+                    out[j] = " "
+                j += 1
+            i = j + 1
+            continue
+        i += 1
+    return "".join(out)
+
+
+def uncomment(text, lang):
+    """comments and here-documents out, line numbers kept; here-documents become one quoted string"""
+    if lang.name in ("php", "ruby"):
+        head = r"<<<\s*[\"']?(\w+)[\"']?" if lang.name == "php" else r"<<[-~]?[\"']?([A-Z_]{2,})[\"']?"
+
+        def heredoc(m):
+            body = m.group(3).replace("\\", " ").replace('"', "'")
+            # one string on one line, so that it stays one statement; the line numbers are made up after it
+            return '"' + body.replace("\n", " ") + '"' + m.group(2) + "\n" * (body.count("\n") + 1)
+        text = re.sub(head + r"([^\n]*)\n((?:.*\n)*?)[ \t]*\1\b", heredoc, text)
+    pattern = r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\\n])*'|`[^`]*`|/\*.*?(?:\*/|$)"
+    pattern += "".join("|" + re.escape(c) + r"[^\n]*" for c in lang.line_comment if c != "#")
+    if lang.name == "ruby":
+        text = re.sub(r"%[qwi]?\{([^{}\n]*)\}|%[qwi]?\(([^()\n]*)\)", lambda m: "'" + (m.group(1) or m.group(2) or "").replace("'", " ") + "'", text)
+    if "#" in lang.line_comment:
+        pattern += r"|(?<![\$\\])#(?![{\[])[^\n]*"
+    if lang.name == "ruby":
+        text = re.sub(r"(?ms)^=begin\b.*?^=end\b", lambda m: "\n" * m.group(0).count("\n"), text)
+    elif lang.name == "go":
+        pattern = r"\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|`[^`]*`|/\*.*?(?:\*/|$)|//[^\n]*"
+
+    def drop(m):
+        s = m.group(0)
+        return s if s[0] in "\"'`" else "\n" * s.count("\n")
+    return re.sub(pattern, drop, text, flags=re.S)
+
+
+PHP_TOKEN = re.compile(r"""(\?>)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|/\*.*?(?:\*/|$)|(?://|#(?!\[))(?:(?!\?>)[^\n])*""", re.S)
+
+
+def php_only(text):
+    """the page around the PHP blocks becomes blank lines, so that a quote in the HTML does not open a PHP string"""
+    out, at, n = [], 0, len(text)
+    while at < n:
+        start = text.find("<?", at)
+        if start < 0:
+            out.append("\n" * text.count("\n", at))
+            break
+        out.append("\n" * text.count("\n", at, start))
+        end = n
+        for m in PHP_TOKEN.finditer(text, start + 2):
+            if m.group(1):
+                end = m.end()
+                break
+        out.append(text[start:end])
+        if end < n:
+            out.append(";")
+        at = end
+    return "".join(out)
+
+
+def statements(text, lang):
+    """[(first line, indent, code)]; a statement over several lines keeps its line breaks"""
+    if lang.name == "php" and "<?" in text:
+        text = php_only(text)
+    text = uncomment(text, lang)
+    masked = mask(text, lang.name)
+    out, start, depth, begin_line, line = [], 0, 0, 1, 1
+    braces, held = 0, []       # closures written inside a call: their lines are statements too
+    n = len(masked)
+    i = 0
+    while i <= n:
+        c = masked[i] if i < n else "\n"
+        if c in "([":
+            depth += 1
+        elif c in ")]":
+            depth = max(0, depth - 1)
+        if c == "{":
+            braces += 1
+            if depth and (i + 1 >= n or masked[i + 1] == "\n") and re.search(r"\b(?:func|function)\b|\bdo\b", masked[max(0, i - 200):i]):
+                held.append((braces, depth))
+                depth = 0
+        elif c == "}":
+            if held and held[-1][0] == braces:
+                depth = held.pop()[1]
+            braces -= 1
+        cut = False
+        if i >= n:
+            cut = True
+        elif c == ";" and depth == 0 and lang.name != "go":
+            cut = True
+        elif c in "{}" and lang.name == "php" and depth == 0 and (i + 1 >= n or masked[i + 1] == "\n"):
+            cut = True
+        elif c == "\n":
+            line += 1
+            if depth == 0 or i - start > MAX_STATEMENT:
+                before = masked[max(start, i - 40):i].rstrip()
+                after = masked[i + 1:i + 80].lstrip()
+                if not (lang.continues and lang.continues.search(before)) and not (lang.leads and lang.leads.match(after)):
+                    cut, depth = True, 0
+        if cut:
+            raw = text[start:i]
+            code = raw.strip()
+            if code:
+                lead = raw[:len(raw) - len(raw.lstrip())]
+                begin = begin_line + lead.count("\n")
+                back = text.rfind("\n", 0, start + len(lead)) + 1
+                indent = len(re.match(r"[ \t]*", text[back:back + 200]).group(0).expandtabs(4))
+                out.append((begin, indent, code))
+            start, begin_line = i + 1, line
+        i += 1
+    return out
+
+
+def release(unit, held):
+    """a check stops holding: the value is as before unless it was given a new one"""
+    _, name, old, cleaned = held
+    if unit.env.get(name) is cleaned:
+        unit.env[name] = old
+
+
+def receiver_start(masked, at):
+    """where the expression begins that a method at this position is called on"""
+    depth = 0
+    while at > 0:
+        c = masked[at - 1]
+        if c in ")]}":
+            depth += 1
+        elif c in "([{":
+            if not depth:
+                break
+            depth -= 1
+        elif not depth and c in " =,+\n\"'`#<>*/-":
+            break
+        at -= 1
+    return at
+
+
+def closing(masked, at):
+    """index of the bracket that closes the one at masked[at]"""
+    depth = 0
+    for i in range(at, len(masked)):
+        if masked[i] in "([{":
+            depth += 1
+        elif masked[i] in ")]}":
+            depth -= 1
+            if not depth:
+                return i
+    return len(masked)
+
+
+def split_args(code, masked):
+    """[(code, masked)] for the comma separated parts"""
+    out, depth, last = [], 0, 0
+    for i, c in enumerate(masked):
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+        elif c == "," and not depth:
+            out.append((code[last:i].strip(), masked[last:i].strip()))
+            last = i + 1
+    if code[last:].strip():
+        out.append((code[last:].strip(), masked[last:].strip()))
+    return out
+
+
+class Unit:
+    def __init__(self, name, params):
+        self.name, self.params = name, params      # [(name, Value)]
+        self.body = []                             # [(line, indent, code, masked)]
+        self.env, self.depth, self.returns = {}, {}, FIXED_VALUE
+        self.cls, self.types, self.tables = "", {}, set()
+
+
+class Reader:
+    def __init__(self, lang, text, path="", project=None):
+        self.lang, self.text, self.path = lang, text, path
+        self.project = project or Project(None)
+        self.found = set()
+        self.fields = {}          # class -> {name: Value} kept between its methods
+        lang.prepare(self, text)
+        self.units = [Unit("", [])]
+        current, closes, classes = self.units[0], -1, []
+        for line, indent, code in statements(text, lang):
+            if len(code) > MAX_STATEMENT:
+                continue
+            masked = mask(code, lang.name)
+            cls = lang.container(masked)
+            if cls:
+                classes = [c for c in classes if c[0] < indent] + [(indent, cls)]
+                current = self.units[0]
+            head = lang.parameters(self, code, masked)
+            if head is not None:
+                current = Unit(head[0], head[1])
+                inside = [c[1] for c in classes if c[0] < indent]
+                current.cls = inside[-1] if inside else ""
+                closes = indent
+                self.units.append(current)
+            current.body.append((line, indent, code, masked))
+            if current is not self.units[0] and head is None and indent <= closes and re.match(r"(?:end|\})\s*;?$", masked):
+                current = self.units[0]
+        self.local = {u.name: u for u in self.units if u.name}
+        self.guards = list(lang.guards) + self.predicates()
+
+    def predicates(self):
+        """a function that only answers whether its argument passes a check is a check itself"""
+        out = []
+        for unit in self.units[1:]:
+            if not unit.params or len(unit.body) > 5:
+                continue
+            first = unit.params[0][0]
+            for _, _, code, _ in unit.body:
+                for pattern, cats in self.lang.guards:
+                    m = pattern.search(code)
+                    if m and m.group("x") == first and not code[:m.start()].rstrip().endswith("!"):
+                        out.append((re.compile(r"(?<![\w$])%s\(\s*(?P<x>\$?@?\w+)\s*\)" % re.escape(unit.name)), cats))
+        return out
+
+    # ---------------------------------------------------------- values
+
+    def value(self, unit, code, masked):
+        lang = self.lang
+        if lang.scrub and lang.scrub.search(code):
+            return FIXED_VALUE
+        code, masked = self.drop_tables(unit, code, masked)
+        code, masked, called = self.follow_calls(unit, code, masked)
+        removed, cleaned = [], []
+        for pattern, cats in lang.cleaners:
+            for m in pattern.finditer(masked):
+                if m.group(0).endswith("("):
+                    end = closing(masked, m.end() - 1) + 1
+                else:
+                    end = m.end()
+                start = m.start()
+                if cats == RULES and masked[start:start + 1] == ".":
+                    start = receiver_start(masked, start)      # x.to_i: what x was no longer matters
+                removed.append((start, end, cats))
+        if removed:
+            removed.sort(key=lambda r: (r[0], -r[1]))
+            at = 0
+            keep_c, keep_m = [], []
+            for a, b, cats in removed:
+                if a < at:
+                    continue
+                if cats != RULES:     # safe for some rules only: follow the inside and take those away
+                    inner = masked[a:b].find("(")
+                    if inner >= 0:
+                        cleaned.append(self.value(unit, code[a + inner + 1:b - 1], masked[a + inner + 1:b - 1]).without(cats))
+                keep_c.append(code[at:a] + "0")
+                keep_m.append(masked[at:a] + "0")
+                at = b
+            code, masked = "".join(keep_c) + code[at:], "".join(keep_m) + masked[at:]
+        v = called
+        for c in cleaned:
+            v = v | c
+        if lang.not_source:
+            masked = lang.not_source.sub(lambda m: "0" * len(m.group(0)), masked)
+        if lang.source:
+            def take(m):
+                nonlocal v
+                if m.group(0) in unit.env:     # the program's own variable of that name
+                    return m.group(0)
+                v = v | USER
+                return "0" * len(m.group(0))
+            masked = lang.source.sub(take, masked)
+        if lang.unknown and lang.unknown.search(masked):
+            v = v | UNKNOWN
+        for name in lang.names(masked):
+            if name in unit.env:
+                v = v | unit.env[name]
+            elif name in self.units[0].env:
+                v = v | self.units[0].env[name]
+            elif name not in lang.keywords:
+                v = v | UNKNOWN
+        if v.dyn and lang.concat and lang.concat.search(masked) and re.search(r"[\"'`]", code):
+            v = v | Value(built=v.dyn)
+        return v
+
+    def report(self, rule, line, v, mode):
+        kind = "sql" if rule == "sql" else rule
+        check = "file" if kind == "include" else kind
+        if check in v.user or kind in v.user:
+            self.found.add((rule, line))
+        elif mode == "built" and kind in v.built:
+            self.found.add((rule, line))
+        elif mode in ("audit", "built") and kind in v.dyn:
+            self.found.add((rule + "-maybe", line))
+
+    def drop_tables(self, unit, code, masked):
+        """a value looked up in a fixed table is one of the table's values, whatever the key was"""
+        names = [re.escape(n) for n in unit.tables | self.units[0].tables]
+        pattern = r"(?:(?<![\w$])(?:%s)|(?:\b(?:self|static)::|(?<![\w$.]))[A-Z][A-Z0-9_]{2,})(?=\[|\.fetch\()" % ("|".join(names) or "(?!x)x")
+        found = list(re.finditer(pattern, masked))
+        if self.lang.outer_maps:
+            found += [m for m in re.finditer(r"(?<![\w.\])])(?!map\b)([a-z]\w*)(?=\[)", masked)
+                      if m.group(1) not in unit.env and m.group(1) not in self.units[0].env]
+        for m in sorted(found, key=lambda m: m.start(), reverse=True):
+            at = m.end() if masked[m.end()] == "[" else masked.index("(", m.end())
+            end = closing(masked, at) + 1
+            fill = "0" * (end - m.start())
+            code, masked = code[:m.start()] + fill + code[end:], masked[:m.start()] + fill + masked[end:]
+        return code, masked
+
+    # ---------------------------------------------------------- calls
+
+    def resolve(self, unit, recv, sep, name):
+        """(reader, unit, fields of the object) for a call, or None"""
+        project, lang = self.project, self.lang
+        fields = None
+        if not recv or recv in ("self", "this", "$this", "static"):
+            here = [u for u in self.units if u.name == name]
+            if here:
+                same = [u for u in here if u.cls == unit.cls]
+                return self, (same or here)[-1], None
+            got = project.lookup(self, name, cls=unit.cls if recv else None, bare=not recv)
+            return (got[0], got[1], None) if got else None
+        new = re.match(r"([\w:\\]+)\.new(?:\((.*)\))?$", recv)
+        cls = None
+        if new:
+            cls = re.split(r"::|\\", new.group(1))[-1]
+            if new.group(2) is not None:
+                fields = self.construct(unit, cls, new.group(2), mask(new.group(2), lang.name))
+        elif recv[0].isupper():
+            cls = re.split(r"::|\\", recv)[-1]
+        else:
+            known = unit.types.get(recv) or self.units[0].types.get(recv)
+            if known:
+                cls, fields = known
+        if name in ("perform_later", "perform_async", "perform_now"):
+            name = "perform"
+        if cls:
+            got = project.lookup(self, name, cls=cls) or project.lookup(self, name, package=cls)
+        else:
+            got = project.lookup(self, name, package=recv) if sep == "." and lang.name == "go" else None
+            if got is None and name not in COMMON and len(name) >= 4:
+                got = project.lookup(self, name, only=True)
+        return (got[0], got[1], fields) if got else None
+
+    def construct(self, unit, cls, code, masked):
+        """what a new object of the class keeps from its constructor arguments"""
+        got = self.project.lookup(self, self.lang.constructor, cls=cls) if self.lang.constructor else None
+        if not got:
+            return None
+        kept = {}
+        positional, named = self.arguments(unit, code, masked)
+        got[0].evaluate(got[1], positional, named, None, kept)
+        return kept
+
+    def arguments(self, unit, code, masked):
+        positional, named = [], {}
+        for a, am in split_args(code, masked):
+            k = re.match(r"([a-z_]\w*):(?!:)\s*", am)
+            if k and self.lang.name == "ruby":
+                named[k.group(1)] = self.value(unit, a[k.end():], am[k.end():])
+            else:
+                positional.append(self.value(unit, a, am))
+        return positional, named
+
+    def follow_calls(self, unit, code, masked):
+        """each call of a project function is followed; its text is replaced so that only what it returns counts"""
+        total, done = FIXED_VALUE, []
+        at, ruby = 0, self.lang.name == "ruby"
+        for m in CALL.finditer(masked):
+            if m.start() < at:
+                continue
+            name, recv = m.group("name"), m.group("recv")
+            if m.group("new") or name in self.lang.keywords:
+                continue
+            if not m.group("open"):
+                # Ruby calls a method without brackets: a bare name that is one of ours, or Name.method
+                if not ruby:
+                    continue
+                if not recv and (name in unit.env or name in self.units[0].env or name not in self.local
+                                 or masked[m.end():m.end() + 1] in (".", ":", "[")):
+                    continue
+                if recv and re.match(r"\s*(?:=(?![=~])|\{)", masked[m.end():]):
+                    continue
+            got = self.resolve(unit, recv, m.group("sep"), name)
+            if got is None or got[1] is unit:
+                continue
+            end, args, amask = m.end(), "", ""
+            if m.group("open"):
+                end = closing(masked, m.end() - 1) + 1
+                args, amask = code[m.end():end - 1], masked[m.end():end - 1]
+            elif ruby and not masked[:m.start()].strip() and re.match(r" +[^\s=+\-*/&|<>?.]", masked[m.end():]):
+                end = len(masked)
+                args, amask = code[m.end():].strip(), masked[m.end():].strip()
+            positional, named = self.arguments(unit, args, amask)
+            result = got[0].evaluate(got[1], positional, named, got[2])
+            if result is None:
+                continue
+            total = total | result
+            done.append((m.start(), end))
+            at = end
+        for a, b in reversed(done):
+            fill = "0" * (b - a)
+            code, masked = code[:a] + fill + code[b:], masked[:a] + fill + masked[b:]
+        return code, masked, total
+
+    def evaluate(self, unit, positional, named, fields, keep=None):
+        """run one function with what a caller hands it; its findings go to the project, its value is returned"""
+        project = self.project
+        key = (self.path, id(unit), tuple((v.user, v.dyn, v.built) for v in positional),
+               tuple(sorted((k, v.user, v.dyn, v.built) for k, v in named.items())),
+               tuple(sorted((k, v.user) for k, v in (fields or {}).items())))
+        if key in project.memo:
+            result, kept = project.memo[key]
+        else:
+            if len(project.active) >= MAX_DEPTH or (self.path, id(unit)) in project.active or project.budget <= 0:
+                return None
+            project.budget -= 1
+            params = []
+            for i, (name, _) in enumerate(unit.params):
+                params.append((name, named[name] if name in named else positional[i] if i < len(positional) else FIXED_VALUE))
+            saved = unit.env, unit.depth, unit.returns, unit.types, unit.tables, self.found
+            self.found = set()
+            project.active.add((self.path, id(unit)))
+            try:
+                self.run_unit(unit, params, fields)
+                for rule, line in self.found:
+                    if not rule.endswith("-maybe"):
+                        project.found.add((rule, self.path, line))
+                result = unit.returns
+                kept = {k: v for k, v in unit.env.items() if k.startswith(("@", "$this->"))}
+            finally:
+                project.active.discard((self.path, id(unit)))
+                unit.env, unit.depth, unit.returns, unit.types, unit.tables, self.found = saved
+            project.memo[key] = result, kept
+        if keep is not None:
+            keep.update(kept)
+        return result
+
+    # ---------------------------------------------------------- one pass
+
+    def checks(self, code):
+        """[(name, rules made safe, the check is negated)]"""
+        out = []
+        for pattern, cats in self.guards:
+            for m in pattern.finditer(code):
+                if re.match(r"\s*(?:def|function|func)\b", code):
+                    continue
+                before = code[:m.start()]
+                after = code[m.end():]
+                # "!" directly before the check, possibly with its receiver in between
+                negated = bool(re.search(r"!\s*(?:(?:%[wi])?\[[^\]\n]*\]\.?|[\w:$>\-]+\.?|\(\s*)?$", before)) \
+                    or bool(re.search(r"(?:^|\s)unless\s", before)) or "!~" in m.group(0) \
+                    or bool(re.match(r"[^;{&|]*?(?:===?\s*(?:false|0)\b|!==?\s*(?:true|1)\b)", after))
+                if m.groupdict().get("ok"):
+                    negated = bool(re.search(r"!\s*%s\b" % m.group("ok"), code))
+                if ".exclude?" in m.group(0):
+                    negated = not negated
+                out.append((m.group("x"), cats, negated))
+        return out
+
+    def run_unit(self, unit, params=None, fields=None):
+        lang = self.lang
+        unit.env = dict(unit.params if params is None else params)
+        seeds = dict(self.fields.get(unit.cls, {}))
+        seeds.update(fields or {})
+        for name, v in seeds.items():
+            unit.env.setdefault(name, v)
+            if name.startswith("@") and name.lstrip("@") not in self.local:
+                unit.env.setdefault(name.lstrip("@"), v)
+        unit.depth, unit.types, unit.tables = {}, {}, set()
+        unit.returns = FIXED_VALUE
+        branched = set()
+        held = []                  # (indent, name, value) for checks that hold inside a block or a line only
+        body = unit.body
+        for at, (line, indent, code, masked) in enumerate(body):
+            while held and indent <= held[-1][0]:
+                release(unit, held.pop())
+            if re.match(r"\s*\}?\s*(?:else|elsif|elseif|case|default|when)\b", masked):
+                branched = set(unit.env)
+            for name, cats, negated in self.checks(code):
+                if name not in unit.env:
+                    continue
+                opens = bool(re.match(r"\s*(?:\}\s*)?(?:else\s*)?(?:if|unless|elsif|elseif)\b", masked))
+                if negated:
+                    follows = []
+                    for other in body[at + 1:at + 8]:
+                        if other[1] <= indent:
+                            break
+                        follows.append(other[3])
+                    if EXITS.search(masked) or opens and EXITS.search("\n".join(follows)):
+                        unit.env[name] = unit.env[name].without(cats)
+                else:
+                    old = unit.env[name]
+                    unit.env[name] = old.without(cats)
+                    held.append((indent if opens else indent - 1, name, old, unit.env[name]))
+            if not re.match(r"\s*(?:def|func|function|public|private|protected|static)\b", masked):
+                self.follow_calls(unit, code, masked)
+            for rule, pattern, picker, mode in lang.sinks:
+                for m in pattern.finditer(masked):
+                    for text, tmask in picker(self, unit, code, masked, m):
+                        if text:
+                            v = self.value(unit, text, tmask)
+                            self.report(rule, line + masked.count("\n", 0, m.start()), v, mode)
+            lang.extra(self, unit, line, indent, code, masked)
+            got = lang.assignment(code, masked)
+            if got:
+                names, (value, vmask), adds = got
+                made = lang.creation(vmask)
+                if lang.name == "ruby" and re.match(r"(?:case|if|unless)\b", vmask):
+                    v = self.choices(unit, body, at)
+                else:
+                    v = self.value(unit, value, vmask)
+                for name in names:
+                    old = unit.env.get(name)
+                    deeper = indent > unit.depth.get(name, indent)
+                    if made:
+                        cls, a = made
+                        inner = None
+                        if a:
+                            b = closing(vmask, a - 1)
+                            inner = self.construct(unit, cls, value[a:b], vmask[a:b])
+                        unit.types[name] = (cls, inner)
+                    if re.match(r"\s*(?:\[|\{|array\(|map\[|%[wi]\[)", vmask) and not v.user and not adds:
+                        unit.tables.add(name)
+                    elif not adds:
+                        unit.tables.discard(name)
+                    if adds:
+                        joined = (old or FIXED_VALUE) | v
+                        if '"' in code or "'" in code or "`" in code or (old and old.built):
+                            joined = joined | Value(built=joined.dyn)
+                        unit.env[name] = joined
+                    elif old is not None and (deeper or name in branched):
+                        unit.env[name] = old | v      # another branch may have set it
+                    else:
+                        unit.env[name] = v
+                        unit.depth[name] = indent
+                    branched.discard(name)
+            m = re.match(r"\s*return\b(.*)", masked, re.S)
+            if m:
+                unit.returns = unit.returns | self.value(unit, code[m.start(1):], m.group(1))
+            elif lang.name == "ruby" and unit.name and at and self.last_of_branch(body, at):
+                unit.returns = unit.returns | self.value(unit, code, masked)
+            while held and held[-1][0] == indent - 1 and at + 1 < len(body) and body[at + 1][1] >= indent:
+                release(unit, held.pop())      # a check written on one line holds for that line
+        while held:
+            release(unit, held.pop())
+
+    def choices(self, unit, body, at):
+        """the value of case or if used as a value: what the branches give, not what is tested"""
+        v, indent = FIXED_VALUE, body[at][1]
+        for _, depth, code, masked in body[at + 1:at + 40]:
+            if re.match(r"\s*end\b", masked) and depth >= indent:
+                break
+            then = re.search(r"\bthen\b\s*|^\s*else\s+", masked)
+            if then:
+                v = v | self.value(unit, code[then.end():], masked[then.end():])
+            elif not re.match(r"\s*(?:when|in|elsif|else|if|case)\b", masked):
+                v = v | self.value(unit, code, masked)
+        return v
+
+    def last_of_branch(self, body, at):
+        """Ruby hands back the last value of a method, and of each branch at its end"""
+        if re.match(r"\s*(?:end|else|elsif|when|rescue|ensure|if|unless|case|begin|def)\b", body[at][3]):
+            return False
+        rest = [s[3] for s in body[at + 1:at + 30]]
+        if not rest or re.match(r"\s*(?:else|elsif|when)\b", rest[0]):
+            return True
+        return all(re.match(r"\s*end\b", r) for r in rest)
+
+    def run(self):
+        for unit in self.units:
+            self.run_unit(unit)
+        fields = {}
+        for unit in self.units:
+            for name, v in unit.env.items():
+                if unit.cls and name.startswith(("@", "$this->")):
+                    held = fields.setdefault(unit.cls, {})
+                    held[name] = held.get(name, FIXED_VALUE) | Value(v.user, v.dyn, v.built)
+        if any(v.user for held in fields.values() for v in held.values()):
+            self.fields = fields
+            for unit in self.units:
+                self.run_unit(unit)
+        return self.found
+
+    def results(self):
+        """{(rule, path, line)} of this file and of the functions its calls lead to"""
+        self.found = set()
+        self.project.active.add((self.path, 0))
+        try:
+            self.run()
+        finally:
+            self.project.active.discard((self.path, 0))
+        out = {(r, self.path, n) for r, n in self.found} | self.project.found
+        self.project.found = set()
+        return {(r, p, n) for r, p, n in out if not (r.endswith("-maybe") and (r[:-6], p, n) in out)}
+
+
+# ---------------------------------------------------------------- argument pickers
+
+def _args(code, masked, m, bare=True):
+    """the parts handed to the call that match m ends at; without "(" the rest of the statement"""
+    at = m.end()
+    if at > 0 and masked[at - 1] == "(":
+        end = closing(masked, at - 1)
+        return split_args(code[at:end], masked[at:end])
+    if at < len(masked) and masked[at] == "(":
+        end = closing(masked, at)
+        return split_args(code[at + 1:end], masked[at + 1:end])
+    if not bare:
+        return []
+    rest = masked[at:]
+    stop = re.search(r"\s(?:if|unless|do)\b|\s&&\s|\s\|\|\s|\{\s*$", rest)
+    end = at + (stop.start() if stop else len(rest))
+    return split_args(code[at:end], masked[at:end])
+
+
+def arg(*numbers):
+    def pick(reader, unit, code, masked, m):
+        parts = _args(code, masked, m)
+        return [parts[i] for i in numbers if -len(parts) <= i < len(parts)]
+    return pick
+
+
+def every(reader, unit, code, masked, m):
+    return _args(code, masked, m)
+
+
+def after(start):
+    def pick(reader, unit, code, masked, m):
+        return _args(code, masked, m)[start:]
+    return pick
+
+
+class Project:
+    """the functions of a folder, by name; files are read only when a call leads to them"""
+
+    def __init__(self, root):
+        self.root = root
+        self.names, self.readers = {}, {}
+        self.memo, self.active, self.found, self.budget = {}, set(), set(), MAX_CALLS
+
+    def index(self, lang):
+        if lang.name in self.names:
+            return self.names[lang.name]
+        names = self.names[lang.name] = {}
+        if not self.root or not os.path.isdir(self.root) or not lang.defines:
+            return names
+        files = size = 0
+        for base, dirs, found in os.walk(self.root):
+            dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not os.path.islink(os.path.join(base, d)))
+            for f in sorted(found):
+                if not f.endswith(lang.extensions) or f.endswith("_test.go"):
+                    continue
+                path = os.path.join(base, f)
+                try:
+                    if os.path.islink(path) or os.path.getsize(path) > MAX_TEXT:
+                        continue
+                    with open(path, encoding="utf-8", errors="replace") as handle:
+                        text = handle.read()
+                except OSError:
+                    continue
+                files, size = files + 1, size + len(text)
+                for name in set(lang.defines.findall(text)):
+                    names.setdefault(name, []).append(path)
+                if files >= MAX_FILES or size >= MAX_BYTES:
+                    return names
+        return names
+
+    def reader(self, lang, path, text=None):
+        got = self.readers.get(path)
+        if got is None or text is not None and got.text != text:
+            if text is None:
+                try:
+                    with open(path, encoding="utf-8", errors="replace") as handle:
+                        text = handle.read()
+                except OSError:
+                    text = ""
+            if len(self.readers) > 256:
+                self.readers.clear()
+                self.memo.clear()
+            got = self.readers[path] = Reader(lang.__class__(), text, path, self)
+        return got
+
+    def lookup(self, asker, name, cls=None, package=None, bare=False, only=False):
+        """(reader, unit) for the one definition that fits, else None"""
+        paths = self.index(asker.lang).get(name, ())
+        if len(paths) > 40:
+            return None
+        go = asker.lang.name == "go"
+        here = os.path.dirname(asker.path)
+        if go:
+            if package:
+                paths = [p for p in paths if os.path.basename(os.path.dirname(p)) == package]
+            elif bare:
+                paths = [p for p in paths if os.path.dirname(p) == here]
+        elif package:
+            return None
+        found = []
+        for path in paths:
+            other = asker if path == asker.path else self.reader(asker.lang, path)
+            for unit in other.units:
+                if unit.name == name and (go or not cls or unit.cls == cls):
+                    found.append((other, unit))
+        if len(found) == 1 or found and not only and (cls or package or bare and go):
+            return found[0]
+        return None
+
+
+class Flow:
+    """the shape vorwatch-coderules-more expects from a follower"""
+
+    def __init__(self, project, lang):
+        self.project, self.lang = project, lang
+
+    def scan_file(self, path, text):
+        if len(text) > MAX_TEXT:
+            return set()
+        self.project.budget = MAX_CALLS
+        return self.project.reader(self.lang, path, text).results()
+
+
+def scan_text(text, lang):
+    """[(rule, line)] for one file held in memory"""
+    project = Project(None)
+    reader = Reader(lang.__class__(), text, "", project)
+    return sorted({(r, n) for r, _, n in reader.results()}, key=lambda x: (x[1], x[0]))
+
+
+def check(lang, samples):
+    """None when every (name, bad, good, rule) sample behaves"""
+    for name, bad, good, rule in samples:
+        if not any(r == rule for r, _ in scan_text(bad, lang)):
+            return "the %s follower missed its planted problem (%s)" % (lang.name, name)
+        if any(r == rule for r, _ in scan_text(good, lang)):
+            return "the %s follower flagged a clean example (%s)" % (lang.name, name)
+    return None
+
+
+def load(name):
+    """load a sibling helper by file name"""
+    import importlib.machinery
+    import importlib.util
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), name)
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", ""), path)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+def main(module, ext):
+    import sys
+    if len(sys.argv) != 2:
+        print("usage: vorwatch-%sflow FOLDER_OR_FILE" % ("rb" if ext == ".rb" else ext[1:]))
+        return 2
+    problem = module.self_test()
+    if problem:
+        print("self-test failed: " + problem)
+        return 1
+    target = sys.argv[1]
+    paths = [target] if os.path.isfile(target) else [os.path.join(b, f) for b, d, fs in os.walk(target) for f in fs if f.endswith(ext)]
+    for path in sorted(paths):
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for rule, line in module.scan_text(f.read()):
+                print("%s:%d\t%s" % (path, line, rule))
+    return 0

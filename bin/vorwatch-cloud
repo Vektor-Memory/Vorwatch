@@ -1,0 +1,555 @@
+#!/usr/bin/env python3
+"""vorwatch-cloud: every outside service Vorwatch can talk to, its switch, the record of calls, and the optional checks.
+
+  vorwatch-cloud list [--json]        every service: on or off, what is sent, to whom, when
+  vorwatch-cloud on|off SERVICE       change one switch
+  vorwatch-cloud offline on|off       block every outside call, whatever the switches say
+  vorwatch-cloud ledger [--json]      the calls that were recorded
+  vorwatch-cloud is-offline           for scripts: exit 0 if offline mode is on, exit 3 if not
+  vorwatch-cloud env                  shell settings that apply the switches to the existing vorwatch script
+  vorwatch-cloud allowed SERVICE      for scripts: exit 0 if allowed, exit 3 if not; records nothing
+  vorwatch-cloud gate SERVICE         for scripts: exit 0 and record the call if allowed, exit 3 if not
+  vorwatch-cloud cloudflare           read-only check of your Cloudflare zone (your token)
+  vorwatch-cloud ct                   certificates issued for your domains that name hosts you did not list
+  vorwatch-cloud dns                  SPF and DMARC records of your mail domains
+  vorwatch-cloud explain FINDINGS [--number N] [--dry-run]   ask your own model to explain a finding (redacted)
+
+New services are off until you turn them on. Switches are read from VORWATCH_CLOUD_CONF (/etc/vorwatch/cloud.conf);
+keys and addresses come from the environment (vorwatch.conf) and are never written to the record.
+"""
+import importlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import random
+import re
+import shlex
+import socket
+import struct
+import sys
+import time
+import urllib.error
+import urllib.parse
+
+sys.dont_write_bytecode = True
+_p = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-pcommon")
+_l = importlib.machinery.SourceFileLoader("vwp", _p)
+vwp = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwp", _l))
+_l.exec_module(vwp)
+
+# name: (on by default, new here, to whom, what is sent, when, settings that switch off the existing script's part)
+SERVICES = {
+    "os-cve": (True, False, "api.osv.dev", "installed operating system package names and versions", "during check, cached 24 h", {"VORWATCH_VULN_SCAN": "false"}),
+    "library-cve": (True, False, "api.osv.dev", "library names and versions from lockfiles and installed packages", "daily", {"VORWATCH_LIB_SCAN": "false"}),
+    "rpm-advisories": (False, True, "dl.fedoraproject.org or cdn.amazonlinux.com",
+                       "nothing about packages: the advisory list of the release is downloaded",
+                       "when you scan a Fedora or Amazon Linux image", {}),
+    "maven-central": (False, True, "repo.maven.apache.org or your mirror",
+                      "names and versions of Maven parent and BOM files that are not on this machine", "during the library scan", {}),
+    "kev": (True, False, "www.cisa.gov", "nothing: the list is downloaded", "daily", {"VORWATCH_KEV_SCAN": "false"}),
+    "eol": (True, False, "endoflife.date", "names of the installed products and Docker images it looks up", "daily", {"VORWATCH_SW_SCAN": "false"}),
+    "node-releases": (True, False, "nodejs.org", "nothing: the release list is downloaded", "daily", {"VORWATCH_NODEWATCH": "false"}),
+    "blocklist": (True, False, "raw.githubusercontent.com or your blocklist address", "nothing: the list is downloaded", "daily",
+                  {"VORWATCH_BLOCKLIST_URL": "http://127.0.0.1:9/"}),
+    "crowdsec": (True, False, "admin.api.crowdsec.net", "your CrowdSec key and list id (only if set)", "daily", {"VORWATCH_CROWDSEC_API_KEY": ""}),
+    "trusted-ranges": (True, False, "the address you set", "nothing: the list is downloaded (only if set)", "weekly", {"VORWATCH_TRUSTED_CIDRS_URL": ""}),
+    "cloudflare-edge": (True, False, "api.cloudflare.com", "your token and zone id (only if set)", "during check", {"VORWATCH_CF_EDGE_SCAN": "false"}),
+    "token-verify": (True, False, "api.cloudflare.com", "the watched token, to ask if it is valid (only if set)", "weekly", {"VORWATCH_TOKEN_CF_DOW": "0"}),
+    "ip-reputation": (True, False, "api.abuseipdb.com", "visitor IP addresses from your web log (only with a key)", "during report", {"VORWATCH_ABUSEIPDB_KEY": ""}),
+    "email": (True, False, "api.resend.com", "alert text and your recipient addresses (only if set)", "urgent alerts and digest", {"VORWATCH_RESEND_API_KEY": ""}),
+    "webhook": (True, False, "your webhook address", "alert text and the server name (only if set)", "when there are alerts", {"VORWATCH_WEBHOOK_URL": ""}),
+    "discord": (False, True, "your Discord webhook", "redacted alert text and the name you chose", "when there are alerts", {}),
+    "teams": (False, True, "your Microsoft Teams workflow webhook", "redacted alert text and the name you chose", "when there are alerts", {}),
+    "ntfy": (False, True, "your ntfy server", "redacted alert text and the name you chose", "when there are alerts", {}),
+    "pagerduty": (False, True, "events.pagerduty.com", "redacted urgent alert text and the name you chose", "when there are urgent alerts", {}),
+    "ui-forward": (True, False, "your webhook, Slack or Telegram address", "finding titles and file paths (only if set up)", "while the dashboard runs", {}),
+    "hetzner-fw": (False, True, "api.hetzner.cloud", "your token; firewalls and servers are only read", "when you run it", {}),
+    "do-fw": (False, True, "api.digitalocean.com", "your token; firewalls and droplets are only read", "when you run it", {}),
+    "pr-comment": (False, True, "your code host (GitHub or GitLab API)", "your token, and a summary of problem titles and file paths",
+                   "only when a CI job is run with --comment or --annotate", {}),
+    "syslog": (False, True, "your syslog collector on another machine", "alert and finding text, and the server name", "when you export", {}),
+    "slack": (False, True, "hooks.slack.com (your incoming webhook)", "alert text and the server name", "when there are alerts", {}),
+    "telegram": (False, True, "api.telegram.org", "alert text and the server name, to your chat", "when there are alerts", {}),
+    "alert-webhook": (False, True, "your second webhook address", "alerts as JSON and the server name", "when there are alerts", {}),
+    "aws-posture": (False, True, "AWS APIs, through your aws CLI", "your CLI's own sign-in; resources are only listed and read", "when on", {}),
+    "azure-posture": (False, True, "Azure APIs, through your az CLI", "your CLI's own sign-in; resources are only listed and read", "when on", {}),
+    "gcp-posture": (False, True, "Google Cloud APIs, through your gcloud CLI", "your CLI's own sign-in; resources are only listed and read", "when on", {}),
+    "aws-api": (False, True, "amazonaws.com", "requests signed with your read-only key; resources are only listed and read", "when you run it", {}),
+    "azure-api": (False, True, "management.azure.com", "your token; resources are only listed", "when you run it", {}),
+    "gcp-api": (False, True, "googleapis.com", "your token; resources and the access policy are only read", "when you run it", {}),
+    "hetzner-account": (False, True, "api.hetzner.cloud", "your token; servers are only read", "when you run it", {}),
+    "do-account": (False, True, "api.digitalocean.com", "your token; droplets and databases are only read", "when you run it", {}),
+    "epss": (False, True, "api.first.org", "CVE ids found on this server", "daily", {}),
+    "k8s-live": (False, True, "your cluster, through your kubectl", "read requests (kubectl get) with your own sign-in", "when you run it", {}),
+    "cf-posture": (False, True, "api.cloudflare.com", "your token and zone id; settings are only read", "when you run it", {}),
+    "registry-pull": (False, True, "the container registry you name, and the hosts it signs you in or serves files from",
+                      "the image name, and your registry sign-in if you set one", "when you pull an image", {}),
+    "signature-verify": (False, True, "the image registry and Sigstore, through your cosign",
+                         "the image name or signature data", "when you verify", {}),
+    "ct": (False, True, "crt.sh", "your domain names", "when you run it", {}),
+    "dns-mail": (False, True, "your DNS resolver", "your domain names", "when you run it", {}),
+    "ai": (False, True, "your model address on this machine", "one finding, redacted", "when you ask", {}),
+    "ai-remote": (False, True, "your model address on another machine", "one finding, redacted", "when you ask (also needs ai on)", {}),
+    "ai-code": (False, True, "your model address on this machine", "your source code, with secrets and comments removed", "only with ai-scan --send", {}),
+    "ai-code-remote": (False, True, "your model address on another machine", "your source code, with secrets and comments removed",
+                       "only with ai-scan --send (also needs ai-code on)", {}),
+}
+LOOPBACK = ("127.0.0.1", "::1", "localhost")
+
+
+def conf_path():
+    return os.environ.get("VORWATCH_CLOUD_CONF") or "/etc/vorwatch/cloud.conf"
+
+
+def ledger_path():
+    return os.environ.get("VORWATCH_CLOUD_LEDGER") or os.path.join(
+        os.environ.get("VORWATCH_DIR") or os.path.expanduser("~/.vorwatch"), "outbound.jsonl")
+
+
+def switch_key(name):
+    return "VORWATCH_CLOUD_" + name.upper().replace("-", "_")
+
+
+def settings():
+    """(dict, problem). A config that exists but cannot be read blocks everything; it never falls back to defaults."""
+    out = {}
+    try:
+        with open(conf_path(), encoding="utf-8") as f:
+            for line in f:
+                m = re.match(r"^\s*(VORWATCH_(?:CLOUD_\w+|OFFLINE))=[\"']?(\w*)[\"']?\s*(?:#.*)?$", line)
+                if m:
+                    out[m.group(1)] = m.group(2).lower()
+    except FileNotFoundError:
+        pass
+    except (OSError, UnicodeDecodeError) as e:
+        return {"VORWATCH_OFFLINE": "true"}, "%s could not be read, so every outside call is blocked (%s)" % (conf_path(), e)
+    return out, None
+
+
+def main_conf_offline():
+    """offline set only in vorwatch.conf counts too; a file that cannot be read blocks, as cloud.conf does"""
+    path = os.environ.get("VORWATCH_CONFIG") or "/etc/vorwatch/vorwatch.conf"
+    value = ""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                m = re.match(r"^\s*(?:export\s+)?VORWATCH_OFFLINE=[\"']?(\w*)", line)
+                if m:
+                    value = m.group(1).lower()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    return value == "true"
+
+
+def offline(conf):
+    return "true" in (conf.get("VORWATCH_OFFLINE"), os.environ.get("VORWATCH_OFFLINE", "").lower()) or main_conf_offline()
+
+
+def enabled(name, conf):
+    value = conf.get(switch_key(name))
+    return SERVICES[name][0] if value is None else value in ("on", "true")
+
+
+def allowed(name, conf=None):
+    conf = settings()[0] if conf is None else conf
+    if offline(conf):
+        return False, "offline mode is on"
+    if not enabled(name, conf):
+        return False, "%s is off (turn it on with: vorwatch-cloud on %s)" % (name, name)
+    return True, ""
+
+
+def set_value(key, value):
+    path = conf_path()
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = [l for l in f.read().splitlines() if not re.match(r"^\s*%s=" % key, l)]
+    except FileNotFoundError:
+        lines = ["# Vorwatch outside-service switches. Changed by: vorwatch-cloud on|off"]
+    folder = os.path.dirname(os.path.abspath(path))
+    if not os.path.isdir(folder):
+        os.makedirs(folder, exist_ok=True)
+        os.chmod(folder, 0o755)
+    with open(path + ".tmp", "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(lines + ["%s=%s" % (key, value)]) + "\n")
+    # switches only, never secrets: cron and other users must be able to read them, whatever the umask
+    os.chmod(path + ".tmp", 0o644)
+    os.replace(path + ".tmp", path)
+
+
+def record(service, to, sent):
+    """written before the call; if it cannot be written the call is not made"""
+    path = ledger_path()
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    if os.path.exists(path) and os.path.getsize(path) > 2 * 1024 * 1024:
+        os.replace(path, path + ".1")
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "service": service,
+                            "to": to, "sent": sent}) + "\n")
+
+
+def ledger():
+    rows = []
+    for path in (ledger_path() + ".1", ledger_path()):
+        try:
+            with open(path, encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        rows.append(json.loads(line))
+                    except ValueError:
+                        pass
+        except FileNotFoundError:
+            pass
+    return rows
+
+
+def _http():
+    """urllib.request is loaded on the first call out: most runs only ask whether a service is on"""
+    importlib.import_module("urllib.request")
+
+
+def call(service, url, sent, headers=None, body=None, timeout=20, raw=False, opted=False, method=None):
+    """the only way this helper reaches the network over HTTP"""
+    _http()
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k):
+            return None   # a redirect must not carry a token or data to another host
+
+    conf = settings()[0]
+    if opted and switch_key(service) not in conf:     # asked for on this command line; "off" and offline still block
+        conf = dict(conf, **{switch_key(service): "on"})
+    ok, why = allowed(service, conf)
+    if not ok:
+        raise PermissionError(why)
+    u = urllib.parse.urlsplit(url)
+    local = u.hostname in LOOPBACK
+    if u.scheme != "https" and not (u.scheme == "http" and (local or service == "ai-remote")):
+        raise ValueError("only https addresses are used outside this machine")
+    handlers = [NoRedirect] + ([urllib.request.ProxyHandler({})] if local else [])
+    req = urllib.request.Request(url, data=None if body is None else json.dumps(body).encode(), headers=headers or {}, method=method)
+    record(service, u.hostname or "?", sent)
+    with urllib.request.build_opener(*handlers).open(req, timeout=timeout) as r:
+        data = r.read(8 * 1024 * 1024 + 1)
+    if len(data) > 8 * 1024 * 1024:
+        raise ValueError("the answer was larger than 8 MB")
+    return data if raw else json.loads(data.decode("utf-8"))   # raw: some receivers answer "ok", not JSON
+
+
+def why_failed(e):
+    return "HTTP %d" % e.code if isinstance(e, urllib.error.HTTPError) else str(e)[:100]
+
+
+# ---------------------------------------------------------------- Cloudflare, read only
+
+def check_cloudflare(run):
+    token, zone = os.environ.get("VORWATCH_CF_API_TOKEN", ""), os.environ.get("VORWATCH_CF_ZONE_ID", "")
+    if not token or not re.match(r"^\w+$", zone):
+        run.err("cloud", "set VORWATCH_CF_API_TOKEN (read-only) and VORWATCH_CF_ZONE_ID")
+        return
+    base = os.environ.get("VORWATCH_CF_API_BASE") or "https://api.cloudflare.com/client/v4"
+    if urllib.parse.urlsplit(base).hostname not in LOOPBACK + ("api.cloudflare.com",):
+        run.err("cloud", "the Cloudflare address was changed to another host, so the token was not sent")
+        return
+
+    def get(path, label, missing_ok=False):
+        try:
+            d = call("cf-posture", "%s/zones/%s/%s" % (base, zone, path), "token and zone id, to read " + label,
+                     {"Authorization": "Bearer " + token})
+            if not d.get("success"):
+                raise ValueError("Cloudflare refused the request")
+            return d["result"]
+        except urllib.error.HTTPError as e:
+            if missing_ok and e.code == 404:
+                return {}
+            run.err("cloud", "%s could not be read (%s)" % (label, why_failed(e)))
+        except (OSError, ValueError, KeyError, AttributeError) as e:
+            run.err("cloud", "%s could not be read (%s)" % (label, why_failed(e)))
+
+    def setting(name):
+        r = get("settings/" + name, name)
+        return r.get("value") if r else None
+
+    where = "cloudflare zone " + zone[:8]
+    mode = setting("ssl")
+    if mode in ("off", "flexible"):
+        run.find("cloud", "HIGH", where, "SSL mode is %s" % mode, "traffic to your server is not encrypted", "set SSL/TLS to Full (strict)")
+    elif mode == "full":
+        run.find("cloud", "LOW", where, "SSL mode is full, not strict", "the server certificate is not verified", "set SSL/TLS to Full (strict)")
+    if setting("min_tls_version") in ("1.0", "1.1"):
+        run.find("cloud", "MEDIUM", where, "old TLS versions are allowed", "they have known weaknesses", "set the minimum TLS version to 1.2")
+    if setting("always_use_https") == "off":
+        run.find("cloud", "MEDIUM", where, "plain HTTP is not redirected", "visitors can be read on the way", "turn on Always Use HTTPS")
+    rules = get("rulesets/phases/http_request_firewall_custom/entrypoint", "firewall rules", missing_ok=True)
+    if rules is not None and not [r for r in rules.get("rules") or [] if r.get("enabled", True)]:
+        run.find("cloud", "LOW", where, "no custom firewall rule is on", "admin paths and bad traffic reach your server",
+                 "add rules for login and admin addresses")
+    for r in get("dns_records?per_page=100", "DNS records") or []:
+        if r.get("type") in ("A", "AAAA", "CNAME") and r.get("proxiable") and not r.get("proxied"):
+            run.find("cloud", "LOW", str(r.get("name")), "DNS record is not proxied", "it shows your server address and skips the firewall",
+                     "turn on the proxy unless the name must be direct")
+    run.stats.append("Cloudflare zone settings, custom firewall rules and the first 100 DNS records")
+
+
+# ---------------------------------------------------------------- certificate transparency
+
+def domains(run, variable):
+    found = []
+    for d in os.environ.get(variable, "").replace(",", " ").split():
+        if re.match(r"^(?=.{4,253}$)([a-z0-9\-]{1,63}\.)+[a-z]{2,63}$", d.lower()):
+            found.append(d.lower())
+        else:
+            run.err("cloud", "%s is not a domain name" % vwp.clean(d)[:60])
+    if not found:
+        run.err("cloud", "set %s to your domain name(s)" % variable)
+    return found
+
+
+def check_ct(run):
+    base = os.environ.get("VORWATCH_CT_BASE") or "https://crt.sh/"
+    known = set(os.environ.get("VORWATCH_CT_KNOWN", "").lower().replace(",", " ").split())
+    for domain in domains(run, "VORWATCH_DOMAINS"):
+        try:
+            rows = call("ct", base + "?" + urllib.parse.urlencode({"q": "%." + domain, "output": "json", "exclude": "expired"}),
+                        "domain name " + domain, timeout=40)
+            names = {n.strip().lower() for r in rows for n in str(r.get("name_value", "")).split("\n")}
+        except (OSError, ValueError, AttributeError, TypeError) as e:
+            run.err("cloud", "certificates for %s could not be looked up (%s)" % (domain, why_failed(e)))
+            continue
+        for name in sorted(names):
+            if (name == domain or name.endswith("." + domain)) and name not in known | {domain, "www." + domain}:
+                run.find("cloud", "LOW", name, "a certificate exists for a name you did not list",
+                         "a forgotten or unexpected host can be found by anyone",
+                         "add it to VORWATCH_CT_KNOWN if it is yours, else find out who made it")
+        run.stats.append("certificates for %s: %d name(s)" % (domain, len(names)))
+
+
+# ---------------------------------------------------------------- DNS mail records
+
+def resolver():
+    cfg = os.environ.get("VORWATCH_DNS_SERVER", "")
+    if cfg:
+        host, _, port = cfg.partition(":")
+        return host, int(port or 53)
+    with open("/etc/resolv.conf") as f:
+        for line in f:
+            m = re.match(r"^nameserver\s+([\d.]+)", line)
+            if m:
+                return m.group(1), 53
+    raise OSError("no DNS server found (set VORWATCH_DNS_SERVER)")
+
+
+def txt_records(name):
+    """TXT strings for name; [] when there are none; OSError when the question could not be answered"""
+    qid = random.SystemRandom().randrange(65536)
+    q = struct.pack(">HHHHHH", qid, 0x0100, 1, 0, 0, 1)
+    q += b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\0" + struct.pack(">HH", 16, 1)
+    q += b"\0" + struct.pack(">HHIH", 41, 4096, 0, 0)   # EDNS: allow a large answer
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.settimeout(6)
+        s.connect(resolver())
+        s.send(q)
+        data = s.recv(4096)
+
+    def skip(pos):
+        while data[pos]:
+            if data[pos] & 0xC0:
+                return pos + 2
+            pos += data[pos] + 1
+        return pos + 1
+
+    try:
+        rid, flags, qd, an = struct.unpack(">HHHH", data[:8])
+        if rid != qid or flags & 0x0200 or (flags & 15) not in (0, 3):
+            raise OSError("the DNS answer was cut off or an error")
+        pos, out = 12, []
+        for _ in range(qd):
+            pos = skip(pos) + 4
+        for _ in range(an):
+            pos = skip(pos)
+            kind, _, _, size = struct.unpack(">HHIH", data[pos:pos + 10])
+            pos += 10
+            if kind == 16:
+                i, parts = pos, []
+                while i < pos + size:
+                    parts.append(data[i + 1:i + 1 + data[i]])
+                    i += data[i] + 1
+                out.append(b"".join(parts).decode("utf-8", "replace"))
+            pos += size
+        return out
+    except (IndexError, struct.error):
+        raise OSError("the DNS answer could not be read")
+
+
+def check_dns(run):
+    for domain in domains(run, "VORWATCH_MAIL_DOMAINS"):
+        try:
+            record("dns-mail", "DNS resolver", "TXT question for %s and _dmarc.%s" % (domain, domain))
+            spf = [t for t in txt_records(domain) if t.lower().startswith("v=spf1")]
+            dmarc = [t for t in txt_records("_dmarc." + domain) if t.lower().startswith("v=dmarc1")]
+        except OSError as e:
+            run.err("cloud", "DNS records of %s could not be read (%s)" % (domain, str(e)[:80]))
+            continue
+        fake = "others can send mail that looks like yours"
+        if not spf:
+            run.find("cloud", "MEDIUM", domain, "no SPF record", fake, "publish a v=spf1 record ending in -all or ~all")
+        elif len(spf) > 1 or re.search(r"(^|\s)[+?]?all\b", spf[0]):
+            run.find("cloud", "MEDIUM", domain, "the SPF record does not restrict senders", fake, "keep one record ending in -all or ~all")
+        if not dmarc:
+            run.find("cloud", "MEDIUM", domain, "no DMARC record", fake, "publish _dmarc with p=quarantine or p=reject")
+        elif re.search(r"(?i)\bp\s*=\s*none\b", dmarc[0]):
+            run.find("cloud", "LOW", domain, "DMARC only watches (p=none)", fake, "move to p=quarantine once reports look right")
+        run.stats.append("mail records of " + domain)
+
+
+# ---------------------------------------------------------------- AI explanation
+
+def redact(text):
+    """remove secrets, addresses and folder names before anything goes to a model"""
+    for pattern, repl in (
+            (r"-----BEGIN[\s\S]*?(-----END[^-]*-----|$)", "[key]"),
+            (r"(?i)\b(?:[a-z][a-z0-9+.\-]*)://[^\s\"']+", "[url]"),
+            (r"(?i)\b(authorization|bearer|password|passwd|secret|token|api[_-]?key)(\s*[:=]\s*|\s+)(?=\S*\d)\S{6,}", r"\1 [secret]"),
+            (r"\b(?:AKIA[0-9A-Z]{16}|gh[pousr]_\w{20,}|github_pat_\w{20,}|glpat-[\w\-]{16,}|xox[baprs]-[\w\-]{8,}|[sr]k_live_\w{16,}|sk-[\w\-]{20,}|AIza[\w\-]{30,}|eyJ[\w\-]+\.[\w\-.]+)", "[secret]"),
+            (r"[\w.+\-]+@[\w\-]+\.[\w.\-]+", "[email]"),
+            (r"\b\d{1,3}(?:\.\d{1,3}){3}\b|\b(?:[0-9a-fA-F]{1,4}:){4,7}[0-9a-fA-F]{1,4}\b", "[ip]"),
+            (r"(?:[A-Za-z]:)?(?:[\\/][\w.@\-]+){2,}[\\/]?", "[path]"),
+            (r"\b(?:[\w\-]+\.)+(?:com|net|org|io|dev|app|co|uk|au|de|local|internal)\b", "[host]"),
+            (r"\b(?=[\w+\-]*\d)(?=[\w+\-]*[A-Za-z])[\w+\-]{24,}={0,2}", "[long value]")):
+        text = re.sub(pattern, repl, text)
+    return text
+
+
+def prompt_for(path, number):
+    with open(path, encoding="utf-8", errors="replace") as f:
+        rows = [l.rstrip("\n").split("\t") for l in f if l.startswith("FIND\t")]
+    if not 1 <= number <= len(rows) or len(rows[number - 1]) < 7:
+        raise ValueError("there is no finding number %d that can be explained" % number)
+    r = rows[number - 1]   # check, severity, where (never sent), what, why, fix
+    fields = (("check", r[1]), ("severity", r[2]), ("finding", r[4]), ("why", r[5]), ("suggested fix", r[6]))
+    return "Explain this server security finding in plain words and give safe fix steps.\n" + \
+        "\n".join("%s: %s" % (k, redact(v)) for k, v in fields)
+
+
+def explain(path, number, dry):
+    prompt = prompt_for(path, number)
+    if dry:
+        print(prompt)
+        return
+    url = os.environ.get("VORWATCH_AI_URL") or "http://127.0.0.1:11434/v1/chat/completions"
+    local = urllib.parse.urlsplit(url).hostname in LOOPBACK
+    conf = settings()[0]
+    for name in ["ai"] + ([] if local else ["ai-remote"]):
+        ok, why = allowed(name, conf)
+        if not ok:
+            raise PermissionError(why)
+    headers = {"Content-Type": "application/json"}
+    if os.environ.get("VORWATCH_AI_KEY"):
+        headers["Authorization"] = "Bearer " + os.environ["VORWATCH_AI_KEY"]
+    d = call("ai" if local else "ai-remote", url, "one redacted finding (%d characters)" % len(prompt), headers,
+             {"model": os.environ.get("VORWATCH_AI_MODEL", "llama3.2"), "messages": [{"role": "user", "content": prompt}],
+              "stream": False}, timeout=120)
+    text = d["choices"][0]["message"]["content"]
+    print("Written by your model, so check it before acting:")
+    print(re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", str(text))[:6000])   # no terminal control codes
+
+
+# ---------------------------------------------------------------- commands
+
+def registry(conf):
+    return [{"service": n, "on": enabled(n, conf), "effective": allowed(n, conf)[0], "new": v[1], "to": v[2], "sends": v[3], "when": v[4],
+             "enforced": "by vorwatch before each call, and recorded"}
+            for n, v in SERVICES.items()]
+
+
+def env_lines(conf):
+    return ["%s=%s" % (k, shlex.quote(v)) for n, s in SERVICES.items() if not allowed(n, conf)[0] for k, v in s[5].items()]
+
+
+def self_test():
+    off = {"VORWATCH_OFFLINE": "true", "VORWATCH_CLOUD_CT": "on"}
+    if allowed("ct", off)[0] or allowed("os-cve", off)[0]:
+        return "offline mode did not block a call"
+    if any(v[0] for v in SERVICES.values() if v[1]):
+        return "a new service is on by default"
+    fake = "tok" + "en=abc123def456 at 10.1.2.3 in /srv/app/x.js for a@b.com"
+    if re.search(r"abc123|10\.1\.2\.3|/srv|a@b", redact(fake)):
+        return "redaction let something through"
+
+
+CHECKS = {"cloudflare": ("cf-posture", check_cloudflare), "ct": ("ct", check_ct), "dns": ("dns-mail", check_dns)}
+
+
+def main(argv):
+    for stream in (sys.stdout, sys.stderr):   # a model's answer may hold characters this terminal or pipe cannot
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
+    cmd, rest = (argv[0], argv[1:]) if argv else ("list", [])
+    conf, problem = settings()
+    if problem:
+        sys.stderr.write(problem + "\n")
+    as_json = "--json" in rest
+    if cmd == "list":
+        rows = registry(conf)
+        if as_json:
+            print(json.dumps({"offline": offline(conf), "services": rows}, indent=1))
+        else:
+            print("offline mode: %s" % ("on (nothing goes out)" if offline(conf) else "off"))
+            for r in rows:
+                print("  %-15s %-3s to %s; sends %s; %s%s" % (r["service"], "on" if r["on"] else "off", r["to"], r["sends"], r["when"],
+                                                          "  (new, off unless you turn it on)" if r["new"] else ""))
+    elif cmd in ("on", "off") and len(rest) == 1 and rest[0] in SERVICES:
+        set_value(switch_key(rest[0]), cmd)
+        print("%s is now %s" % (rest[0], cmd))
+    elif cmd == "offline" and rest[:1] in (["on"], ["off"]):
+        set_value("VORWATCH_OFFLINE", "true" if rest[0] == "on" else "false")
+        print("offline mode is now " + rest[0])
+    elif cmd == "ledger":
+        rows = ledger()
+        print(json.dumps(rows, indent=1) if as_json else
+              "\n".join("%s  %-12s %s  sent: %s" % (r["time"], r["service"], r["to"], r["sent"]) for r in rows) or "no calls recorded")
+    elif cmd == "is-offline":
+        return 0 if offline(conf) else 3
+    elif cmd == "env":
+        print("\n".join(env_lines(conf)))
+    elif cmd == "allowed" and len(rest) == 1 and rest[0] in SERVICES:
+        return 0 if allowed(rest[0], conf)[0] else 3
+    elif cmd == "gate" and len(rest) == 1 and rest[0] in SERVICES:
+        if not allowed(rest[0], conf)[0]:
+            return 3
+        record(rest[0], SERVICES[rest[0]][2], SERVICES[rest[0]][3])
+    elif cmd in CHECKS:
+        def scan(run):
+            ok, why = allowed(CHECKS[cmd][0])
+            if ok:
+                CHECKS[cmd][1](run)
+            else:   # switched off is a choice, not a failure
+                run.stats.append("not run: " + why)
+        vwp.main("cloud", self_test, scan)
+    elif cmd == "explain" and rest:
+        try:
+            explain(rest[0], int(rest[rest.index("--number") + 1]) if "--number" in rest[:-1] else 1, "--dry-run" in rest)
+        except (OSError, ValueError, KeyError, IndexError, TypeError) as e:
+            sys.stderr.write("could not explain: %s\n" % why_failed(e))
+            return 1
+    else:
+        sys.stderr.write(__doc__)
+        return 2
+    return 0
+
+
+# vorwatch-engines: a scanner you installed may download Terraform modules; off until turned on
+SERVICES["engine-modules"] = (False, True, "the module sources named in your Terraform files",
+                              "requests for the remote modules, made by your Trivy", "when a check reads Terraform with remote modules", {})
+
+# vorwatch-keycheck: sends a found key to its own provider; off until turned on
+SERVICES["key-check"] = (False, True, "the provider that issued each key", "a key found in your files, to its own provider only",
+                         "only when you run vorwatch-keycheck", {})
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""vorwatch-notify-chat: alerts (standard input, one per line) to Discord, Microsoft Teams, ntfy and PagerDuty.
+
+  vorwatch-notify-chat [--test]
+  vorwatch-notify-chat on|off discord|teams|ntfy|pagerduty
+
+Each channel is off until turned on and set up with your own address or key:
+  VORWATCH_DISCORD_WEBHOOK_URL
+  VORWATCH_TEAMS_WEBHOOK_URL        a Teams "Workflows" webhook address
+  VORWATCH_NTFY_URL                 https://server/topic ; optional VORWATCH_NTFY_TOKEN
+  VORWATCH_PAGERDUTY_ROUTING_KEY    Events API v2 integration key (urgent alerts only)
+VORWATCH_NOTIFY_LEVEL: urgent (default) or all. VORWATCH_NOTIFY_NAME: what to call this server (default "server").
+Addresses, paths, e-mail and IP addresses and secrets are redacted from alert text before it leaves.
+Every call is written to the outbound ledger first. Offline mode blocks all of them.
+"""
+import hashlib
+import importlib.machinery
+import importlib.util
+import os
+import re
+import sys
+import urllib.error
+import urllib.parse
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.realpath(__file__))
+
+
+def _cloud():
+    for d in (os.environ.get("VORWATCH_BIN"), HERE, os.path.join(HERE, "..", "..", "package", "bin"), "/usr/local/bin", "/usr/bin"):
+        if d and os.path.isfile(os.path.join(d, "vorwatch-cloud")):
+            loader = importlib.machinery.SourceFileLoader("vwc", os.path.join(d, "vorwatch-cloud"))
+            module = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwc", loader))
+            loader.exec_module(module)
+            return module
+    raise SystemExit("vorwatch-notify-chat: vorwatch-cloud was not found (set VORWATCH_BIN)")
+
+
+vwc = _cloud()
+NEW = {
+    "discord": "your Discord webhook",
+    "teams": "your Microsoft Teams workflow webhook",
+    "ntfy": "your ntfy server",
+    "pagerduty": "events.pagerduty.com",
+}
+# (on by default, new, to whom, what is sent, when, script settings): added here until vorwatch-cloud lists them itself
+for _name, _to in NEW.items():
+    vwc.SERVICES.setdefault(_name, (False, True, _to, "redacted alert text and the name you chose", "when there are alerts", {}))
+
+URGENT = re.compile(r"CRITICAL|threat blocklist|KNOWN-BAD IP|Critical file hash|Rootkit scan|Known Exploited")
+JSON = {"Content-Type": "application/json", "User-Agent": "vorwatch"}
+PAGERDUTY = ("https://events.pagerduty.com/v2/enqueue", "https://events.eu.pagerduty.com/v2/enqueue")
+
+
+def env(name):
+    return os.environ.get(name, "").strip()
+
+
+def clean(line):
+    line = vwc.redact(re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", " ", line)[:500])
+    return line.replace("](", "] (")   # no disguised links where Markdown is read
+
+
+def discord(name, alerts):
+    url = env("VORWATCH_DISCORD_WEBHOOK_URL")
+    if not url:
+        return None
+    text = ("Vorwatch on %s\n%s" % (name, "\n".join(alerts)))[:2000]
+    return [(url, {"content": text, "allowed_mentions": {"parse": []}}, {})]
+
+
+def teams(name, alerts):
+    url = env("VORWATCH_TEAMS_WEBHOOK_URL")
+    if not url:
+        return None
+    blocks = [{"type": "TextBlock", "weight": "Bolder", "wrap": True, "text": "Vorwatch on " + name}]
+    blocks += [{"type": "TextBlock", "wrap": True, "text": a} for a in alerts[:20]]
+    if len(alerts) > 20:
+        blocks.append({"type": "TextBlock", "wrap": True, "text": "%d more not shown" % (len(alerts) - 20)})
+    card = {"$schema": "http://adaptivecards.io/schemas/adaptive-card.json", "type": "AdaptiveCard",
+            "version": "1.2", "body": blocks}
+    return [(url, {"type": "message", "attachments": [
+        {"contentType": "application/vnd.microsoft.card.adaptive", "contentUrl": None, "content": card}]}, {})]
+
+
+def ntfy(name, alerts):
+    url, token = env("VORWATCH_NTFY_URL"), env("VORWATCH_NTFY_TOKEN")
+    if not url:
+        return None
+    u = urllib.parse.urlsplit(url)
+    base, _, topic = u.path.rstrip("/").rpartition("/")
+    if not re.match(r"^[-_A-Za-z0-9]{1,64}$", topic) or u.query:
+        raise ValueError
+    # JSON publishing goes to the server's root address, with the topic in the body
+    root = urllib.parse.urlunsplit((u.scheme, u.netloc, base + "/", "", ""))
+    body = {"topic": topic, "title": "Vorwatch on " + name, "message": "\n".join(alerts)[:3500],
+            "priority": 4 if any(a.startswith(MARK) for a in alerts) else 3}
+    return [(root, body, {"Authorization": "Bearer " + token} if token else {})]
+
+
+MARK = "[urgent] "   # urgency is judged before redaction and carried on the line
+
+
+def pagerduty(name, alerts):
+    key = env("VORWATCH_PAGERDUTY_ROUTING_KEY")
+    if not key:
+        return None
+    url = env("VORWATCH_PAGERDUTY_URL") or PAGERDUTY[0]
+    if not re.match(r"^\w{32}$", key) or (url not in PAGERDUTY and urllib.parse.urlsplit(url).hostname not in vwc.LOOPBACK):
+        raise ValueError
+    out = []
+    for alert in [a for a in alerts if a.startswith(MARK)][:10]:
+        # the same alert keeps one incident; Vorwatch never resolves or acknowledges
+        dedup = "vorwatch-" + hashlib.sha256((name + "\0" + alert).encode("utf-8", "replace")).hexdigest()[:32]
+        out.append((url, {"routing_key": key, "event_action": "trigger", "dedup_key": dedup,
+                          "payload": {"summary": ("Vorwatch: " + alert[len(MARK):])[:1024], "source": name,
+                                      "severity": "critical"}}, {}))
+    return out
+
+
+CHANNELS = (("discord", discord), ("teams", teams), ("ntfy", ntfy), ("pagerduty", pagerduty))
+
+
+def main(argv):
+    if len(argv) == 2 and argv[0] in ("on", "off") and argv[1] in NEW:
+        vwc.set_value(vwc.switch_key(argv[1]), argv[0])
+        print("%s is now %s" % (argv[1], argv[0]))
+        return 0
+    if argv not in ([], ["--test"]):
+        sys.stderr.write(__doc__)
+        return 2
+    if argv:
+        lines = ["CRITICAL: test message from Vorwatch"]
+    else:
+        lines = [l for l in sys.stdin.buffer.read().decode("utf-8", "replace").split("\n") if l.strip()]
+        if env("VORWATCH_NOTIFY_LEVEL") != "all":
+            lines = [l for l in lines if URGENT.search(l)]
+    alerts = [(MARK if URGENT.search(l) else "") + clean(l) for l in lines]
+    if not alerts:
+        return 0
+    name = re.sub(r"[^\w .-]", "", env("VORWATCH_NOTIFY_NAME"))[:60] or "server"
+    failed = 0
+    for service, build in CHANNELS:
+        ok, why = vwc.allowed(service)
+        if not ok:
+            if argv:
+                print("%s: %s" % (service, why))
+            continue
+        try:
+            requests = build(name, alerts)
+            if requests is None:
+                if argv:
+                    print("%s: not set up" % service)
+                continue
+            for url, body, extra in requests:
+                vwc.call(service, url, "%d redacted alert(s)" % len(alerts), dict(JSON, **extra), body, raw=True)
+            if requests:
+                print("%s: sent" % service)
+        except Exception as e:   # one channel failing must not stop the others
+            # only the kind of error: library messages can quote the address, which holds a secret
+            why = "HTTP %d" % e.code if isinstance(e, urllib.error.HTTPError) else type(e).__name__
+            sys.stderr.write("vorwatch-notify-chat: %s failed (%s); check its settings\n" % (service, why))
+            failed = 1
+    return failed
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # file, advisory and model text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

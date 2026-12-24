@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""vorwatch-markup: places where a value is written into a page without escaping, in templates (ERB, HAML, Twig, Blade,
+EJS, Vue, PHP pages) and in code that puts HTML together. No request has to be traced: the rules look at how the page
+is written. Text in, [(rule, line)] out; nothing is run."""
+import re
+import sys
+
+# a call that makes a value safe for a page, under the names projects commonly give it
+SAFE = re.compile(r"(?<![$@\w])(?:h|e|j|t|u|__|_e|trans|trans_choice|lang|csrf\w*|json_encode|JSON\.stringify|intval|count|number_format|"
+                  r"urlencode|rawurlencode|encodeURIComponent|CGI\.escape\w*|[\w$]*(?:[Ee]scape|[Ee]ncode|[Ss]aniti[sz]e|[Pp]urif|"
+                  r"[Pp]urify|[Ee]sc_)\w*|esc\w*|[Xx]ss\w*|clean|strip_tags|sanitize|htmlspecialchars|htmlentities|wp_kses\w*)\s*(?:\(|(?=\s+[$@\w\"']))"
+                  r"|\|\s*(?:e|escape|purify|sanitize\w*|json_encode|striptags)\b|::(?:escape|encode|clean)\w*\(|\(int\)|\.to_i\b|\.to_json\b")
+# names whose value is markup the framework itself produced
+MARKUP = re.compile(r"(?i)\b(?:\$slot|yield|render\w*|include|partial|content_for|paginat\w*|links\(\)|form_\w+|Form::|Html::|svg|icon\w*|"
+                    r"csrf_field|method_field|wp_nonce_field|get_template_part|the_content)\b|\$slot\b|->render\b")
+NUMBER = re.compile(r"(?i)(?:^|_|->|\.|\[['\"]?|\$|@)(?:id|ids|count|total|num|number|index|idx|i|page|year|size|width|height|rowid)['\"\]]*$")
+ESCAPES_HERE = {
+    "erb": re.compile(r"<%=\s*(?:h\b|escape_html\b|ERB::Util|CGI\.escapeHTML|Rack::Utils\.escape)"),
+    "php": re.compile(r"(?:<\?=|\becho\b)[^;\n]*\b(?:htmlspecialchars|htmlentities|esc_html|esc_attr|esc_url|e)\s*\("),
+}
+HTML_TAG = re.compile(r"<(?:a|div|span|p|li|ul|td|tr|th|table|img|input|option|select|button|label|h[1-6]|b|i|em|strong|script|iframe|"
+                      r"form|textarea|svg|code|pre)(?=[\s>/\"'`])", re.I)
+RUBY_DATA = re.compile(r"params\b|cookies\b|request\.|@\w+|\b\w+\.(?:name|title|description|message|homepage|url|comment|body|label|"
+                       r"email|author|summary|content|value|text)\b|^\w+$")
+
+
+def line_of(text, at):
+    return text.count("\n", 0, at) + 1
+
+
+def bare(expr):
+    """the expression without its quoted text (interpolations are kept)"""
+    return re.sub(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\#$]|\\.|[#$](?!\{))*\"", "''", expr)
+
+
+def open_value(expr):
+    """does this expression put a value on the page that nothing has made safe?"""
+    b = bare(expr)
+    return bool(re.search(r"[$@]\w|#\{|\bparams\b|\$\{|\b[a-z_]\w*\.\w+", b)) and not SAFE.search(b) and not MARKUP.search(b)
+
+
+def blade(text):
+    for m in re.finditer(r"\{!!(.*?)!!\}", text, re.S):
+        if open_value(m.group(1)):
+            yield line_of(text, m.start())
+
+
+def twig(text):
+    for m in re.finditer(r"\{\{((?:(?!\}\}).)*?)\|\s*raw\b((?:(?!\}\}).)*?)\}\}", text, re.S):
+        if not SAFE.search(re.sub(r"\|\s*trans\b", "", m.group(1))) and not MARKUP.search(m.group(1)) and not re.match(r"\s*(?:'[^']*'|\"[^\"]*\")\s*$", m.group(1)):
+            yield line_of(text, m.start())
+
+
+def erb(text):
+    manual = bool(ESCAPES_HERE["erb"].search(text))      # a view that escapes by hand has no automatic escaping
+    for m in re.finditer(r"<%(={1,2})(.*?)-?%>", text, re.S):
+        raw, expr = len(m.group(1)) == 2, m.group(2).strip()
+        forced = raw or bool(re.search(r"\.html_safe\b|^raw\b", expr))
+        if forced and open_value(re.sub(r"\.html_safe\b|^raw\b", "", expr)):
+            yield line_of(text, m.start())
+            continue
+        if not manual or SAFE.search(bare(expr)):
+            continue
+        if re.search(r"\bparams\[", expr) or re.match(r"@\w+(?:\[[^\]]*\]|\.(?:name|title|message|description|queue)\b)*$", expr):
+            if not NUMBER.search(expr):
+                yield line_of(text, m.start())
+
+
+def haml(text):
+    for n, line in enumerate(text.split("\n"), 1):
+        m = re.match(r"\s*(?:[%.#][\w:-]+)*(?:\{[^}]*\}|\([^)]*\))?\s*!=\s*(.+)", line)
+        if m and open_value(m.group(1)):
+            yield n
+        else:
+            m = re.search(r"=\s*(.+?)\.html_safe\b", line)
+            if m and open_value(m.group(1)):
+                yield n
+
+
+def ejs(text):
+    for m in re.finditer(r"<%-(.*?)-?%>", text, re.S):
+        e = m.group(1).strip()
+        if not re.match(r"include\b|body\b|['\"]", e) and not SAFE.search(e) and not MARKUP.search(e):
+            yield line_of(text, m.start())
+
+
+def vue(text):
+    for m in re.finditer(r"\bv-html\s*=\s*\"([^\"]*)\"", text):
+        if not re.search(r"(?i)sanitiz|purif|escape|\$t\(|^'[^']*'$|icon|svg", m.group(1)):
+            yield line_of(text, m.start())
+
+
+def php_page(text):
+    """a page that escapes some of what it prints, and not this"""
+    if "<" not in text or not ESCAPES_HERE["php"].search(text):
+        return
+    done = set(re.findall(r"(\$\w+)\s*=\s*(?:htmlspecialchars|htmlentities|esc_\w+|e|intval|urlencode)\s*\(", text))
+    done |= set(re.findall(r"(\$\w+)\s*=\s*(?:\(int\)|\d|count\()", text))
+    for m in re.finditer(r"(?:<\?=|<\?php\s+echo\b)\s*(.*?)\s*;?\s*\?>", text, re.S):
+        e = m.group(1)
+        if re.match(r"\$\w+(?:->\w+|\[\s*['\"]?\w+['\"]?\s*\])*$", e) and e not in done and not NUMBER.search(e) \
+                and not re.search(r"(?i)html|icon|class|style|checked|selected|disabled", e):
+            yield line_of(text, m.start())
+
+
+def php_attr(text):
+    """a variable printed straight into an attribute, or joined into HTML"""
+    for m in re.finditer(r"\b(?:value|href|src|content|title|alt|action)=\\?[\"'](?:<\?=|<\?php\s+echo\b)\s*(\$[\w>\[\]'\"-]+?(?:\(\))?)\s*;?\s*\?>", text):
+        if not NUMBER.search(m.group(1)) and not re.search(r"(?i)url\b|nonce|token|path", m.group(1)):
+            yield line_of(text, m.start())
+    yield from joined(text, PHP_PUT)
+
+
+def ruby_code(text):
+    """markup put together by hand in Ruby code that is marked safe or escapes elsewhere"""
+    if not re.search(r"\.html_safe\b|\bescape_?[Hh][Tt][Mm][Ll]|\bh\(|content_type[^\n]*html", text):
+        return
+    for n, line in enumerate(text.split("\n"), 1):
+        if line.lstrip().startswith("#") or not HTML_TAG.search(line) and not re.search(r"\b(?:href|title|value|src)=\\?[\"']#\{", line):
+            continue
+        for e in re.findall(r"#\{((?:[^{}]|\{[^{}]*\})*)\}", line):
+            if RUBY_DATA.search(e.strip()) and not SAFE.search(e) and not MARKUP.search(e) and not NUMBER.search(e) \
+                    and not re.search(r"(?i)html|class|path|url_for", e):
+                yield n
+                break
+
+
+# a value name that usually holds words or addresses people typed
+WORDS = r"(?:name|title|label|text|message|msg|description|desc|comment|content|value|url|href|src|link|alt|email|query|keyword|err|error|key)"
+# >value< or attr="value" in a string that is HTML: template literal, concatenation (JavaScript and PHP)
+JS_PUT = (re.compile(r"(?:>|\b(?:href|src|title|value|alt|content|data-[\w-]+)=\\?[\"']?)\$\{\s*(?P<e>[^{}]*)\}"),
+          re.compile(r"(?:>|\b(?:href|src|title|value|alt|content|data-[\w-]+)=\\?[\"'])['\"`]\s*\+\s*(?P<e>[\w$.\[\]'\"()]+?)\s*\+\s*['\"`]"))
+PHP_PUT = (re.compile(r"(?:>|\b(?:href|src|title|value|alt|content|data-[\w-]+)=\\?[\"'])['\"]\s*\.\s*(?P<e>\$?[\w:>$\[\]'\"()-]+?)\s*\.\s*['\"]"),)
+NAMED = re.compile(r"(?i)(?:^|[.\[_$>'\"])(?:get)?\w*?" + WORDS + r"(?:\(\))?['\"]?\]?$")
+
+
+def joined(text, patterns):
+    """a value joined into HTML by hand"""
+    for pat in patterns:
+        for m in pat.finditer(text):
+            e = m.group("e").strip()
+            start = text.rfind("\n", 0, m.start()) + 1
+            before = text[start:m.start() + 1]
+            if NAMED.search(e) and not SAFE.search(e) and not MARKUP.search(e) and not re.match(r"[A-Z_]+$|['\"]", e) \
+                    and (HTML_TAG.search(text[max(0, start - 200):m.end() + 100])) and not re.search(r"console\.|throw |Error\(", before):
+                yield line_of(text, m.start())
+
+
+def js_code(text):
+    """markup given to the page from values"""
+    for m in re.finditer(r"dangerouslySetInnerHTML\s*=\s*\{\s*\{\s*__html\s*:\s*([^}\n]+)", text):
+        e = m.group(1).strip()
+        if not re.search(r"(?i)sanitiz|purif|escape|JSON\.stringify|^['\"`][^$]*$|^[A-Z_]+\b|css|style|svg|icon", e):
+            yield line_of(text, m.start())
+    yield from joined(text, JS_PUT)
+    escapes = re.search(r"(?i)\bescape_?html\w*\s*\(|\bsanitiz\w*\s*\(|\bDOMPurify\b|\bescapeXml\s*\(", text)
+    sinks = r"\.(?:inner|outer)HTML\s*\+?=(?!=)\s*|\.insertAdjacentHTML\(\s*['\"]\w+['\"]\s*,\s*"
+    for m in re.finditer(sinks, text):
+        rest = text[m.end():m.end() + 400]
+        e = re.split(r";|\n(?!\s*[+.?:'\"`<])", rest, maxsplit=1)[0].strip()
+        if SAFE.search(e) or re.match(r"(?:''|\"\"|``|['\"][^'\"\n]*['\"]\s*\)?$)", e):
+            continue
+        built = re.search(r"\$\{|['\"]\s*\+\s*[A-Za-z_]|[\w\])]\s*\+\s*['\"]", e)
+        if built and HTML_TAG.search(e):
+            yield line_of(text, m.start())
+    if not escapes:
+        return
+    for m in re.finditer(r"`(?:[^`\\]|\\.)*`", text):
+        s = m.group(0)
+        if not HTML_TAG.search(s):
+            continue
+        for h in re.finditer(r"\$\{\s*([\w$]+(?:\.[\w$]+)*\.(?:name|title|label|message|description|text|url|href|src|alt|value))\s*\}", s):
+            yield line_of(text, m.start() + h.start())
+
+
+def go_code(text):
+    for m in re.finditer(r"\btemplate\.(?:HTML|JS|HTMLAttr)\(", text):
+        e = text[m.end():m.end() + 200].split("\n")[0]
+        if not re.match(r"\s*(?:\"(?:[^\"\\]|\\.)*\"|`[^`]*`)\s*\)", e) and not re.search(r"(?i)escape|sanitiz|bluemonday|\.Sanitize|Marshal", e):
+            yield line_of(text, m.start())
+
+
+def checks(path):
+    p = path.lower()
+    if p.endswith(".blade.php"):
+        return (blade,)
+    for ends, found in ((".twig", (twig,)), (".erb", (erb,)), (".haml", (haml,)), (".ejs", (ejs,)), (".vue", (vue, js_code)),
+                        ((".php", ".phtml"), (php_page, php_attr)), (".rb", (ruby_code,)), (".go", (go_code,)),
+                        ((".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"), (js_code,))):
+        if p.endswith(ends):
+            return found
+    return ()
+
+
+def scan(text, path):
+    """[("xss-maybe", line)]. Every rule here is extra tier: no kind held up as mostly true when its findings were
+    read by hand, so none is shown by default."""
+    if len(text) > 600000 or len(text) / (text.count("\n") + 1) > 300:     # minified or generated
+        return []
+    return sorted({("xss-maybe", n) for check in checks(path) for n in check(text)}, key=lambda x: x[1])
+
+
+SAMPLES = (
+    ("a.blade.php", "<h1>{!! $title !!}</h1>", "<h1>{{ $title }}</h1>"),
+    ("a.twig", "{{ option|raw }}", "{{ option }}"),
+    ("a.erb", "<h1><%== @title %></h1>", "<h1><%= @title %></h1>"),
+    ("a.erb", "<b><%= h @a %></b>\n<i><%= params[:q] %></i>", "<b><%= h @a %></b>\n<i><%= h params[:q] %></i>"),
+    ("a.haml", "%p!= @body", "%p= @body"),
+    ("a.ejs", "<p><%- user.name %></p>", "<p><%= user.name %></p>"),
+    ("a.vue", "<div v-html=\"body\"></div>", "<div>{{ body }}</div>"),
+    ("a.php", "<b><?= e($a) ?></b>\n<i><?= $user->name ?></i>", "<b><?= e($a) ?></b>\n<i><?= e($user->name) ?></i>"),
+    ("a.js", "el.innerHTML = `<b>${name}</b>`;", "el.textContent = name;"),
+    ("a.go", "x := template.HTML(body)", "x := template.HTML(\"<br>\")"),
+)
+
+
+def self_test():
+    for path, bad, good in SAMPLES:
+        if not scan(bad, path):
+            return "the markup rules missed their planted problem (%s)" % path
+        if scan(good, path):
+            return "the markup rules flagged a clean example (%s)" % path
+    return None
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # file, advisory and model text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    problem = self_test()
+    if problem:
+        print("self-test failed: " + problem)
+        sys.exit(1)
+    for p in sys.argv[1:]:
+        with open(p, encoding="utf-8", errors="replace") as f:
+            for rule, n in scan(f.read(600001), p):
+                print("%s:%d\t%s" % (p, n, rule))

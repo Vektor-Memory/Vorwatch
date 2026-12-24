@@ -1,0 +1,318 @@
+#!/usr/bin/env python3
+"""vorwatch-rbflow: follows values through Ruby code (Rails, Sinatra, AWS Lambda), with vorwatch-flowcore."""
+import importlib.machinery
+import importlib.util
+import os
+import re
+import sys
+
+sys.dont_write_bytecode = True
+_l = importlib.machinery.SourceFileLoader("flowcore", os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-flowcore"))
+fc = importlib.util.module_from_spec(importlib.util.spec_from_loader("flowcore", _l))
+_l.exec_module(fc)
+
+COVERS = fc.RULES
+INFO = fc.INFO
+ALL = fc.RULES
+
+
+def _r(*names):
+    return frozenset(names)
+
+
+class Ruby(fc.Lang):
+    name = "ruby"
+    line_comment = ("#",)
+    source = re.compile(r"(?<![\w.:@])(?:params\b(?!\s*:(?!:))|cookies\b(?!\s*:(?!:))(?:\.(?:permanent|signed))*|request\.(?:params|env|headers|body|"
+                        r"query_string|path_info|fullpath|url|referer|referrer|user_agent|raw_post|query_parameters|request_parameters|cookies|GET|POST)\b)")
+    not_source = re.compile(r"\bcookies(?:\.permanent)?\.encrypted\b|\brequest\.env(?=\[\s*[\"']\s*(?!HTTP_))")
+    variable = re.compile(r"(?<![\w.:$@])@{0,2}[a-z_]\w*[?!]?(?![\w:(]|\s*=>)|(?<![\w.:$@])@{0,2}[a-z_]\w*(?=::)")
+    extensions = (".rb",)
+    defines = re.compile(r"(?m)^\s*def\s+(?:self\.)?([\w?!]+)")
+    constructor = "initialize"
+    scrub = re.compile(r"""\.presence_in\(|\.(?:gsub|delete|tr)!?\(\s*/\[\^(?:a-z|A-Z|0-9|\\w|\\d|_|\\-|-)+\]\+?/\w*\s*,\s*(?:''|"")\s*\)""")
+    guards = (
+        (re.compile(r"(?:\.include\?|\.member\?|\.key\?|\.exclude\?)\(?\s*(?P<x>@?[a-z_]\w*)\.(?:host|hostname|scheme)\b"), frozenset(("ssrf", "redirect"))),
+        (re.compile(r"(?:\.include\?|\.member\?|\.key\?|\.has_key\?|\.exclude\?)\(?\s*(?P<x>@?[a-z_]\w*)(?:\.to_s|\.to_sym|\.downcase)?(?![\w.\[(])"), ALL),
+        (re.compile(r"(?<![\w.:])(?P<x>@?[a-z_]\w*)(?:\.to_s)?\.in\?\("), ALL),
+        (re.compile(r"(?<![\w.:])(?P<x>@?[a-z_]\w*)(?:\.to_s)?(?:\s*(?:=~|!~)\s*|\.match\??\(\s*)/\\A(?:[^/\\]|\\.)*?\\[zZ]/"), ALL),
+        (re.compile(r"/\\A(?:[^/\\]|\\.)*?\\[zZ]/\w*(?:\.match\??\(|\s*===\s*)\s*(?P<x>@?[a-z_]\w*)"), ALL),
+        (re.compile(r"(?<![\w.:])(?P<x>@?[a-z_]\w*)(?:\.to_s)?\.start_with\?\("), frozenset(("file", "include"))),
+    )
+    keywords = frozenset("""alias and begin break case class def defined? do else elsif end ensure false for if in module next
+nil not or redo rescue retry return self super then true undef unless until when while yield puts print require
+require_relative attr_accessor raise lambda proc new""".split())
+    concat = re.compile(r"\+|#\{|<<|%|\bformat\(|\bsprintf\b|\.concat\b|\.join\b")
+    continues = re.compile(r"(?:\.|\+|,|&&|\|\||<<|\\|(?<![=<>!])=)$")
+    leads = re.compile(r"&?\.[a-z_]")
+    cleaners = (
+        (re.compile(r"(?<![\w.])(?:Integer|Float)\(|\.(?:to_i|to_f|to_d|size|length|count|present\?|blank\?|nil\?|empty\?|include\?|to_sym_safe)\b"), ALL),
+        (re.compile(r"\b(?:File\.basename|File\.extname)\("), _r("file", "include", "redirect", "ssrf")),
+        (re.compile(r"\b(?:Shellwords\.(?:escape|shellescape))\("), _r("command")),
+        (re.compile(r"(?<![\w.])[a-z_@][\w.]*(?:\[[^\]\n]*\])*\.shellescape\b"), _r("command")),
+        (re.compile(r"(?<![\w.])(?:CGI\.escape(?:HTML)?|ERB::Util\.(?:html_escape|h)|html_escape|h|sanitize|j|escape_javascript|strip_tags)\("), _r("xss")),
+        (re.compile(r"\b(?:ActiveRecord::Base\.(?:connection\.quote|sanitize_sql\w*)|sanitize_sql\w*|connection\.quote\w*)\("), _r("sql")),
+        (re.compile(r"\b(?:YAML|Marshal|JSON)\.(?:dump|generate)\("), _r("unsafe-load")),
+    )
+
+    def prepare(self, reader, text):
+        reader.shells = set(re.findall(r"(?<![\w.])(\w+)\s*=\s*Shell\.(?:new|cd)\b", text))
+        reader.ftps = set(re.findall(r"(?<![\w.])(@?\w+)\s*=\s*Net::FTP\.(?:new|open)\b", text))
+        reader.ftps |= set(re.findall(r"\bNet::FTP\.(?:new|open)\b[^\n]*?\bdo\s*\|\s*(\w+)", text))
+
+    def creation(self, value):
+        m = re.match(r"\s*(?:\w+::)*([A-Z]\w*)\.new\b(\(?)", value)
+        return (m.group(1), m.end() if m.group(2) else 0) if m else None
+
+    def parameters(self, reader, code, masked):
+        m = re.match(r"def\s+(?:self\.)?([\w?!=]+)\s*(\(?)", masked)
+        if not m:
+            return None
+        rest = masked[m.end():]
+        if m.group(2):
+            rest = rest[:fc.closing(masked, m.end() - 1) - m.end()]
+        names = []
+        lambda_handler = "event:" in rest and "context:" in rest
+        for part in rest.split(","):
+            w = re.match(r"\s*[*&]{0,2}(\w+)", part)
+            if w:
+                names.append((w.group(1), fc.USER if lambda_handler and w.group(1) == "event" else fc.UNKNOWN))
+        return m.group(1), names
+
+    def assignment(self, code, masked):
+        m = re.match(r"\s*(?:(?:if|unless|while)\s+)?(@{0,2}[a-z_]\w*)(\[[^\]\n]*\])?\s*(\+=|<<(?![-~A-Z])|\|\|=|(?<![=!<>])=(?![=~>]))\s*", masked)
+        if m:
+            return [m.group(1)], (code[m.end():], masked[m.end():]), m.group(3) in ("+=", "<<") or bool(m.group(2))
+        m = re.match(r"\s*([a-z_]\w*)\.(?:concat|push|prepend)\b", masked)
+        if m:
+            return [m.group(1)], (code[m.end():], masked[m.end():]), True
+        return None
+
+    def extra(self, reader, unit, line, indent, code, masked):
+        # block variables take what the collection holds
+        m = re.search(r"([a-z_@][\w.\[\]:]*)\.(?:each|map|each_with_index|collect)\b[^|]*\|\s*(\w+)", masked)
+        if m:
+            unit.env[m.group(2)] = reader.value(unit, code[m.start(1):m.end(1)], m.group(1))
+
+
+def _first(reader, unit, code, masked, m):
+    parts = fc._args(code, masked, m)
+    return parts[:1]
+
+
+def _query(reader, unit, code, masked, m):
+    if re.match(r"&?\.[a-z_]", masked[m.end():]):
+        return []                # where.not(...): the next call has its own match
+    parts = fc._args(code, masked, m)
+    if not parts:
+        return []
+    out = _options(parts, m.group(0))
+    if out:
+        return out
+    text, tmask = parts[0]
+    if re.match(r"\.(?:order|reorder|group|pluck)\b", m.group(0)):
+        # every argument of these is SQL text, not only the first
+        return [(t, k) for t, k in parts if not re.match(r"[:\[{]|[a-z_]\w*:(?!:)", k) and not re.match(r"params(?:\.(?:slice|permit|require)\b|$)", k)]
+    if m.group(0) == ".find" and not (re.match(r"[\"']", text) and ("#{" in text or "+" in tmask)):
+        return []                # find(id) looks up the primary key with a bound value
+    if re.match(r"params(?:\.(?:slice|permit|require)\b|$)", tmask):
+        return []                # a hash of conditions
+    if re.match(r"(?:[a-z_]\w*:(?!:)|:\w+\s*=>|\{)", tmask):
+        return []                # where(name: params[:name]) is safe
+    if tmask.startswith("["):
+        inner = fc.split_args(text[1:-1], tmask[1:-1])
+        return inner[:1]
+    return [(text, tmask)]
+
+
+# finder methods take SQL text under these keys; in find_by(order: x) and where(group: x) the key is a column
+FINDERS = re.compile(r"\.(?:find|all|first|last|count|calculate|sum|average|minimum|maximum|paginate)\b")
+SQL_KEYS = re.compile(r"(?::(conditions|order|group|having|joins|select|from)\s*=>|(conditions|order|group|having|joins|select|from):(?!:))\s*")
+
+
+def _options(parts, method):
+    out = []
+    for text, tmask in parts:
+        if tmask.startswith("{"):
+            continue
+        c = SQL_KEYS.match(tmask)
+        if c and ((c.group(1) or c.group(2)) == "conditions" or FINDERS.match(method)):
+            value, vmask = text[c.end():], tmask[c.end():]
+            if vmask.startswith("["):
+                inner = fc.split_args(value[1:-1], vmask[1:-1])
+                out += inner[:1]
+            elif not re.match(r"\{|:\w|(?:[a-z_]\w*:(?!:))", vmask):
+                out.append((value, vmask))
+    return out
+
+
+def _keys(reader, unit, code, masked, m):
+    return _options(fc._args(code, masked, m), m.group(0))
+
+
+SHELL_NAME = re.compile(r"[\"'](?:/(?:usr/)?bin/)?(?:ba|z|da)?sh[\"']$|[\"']cmd(?:\.exe)?[\"']$")
+
+
+def _shell(reader, unit, code, masked, m):
+    parts = fc._args(code, masked, m)
+    if parts and parts[0][1].startswith("["):
+        text, tmask = parts[0]
+        inner = fc.split_args(text[1:text.rfind("]")], tmask[1:tmask.rfind("]")])
+        if not inner:
+            return []
+        if SHELL_NAME.match(inner[0][0]):
+            return inner[1:]              # the list starts a shell: the rest is its command line
+        if not re.match(r"[\"'][^\"'#]*[\"']$", inner[0][0]):
+            return inner[:1]              # the program itself is not fixed
+        return []
+    splat = re.match(r"\*([a-z_]\w*)$", parts[0][1]) if parts else None
+    if splat and any(re.match(r"%s\s*=\s*\[\s*[\"'](?!(?:/bin/)?(?:ba)?sh[\"'])[^\"'\s]+[\"']\s*," % splat.group(1), s[2]) for s in unit.body):
+        return []                # a list whose program is fixed: no shell
+    if len(parts) > 1 and re.match(r"[\"'][^\"'#]*[\"']$", parts[0][0]) and not re.match(r"[\"'](?:/bin/)?(?:ba)?sh[\"']", parts[0][0]):
+        return []                # separate arguments: no shell
+    return parts
+
+
+def _backtick(reader, unit, code, masked, m):
+    body = code[m.start() + 1:m.end() - 1]
+    return [(body, fc.mask('"' + body + '"', "ruby")[1:-1])]
+
+
+def _shell_object(reader, unit, code, masked, m):
+    if m.group(1) != "Shell" and m.group(1) not in reader.shells:
+        return []
+    return fc._args(code, masked, m)
+
+
+def _ftp(reader, unit, code, masked, m):
+    """Net::FTP hands a local file name that starts with "|" to the shell"""
+    return fc._args(code, masked, m) if m.group(1) in reader.ftps else []
+
+
+def _link(reader, unit, code, masked, m):
+    """link_to text, address: an address a visitor gives can be javascript:"""
+    parts = fc._args(code, masked, m)
+    at = 0 if re.search(r"\bdo(?:\s*\|[^|]*\|)?\s*(?:-?%>)?\s*$", masked) else 1
+    if len(parts) <= at or re.match(r"[{:]|[a-z_]\w*:(?!:)|\w+_(?:path|url)\b|url_for\b|[\"'](?:/|#|https?:)", parts[at][0]):
+        return []
+    return [parts[at]]
+
+
+def _load(reader, unit, code, masked, m):
+    parts = fc._args(code, masked, m)
+    if len(parts) > 1 and m.group(0).startswith("Oj"):
+        return []                # options given
+    return parts[:1]
+
+
+def _render(reader, unit, code, masked, m):
+    parts = fc._args(code, masked, m)
+    out = []
+    for i, (text, tmask) in enumerate(parts):
+        k = re.match(r"(?::(\w+)\s*=>|(\w+):(?!:))\s*", tmask)
+        if k:
+            if (k.group(1) or k.group(2)) in ("file", "template", "action", "partial"):
+                out.append((text[k.end():], tmask[k.end():]))
+        elif i == 0 and not tmask.startswith((":", "@", "{")):
+            out.append((text, tmask))
+    return out
+
+
+def _inline(reader, unit, code, masked, m):
+    text, tmask = code[m.end():], masked[m.end():]
+    parts = fc.split_args(text, tmask)
+    return parts[:1]
+
+
+def _redirect(reader, unit, code, masked, m):
+    parts = fc._args(code, masked, m)
+    if not parts or re.match(r"\s*[\"']/(?!/)", parts[0][0]) or re.search(r"only_path(?::|\s*=>)\s*true", masked):
+        return []
+    return parts[:1]
+
+
+def _receiver(reader, unit, code, masked, m):
+    """the expression a method such as html_safe is called on"""
+    at, depth = m.start(), 0
+    while at > 0:
+        c = masked[at - 1]
+        if c in ")]}":
+            depth += 1
+        elif c in "([{":
+            if not depth:
+                break
+            depth -= 1
+        elif not depth and c in " =,\n":
+            break
+        at -= 1
+    return [(code[at:m.start()], masked[at:m.start()])]
+
+
+Ruby.sinks = (
+    ("command", re.compile(r"(?<![\w.:])(?:Kernel\.)?(?:system|exec|spawn)\b(?!\s*[:=])|\b(?:IO\.popen|Process\.spawn|Open3\.\w+|PTY\.spawn)\b"), _shell, "audit"),
+    ("command", re.compile(r"`[^`]*`|%x\{[^}]*\}|%x\([^)]*\)"), _backtick, "audit"),
+    ("command", re.compile(r"(?<![\w.])(Shell|[a-z_]\w*)\.(?!new\b|cd\b)(?:cat|open|system|transact|foreach|glob|mkdir|echo|test|delete|rm)\b"), _shell_object, "user"),
+    ("sql", re.compile(r"\.(?:where|not|find_by_sql|count_by_sql|order|reorder|group|having|joins|pluck|select|from|lock|exists\?|"
+                       r"find_by|find_or_create_by|find_or_initialize_by|delete_by|destroy_by|delete_all|destroy_all|update_all|calculate|sum|average|minimum|maximum|find)\b!?"), _query, "built"),
+    ("sql", re.compile(r"(?<![\w.:])(?:where|order|find_by_sql|having|joins)\((?!\s*\))"), _query, "built"),
+    ("sql", re.compile(r"\.(?:execute|exec_query|select_all|select_one|select_value|select_values|select_rows|exec_delete|exec_update|"
+                       r"exec|exec_params|async_exec|query|prepare|xquery)\b(?!\s*=)"), _query, "built"),
+    ("code", re.compile(r"(?<![\w.])eval\b(?!\s*[:=])|\.(?:instance_eval|class_eval|module_eval|class_exec|instance_exec)\b|\bInstructionSequence\.compile\b"), _first, "audit"),
+    ("code", re.compile(r"\.(?:send|__send__|public_send|const_get)\b"), _first, "user"),
+    ("code", re.compile(r"\.(?:constantize|safe_constantize)\b"), _receiver, "user"),
+    ("code", re.compile(r"\bERB\.new\b"), _first, "audit"),
+    ("code", re.compile(r"(?<![\w.:])render\b.*?(?:\binline:|:inline\s*=>)\s*", re.S), _inline, "user"),
+    ("command", re.compile(r"(?<![\w.:$])(@?[a-z_]\w*)\.(?:get|getbinaryfile|gettextfile|put|putbinaryfile|puttextfile)\b"), _ftp, "user"),
+    ("xss", re.compile(r"(?<![\w.:])link_to(?:_if|_unless)?\b(?!\s*[:=])"), _link, "user"),
+    ("code", re.compile(r"(?:\.to_sym)?\.to_proc\b"), _receiver, "user"),
+    ("ssrf", re.compile(r"\b(?:Excon\.(?:get|post|new)|RestClient::Resource\.new)\b"), _first, "user"),
+    ("file", re.compile(r"\bRails\.root\.join\b"), fc.every, "user"),
+    ("sql", re.compile(r"\.(?:all|first|last|count|paginate)\b(?=\()"), _keys, "built"),
+    ("unsafe-load", re.compile(r"\b(?:Marshal\.(?:load|restore)|YAML\.(?:load|unsafe_load|load_stream)|Psych\.(?:load|unsafe_load)|"
+                               r"CSV\.load|Oj\.(?:load|object_load))\b"), _load, "audit"),
+    ("file", re.compile(r"\b(?:File|Dir|IO|Kernel|PStore|Pathname)\.(?:open|read|readlines|write|binread|binwrite|foreach|delete|unlink|"
+                        r"new|chdir|chroot|entries|glob|mkdir|rmdir|truncate|readlink|chmod|lchmod|chown|lchown|link|symlink|rename)\b"), _first, "user"),
+    ("file", re.compile(r"(?<![\w.:])send_file\b|\bFileUtils\.\w+\b|\bPathname\.new\b"), _first, "user"),
+    ("include", re.compile(r"(?<![\w.:])(?:render|render_to_string)\b(?!:|\s*=(?![>]))"), _render, "user"),
+    ("xss", re.compile(r"\.html_safe\b"), _receiver, "audit"),
+    ("xss", re.compile(r"(?<![\w.:])(?:raw)\b(?!\s*[:=])|<%==|(?<![\w.:])content_tag\b"), _first, "audit"),
+    ("xss", re.compile(r"\bERB\.new\b"), _first, "audit"),
+    ("code", re.compile(r"\.eval\b(?!\s*[:=(])"), _receiver, "audit"),
+    ("redirect", re.compile(r"(?<![\w.:])(?:redirect_to|redirect_back_or_to|redirect)\b(?!\s*[:=])"), _redirect, "user"),
+    ("ssrf", re.compile(r"\bURI(?:\.parse)?(?=\([^()]*(?:\([^()]*\)|\[[^\]]*\])*[^()]*\)\.(?:open|read)\b)"), _first, "user"),
+    ("ssrf", re.compile(r"\b(?:Net::HTTP\.(?:get|get_response|post|post_form|start)|URI\.open|HTTParty\.\w+|Faraday\.(?:get|post)|"
+                        r"RestClient\.\w+|Typhoeus\.\w+|HTTP\.(?:get|post))\b|(?<![\w.:])open\b(?=\s*\(?\s*params)"), _first, "user"),
+)
+
+LANG = Ruby()
+
+
+class Flow(fc.Flow):
+    def __init__(self, project):
+        fc.Flow.__init__(self, project, LANG)
+
+
+Project = fc.Project
+
+
+def scan_text(text):
+    return fc.scan_text(text, LANG)
+
+
+SAMPLES = (
+    ("sql", "def a\n  User.where(\"name = '#{params[:n]}'\")\nend", "def a\n  User.where(\"name = ?\", params[:n])\nend", "sql"),
+    ("command", "def a\n  h = params[:h]\n  system(\"ping #{h}\")\nend", "def a\n  system(\"ping\", params[:h])\nend", "command"),
+    ("file", "def a\n  send_file params[:f]\nend", "def a\n  send_file File.basename(params[:f])\nend", "file"),
+    ("redirect", "def a\n  redirect_to params[:to]\nend", "def a\n  redirect_to \"/home\"\nend", "redirect"),
+)
+
+
+def self_test():
+    return fc.check(LANG, SAMPLES)
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # file, advisory and model text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(fc.main(sys.modules[__name__], ".rb"))

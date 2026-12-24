@@ -1,0 +1,689 @@
+#!/usr/bin/env python3
+"""vorwatch-context: what runs on this server, what the web server lets in, and who has asked. Used by vorwatch-appscan.
+
+  running    processes, systemd units, cron jobs, PM2 and docker: which folders hold live code
+  reachable  nginx/Apache web folders and proxies, ports open beyond this machine
+  proof      ask the local web server for a flagged file, on loopback only, and see if it is handed out
+  tried      search the local access logs, rotated ones too, for earlier requests to a flagged address
+
+Nothing outside 127.0.0.1 / [::1] is ever requested. Nothing is changed. Query strings are never printed.
+"""
+import glob
+import gzip
+import http.client
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import ssl
+import subprocess
+import time
+import urllib.parse
+
+MAX_READ = 1024 * 1024
+RUNTIMES = re.compile(r"^(node|nodejs|python[\d.]*|uwsgi|gunicorn|uvicorn|daphne|celery|ruby|puma|unicorn|java|bun|deno|php[\d.]*|php-fpm[\d.]*|dotnet|pm2)$")
+FORWARDERS = re.compile(r"^(cloudflared|caddy|traefik|haproxy|ngrok|frpc|tailscaled)$")
+MARKERS = ("package.json", "requirements.txt", "pyproject.toml", "setup.py", "Pipfile", "composer.json", "Gemfile", "go.mod", ".git")
+
+
+def norm(p):
+    return os.path.normcase(os.path.realpath(p))
+
+
+def inside(path, folder):
+    return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
+
+
+def read_text(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read(MAX_READ)
+    except OSError:
+        return None
+
+
+def link(path, sys_root):
+    """readlink; under a test root a plain file stands in for the link"""
+    try:
+        return os.readlink(path)
+    except PermissionError:
+        raise
+    except OSError:
+        if sys_root and os.path.isfile(path):
+            return (read_text(path) or "").strip()
+        raise
+
+
+# ---------------------------------------------------------------- web server configuration
+
+def nginx_tree(text):
+    text = re.sub(r"(?m)(^|\s)#.*$", r"\1", text)
+    root, stack, words = [], [], []
+    cur = root
+    for tok in re.findall(r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[{};]|[^\s{};\"']+", text):
+        if tok == "{":
+            block = (words, [])
+            cur.append(block)
+            stack.append(cur)
+            cur, words = block[1], []
+        elif tok == "}":
+            cur, words = (stack.pop() if stack else root), []
+        elif tok == ";":
+            if words:
+                cur.append((words, None))
+            words = []
+        else:
+            words.append(tok[1:-1] if tok[0] in "\"'" else tok)
+    return root
+
+
+def nodes(tree, name):
+    for words, children in tree:
+        if words and words[0] == name:
+            yield words, children
+        if children is not None:
+            yield from nodes(children, name)
+
+
+def port_of(target):
+    """port of a proxy target on this machine, else None"""
+    m = re.search(r"(?:127\.\d+\.\d+\.\d+|localhost|\[::1?\]|0\.0\.0\.0):(\d+)", target)
+    return int(m.group(1)) if m else None
+
+
+class Web:
+    def __init__(self, sys_root=""):
+        self.sys_root = sys_root
+        self.servers = []      # {names, listens: [(port, tls)], maps: [(prefix, folder, is_alias)]}
+        self.proxied = set()   # local ports the web server forwards to
+        self.logs = set()      # access log files named by the configuration
+        self.trees = []
+        self.upstreams = {}
+        self.load()
+
+    def publishes(self, file):
+        """True when a location that names this file's type (or its name) maps it: it is served on purpose"""
+        real = norm(file)
+        ext = os.path.splitext(real)[1].lstrip(".").lower()
+        if not ext:
+            return False
+        for tree in self.trees:
+            for _, server in nodes(tree, "server"):
+                base = next((w[1] for w, _ in server or [] if w[0] == "root" and len(w) > 1), None)
+                for words, body in nodes(server or [], "location"):
+                    if len(words) < 3 or words[1] not in ("~", "~*") or body is None:
+                        continue
+                    if any(w[0] in ("deny", "auth_basic", "return", "proxy_pass", "internal") for w, _ in body):
+                        continue
+                    root = next((w[1] for w, _ in body if w[0] == "root" and len(w) > 1), base)
+                    root = self.folder(root) if root else None
+                    # nginx splits a quoted pattern from its braces itself; join what the reader split
+                    pattern = "".join(words[2:])
+                    if not root or not inside(real, root) or not re.search(r"(?<![A-Za-z])%s(?![A-Za-z])" % re.escape(ext), pattern):
+                        continue
+                    url = "/" + os.path.relpath(os.path.realpath(file), root).replace(os.sep, "/")
+                    try:
+                        if re.search(pattern.replace("(?<", "(?P<"), url, re.I if words[1] == "~*" else 0):
+                            return True
+                    except re.error:
+                        pass
+        return False
+
+    def forwards_elsewhere(self):
+        """Apache in front as well: its logs are not tied to a program here, so nothing is claimed"""
+        return any(glob.glob(self.sys_root + p) for p in ("/etc/apache2/sites-enabled/*", "/etc/httpd/conf.d/*.conf"))
+
+    def logs_for(self, ports):
+        """the access logs of every server block that forwards to these ports, or None if that cannot be told"""
+        found, matched = set(), False
+        outer = set()
+        def top(tree):
+            for words, children in tree:
+                if words and words[0] == "server":
+                    continue
+                if words and words[0] == "access_log" and len(words) > 1:
+                    outer.add(words[1])
+                if children is not None:
+                    top(children)
+        for tree in self.trees:
+            top(tree)
+
+        def goes_to(words):
+            host = re.sub(r"^\w+://", "", words[1]).split("/")[0]
+            return any(p in ports for p in [port_of(words[1])] + self.upstreams.get(host, []))
+
+        total = sum(1 for t in self.trees for w, _ in nodes(t, "proxy_pass") if len(w) > 1 and goes_to(w))
+        inside_servers = 0
+        for tree in self.trees:
+            for _, server in nodes(tree, "server"):
+                here = [(w, c) for w, c in nodes(server or [], "proxy_pass") if len(w) > 1 and goes_to(w)]
+                if not here:
+                    continue
+                inside_servers += len(here)
+                # a rewritten or renamed path would not look like the route in the log
+                for w, _ in here:
+                    if re.sub(r"^\w+://[^/]+", "", w[1]) not in ("", "/"):
+                        return None
+                for w, _ in nodes(server, "rewrite"):
+                    if len(w) > 2 and not (w[2] == "/$1" and w[1].startswith("^/")):
+                        return None
+                own = [w[1] for w, _ in server if w[0] == "access_log" and len(w) > 1]
+                names = own or sorted(outer) or ["/var/log/nginx/access.log"]
+                for words, body in nodes(server, "location"):
+                    if any(len(w) > 1 and w[0] == "proxy_pass" and goes_to(w) for w, _ in body or []):
+                        names = names + [w[1] for w, _ in body if w[0] == "access_log" and len(w) > 1]
+                for n in names:
+                    if not n.startswith("/") or n == "/dev/null" or "$" in n:
+                        return None
+                    found.add(self.sys_root + n)
+                matched = True
+        return sorted(found) if matched and inside_servers == total else None
+
+    def folder(self, p):
+        return norm(self.sys_root + p) if p.startswith("/") else None
+
+    def load(self):
+        upstreams = self.upstreams
+        trees = self.trees
+        queue, seen = [], set()
+        for pat in ("/etc/nginx/nginx.conf", "/etc/nginx/conf.d/*.conf", "/etc/nginx/sites-enabled/*"):
+            queue += glob.glob(self.sys_root + pat)
+        for f in queue:                      # grows as include lines are followed
+            if os.path.realpath(f) in seen or len(seen) > 500:
+                continue
+            seen.add(os.path.realpath(f))
+            text = read_text(f)
+            if not text:
+                continue
+            trees.append(nginx_tree(text))
+            for words, _ in nodes(trees[-1], "include"):
+                if len(words) > 1:
+                    pat = words[1] if words[1].startswith("/") else "/etc/nginx/" + words[1]
+                    queue += sorted(glob.glob(self.sys_root + pat))
+        for t in trees:
+            for words, ch in nodes(t, "upstream"):
+                if ch is not None and len(words) > 1:
+                    upstreams[words[1]] = [port_of(w[1]) for w, _ in ch if w[0] == "server" and len(w) > 1]
+        for t in trees:
+            for words, _ in nodes(t, "access_log"):
+                if len(words) > 1 and words[1].startswith("/") and words[1] != "/dev/null" and "$" not in words[1]:
+                    self.logs.add(self.sys_root + words[1])
+            for words, _ in list(nodes(t, "proxy_pass")) + list(nodes(t, "fastcgi_pass")) + list(nodes(t, "uwsgi_pass")):
+                if len(words) < 2:
+                    continue
+                host = re.sub(r"^\w+://", "", words[1]).split("/")[0]
+                for p in [port_of(words[1])] + upstreams.get(host, []):
+                    if p:
+                        self.proxied.add(p)
+            for words, ch in nodes(t, "server"):
+                if ch is None:
+                    continue
+                server = {"names": [], "listens": [], "maps": []}
+                for w, c in ch:
+                    if w[0] == "server_name":
+                        server["names"] += [n for n in w[1:] if n != "_" and "*" not in n and not n.startswith("~")]
+                    elif w[0] == "listen" and len(w) > 1:
+                        m = re.search(r"(?:^|:)(\d+)$", w[1])
+                        server["listens"].append((int(m.group(1)) if m else 80, "ssl" in w[2:]))
+                    elif w[0] in ("root", "alias") and len(w) > 1 and self.folder(w[1]):
+                        server["maps"].append(("/", self.folder(w[1]), False))
+                for w, c in nodes(ch, "location"):
+                    prefix = w[-1] if len(w) > 1 and w[-1].startswith("/") and "~" not in w[1] else "/"
+                    for cw, cc in c or []:
+                        if cw[0] in ("root", "alias") and len(cw) > 1 and self.folder(cw[1]):
+                            server["maps"].append((prefix, self.folder(cw[1]), cw[0] == "alias"))
+                self.servers.append(server)
+        for pat in ("/etc/apache2/sites-enabled/*", "/etc/httpd/conf.d/*.conf"):
+            for f in glob.glob(self.sys_root + pat):
+                text = re.sub(r"(?m)^\s*#.*$", "", read_text(f) or "")
+                for p in re.findall(r"(?im)^\s*CustomLog\s+\"?([^\"\s|]+)", text):
+                    p = p.replace("${APACHE_LOG_DIR}", "/var/log/apache2")
+                    if p.startswith("/") and "$" not in p:
+                        self.logs.add(self.sys_root + p)
+                blocks = re.findall(r"<VirtualHost\s+([^>]*)>(.*?)</VirtualHost>", text, re.S | re.I) or [(":80", text)]
+                for addr, body in blocks:
+                    m = re.search(r":(\d+)", addr)
+                    port = int(m.group(1)) if m else 80
+                    server = {"names": re.findall(r"(?im)^\s*Server(?:Name|Alias)\s+([^\s*]+)", body),
+                              "listens": [(port, bool(re.search(r"(?im)^\s*SSLEngine\s+on", body)))], "maps": []}
+                    for d in re.findall(r"(?im)^\s*DocumentRoot\s+\"?([^\"\s]+)", body):
+                        if self.folder(d):
+                            server["maps"].append(("/", self.folder(d), False))
+                    for prefix, d in re.findall(r"(?im)^\s*Alias\s+\"?(/[^\"\s]*)\"?\s+\"?([^\"\s]+)", body):
+                        if self.folder(d):
+                            server["maps"].append((prefix, self.folder(d), True))
+                    for target in re.findall(r"(?im)^\s*(?:ProxyPass(?:Match)?\s+\S+|.*\[P\b.*?|SetHandler)\s+\"?(\S+)", body):
+                        if port_of(target):
+                            self.proxied.add(port_of(target))
+                    self.servers.append(server)
+
+    def roots(self):
+        return sorted({folder for s in self.servers for _, folder, _ in s["maps"]})
+
+    def urls(self, path):
+        """[(server name, port, tls, url path)] under which this file should appear"""
+        out, real = [], norm(path)
+        for s in self.servers:
+            best = None
+            for prefix, folder, is_alias in s["maps"]:
+                if not inside(real, folder):
+                    continue
+                rel = os.path.relpath(os.path.realpath(path), folder).replace(os.sep, "/")
+                if is_alias:
+                    url = prefix.rstrip("/") + "/" + rel
+                elif ("/" + rel).startswith(prefix):
+                    url = "/" + rel
+                else:
+                    continue
+                if best is None or len(folder) > best[0]:
+                    best = (len(folder), url)
+            if best:
+                for port, tls in s["listens"] or [(80, False)]:
+                    name = s["names"][0] if s["names"] else "localhost"
+                    out.append((name, port, tls, urllib.parse.quote(best[1])))
+        return sorted(set(out))
+
+
+def fetch_local(name, port, tls, path, timeout=4):
+    """(status, first bytes) of one GET on loopback, with the configured server name"""
+    last = None
+    for addr in ("127.0.0.1", "::1"):
+        sock = None
+        try:
+            sock = socket.create_connection((addr, port), timeout)
+            if tls:
+                ctx = ssl.create_default_context()
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE   # loopback: the certificate is for the public name
+                sock = ctx.wrap_socket(sock, server_hostname=name)
+            conn = http.client.HTTPConnection(addr, port, timeout=timeout)
+            conn.sock = sock
+            host = name if port == (443 if tls else 80) else "%s:%d" % (name, port)
+            conn.request("GET", path, headers={"Host": host, "User-Agent": "vorwatch-appscan"})
+            res = conn.getresponse()
+            return res.status, res.read(2048)
+        except (OSError, http.client.HTTPException) as e:
+            last = e
+        finally:
+            if sock:
+                sock.close()
+    raise OSError(str(last))
+
+
+def probe_target(path):
+    """the file to ask for: a folder is represented by a file inside it"""
+    if not os.path.isdir(path):
+        return path
+    for rel in ("config", "HEAD"):
+        if os.path.basename(path) == ".git" and os.path.isfile(os.path.join(path, rel)):
+            return os.path.join(path, rel)
+    for base, dirs, files in os.walk(path):
+        dirs.sort()
+        if files:
+            return os.path.join(base, sorted(files)[0])
+    return None
+
+
+def prove(web, path):
+    """('served'|'blocked'|'unrouted'|'untested', sentence)"""
+    if not web.servers:
+        return "untested", "no nginx or Apache site configuration was found"
+    target = probe_target(path)
+    if not target:
+        return "untested", "the folder is empty"
+    urls = web.urls(target)
+    if not urls:
+        return "unrouted", "no site in the web server configuration serves this folder"
+    try:
+        with open(target, "rb") as f:
+            head = f.read(2048)
+    except OSError:
+        return "untested", "the file could not be read"
+    blocked, other = None, "no answer"
+    for name, port, tls, url in urls[:6]:
+        shown = "%s://%s%s" % ("https" if tls else "http", name, url)
+        try:
+            status, body = fetch_local(name, port, tls, url)
+        except OSError as e:
+            other = "no answer on loopback port %d (%s)" % (port, str(e)[:60])
+            continue
+        if 200 <= status < 300 and body == head:
+            return "served", "PROVEN: the web server hands it out at %s" % shown
+        if status in (200, 401, 403, 404, 410, 444):
+            blocked = "blocked: %s answers %s" % (shown, "200 with other content" if status == 200 else status)
+        else:
+            other = "%s answers %d" % (shown, status)
+    return ("blocked", blocked) if blocked else ("untested", other)
+
+
+# ---------------------------------------------------------------- has anyone tried it
+
+LOG_DEFAULTS = ("/var/log/nginx/access.log", "/var/log/apache2/access.log", "/var/log/apache2/other_vhosts_access.log",
+                "/var/log/httpd/access_log", "/var/log/httpd/ssl_access_log")
+LOG_LINE = re.compile(r"^(?:\S+:\d+ )?(\S+) [^\[]*\[(\d\d)/([A-Z][a-z][a-z])/(\d{4}):[^\]]*\] \"[A-Z]+ (\S+)[^\"]*\" (\d{3})")
+MONTHS = {m: i + 1 for i, m in enumerate("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split())}
+
+
+def route_pattern(route):
+    """a log path matches a route when it ends with it (routers are often mounted under a prefix)"""
+    parts = [r"[^/]+" if p.startswith((":", "<", "{")) else re.escape(p) for p in route.strip("/").split("/") if p != "*"]
+    return "/" + "/".join(parts) + r"/?$" if parts else None
+
+
+def tried(web, wanted, seconds=10, max_lines=3000000):
+    """wanted: {key: (regex on the path without query, epoch the flagged file last changed or None)} -> {key: sentence}"""
+    deadline = time.monotonic() + seconds
+    files = []
+    for base in sorted(web.logs | {web.sys_root + p for p in LOG_DEFAULTS}):
+        files += [f for f in glob.glob(glob.escape(base) + "*") if os.path.isfile(f)]
+    rx = {k: re.compile(v[0]) for k, v in wanted.items()}
+    hits = {k: {"n": 0, "first": None, "last": None, "got": None, "codes": {}} for k in wanted}
+    oldest, lines, unread, partial = None, 0, 0, False
+    for path in sorted(set(files), key=lambda f: -os.path.getmtime(f)):
+        try:
+            with (gzip.open if path.endswith(".gz") else open)(path, "rt", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    lines += 1
+                    if lines > max_lines or (not lines % 5000 and time.monotonic() > deadline):
+                        partial = True
+                        break
+                    m = LOG_LINE.match(line)
+                    if not m or m.group(3) not in MONTHS:
+                        continue
+                    day = "%s-%02d-%s" % (m.group(4), MONTHS[m.group(3)], m.group(2))
+                    oldest = day if oldest is None or day < oldest else oldest
+                    if "vorwatch" in line:        # our own proof requests
+                        continue
+                    target = urllib.parse.unquote(m.group(5).split("?", 1)[0].split("#", 1)[0])
+                    target = re.sub(r"^https?://[^/]+", "", target)
+                    for key, pattern in rx.items():
+                        if pattern.search(target):
+                            h = hits[key]
+                            h["n"] += 1
+                            h["first"] = min(h["first"] or day, day)
+                            h["last"] = max(h["last"] or day, day)
+                            h["codes"][m.group(6)] = h["codes"].get(m.group(6), 0) + 1
+                            if m.group(6).startswith("2"):
+                                h["got"] = max(h["got"] or day, day)
+        except (OSError, EOFError):
+            unread += 1
+        if partial:
+            break
+    out = {}
+    for key, h in hits.items():
+        if oldest is None:
+            out[key] = "cannot tell: no readable access log was found" + (" (run as root)" if unread else "")
+            continue
+        if h["n"]:
+            ok = sum(n for c, n in h["codes"].items() if c.startswith("2"))
+            text = "%d request(s) from %s to %s; status %s; %s" % (
+                h["n"], h["first"], h["last"], ", ".join("%s x%d" % kv for kv in sorted(h["codes"].items())),
+                "%d SUCCEEDED (2xx), last on %s" % (ok, h["got"]) if ok else "none succeeded")
+        else:
+            text = "no requests found"
+        text += "; logs go back to %s" % oldest
+        since = wanted[key][1]
+        if since and time.strftime("%Y-%m-%d", time.localtime(since)) < oldest:
+            text += ", not far enough: the file has been there since at least %s" % time.strftime("%Y-%m-%d", time.localtime(since))
+        if unread:
+            text += "; %d log file(s) could not be read" % unread
+        if partial:
+            text += "; the search stopped early, so older logs were not read"
+        out[key] = text
+    return out
+
+
+def unused_routes(web, ports, routes, days=7, seconds=10, max_lines=3000000):
+    """the oldest day searched, only when the logs of the servers in front of these ports were read in full,
+    reach back far enough and hold no successful call to any of the routes; otherwise None.
+    A call to the same path on another host that shares the log counts as use."""
+    logs = web.logs_for(ports) if ports else None
+    patterns = [route_pattern(r) for r in routes]
+    if not logs or not all(patterns) or web.forwards_elsewhere():
+        return None
+    rx = re.compile("|".join(patterns), re.I)
+    deadline, lines, oldest = time.monotonic() + seconds, 0, None
+    for base in logs:
+        files = [f for f in glob.glob(glob.escape(base) + "*") if os.path.isfile(f)]
+        parsed = total = 0
+        first = None
+        for path in files:
+            try:
+                with (gzip.open if path.endswith(".gz") else open)(path, "rt", encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        lines += 1
+                        total += 1
+                        if lines > max_lines or (not lines % 5000 and time.monotonic() > deadline):
+                            return None
+                        m = LOG_LINE.match(line)
+                        if not m or m.group(3) not in MONTHS:
+                            continue
+                        parsed += 1
+                        day = "%s-%02d-%s" % (m.group(4), MONTHS[m.group(3)], m.group(2))
+                        first = day if first is None or day < first else first
+                        if m.group(6).startswith("2") and "vorwatch" not in line:
+                            target = urllib.parse.unquote(m.group(5).split("?", 1)[0].split("#", 1)[0])
+                            if rx.search(re.sub(r"^https?://[^/]+", "", target)):
+                                return None
+            except (OSError, EOFError):
+                return None
+        if first is None or parsed < total * 0.9:
+            return None
+        oldest = first if oldest is None or first > oldest else oldest
+    if oldest is None or oldest > time.strftime("%Y-%m-%d", time.localtime(time.time() - days * 86400)):
+        return None
+    return oldest
+
+
+# ---------------------------------------------------------------- running code
+
+class Live:
+    def __init__(self, sys_root="", web=None):
+        self.sys_root = sys_root
+        self.web = web or Web(sys_root)
+        self.paths = {}        # folder or script -> set of pids (empty set: set to run, no process seen)
+        self.ports = {}        # pid -> [(port, open beyond loopback)]
+        self.docker = []       # (folder, open beyond loopback, proxied)
+        self.forwarder = None
+        self.problems = []     # reasons the picture is incomplete; then nothing is ranked down
+        self.processes()
+        self.units_and_jobs()
+        self.pm2()
+        self.containers()
+
+    def add(self, path, pid=None):
+        if not path or not os.path.exists(path):
+            return
+        p = norm(path)
+        if p == norm(self.sys_root + "/"):
+            return
+        pids = self.paths.setdefault(p, set())
+        if pid:
+            pids.add(pid)
+
+    def processes(self):
+        procs = glob.glob(self.sys_root + "/proc/[0-9]*")
+        if not procs:
+            self.problems.append("the list of running programs could not be read")
+            return
+        inode_pid = {}
+        for proc in procs:
+            pid = os.path.basename(proc)
+            raw = read_text(proc + "/cmdline") or ""
+            argv = [a for a in re.split(r"[\0\n]", raw) if a]
+            if not argv:
+                continue
+            if len(argv) == 1 and " " in argv[0]:      # a rewritten process title
+                argv = argv[0].split()
+            name = os.path.basename(argv[0].split()[0]).rstrip(":")
+            if FORWARDERS.match(name):
+                self.forwarder = name
+            try:
+                for fd in glob.glob(proc + "/fd/*"):
+                    m = re.match(r"socket:\[(\d+)\]", link(fd, self.sys_root))
+                    if m:
+                        inode_pid[m.group(1)] = pid
+            except OSError:
+                pass
+            try:
+                cwd = link(proc + "/cwd", self.sys_root)
+            except PermissionError:
+                if RUNTIMES.match(name):
+                    self.problems.append("some running programs could not be inspected (run as root)")
+                continue
+            except OSError:
+                continue
+            scripts = [a if os.path.isabs(a) else os.path.join(cwd, a) for a in argv[1:] if re.search(r"\.(js|mjs|cjs|ts|py|rb|jar|php)$", a)]
+            if RUNTIMES.match(name) or scripts:
+                self.add(cwd, pid)
+                for s in scripts:
+                    self.add(s, pid)
+            if os.path.isabs(argv[0]) and not argv[0].startswith(("/usr/", "/bin/", "/sbin/", "/lib")):
+                self.add(argv[0], pid)          # a program built inside its own folder
+        for table in ("tcp", "tcp6"):
+            for line in (read_text(self.sys_root + "/proc/net/" + table) or "").splitlines()[1:]:
+                f = line.split()
+                if len(f) < 10 or f[3] != "0A" or f[9] not in inode_pid:
+                    continue
+                addr, port = f[1].rsplit(":", 1)
+                local = (len(addr) == 8 and addr.endswith("7F")) or addr == "0" * 24 + "01000000" or \
+                        (len(addr) == 32 and addr[16:24] == "FFFF0000" and addr.endswith("7F"))
+                self.ports.setdefault(inode_pid[f[9]], []).append((int(port, 16), not local))
+
+    def command_paths(self, command, cwd=""):
+        try:
+            words = shlex.split(command, comments=True)
+        except ValueError:
+            words = command.split()
+        for w in words:
+            w = w.strip(";&|()")
+            if w.startswith("/") and not w.startswith(("/usr/", "/bin/", "/sbin/", "/dev/", "/proc/", "/etc/")):
+                self.add(self.sys_root + w)
+            elif cwd and re.search(r"\.(js|mjs|cjs|ts|py|rb|sh|php)$", w):
+                self.add(os.path.join(cwd, w))
+
+    def units_and_jobs(self):
+        base = self.sys_root + "/etc/systemd/system"
+        enabled = {os.path.basename(p) for p in glob.glob(base + "/*.wants/*")}
+        for unit in glob.glob(base + "/*.service"):
+            n = os.path.basename(unit)
+            if n not in enabled and n[:-8] + ".timer" not in enabled and not self.active(n):
+                continue
+            text = read_text(unit) or ""
+            m = re.search(r"(?m)^\s*WorkingDirectory=-?(\S+)", text)
+            cwd = self.sys_root + m.group(1) if m else ""
+            if cwd:
+                self.add(cwd)
+            for cmd in re.findall(r"(?m)^\s*ExecStart(?:Pre|Post)?=[-@+!:]*(.+)$", text):
+                self.command_paths(cmd, cwd)
+        for pat in ("/etc/crontab", "/etc/cron.d/*", "/var/spool/cron/crontabs/*", "/var/spool/cron/*"):
+            for f in glob.glob(self.sys_root + pat):
+                if not os.path.isfile(f):
+                    continue
+                for line in (read_text(f) or "").splitlines():
+                    s = line.strip()
+                    if not re.match(r"^(@\w+|[\d*])", s):
+                        continue
+                    cd = re.search(r"\bcd\s+(/\S+?)\s*(?:&&|;)", s)
+                    cwd = self.sys_root + cd.group(1) if cd else ""
+                    if cwd:
+                        self.add(cwd)
+                    self.command_paths(s, cwd)
+
+    def active(self, unit):
+        if self.sys_root or not shutil.which("systemctl"):
+            return False
+        try:
+            return subprocess.run(["systemctl", "is-active", "--quiet", unit], timeout=5).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
+    def pm2(self):
+        for dump in glob.glob(self.sys_root + "/root/.pm2/dump.pm2") + glob.glob(self.sys_root + "/home/*/.pm2/dump.pm2"):
+            try:
+                for app in json.loads(read_text(dump) or "[]"):
+                    env = app.get("pm2_env", app)
+                    if env.get("status", "online") != "online":
+                        continue
+                    for key in ("pm_cwd", "pm_exec_path"):
+                        if env.get(key):
+                            self.add(self.sys_root + env[key])
+            except (ValueError, AttributeError, TypeError):
+                self.problems.append("the PM2 list %s could not be read" % dump)
+
+    def containers(self):
+        cmd = os.environ.get("VORWATCH_DOCKER", "").split()
+        if not cmd:
+            if self.sys_root or not shutil.which("docker"):
+                return
+            cmd = ["docker"]
+        try:
+            ids = subprocess.run(cmd + ["ps", "-q"], capture_output=True, text=True, errors="replace", timeout=10, check=True).stdout.split()
+            if not ids:
+                return
+            data = json.loads(subprocess.run(cmd + ["inspect"] + ids, capture_output=True, text=True, errors="replace", timeout=10, check=True).stdout)
+            for c in data:
+                bound = [b for v in ((c.get("NetworkSettings") or {}).get("Ports") or {}).values() for b in (v or [])]
+                public = any(b.get("HostIp", "") not in ("127.0.0.1", "::1") for b in bound) or \
+                    (c.get("HostConfig") or {}).get("NetworkMode") == "host"
+                proxied = any(str(b.get("HostPort", "")).isdigit() and int(b["HostPort"]) in self.web.proxied for b in bound)
+                folders = [m.get("Source") for m in c.get("Mounts") or [] if m.get("Type") == "bind"]
+                folders.append(((c.get("Config") or {}).get("Labels") or {}).get("com.docker.compose.project.working_dir"))
+                for f in folders:
+                    if f and os.path.isdir(f) and os.path.dirname(norm(f)) != norm(f):
+                        self.docker.append((norm(f), public, proxied))
+        except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+            self.problems.append("docker is installed but its containers could not be listed")
+
+    def proxied_ports(self, folder):
+        """ports of this folder's running programs that the web server forwards to; empty if any is also open to others"""
+        here, pids = norm(folder), set()
+        for p, who in self.paths.items():
+            if inside(p, here) or (inside(here, p) and any(os.path.exists(os.path.join(p, m)) for m in MARKERS)):
+                pids |= who
+        ports = set()
+        for pid in pids:
+            for port, open_ in self.ports.get(pid, []):
+                if open_:
+                    return set()       # it can be called without passing the web server's log
+                ports.add(port)
+        return ports if ports & self.web.proxied else set()
+
+    def level(self, folder):
+        """(exposure, plain sentence): 'public', 'local', 'dormant' or 'unknown'"""
+        here = norm(folder)
+        for root in self.web.roots():
+            if inside(here, root):
+                return "public", "it is inside a web folder"
+        pids, found = set(), False
+        for p, who in self.paths.items():
+            # code inside this folder runs, or a project above it runs (a workspace started from its top)
+            if inside(p, here) or (inside(here, p) and any(os.path.exists(os.path.join(p, m)) for m in MARKERS)):
+                found = True
+                pids |= who
+        for f, public, proxied in self.docker:
+            if inside(here, f) or inside(f, here):
+                if public or proxied:
+                    return "public", "it runs in a container with a published port"
+                found = True
+        for pid in sorted(pids):
+            for port, open_ in self.ports.get(pid, []):
+                if port in self.web.proxied:
+                    return "public", "it is running and the web server forwards requests to port %d" % port
+                if open_:
+                    return "public", "it is running and listens on port %d on all interfaces" % port
+        if found:
+            if self.forwarder and any(self.ports.get(p) for p in pids):
+                return "public", "it is running and %s may forward requests to it" % self.forwarder
+            return "local", "it is running or set to run, but no public route to it was found"
+        if self.problems:
+            return "unknown", "could not tell whether it runs"
+        return "dormant", "nothing runs or serves this folder"
+
+
+def rank(sev, exposure):
+    if sev != "HIGH":
+        return sev
+    return {"dormant": "LOW", "local": "MEDIUM"}.get(exposure, sev)
