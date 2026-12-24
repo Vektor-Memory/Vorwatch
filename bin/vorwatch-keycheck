@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""vorwatch-keycheck: ask a key's own provider whether a key found in your files still works.
+
+  vorwatch cloud on key-check           needed first; it is off until you do this
+  vorwatch-keycheck [--dry-run]         (folders: VORWATCH_PAR_ROOTS)
+
+Only keys whose shape names one provider are checked, each with that provider's read-only "who am I" request.
+The key goes to that provider and nowhere else. Every request is recorded (vorwatch-cloud ledger) without the key.
+No key, account name or answer text is printed or stored. --dry-run lists what would be asked and sends nothing.
+Note that a provider may log the request, and the owner of the account may see it.
+A key for a self-hosted copy of a service (GitHub Enterprise, a private npm registry) must not be checked this way:
+leave this switched off if your folders hold such keys.
+"""
+import importlib.machinery
+import importlib.util
+import os
+import re
+import sys
+import urllib.error
+
+sys.dont_write_bytecode = True
+
+
+def _load(name):
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), os.path.join(os.path.dirname(os.path.realpath(__file__)), name))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(mod)
+    return mod
+
+
+vwp = _load("vorwatch-pcommon")
+cloud = _load("vorwatch-cloud")
+
+SERVICE = "key-check"
+MAX_KEYS = 50
+END = r"(?![A-Za-z0-9_\-])"
+# provider, shape, method, address. The addresses are fixed here: nothing in a scanned file can change them.
+PROVIDERS = (
+    # docs.github.com/en/rest/users/users#get-the-authenticated-user
+    ("GitHub", r"(?:gh[pou]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{82})", "GET", "https://api.github.com/user"),
+    # docs.slack.dev/reference/methods/auth.test
+    ("Slack", r"xox[bp]-\d{9,}-[A-Za-z0-9\-]{20,}", "POST", "https://slack.com/api/auth.test"),
+    # huggingface.co/.well-known/openapi.md
+    ("Hugging Face", r"hf_[A-Za-z]{34}", "GET", "https://huggingface.co/api/whoami-v2"),
+    # docs.digitalocean.com/reference/api/reference/account/
+    ("DigitalOcean", r"do[op]_v1_[0-9a-f]{64}", "GET", "https://api.digitalocean.com/v2/account"),
+    # docs.npmjs.com/cli/v11/commands/npm-whoami
+    ("npm", r"npm_[A-Za-z0-9]{36}", "GET", "https://registry.npmjs.org/-/whoami"),
+    # twilio.com/docs/sendgrid/api-reference/api-key-permissions (list of scopes of the calling key)
+    ("SendGrid", r"SG\.[A-Za-z0-9_\-]{22}\.[A-Za-z0-9_\-]{43}", "GET", "https://api.sendgrid.com/v3/scopes"),
+)
+SHAPES = [(name, re.compile(r"(?<![A-Za-z0-9_\-])" + rx + END), method, url) for name, rx, method, url in PROVIDERS]
+
+
+def keys_in(text):
+    """[(line, provider, method, address, key)]; the key stays in memory only"""
+    return [(text.count("\n", 0, m.start()) + 1, name, method, url, m.group(0))
+            for name, rx, method, url in SHAPES for m in rx.finditer(text)]
+
+
+def ask(name, method, url, key):
+    """'works', 'rejected' or 'unknown'. Nothing from the answer or the error text is passed on."""
+    try:
+        answer = cloud.call(SERVICE, url, "one %s key found in your files, to %s only" % (name, name),
+                            {"Authorization": "Bearer " + key, "User-Agent": "vorwatch", "Accept": "application/json"},
+                            timeout=10, method=method)
+    except urllib.error.HTTPError as e:
+        return "rejected" if e.code == 401 else "unknown"
+    except Exception:   # an error message could quote the request, so none is shown
+        return "unknown"
+    if name == "Slack":
+        if not isinstance(answer, dict):
+            return "unknown"
+        if answer.get("ok") is True:
+            return "works"
+        return "rejected" if answer.get("error") in ("invalid_auth", "token_revoked", "token_expired", "account_inactive") else "unknown"
+    return "works"
+
+
+def found(run):
+    """{(provider, method, address, key): first place}"""
+    s2 = _load("vorwatch-secrets2")
+    out = {}
+    for root in run.roots("secrets"):
+        for base, dirs, files in run.walk(root, "secrets"):
+            for file in files:
+                path = os.path.join(base, file)
+                if os.path.islink(path) or s2.SKIP_FILE.search(file):
+                    continue
+                text = run.read(path, "secrets")
+                for line, name, method, url, key in keys_in(text) if text else ():
+                    out.setdefault((name, method, url, key), "%s:%d" % (path, line))
+    return out
+
+
+def scan(run, dry=False):
+    ok, why = cloud.allowed(SERVICE)
+    if not ok and not dry:
+        run.stats.append("not run: " + why)
+        return
+    keys = sorted(found(run).items(), key=lambda item: item[1])
+    counts = {"works": 0, "rejected": 0, "unknown": 0}
+    for (name, method, url, key), where in keys[:MAX_KEYS]:
+        if dry:
+            run.stats.append("would ask %s about the key at %s" % (name, where))
+            continue
+        state = ask(name, method, url, key)
+        counts[state] += 1
+        if state == "works":
+            run.find("secrets", "HIGH", where, "a %s key in this file works now" % name,
+                     "anyone who can read the file can use the account", "revoke it at %s, then issue a new one" % name)
+    if len(keys) > MAX_KEYS:
+        run.err("secrets", "%d keys were not checked (the limit is %d a run)" % (len(keys) - MAX_KEYS, MAX_KEYS))
+    run.stats.append("%d key(s) to check" % len(keys) if dry else
+                     "%(works)d key(s) work, %(rejected)d rejected by the provider, %(unknown)d could not be decided" % counts)
+
+
+def self_test():
+    if not keys_in("t = npm_" + "a1B2" * 9 + "\n"):
+        return "a planted key was missed"
+    if any(not url.startswith("https://") for _, _, _, url in PROVIDERS):
+        return "a provider address is not https"
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    a = sys.argv[1:]
+    if not set(a) & {"--help", "-h"} and set(a) - {"--dry-run"}:
+        print("usage: vorwatch keycheck [--dry-run]. Nothing was done.", file=sys.stderr)
+        sys.exit(2)
+    vwp.main("secrets", self_test, lambda run: scan(run, "--dry-run" in sys.argv))

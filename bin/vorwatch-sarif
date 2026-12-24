@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""vorwatch-sarif: turn Vorwatch findings into SARIF 2.1.0 for editors, code hosts and CI. No network.
+
+  vorwatch-sarif findings.txt [...] [--base FOLDER] [--fail-on HIGH|MEDIUM|LOW] > vorwatch.sarif
+
+Exit code: 0 fine, 1 a finding at or above --fail-on, 2 an input was incomplete or unreadable.
+"""
+import hashlib
+import json
+import os
+import re
+import sys
+
+LEVEL = {"HIGH": "error", "MEDIUM": "warning", "LOW": "note"}
+RANK = {"LOW": 0, "MEDIUM": 1, "HIGH": 2}
+
+
+def convert(lines, base="", extra=False):
+    """(sarif, problems, worst rank)"""
+    results, rules, problems, worst, held = [], {}, [], -1, 0
+    extra = extra or os.environ.get("VORWATCH_SHOW_EXTRA_TIER") == "true"
+    gaps = []
+    for line in lines:
+        f = line.rstrip("\r\n").split("\t")
+        if f[0] == "ERR":
+            problems.append(": ".join(f[1:])[:200])
+        if f[0] == "GAP":   # read, but some entries could not be checked: said, without failing the run
+            gaps.append(": ".join(f[1:])[:300])
+        if f[0] != "FIND" or len(f) < 7 or f[2] not in LEVEL:
+            continue
+        check, sev, where, what, why, fix = f[1:7]
+        low = len(f) > 7 and f[7].startswith("extra tier")
+        if low and not extra:
+            held += 1
+            continue
+        m = re.match(r"^(.*?):(\d+)$", where)
+        path, row = (m.group(1), int(m.group(2))) if m else (where, 1)
+        if base and os.path.isabs(path):
+            try:
+                rel = os.path.relpath(path, base)
+                path = path if rel.startswith("..") else rel
+            except ValueError:
+                pass
+        path = path.replace("\\", "/")
+        kind = re.sub(r"\d+", "N", what)
+        rule = "vorwatch/%s/%s" % (check, hashlib.sha256(kind.encode()).hexdigest()[:8])
+        rules[rule] = {"id": rule, "shortDescription": {"text": what}, "help": {"text": "%s. Fix: %s" % (why, fix)}}
+        results.append({"ruleId": rule, "level": LEVEL[sev], "message": {"text": "%s. Fix: %s" % (what, fix)},
+                        "locations": [{"physicalLocation": {"artifactLocation": {"uri": path.replace(" ", "%20")},
+                                                            "region": {"startLine": max(row, 1)}}}]})
+        if low:
+            results[-1]["properties"] = {"tier": "extra"}
+        worst = max(worst, RANK[sev])
+    run = {"tool": {"driver": {"name": "Vorwatch", "rules": list(rules.values())}}, "results": results,
+           "invocations": [{"executionSuccessful": not problems,
+                            "toolExecutionNotifications": [{"level": "error", "message": {"text": p}} for p in problems]}]}
+    for g in gaps:
+        run["invocations"][0]["toolExecutionNotifications"].append({"level": "warning", "message": {"text": "not checked: " + g}})
+        sys.stderr.write("not checked: %s\n" % g)
+    run["properties"] = {"extraTierNotListed": held}
+    if held:
+        run["invocations"][0]["toolExecutionNotifications"].append({"level": "note", "message": {"text":
+            "%d more result(s) in the extra tier (lower precision, not listed). See them: vorwatch sarif --extra-tier" % held}})
+    return {"$schema": "https://json.schemastore.org/sarif-2.1.0.json", "version": "2.1.0", "runs": [run]}, problems, worst
+
+
+def main(argv):
+    args, opts = [], {}
+    extra = "--extra-tier" in argv
+    it = iter(a for a in argv if a != "--extra-tier")
+    for a in it:
+        if a in ("--base", "--fail-on"):
+            opts[a] = next(it, "")
+        else:
+            args.append(a)
+    if not args or opts.get("--fail-on", "HIGH") not in RANK:
+        sys.stderr.write(__doc__)
+        return 2
+    lines = []
+    for path in args:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                got = f.read().split("\n")
+            ran = any(l.startswith(("OK\t", "STAT\t", "FIND\t", "ERR\t")) for l in got)
+            lines += got if ran else ["ERR\tsarif\t%s holds no scan result" % path]
+        except OSError as e:
+            lines.append("ERR\tsarif\t%s could not be read (%s)" % (path, e.strerror))
+    sarif, problems, worst = convert(lines, opts.get("--base", ""), extra)
+    print(json.dumps(sarif, indent=1))
+    for p in problems:
+        sys.stderr.write("not checked: %s\n" % p)
+    if "--fail-on" in opts and worst >= RANK[opts["--fail-on"]]:
+        return 1
+    return 2 if problems else 0
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # file, advisory and model text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

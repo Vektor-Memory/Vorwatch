@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+"""Shared parts of the next-gaps helpers. Builds on vorwatch-pcommon and reads every Vorwatch finding format."""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.parse
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.realpath(__file__))
+ECOSYSTEMS = ("npm", "PyPI", "Go", "crates.io", "Packagist", "RubyGems", "Maven", "NuGet")
+
+
+def search_dirs():
+    return [d for d in (HERE, os.environ.get("VORWATCH_BIN_DIR", "")) if d]
+
+
+def helper_path(name):
+    for d in search_dirs():
+        p = os.path.join(d, name)
+        if os.path.isfile(p):
+            return os.path.realpath(p)
+    return None
+
+
+def load(name):
+    path = helper_path(name)
+    if not path:
+        raise ImportError("the %s helper was not found (set VORWATCH_BIN_DIR)" % name)
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), path)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+vwp = load("vorwatch-pcommon")
+
+REDACT = (
+    (re.compile(r"-----BEGIN[^\n]*"), "[redacted]"),
+    (re.compile(r"\b(?:sk-|sk_live_|ghp_|gho_|github_pat_|glpat-|xox[abprs]-|AKIA|ASIA|AIza|eyJ)[A-Za-z0-9_\-./+=]{8,}"), "[redacted]"),
+    (re.compile(r"(?i)((?:password|passwd|secret|token|api_?key)[\"']?\s*[:=]\s*[\"']?)(?!(?:false|true|null)\b)[^\s\"',;]{4,}"), r"\1[redacted]"),
+    (re.compile(r"(://[^/\s:@]*:)[^/\s@]+@"), r"\1[redacted]@"),
+)
+
+
+def redact(text):
+    """other tools may quote a match in their message; never pass a value on"""
+    for pattern, repl in REDACT:
+        text = pattern.sub(repl, text)
+    return text
+
+
+def split_where(where):
+    m = re.match(r"^(.*?):(\d+)$", where)
+    return (m.group(1), int(m.group(2))) if m else (where, 0)
+
+
+def norm_finding(tool, check, sev, where, what, why="", fix="", note="", **extra):
+    path, line = split_where(where)
+    out = {"tool": tool, "check": check, "sev": sev, "path": path, "line": line, "what": redact(vwp.clean(what)),
+           "why": redact(vwp.clean(why)), "fix": redact(vwp.clean(fix)), "note": redact(vwp.clean(note)),
+           "ids": [], "package": "", "version": ""}
+    out.update(extra)
+    return out
+
+
+def is_extra(finding):
+    """True for a result in the lower-precision tier (see vorwatch-coderules tier)"""
+    return str(finding.get("note", "")).startswith("extra tier")
+
+
+def show_extra():
+    return os.environ.get("VORWATCH_SHOW_EXTRA_TIER") == "true"
+
+
+def extra_line(n, how):
+    return "%d more result(s) in the extra tier (lower precision, not shown). See them: %s" % (n, how)
+
+
+def parse_lines(text):
+    """(findings, problems, live folders) from Vorwatch scan output"""
+    finds, problems, live = [], [], []
+    for line in text.split("\n"):
+        f = line.rstrip("\r").split("\t")
+        if f[0] == "ERR":
+            problems.append(": ".join(x for x in f[1:] if x)[:200])
+        elif f[0] == "LIVE" and len(f) >= 4:
+            live.append((f[1], f[2], f[3] == "root"))
+        elif f[0] != "FIND" or len(f) < 7:
+            continue
+        elif f[1] in ECOSYSTEMS and len(f) >= 8:
+            name, ver, vid, sev, fixed, where = f[2], f[3], f[4], f[5].upper(), f[6], f[7]
+            ids = [vid] + [x for x in re.split(r"[,\s]+", f[8] if len(f) > 8 else "") if x]
+            sev = "CRITICAL" if vid.startswith("MAL-") else sev if sev in ("CRITICAL", "HIGH", "MEDIUM", "LOW") else "MEDIUM"
+            finds.append(norm_finding("vorwatch", "libs", sev, where, "%s %s has advisory %s" % (name, ver, vid),
+                                      "a published weakness applies to this version",
+                                      ("no fixed version listed yet for %s: read the advisory, then remove, replace or accept it for a set time" % name
+                                       if fixed == "no fix listed" else "upgrade %s (fixed in: %s)" % (name, fixed)), ids=ids, package=name.lower(), version=ver, eco=f[1]))
+        elif f[2] in ("HIGH", "MEDIUM", "LOW"):
+            finds.append(norm_finding("vorwatch", f[1], f[2], f[3], f[4], f[5], f[6], f[7] if len(f) > 8 else ""))
+    return finds, problems, live
+
+
+def parse_sarif(data):
+    finds, problems = [], []
+    for run in data.get("runs") or []:
+        driver = ((run.get("tool") or {}).get("driver") or {})
+        tool = vwp.clean(driver.get("name") or "sarif").lower()[:60]
+        rules = {r.get("id"): r for r in driver.get("rules") or []}
+        for inv in run.get("invocations") or []:
+            if inv.get("executionSuccessful") is False:
+                problems.append("%s reports that it did not finish" % tool)
+        for res in run.get("results") or []:
+            rid = str(res.get("ruleId") or "")
+            rule = rules.get(rid) or {}
+            msg = str((res.get("message") or {}).get("text") or rid)
+            sev = {"error": "HIGH", "warning": "MEDIUM", "note": "LOW"}.get(res.get("level") or "warning", "LOW")
+            try:
+                if float((rule.get("properties") or {}).get("security-severity") or 0) >= 9:
+                    sev = "CRITICAL"
+            except ValueError:
+                pass
+            loc = ((res.get("locations") or [{}])[0].get("physicalLocation") or {})
+            path = urllib.parse.unquote((loc.get("artifactLocation") or {}).get("uri") or "-")
+            path = re.sub(r"^file://", "", path)
+            row = (loc.get("region") or {}).get("startLine")
+            row = row if isinstance(row, int) and 0 < row < 10 ** 9 else 0
+            ids = re.findall(r"CVE-\d{4}-\d+|GHSA(?:-\w{4}){3}", rid + " " + msg)
+            pkg = re.search(r"(?im)^\s*Package:\s*(\S+)", msg)
+            ver = re.search(r"(?im)^\s*Installed Version:\s*(\S+)", msg)
+            title = ((rule.get("shortDescription") or {}).get("text") or msg.split("\n")[0])[:200]
+            check = "libs" if ids else "secrets" if re.search(r"(?i)secret|gitleaks", tool + " " + rid + " " + title) else "code"
+            f = norm_finding(tool, check, sev, path, title, "",
+                             ((rule.get("help") or {}).get("text") or "see the %s report" % tool)[:200],
+                             ids=sorted(set(ids)), package=pkg.group(1).lower() if pkg else "", version=ver.group(1) if ver else "")
+            f["line"] = 0 if check == "libs" else row
+            finds.append(f)
+    return finds, problems
+
+
+MAX_INPUT = 32 * 1024 * 1024
+
+
+def read_inputs(paths):
+    """(findings, problems, live folders). A file with no scan result is a problem, never an empty result."""
+    finds, problems, live = [], [], []
+    for path in paths:
+        try:
+            if not os.path.isfile(path):
+                raise OSError(0, "not a plain file, or not there")
+            with open(path, encoding="utf-8-sig", errors="replace") as f:
+                text = f.read(MAX_INPUT + 1)
+            if len(text) > MAX_INPUT:
+                raise OSError(0, "it is too large")
+        except OSError as e:
+            problems.append("%s could not be read (%s)" % (path, e.strerror))
+            continue
+        if text.lstrip().startswith("{"):
+            try:
+                data = json.loads(text)
+                assert isinstance(data.get("runs"), list)
+                a, b = parse_sarif(data)
+            except (ValueError, AssertionError, AttributeError, TypeError, KeyError, IndexError, RecursionError):
+                problems.append("%s is not a SARIF file" % path)
+                continue
+            finds, problems = finds + a, problems + b
+        else:
+            if not re.search(r"(?m)^(OK|STAT|FIND|ERR)\t", text):
+                problems.append("%s holds no scan result" % path)
+                continue
+            a, b, c = parse_lines(text)
+            finds, problems, live = finds + a, problems + b, live + c
+    return finds, problems, live
+
+
+def state_gaps(folder):
+    """what has not been looked at, according to Vorwatch's own state files"""
+    def lines(name):
+        try:
+            with open(os.path.join(folder, name), encoding="utf-8", errors="replace") as f:
+                return [vwp.clean(l).strip()[:200] for l in f if l.strip()]
+        except OSError:
+            return []
+
+    def there(*names):
+        return any(os.path.isfile(os.path.join(folder, n)) for n in names)
+
+    out = []
+    for label, switch, errors, done in (
+            ("libraries", "VORWATCH_LIB_SCAN", ("libs-error-state.txt", "libs-gaps.txt"), ("libs-stats.txt",)),
+            ("software end of life", "VORWATCH_SW_SCAN", ("software-error-state.txt",), ("software-stats.txt",)),
+            ("OS packages", "VORWATCH_VULN_SCAN", ("vuln-error-state.txt", "system-advisories-error-state.txt"),
+             ("vuln-cache.txt", "system-advisories.txt")),
+            ("applications", "VORWATCH_APP_SCAN", (), ("app-raw.txt",)),
+            ("posture", "VORWATCH_EXTRA_SCAN", (), ("extra-stats.txt",))):
+        if os.environ.get(switch) == "false":
+            out.append("%s: not checked (%s is false)" % (label, switch))
+            continue
+        said = [l for n in errors for l in lines(n)]
+        if said:
+            out += ["%s: %s" % (label, l) for l in said]
+        elif not there(*done):
+            out.append("%s: not checked (no run has finished; run 'vorwatch check')" % label)
+    said = {}                   # one line for each reason, naming every area it held back
+    for row in lines_raw(folder, "extra-stats.txt"):
+        if len(row) > 2 and row[1] == "error" and not row[2].startswith("an input scan was incomplete"):
+            areas = said.setdefault(vwp.clean(row[2])[:200], [])
+            if vwp.clean(row[0]) not in areas:
+                areas.append(vwp.clean(row[0]))
+    out += ["posture %s: %s" % (", ".join(areas), why) for why, areas in said.items()]
+    return out
+
+
+def lines_raw(folder, name):
+    try:
+        with open(os.path.join(folder, name), encoding="utf-8", errors="replace") as f:
+            return [l.rstrip("\r\n").split("\t") for l in f]
+    except OSError:
+        return []
+
+
+def own_results(paths, folder):
+    """True when every input is one of Vorwatch's own result files, so its gaps apply"""
+    base = os.path.realpath(folder)
+    return all(os.path.dirname(os.path.realpath(p)) == base for p in paths)
+
+
+def empty_result(path):
+    """a library list with no rows, after a scan that finished, is an empty result and not a missing one"""
+    folder = os.path.dirname(path)
+    return os.path.basename(path) == "libs-findings.txt" and os.path.isfile(path) and not os.path.getsize(path) \
+        and os.path.isfile(os.path.join(folder, "libs-stats.txt"))
+
+
+def run_helper(name, args=(), env=None, timeout=60):
+    """(output, problem). No output without a passed self-test counts as not checked."""
+    path = helper_path(name)
+    if not path:
+        return "", "%s was not found" % name
+    try:
+        r = subprocess.run([sys.executable, "-I", path] + list(args), capture_output=True, encoding="utf-8",
+                           errors="replace", env=dict(os.environ, **(env or {})), timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return "", "%s did not finish within %d seconds" % (name, timeout)
+    except OSError as e:
+        return "", "%s could not be started (%s)" % (name, e.strerror)
+    if not re.search(r"(?m)^OK\b", r.stdout):
+        first = re.search(r"(?m)^ERR\t(.*)$", r.stdout)
+        return r.stdout, "%s did not run correctly (%s)" % (
+            name, first.group(1).replace("\t", " ")[:120] if first else "exit %d" % r.returncode)
+    if re.search(r"(?m)^ERR\t.*(self-test failed|crashed)", r.stdout):
+        return r.stdout, "%s: part of the scan failed its self-test or crashed" % name
+    return r.stdout, None
+
+
+if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "gaps":
+    for _s in (sys.stdout, sys.stderr):   # file, advisory and model text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    print("\n".join(state_gaps(sys.argv[2])))

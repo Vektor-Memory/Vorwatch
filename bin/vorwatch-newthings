@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+"""vorwatch-newthings: what was installed since last time. Alert only: nothing is removed or blocked.
+
+  vorwatch newthings            compare with the baseline, print what is new, then remember it
+  vorwatch newthings --list     print what is installed now; nothing is written
+
+Looks at system packages, global npm and Python packages, editor extensions (VS Code, Cursor, Windsurf, VSCodium)
+and the AI tools' MCP servers and skills. Every name is read from this machine. No network. Commands, arguments and
+keys in MCP settings are never printed or stored; only a fingerprint tells that a server's command changed.
+The first run records the baseline and raises nothing.
+
+  VORWATCH_HOME_DIRS   home folders to look in (default: yours, /root and /home/*)
+"""
+import glob
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+
+EDITOR_DIRS = (".vscode/extensions", ".vscode-server/extensions", ".vscode-insiders/extensions", ".cursor/extensions",
+               ".cursor-server/extensions", ".windsurf/extensions", ".windsurf-server/extensions", ".vscode-oss/extensions")
+# file below a home folder -> the tool that reads it
+MCP_FILES = ((".claude.json", "Claude Code"), (".claude/settings.json", "Claude Code"), (".cursor/mcp.json", "Cursor"),
+             (".codeium/windsurf/mcp_config.json", "Windsurf"), (".config/Claude/claude_desktop_config.json", "Claude Desktop"),
+             (".gemini/settings.json", "Gemini CLI"), (".codex/config.toml", "Codex"), (".vscode/mcp.json", "VS Code"),
+             (".config/Code/User/mcp.json", "VS Code"))
+SKILL_DIRS = ((".claude/skills", "Claude skill"), (".codex/skills", "Codex skill"), (".claude/plugins/marketplaces", "Claude plugin source"))
+KINDS = ("package", "npm package", "Python package", "extension", "MCP server", "AI skill")
+
+
+def clean(value):
+    return re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+", " ", str(value))[:200]
+
+
+def homes():
+    given = os.environ.get("VORWATCH_HOME_DIRS", "").split()
+    found = given or [os.path.expanduser("~"), "/root"] + sorted(glob.glob("/home/*"))
+    out = []
+    for h in found:
+        h = os.path.normpath(h)
+        if h not in out and os.path.isdir(h):
+            out.append(h)
+    return out
+
+
+def load_json(path):
+    """a plain file of sane size, with the comments and trailing commas editors allow"""
+    if not os.path.isfile(path) or os.path.getsize(path) > 16 * 1024 * 1024:
+        raise ValueError("not a plain file of a sane size")
+    with open(path, encoding="utf-8-sig", errors="replace") as f:
+        text = f.read()
+    try:
+        return json.loads(text)
+    except ValueError:
+        text = re.sub(r'("(?:[^"\\\n]|\\.)*")|//[^\n]*|/\*.*?\*/', lambda m: m.group(1) or "", text, flags=re.S)
+        return json.loads(re.sub(r",(\s*[}\]])", r"\1", text))
+
+
+def extensions(problems):
+    """{(publisher.name, version): folder}"""
+    out = {}
+    for home in homes():
+        for rel in EDITOR_DIRS:
+            root = os.path.join(home, rel)
+            try:
+                names = os.listdir(root) if os.path.isdir(root) else []
+            except OSError:
+                problems.append(("extension", root))
+                continue
+            for name in sorted(names):
+                manifest = os.path.join(root, name, "package.json")
+                if not os.path.isfile(manifest):
+                    continue
+                try:
+                    d = load_json(manifest)
+                    ident = "%s.%s" % (d["publisher"], d["name"])
+                    out[(clean(ident.lower()), clean(d.get("version", "")))] = root
+                except (OSError, ValueError, KeyError, TypeError):
+                    problems.append(("extension", manifest))
+    return out
+
+
+def _fingerprint(entry):
+    parts = [entry.get("command"), entry.get("args"), entry.get("url"), entry.get("serverUrl")] if isinstance(entry, dict) else [entry]
+    return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
+def toml_servers(path):
+    """[mcp_servers.NAME] tables; enough to name them and notice a changed command"""
+    out, name = {}, None
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            s = line.strip()
+            if s.startswith("["):
+                m = re.match(r'^\[mcp_servers\.(?:"([^"]+)"|([A-Za-z0-9_\-]+))\]', s)
+                if m:
+                    name = m.group(1) or m.group(2)
+                    out[name] = {}
+                elif not (name and s.startswith("[mcp_servers." + name + ".")):
+                    name = None
+            elif name:
+                m = re.match(r"^(command|args|url)\s*=\s*(.+)$", s)
+                if m:
+                    out[name][m.group(1)] = m.group(2)
+    return out
+
+
+def mcp_servers(problems):
+    """{(server name, tool): (fingerprint, file)}"""
+    out = {}
+    for home in homes():
+        for rel, tool in MCP_FILES:
+            path = os.path.join(home, rel)
+            try:
+                if not os.path.exists(path):
+                    continue
+                if path.endswith(".toml"):
+                    tables = [toml_servers(path)]
+                else:
+                    d = load_json(path)
+                    tables = [d.get("mcpServers"), d.get("servers") if rel.endswith("mcp.json") else None]
+                    tables += [p.get("mcpServers") for p in (d.get("projects") or {}).values() if isinstance(p, dict)]
+                for table in tables:
+                    for name, entry in (table or {}).items():
+                        key = (clean(name), "%s in %s" % (tool, home))
+                        prints = set(out.get(key, ("", ""))[0].split(",")) - {""} | {_fingerprint(entry)}
+                        out[key] = (",".join(sorted(prints)), path)
+            except (OSError, ValueError, AttributeError, TypeError):
+                problems.append(("MCP server", path))
+    return out
+
+
+def skills(problems):
+    out = {}
+    for home in homes():
+        for rel, label in SKILL_DIRS:
+            root = os.path.join(home, rel)
+            try:
+                for name in os.listdir(root) if os.path.isdir(root) else []:
+                    if not name.startswith(".") and os.path.isdir(os.path.join(root, name)):
+                        out[(clean(name), "%s in %s" % (label, home))] = root
+            except OSError:
+                problems.append(("AI skill", root))
+    return out
+
+
+def _command(args):
+    path = shutil.which(args[0])
+    if not path:
+        return None
+    r = subprocess.run([path] + args[1:], cwd=os.path.abspath(os.sep), capture_output=True, text=True, errors="replace", timeout=90)
+    if r.returncode != 0 and "No module named pip" in r.stderr:
+        return None   # this Python has no pip, so there is nothing to list
+    if r.returncode != 0:
+        raise OSError("%s ended with code %d" % (args[0], r.returncode))
+    return r.stdout
+
+
+def system_packages():
+    if os.environ.get("VORWATCH_NEW_SYSTEM", "true") == "false":
+        return None
+    text = _command(["dpkg-query", "-W", "-f=${db:Status-Abbrev}\t${Package}\n"])
+    if text is not None:
+        return {(line.split("\t")[1], "system"): "dpkg" for line in text.splitlines() if line.startswith("ii") and "\t" in line}
+    text = _command(["rpm", "-qa", "--qf", "%{NAME}\n"])
+    if text is not None:
+        return {(line, "system"): "rpm" for line in text.splitlines() if line}
+    return None
+
+
+def npm_packages():
+    if os.environ.get("VORWATCH_NEW_SYSTEM", "true") == "false":
+        return None
+    roots = ["/usr/local/lib/node_modules", "/usr/lib/node_modules"]
+    for home in homes():
+        roots += glob.glob(os.path.join(home, ".nvm/versions/node/*/lib/node_modules"))
+        roots.append(os.path.join(home, ".npm-global/lib/node_modules"))
+    out = {}
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        for d in glob.glob(os.path.join(root, "*", "package.json")) + glob.glob(os.path.join(root, "@*", "*", "package.json")):
+            name = os.path.relpath(os.path.dirname(d), root).replace(os.sep, "/")
+            out[(clean(name), "global")] = root
+    return out
+
+
+def python_packages():
+    if os.environ.get("VORWATCH_NEW_SYSTEM", "true") == "false":
+        return None
+    text = _command([os.path.basename(sys.executable) if os.name != "posix" else "python3",
+                     "-m", "pip", "list", "--format=json", "--disable-pip-version-check"])
+    return None if text is None else {(clean(p["name"]), "pip"): "pip" for p in json.loads(text)}
+
+
+def collect():
+    """({kind: {key: (value, where)}}, problems, kinds that could not be read at all)"""
+    problems, missing = [], {}
+    now = {}
+    for kind, fn in (("package", system_packages), ("npm package", npm_packages), ("Python package", python_packages)):
+        try:
+            got = fn()
+            if got is not None:
+                now[kind] = {k: ("", w) for k, w in got.items()}
+        except (OSError, ValueError, KeyError, TypeError, IndexError, subprocess.SubprocessError) as e:
+            missing[kind] = clean(e)
+    now["extension"] = {(name, ""): ("", root) for (name, _), root in extensions(problems).items()}
+    now["MCP server"] = mcp_servers(problems)
+    now["AI skill"] = {k: ("", w) for k, w in skills(problems).items()}
+    return now, problems, missing
+
+
+def key_text(key):
+    return "\t".join(key)
+
+
+def compare(now, problems, old):
+    """(rows of new or changed things, the baseline to keep). A kind with an unreadable source never forgets."""
+    rows, keep = [], dict(old)
+    partial = {kind for kind, _ in problems}
+    for kind, items in now.items():
+        current = {key_text(k): v[0] for k, v in items.items()}
+        before = old.get(kind)
+        if before is not None:
+            for k, v in sorted(items.items()):
+                t = key_text(k)
+                name = k[0]
+                context = k[1] or v[1]
+                if t not in before:
+                    rows.append(("NEW", kind, name, context))
+                elif v[0] and before[t] and not set(v[0].split(",")) <= set(before[t].split(",")):
+                    rows.append(("CHANGED", kind, name, context))
+        keep[kind] = dict(before or {}, **current) if kind in partial else current
+    return rows, keep
+
+
+def state_path():
+    return os.path.join(os.environ.get("VORWATCH_DIR") or os.path.expanduser("~/.vorwatch"), "newthings.json")
+
+
+def main(args):
+    if args not in ([], ["--list"]):
+        print(__doc__)
+        return 0 if args and args[0] in ("--help", "-h") else 2
+    now, problems, missing = collect()
+    for kind, why in missing.items():
+        print("ERR\t%s\tcould not be listed: %s" % (kind, why))
+    for kind, path in problems:
+        print("ERR\t%s\tcould not read %s" % (kind, clean(path)))
+    if args:
+        for kind in KINDS:
+            for k, v in sorted(now.get(kind, {}).items()):
+                print("HAVE\t%s\t%s\t%s" % (kind, k[0], k[1] or v[1]))
+    else:
+        path = state_path()
+        try:
+            with open(path, encoding="utf-8") as f:
+                old = json.load(f)
+            if not isinstance(old, dict):
+                raise ValueError("not a record")
+        except FileNotFoundError:
+            old = {}
+        except (OSError, ValueError) as e:
+            # never replace a damaged baseline by silence: what arrived meanwhile would be accepted unseen
+            print("ERR\tbaseline\t%s could not be read (%s); delete it to start a new baseline" % (clean(path), clean(e)))
+            return 1
+        rows, keep = compare(now, problems, old)
+        for row in rows:
+            print("\t".join(row))
+        first = [k for k in now if k not in old]
+        if first:
+            print("STAT\tbaseline recorded for: %s" % ", ".join(first))
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            fd = os.open(path + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(keep, f)
+            os.replace(path + ".new", path)
+        except OSError as e:
+            print("ERR\tbaseline\tcould not be saved (%s)" % clean(e))
+            return 1
+    print("STAT\t" + ", ".join("%d %s(s)" % (len(now[k]), k) for k in KINDS if k in now))
+    print("OK\tdone")
+    return 0
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

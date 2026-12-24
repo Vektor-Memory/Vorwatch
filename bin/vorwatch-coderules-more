@@ -1,0 +1,652 @@
+#!/usr/bin/env python3
+"""vorwatch-coderules-more: a few likely mistakes in PHP, Go, Ruby, Java, Kotlin, Scala, C#, Swift, Rust, C, C++,
+shell and Dart. JavaScript, TypeScript and Python are handled by vorwatch-coderules.
+
+Pattern rules with simple following of input: plain assignments inside one function of one file, in line order.
+No flow between functions or files, no types, no branches (Java, C#, C/C++, Go, PHP and Ruby also go through a follower such as vorwatch-javaflow or -goflow). Folders: VORWATCH_PAR_ROOTS. Nothing is run or imported.
+(vorwatch-appscan already runs semgrep when it is installed with local rules.)
+"""
+import importlib.machinery
+import importlib.util
+import os
+import re
+import sys
+
+sys.dont_write_bytecode = True
+_l = importlib.machinery.SourceFileLoader("nx", os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-nxcommon"))
+nx = importlib.util.module_from_spec(importlib.util.spec_from_loader("nx", _l))
+_l.exec_module(nx)
+vwp = nx.vwp
+
+LANGS = {".php": "php", ".go": "go", ".rb": "ruby", ".java": "java", ".kt": "kotlin", ".kts": "kotlin", ".scala": "scala",
+         ".cs": "csharp", ".swift": "swift", ".rs": "rust", ".c": "c", ".h": "c", ".cpp": "cpp", ".cc": "cpp",
+         ".cxx": "cpp", ".hpp": "cpp", ".sh": "shell", ".bash": "shell", ".dart": "dart",
+         ".erb": "erb", ".haml": "haml", ".twig": "twig", ".ejs": "ejs", ".vue": "vue"}
+TEMPLATES = ("erb", "haml", "twig", "ejs", "vue")     # read by vorwatch-markup only
+_m = importlib.machinery.SourceFileLoader("markup", os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-markup"))
+markup = importlib.util.module_from_spec(importlib.util.spec_from_loader("markup", _m))
+_m.exec_module(markup)
+JVM = ("java", "kotlin", "scala")
+CF = ("c", "cpp")
+
+# id: (severity, what, why, fix)
+INFO = {
+    "markup-xss-maybe": ("LOW", "a value is written into the page without escaping", "if a user can set the value, scripts can run in your users' browsers", "escape it for HTML, or clean it with an HTML sanitizer"),
+    "command": ("HIGH", "request input reaches a system command", "a visitor can run programs on the server", "pass fixed arguments as a list; never build a command line"),
+    "sql": ("HIGH", "request input is built into a database query", "a visitor can read or change the database", "use placeholders and pass the value separately"),
+    "code": ("HIGH", "request input is run as code", "a visitor can take over the application", "remove the eval; map allowed names to functions"),
+    "unsafe-load": ("HIGH", "request input is turned back into objects", "crafted data can run code", "use JSON, or a safe loader"),
+    "include": ("HIGH", "request input chooses which file is included", "a visitor can load other files or code", "pick from a fixed list of names"),
+    "file": ("MEDIUM", "request input is used as a file path", "a visitor may read or write other files", "keep only the base name, or check the resolved folder"),
+    "xss": ("MEDIUM", "request input is written into the page unescaped", "scripts can run in your users' browsers", "escape it for HTML"),
+    "redirect": ("MEDIUM", "request input chooses where to redirect", "your address can be used to send people to other sites", "redirect only to local paths or a fixed list"),
+    "ssrf": ("MEDIUM", "request input chooses which address the server fetches", "internal services can be reached through it", "allow only known hosts"),
+    "tls": ("MEDIUM", "certificate checking is turned off", "traffic can be read and changed on the way", "leave certificate checking on"),
+    "buffer": ("HIGH", "input is copied into a buffer with no size limit", "it can overwrite memory and run code", "use a call that takes the buffer size"),
+    "format": ("HIGH", "input is used as a format string", "it can read or write memory", "use a fixed format such as \"%s\""),
+    "unsafe-call": ("HIGH", "gets() cannot limit how much it reads", "any long line overwrites memory", "use fgets with the buffer size"),
+    "unsafe-config": ("HIGH", "the deserializer accepts any type named in the data", "crafted data can run code", "turn type name handling off"),
+    "pipe-shell": ("MEDIUM", "a download is piped straight into a shell", "whoever controls the download runs commands here", "save it, check its checksum or signature, then run it"),
+    "perms": ("MEDIUM", "files are made writable by everyone", "any local user or service can change them", "give only the owner write access"),
+}
+
+# ---------------------------------------------------------------- where input comes from
+
+_JVM_SRC = (r"\b(?:request|req)\.(?:getParameter(?:Values)?|getHeader|getQueryString|getCookies|getPathInfo|getInputStream|getReader|getQueryParameter)\b"
+            r"|\bcall\.(?:parameters|receiveText|request\.queryParameters|request\.headers)\b|\brequest\.getQueryString\(")
+_C_SRC = r"\bgetenv\s*\(\s*\"(?:QUERY_STRING|HTTP_\w+|PATH_INFO|CONTENT_TYPE)\"|\bargv\s*\["
+SOURCE = {
+    "php": r"\$_(?:GET|POST|REQUEST|COOKIE|FILES)\b|php://input|\$request->(?:input|get|query|post)\(",
+    "go": r"\b(?:r|req|request)\.(?:URL\.Query\(\)|FormValue\(|PostFormValue\(|Form\b|PostForm\b|Header\.Get\(|PathValue\()"
+          r"|\bc\.(?:Query|Param|PostForm|DefaultQuery|QueryParam|FormValue)\(|\bmux\.Vars\(",
+    "ruby": r"\bparams\s*(?:\[|\.(?:fetch|require|dig)\b)|\brequest\.(?:params|env|headers|body|query_string)\b|\bcookies\[",
+    "java": _JVM_SRC, "kotlin": _JVM_SRC, "scala": _JVM_SRC,
+    "csharp": r"\bRequest\.(?:Query|Form|Headers|Cookies|RouteValues|QueryString|Params)\b|\bRequest\[",
+    "swift": r"\b(?:req|request)\.(?:query|parameters|content|headers)\b",
+    "rust": r"\breq\.(?:query_string|match_info|headers|uri)\(\)",
+    "c": _C_SRC, "cpp": _C_SRC,
+    "shell": r"\$\{?(?:QUERY_STRING|HTTP_\w+|PATH_INFO)\b",
+    "dart": r"\b(?:request|req)\.(?:uri|url|requestedUri)\.queryParameters\b",
+}
+# typed request parameters in a signature; group "n" is the name, "t" the type
+PARAMS = {
+    "jvm": r"@(?:RequestParam|PathVariable|RequestBody|RequestHeader|QueryParam|PathParam|FormParam)(?:\([^)]*\))?\s*(?:final\s+)?"
+           r"(?:(?P<n2>\w+)\s*:\s*(?P<t2>[\w<>?.]+)|(?P<t>[\w<>\[\]?.]+)\s+(?P<n>\w+))",
+    "csharp": r"\[From(?:Query|Route|Body|Form|Header)[^\]]*\]\s*(?P<t>[\w<>\[\]?.]+)\s+(?P<n>\w+)",
+    "rust": r"\b(?:web::)?(?:Query|Path|Form|Json)\(\s*(?P<n>\w+)\s*\)\s*:\s*(?:web::)?\w+(?P<t><[^>]*>)?",
+}
+SAFE_TYPE = re.compile(r"(?i)^<?(?:u?int\w*|long|short|byte|float|double|decimal|bool(?:ean)?|guid|uuid|[iu](?:8|16|32|64|size))\??>?$")
+# a value that went through one of these is no longer the raw input
+_JVM_CLEAN = r"\b(?:Integer\.(?:parseInt|valueOf)|Long\.(?:parseLong|valueOf)|UUID\.fromString|URLEncoder\.encode|StringEscapeUtils\.\w+|HtmlUtils\.htmlEscape|FilenameUtils\.getName|Encode\.for\w+)\(|\.to(?:Int|Long|Double|Boolean)(?:OrNull)?\b(?:\(\))?"
+_C_CLEAN = r"\b(?:atoi|atol|atoll|atof|strtol|strtoul|strtoll|strtod|strlen|basename|std::sto\w+|sto(?:i|l|ul|d))\s*\("
+CLEAN = {
+    "php": r"\b(?:intval|floatval|abs|count|strlen|md5|sha1|hash|escapeshellarg|htmlspecialchars|htmlentities|basename|"
+           r"urlencode|rawurlencode|in_array|filter_var|filter_input|e|esc_html|esc_attr|esc_url)\s*\(|\((?:int|float|bool)\)",
+    "go": r"\b(?:strconv\.\w+|filepath\.Base|path\.Base|url\.QueryEscape|url\.PathEscape|html\.EscapeString|template\.HTMLEscapeString|len)\(",
+    "ruby": r"\b(?:Integer|Float|File\.basename|Shellwords\.(?:escape|shellescape)|CGI\.escape(?:HTML)?|ERB::Util\.html_escape|h)\(|\.to_i\b|\.to_f\b|\.shellescape\b",
+    "java": _JVM_CLEAN, "kotlin": _JVM_CLEAN, "scala": _JVM_CLEAN,
+    "csharp": r"\b(?:(?:int|long|double|bool|decimal|Guid|Int32|Int64)\.(?:Parse|TryParse)|Convert\.To(?:Int32|Int64|Boolean)|Path\.GetFileName|Uri\.EscapeDataString|(?:HttpUtility|WebUtility)\.\w*Encode)\(",
+    "swift": r"\b(?:Int|UInt|Double|Bool|UUID)\(|\.lastPathComponent\b|\.addingPercentEncoding\(",
+    "rust": r"\.parse::<(?:u|i|f)\w+>\(\)|\.len\(\)",
+    "c": _C_CLEAN, "cpp": _C_CLEAN,
+    "shell": r"(?!x)x",
+    "dart": r"\b(?:int|double|num)\.(?:parse|tryParse)\(|\bUri\.encode\w+\(|\bbasename\(",
+}
+# id: pattern whose argument must hold followed input
+_JVM = {
+    "command": r"\bRuntime\.getRuntime\(\)\.exec\(|\bProcessBuilder\(",
+    "sql": r"(?:\.(?:executeQuery|executeUpdate|execute|prepareStatement|prepareCall|createQuery|createNativeQuery|queryForObject|queryForList|queryForMap)|\bjdbcTemplate\.(?:query|update))\(",
+    "code": r"\b(?:engine|scriptEngine|shell|GroovyShell\(\))\.(?:eval|evaluate)\(|\bparser\.parseExpression\(",
+    "unsafe-load": r"\bObjectInputStream\(|\.fromXML\(|\byaml\.load\(",
+    "file": r"\b(?:File|FileInputStream|FileOutputStream|FileReader|FileWriter|RandomAccessFile)\(|\b(?:Paths\.get|Path\.of|Source\.fromFile)\(",
+    "xss": r"\bgetWriter\(\)\.(?:print|println|write|printf)\(|\bcall\.respondText\(",
+    "redirect": r"\b(?:sendRedirect|respondRedirect|RedirectView)\(",
+    "ssrf": r"\b(?:URL|HttpGet|HttpPost)\(|\bURI\.create\(|\brestTemplate\.\w+\(",
+}
+SINKS = {
+    "php": {
+        "command": r"(?<![\w>:$])(?:system|exec|shell_exec|passthru|popen|proc_open|pcntl_exec)\s*\(|`",
+        "sql": r"(?:->|::)(?:query|exec|prepare|whereRaw|selectRaw|orderByRaw|raw|unprepared)\s*\(|\b(?:mysqli_query|mysql_query|pg_query)\s*\(",
+        "code": r"(?<![\w>:$])(?:eval|assert|create_function)\s*\(",
+        "unsafe-load": r"(?<![\w>:$])unserialize\s*\(",
+        "include": r"(?<![\w>$])(?:include|require)(?:_once)?\b",
+        "file": r"(?<![\w>:$])(?:file_get_contents|file_put_contents|fopen|readfile|unlink|move_uploaded_file)\s*\(",
+        "xss": r"(?<![\w>:$])(?:echo|print)\b|<\?=",
+        "redirect": r"\bheader\s*\(\s*[\"']Location:|(?<![\w>:$])redirect\s*\(",
+        "ssrf": r"(?<![\w>:$])curl_init\s*\(",
+    },
+    "go": {
+        "command": r"\bexec\.Command(?:Context)?\(",
+        "sql": r"\.(?:Query|QueryRow|Exec|Prepare|Raw)(?:Context)?\(",
+        "file": r"\b(?:os\.(?:Open|OpenFile|ReadFile|WriteFile|Create|Remove|RemoveAll)|ioutil\.(?:ReadFile|WriteFile)|http\.ServeFile)\(",
+        "xss": r"\btemplate\.(?:HTML|JS|URL)\(|\bfmt\.Fprintf?\(\s*w\b|\bw\.Write\(",
+        "redirect": r"\bhttp\.Redirect\(|\bc\.Redirect\(",
+        "ssrf": r"\bhttp\.(?:Get|Post|Head|NewRequest|NewRequestWithContext)\(",
+    },
+    "ruby": {
+        "command": r"(?<![\w.])(?:system|exec|spawn)\b(?!\s*[:=])|\bIO\.popen\b|\bOpen3\.\w+|`|%x[\(\[\{]",
+        "sql": r"\.(?:where|find_by_sql|order|group|having|joins|pluck|execute|exec_query|select_all)\b",
+        "code": r"(?<![\w.])eval\b|\b(?:instance_eval|class_eval)\b|\.(?:constantize|send|public_send)\b",
+        "unsafe-load": r"\b(?:Marshal\.load|YAML\.(?:load|unsafe_load)|Oj\.load)\b",
+        "file": r"\b(?:File\.(?:open|read|write|delete|new)|IO\.read|send_file|FileUtils\.\w+)\b",
+        "xss": r"\.html_safe\b|\braw\b|<%==",
+        "redirect": r"\bredirect_to\b|(?<![\w.])redirect\b",
+        "ssrf": r"\b(?:Net::HTTP\.(?:get|get_response|post)|URI\.open|HTTParty\.\w+|Faraday\.(?:get|post))\b|(?<![\w.])open\b(?=\s*\(?\s*params)",
+    },
+    "java": _JVM, "kotlin": _JVM, "scala": _JVM,
+    "csharp": {
+        "command": r"\bProcess\.Start\(|\bProcessStartInfo\(",
+        "sql": r"\b(?:SqlCommand|MySqlCommand|NpgsqlCommand|SqliteCommand)\(|\.(?:FromSqlRaw|ExecuteSqlRaw|ExecuteSqlRawAsync)\(|\.CommandText\s*=",
+        "unsafe-load": r"\b(?:formatter|binaryFormatter|BinaryFormatter\(\))\.Deserialize\(",
+        "file": r"\bFile\.(?:Open\w*|ReadAll\w*|WriteAll\w*|AppendAll\w*|Delete|Create)\(|\b(?:FileStream|StreamReader|StreamWriter)\(|\bPhysicalFile\(",
+        "xss": r"\bResponse\.(?:Write|WriteAsync)\(|\bHtml\.Raw\(|\bHtmlString\(",
+        "redirect": r"(?<![\w.])Redirect\(|\bResponse\.Redirect\(",
+        "ssrf": r"\.(?:GetAsync|GetStringAsync|PostAsync|DownloadString|GetStreamAsync)\(|\bWebRequest\.Create\(",
+    },
+    "swift": {
+        "command": r"\.arguments\s*=|(?<![\w.])(?:system|popen)\(",
+        "sql": r"\bsqlite3_(?:exec|prepare(?:_v\d)?)\(|\.raw\(",
+        "unsafe-load": r"\bNSKeyedUnarchiver\.unarchiveObject\(",
+        "file": r"\bcontentsOfFile:|\bfileURLWithPath:|\bfileio\.(?:readFile|streamFile)\(|\bstreamFile\(at:",
+        "redirect": r"\b(?:req|request)\.redirect\(",
+        "ssrf": r"\bURL\(string:|\bclient\.(?:get|post)\(",
+    },
+    "rust": {
+        "command": r"\bCommand::new\(|\.args?\(",
+        "sql": r"\b(?:sqlx::query(?:_as|_scalar)?(?:::<[^>]*>)?|sql_query)\(|\.(?:execute|query|query_row|batch_execute)\(",
+        "file": r"\b(?:fs::(?:read|read_to_string|write|remove_file|remove_dir_all)|File::(?:open|create)|NamedFile::open)\(",
+        "redirect": r"\bRedirect::(?:to|temporary|permanent)\(",
+        "ssrf": r"\breqwest::(?:blocking::)?get\(|\bclient\.(?:get|post)\(",
+        "xss": r"\bHtml\(",
+    },
+    "c": {
+        "command": r"(?<![\w.>:])(?:system|popen|execlp|execl|execvp|execv)\s*\(",
+        "sql": r"\b(?:sqlite3_exec|sqlite3_prepare(?:_v\d)?|mysql_query|PQexec)\s*\(",
+        "file": r"(?<![\w.>:])(?:fopen|open|unlink|remove)\s*\(",
+        "buffer": r"(?<![\w.>])(?:strcpy|strcat|sprintf|vsprintf)\s*\(",
+        "format": r"(?<![\w.>])(?:printf|fprintf|syslog)\s*\(",
+    },
+    "shell": {
+        "command": r"(?<![\w\-./])(?:eval\s|(?:ba|z|da)?sh\s+-c\s)",
+        "file": r"(?<![\w\-./])(?:rm|cat)\s+(?=[^;|&]*\$)",
+        "ssrf": r"(?<![\w\-./])(?:curl|wget)\s",
+    },
+    "dart": {
+        "command": r"\bProcess\.(?:run|start|runSync)\(",
+        "sql": r"\.(?:rawQuery|rawInsert|rawUpdate|rawDelete|execute)\(",
+        "file": r"\b(?:File|Directory)\(",
+        "redirect": r"\bResponse\.(?:found|seeOther|movedPermanently)\(|\.redirect\(",
+        "ssrf": r"\bUri\.parse\(",
+    },
+}
+SINKS["cpp"] = SINKS["c"]
+# wrong whatever the input is: {rule: pattern}
+_JVM_FIXED = {"tls": r"\b(?:NoopHostnameVerifier|ALLOW_ALL_HOSTNAME_VERIFIER|TrustAllStrategy|TrustSelfSignedStrategy)\b"
+                     r"|\bcheckServerTrusted\s*\([^)]*\)\s*(?:throws [\w, .]+)?(?::\s*Unit\s*)?\{\s*\}"
+                     r"|\bHostnameVerifier\s*\{[^}]*->\s*true\s*\}|\bsetHostnameVerifier\(\s*\([^)]*\)\s*->\s*true"}
+FIXED = {
+    "php": {"tls": r"CURLOPT_SSL_VERIFY(?:PEER|HOST)\s*(?:,|=>)\s*(?:false|0)\b|['\"]verify_peer['\"]\s*=>\s*false"},
+    "go": {"tls": r"\bInsecureSkipVerify\s*:\s*true\b|\.InsecureSkipVerify\s*=\s*true\b"},
+    "ruby": {"tls": r"\bVERIFY_NONE\b|\bverify_ssl\s*(?:=|:|=>)\s*false\b"},
+    "java": _JVM_FIXED, "kotlin": _JVM_FIXED, "scala": _JVM_FIXED,
+    "csharp": {"tls": r"ValidationCallback\s*\+?=\s*(?:\([^)]*\)|\w+)\s*=>\s*true\b|\bDangerousAcceptAnyServerCertificateValidator\b",
+               "unsafe-config": r"\bTypeNameHandling\s*=\s*TypeNameHandling\.(?:All|Auto|Objects|Arrays)\b"},
+    "swift": {"tls": r"\bcertificateVerification\s*=\s*\.none\b|\ballowsExpiredCertificates\s*=\s*true\b"},
+    "rust": {"tls": r"\bdanger_accept_invalid_(?:certs|hostnames)\(\s*true\s*\)"},
+    "c": {"tls": r"\bCURLOPT_SSL_VERIFY(?:PEER|HOST)\s*,\s*(?:0L?|false)\b|\bSSL_VERIFY_NONE\b",
+          "unsafe-call": r"(?<![\w.>:])gets\s*\("},
+    "shell": {"tls": r"(?<![\w\-])curl\b[^|;&]*\s(?:-[a-zA-Z]*k[a-zA-Z]*|--insecure)(?![\w\-])|\bwget\b[^|;&]*\s--no-check-certificate\b",
+              "pipe-shell": r"(?<![\w\-])(?:curl|wget)\b[^;&|]*\|\s*(?:sudo\s+)?(?:ba|z|da)?sh(?![\w\-.])",
+              "perms": r"(?<![\w\-])chmod\s+(?:-R\s+)?(?:0?777|a\+rwx)\b"},
+    "dart": {"tls": r"\bbadCertificateCallback\s*=\s*\([^)]*\)\s*(?:=>\s*true\b|\{\s*return true;\s*\})"},
+}
+FIXED["cpp"] = FIXED["c"]
+
+# ---------------------------------------------------------------- reading a file
+
+LONG = 3000
+
+_DQ, _SQ, _BT = r'"(?:\\.|[^"\\\n])*"', r"'(?:\\.|[^'\\\n])*'", r"`(?:\\.|[^`\\])*`"
+_TRIPLE = r'"""[\s\S]*?"""'
+_CHAR = r"'(?:\\[^\n']{1,8}|[^'\\\n])'"        # a character, so that a Rust lifetime is not a string
+_SLASH, _BLOCK = r"//[^\n]*", r"/\*[\s\S]*?\*/"
+STRINGS = {
+    "php": [_DQ, _SQ, _BT], "go": [_DQ, _CHAR, r"`[^`]*`"], "ruby": [_DQ, _SQ, _BT], "shell": [_DQ, r"'[^']*'"],
+    "java": [_TRIPLE, _DQ, _CHAR], "kotlin": [_TRIPLE, _DQ, _CHAR], "scala": [_TRIPLE, _DQ, _CHAR], "swift": [_TRIPLE, _DQ],
+    "csharp": [r'(?:\$@|@\$|@)"(?:""|[^"])*"', r'\$?' + _DQ, _CHAR], "rust": [r'r(?P<h>#*)"[\s\S]*?"(?P=h)', _DQ, _CHAR],
+    "c": [_DQ, _CHAR], "cpp": [_DQ, _CHAR], "dart": [r"'''[\s\S]*?'''", _TRIPLE, _DQ, _SQ],
+}
+COMMENTS = {"ruby": [r"(?m:^=begin[\s\S]*?^=end)", r"#[^\n]*"], "shell": [r"(?<![^\s;&|(])#[^\n]*"],
+            "php": [_BLOCK, _SLASH, r"#(?!\[)[^\n]*"]}
+_LEX = {}
+
+
+def lexer(lang):
+    if lang not in _LEX:
+        _LEX[lang] = re.compile("(?P<c>%s)|(?P<s>%s)" % ("|".join(COMMENTS.get(lang, [_BLOCK, _SLASH])), "|".join(STRINGS[lang])))
+    return _LEX[lang]
+
+
+def strip_comments(text, lang):
+    """comments become blank lines; strings are left alone, so '//' or '#' inside one is not a comment"""
+    if lang == "shell":    # here-documents are data
+        text = re.sub(r"(?m)(<<-?\s*['\"]?(\w+)['\"]?[^\n]*\n)([\s\S]*?)(^\s*\2\s*$)",
+                      lambda m: m.group(1) + "\n" * m.group(3).count("\n") + m.group(4), text)
+    return lexer(lang).sub(lambda m: "\n" * m.group("c").count("\n") if m.group("c") is not None else m.group("s"), text)
+
+
+def mask(stmt, lang):
+    """same length, with what is inside strings blanked, so that code is not found in a message"""
+    if '"' not in stmt and "'" not in stmt and "`" not in stmt:     # no string to blank
+        return stmt
+    def blank(m):
+        s = m.group("s")
+        if s is None:
+            return m.group(0)
+        head = len(re.match(r"""[\$@r#]*["'`]""", s).group(0))
+        return s[:head] + " " * (len(s) - head - 1) + s[-1]
+    return lexer(lang).sub(blank, stmt)
+
+
+def statements(text, lang):
+    """(line number, statement) with comments blanked and open brackets joined"""
+    buf, start, depth = [], 0, 0
+    for n, row in enumerate(strip_comments(text, lang).split("\n"), 1):
+        if not buf:
+            start = n
+        buf.append(row)
+        bare = mask(row, lang)
+        depth += bare.count("(") + bare.count("[") - bare.count(")") - bare.count("]")
+        if depth <= 0 and not row.rstrip().endswith("\\") or len(buf) >= 15:
+            yield start, " ".join(buf)
+            buf, depth = [], 0
+    if buf:
+        yield start, " ".join(buf)
+
+
+def segments(stmt, lang):
+    """the simple statements in one line: cut at ; { } that are outside strings and brackets"""
+    cut = ";" if lang in ("shell", "ruby") else ";{}"
+    masked, depth, last = mask(stmt, lang), 0, 0
+    for i, c in enumerate(masked):
+        if c in "([":
+            depth += 1
+        elif c in ")]":
+            depth -= 1
+        elif c in cut and depth <= 0 and not (lang == "shell" and i and masked[i - 1] == "\\"):
+            yield stmt[last:i]
+            last = i + 1
+    yield stmt[last:]
+
+
+def without_receiver(text):
+    """text minus the trailing a.b(c)[d] chain; one pass backwards, so no input can make it slow"""
+    i, depth = len(text), 0
+    while i:
+        c = text[i - 1]
+        if c in ")]":
+            depth += 1
+        elif c in "([":
+            if not depth:
+                break
+            depth -= 1
+        elif not depth and not (c.isalnum() or c in "_$.?!"):
+            break
+        i -= 1
+    return text[:i]
+
+
+def uncleaned(expr, lang):
+    """expr with every cleaned call (and its arguments) removed"""
+    for _ in range(20):
+        m = re.search(CLEAN[lang], expr)
+        if not m:
+            break
+        end, depth = m.end(), 1 if m.group(0).endswith("(") else 0
+        while depth and end < len(expr):
+            depth += {"(": 1, ")": -1}.get(expr[end], 0)
+            end += 1
+        head = expr[:m.start()]
+        if m.group(0).startswith("."):          # value.toInt(): drop the receiver too
+            head = without_receiver(head)
+        elif m.group(0).startswith("("):        # PHP cast
+            end += len(re.match(r"\s*[^\s;,)]*", expr[end:]).group(0))
+        expr = head + " 0 " + expr[end:]
+    return expr
+
+
+INTERPOLATION = {
+    "php": r"\$[A-Za-z_]\w*(?:\[[^\]]*\])?", "ruby": r"#\{([^}]*)\}", "kotlin": r"\$\{([^}]*)\}|\$(\w+)",
+    "scala": r"\$\{([^}]*)\}|\$(\w+)", "dart": r"\$\{([^}]*)\}|\$(\w+)", "csharp": r"\{([^{}]*)\}",
+    "swift": r"\\\(([^()]*(?:\([^()]*\))?[^()]*)\)", "rust": r"(?<!\{)\{([A-Za-z_]\w*)[:}]", "shell": r"\$\{?\w+\}?",
+}
+
+
+def code_only(expr, lang):
+    """drop plain string text but keep what is interpolated into it"""
+    def repl(m):
+        if m.group("s") is None:
+            return m.group(0)
+        s = m.group("s")
+        inserts = lang in INTERPOLATION
+        if lang in ("php", "ruby", "shell"):
+            inserts = s[0] in '"`'
+        elif lang == "csharp":
+            inserts = s.startswith(("$", "@$"))
+        elif lang == "scala":
+            inserts = bool(re.search(r"(?<!\w)[sf]$", expr[:m.start()]))
+        if not inserts:
+            return ' "" '
+        found = [next((g for g in x.groups() if g), x.group(0)) for x in re.finditer(INTERPOLATION[lang], s)]
+        return " %s " % " ".join(found)
+    return lexer(lang).sub(repl, expr)
+
+
+def dirty(expr, lang, followed):
+    expr = uncleaned(expr, lang)
+    bare = code_only(expr, lang)
+    if re.search(SOURCE[lang], expr if lang in CF else bare) or lang == "php" and "php://input" in expr:
+        return True
+    pattern = {"php": r"\$%s(?![\w])", "shell": r"\$\{?%s(?![\w])"}.get(lang, r"(?<![\w.:@$])%s(?![\w:(])")
+    return any(re.search(pattern % re.escape(v), bare) for v in followed)
+
+
+def assignment(stmt, lang):
+    """(names, value, adds) or None"""
+    if "=" not in stmt and lang != "ruby":      # every form but ruby's << needs one
+        return None
+    if lang == "php":
+        m = re.match(r"^\s*(?:\{\s*)?\$(\w+)\s*(\.?=)(?![=>])\s*(.*)$", stmt)
+        return ([m.group(1)], m.group(3), m.group(2) == ".=") if m else None
+    if lang == "shell":
+        m = re.match(r"^\s*(?:(?:local|export|readonly|declare(?:\s+-\w+)?)\s+)?(\w+)(\+?=)(.*)$", stmt)
+        return ([m.group(1)], m.group(3), m.group(2) == "+=") if m else None
+    if lang == "go":
+        m = re.match(r"^\s*(?:if\s+|var\s+)?([A-Za-z_]\w*(?:\s*,\s*\w+)*)\s*(?:\s+[\w.\[\]*]+\s*)?(:=|\+=|=)(?!=)\s*(.*)$", stmt)
+    elif lang == "ruby":
+        m = re.match(r"^\s*@{0,2}([a-z_]\w*)\s*(\|\|=|\+=|<<|=)(?![=~>])\s*(.*)$", stmt)
+    else:
+        m = re.match(r"^\s*(?:(?!(?:if|for|while|switch|return)\b)[\w.<>\[\],?:*&]+\s+){0,4}[*&]{0,2}([A-Za-z_]\w*)\s*(?:\[\w*\])?"
+                     r"\s*(?::\s*[\w.<>\[\]?&' ]+?)?\s*(\+=|=)(?![=>])\s*(.*)$", stmt)
+    if not m:
+        return None
+    return [n.strip() for n in m.group(1).split(",") if n.strip() != "_"], m.group(3), m.group(2) in ("+=", "<<")
+
+
+def filled(stmt, lang, followed):
+    """names that receive input through a call rather than an assignment"""
+    out = []
+    if lang in CF and ("(" in stmt or ">>" in stmt):
+        for pattern in (r"\brecv(?:from)?\s*\(\s*[^,]+,\s*&?(\w+)", r"(?<![\w.>])read\s*\(\s*[^,]+,\s*&?(\w+)",
+                        r"\bfgets\s*\(\s*(\w+)\s*,[^;]*\bstdin\b", r"\bscanf\s*\(\s*\"[^\"]*%[^\"]*\"\s*,\s*&?(\w+)",
+                        r"\b(?:std::)?cin\s*>>\s*(\w+)", r"\bgetline\s*\(\s*(?:std::)?cin\s*,\s*(\w+)", r"(?<![\w.>])gets\s*\(\s*(\w+)"):
+            out += re.findall(pattern, stmt)
+        for dst, rest in re.findall(r"\b(?:strcpy|strcat|strncpy|strncat|sprintf|snprintf|memcpy)\s*\(\s*(\w+)\s*,(.*)", stmt):
+            if dirty(rest, lang, followed):
+                out.append(dst)
+    elif lang == "shell":
+        m = re.match(r"^\s*(?:while\s+)?(?:IFS=\S*\s+)?read\s+(.*?)(?:;|$|<|\|)", stmt)
+        if m:
+            args = re.sub(r"-[a-zA-Z]*p\s+(?:\"[^\"]*\"|'[^']*'|\S+)|-\S+", " ", m.group(1))
+            out += re.findall(r"\b[A-Za-z_]\w*\b", args)
+    return out
+
+
+def arguments(tail):
+    """the arguments of a call, given the text after its opening bracket"""
+    depth, quote, last, out = 0, "", 0, []
+    for i, c in enumerate(tail):
+        if quote:
+            quote = "" if c == quote and tail[i - 1] != "\\" else quote
+        elif c in "\"'`":
+            quote = c
+        elif c in "([{":
+            depth += 1
+        elif c in ")]}":
+            if not depth:
+                return out + [tail[last:i]]
+            depth -= 1
+        elif c == "," and not depth:
+            out.append(tail[last:i])
+            last = i + 1
+    return out + [tail[last:]]
+
+
+SHELL_WORD = re.compile(r"""["'](?:(?:/usr)?/bin/)?(?:ba|z|da)?sh["']|["'](?:cmd|powershell)(?:\.exe)?["']""")
+
+
+def operand(rule, lang, stmt, match):
+    """the part of the statement that must not hold input"""
+    tail = stmt[match.end():]
+    found = match.group(0)
+    if found == "`":
+        return '"%s"' % tail.split("`")[0].replace('"', "'") if lang == "ruby" else tail.split("`")[0]
+    if lang == "shell":
+        part = re.split(r"[;|&](?![^\"]*\"(?:[^\"]*\"[^\"]*\")*[^\"]*$)", tail)[0]
+        if rule == "ssrf":          # only an address that is wholly the variable
+            return " ".join(re.findall(r"(?:^|\s)\"?(\$\{?\w+\}?)\"?(?=\s|$)", re.sub(r"\s-[a-zA-Z]\s+\S+", " ", part)))
+        return part
+    if lang == "php" and rule != "sql":
+        return tail.split(";")[0].split("?>")[0] if rule in ("xss", "include") else tail
+    if lang == "ruby":
+        if rule == "xss":
+            return stmt          # value.html_safe has the input in front
+        if rule == "code" and found.startswith("."):
+            return tail.lstrip(" (").split(",")[0] if "send" in found else stmt[:match.start()]
+    if rule == "redirect" and lang == "go":
+        parts = arguments(tail)
+        return ",".join(parts[2:-1] if found.startswith("http.") else parts[1:])
+    if lang == "swift" and rule == "command" and found.startswith(".arguments"):
+        return tail if SHELL_WORD.search(tail) or '"-c"' in tail else ""
+    if rule == "format":
+        parts = arguments(tail)
+        index = 1 if re.match(r"(?:fprintf|syslog)", found) else 0
+        return parts[index] if len(parts) > index else ""
+    if rule == "buffer":
+        return ",".join(arguments(tail)[1:])
+    if rule == "sql":
+        # only the query text matters: later arguments are placeholder values
+        if lang == "ruby":
+            args = tail.lstrip()
+            args = args[1:] if args.startswith("(") else args
+        else:
+            args = tail
+        parts = arguments(args)
+        handle = re.match(r"(?:sqlite3_|mysql_query|PQexec)", found) or \
+            lang == "go" and re.match(r"^\s*(?:ctx|\w+\.Context\(\))\s*$", parts[0])
+        query = parts[1] if handle and len(parts) > 1 else parts[0]
+        if lang == "ruby" and re.match(r"\s*(?:[a-z_]\w*:|:\w+\s*=>|\{)", query):
+            return ""            # where(name: params[:name]) is safe
+        return query
+    if rule == "command" and lang not in CF + ("ruby",):
+        # arguments given one by one are safe unless the program or a shell line is input
+        if lang == "rust" and found.startswith(".arg"):
+            return arguments(tail)[0] if SHELL_WORD.search(stmt) else ""
+        parts = arguments(tail)
+        if SHELL_WORD.search(stmt):
+            return tail
+        return parts[1] if "CommandContext" in found and len(parts) > 1 else parts[0]
+    if lang == "ruby" and rule == "command" and found in ("system", "exec", "spawn"):
+        args = tail.strip().lstrip("(")
+        if re.match(r"[\"'][^\"'#]*[\"']\s*,", args) and not re.match(r"[\"'](?:/bin/)?(?:ba)?sh[\"']", args):
+            return ""          # separate arguments: no shell
+    if lang == "ruby" and rule == "redirect" and re.match(r"\s*\(?\s*[\"']/", tail):
+        return ""
+    if rule in ("file", "redirect", "ssrf", "unsafe-load", "code") and lang not in ("ruby", "go"):
+        return ",".join(arguments(tail))     # the call's own arguments, not the rest of the line
+    return tail
+
+
+NEW_FUNCTION = re.compile(
+    r"^\s*(?:(?:@[\w.]+(?:\([^)]*\))?|\[[^\]]*\]|#\[[^\]]*\])\s*)*(?:(?:public|private|protected|internal|static|final|override|suspend|"
+    r"async|open|virtual|inline|unsafe|extern|pub(?:\([\w ]+\))?)\s+)*(?:(?:fun|func|def|fn|function)\b|"
+    r"(?!(?:if|for|while|switch|return|else|new|case|catch|using|lock|foreach|await|throw)\b)(?:[\w<>\[\],.?*&:]+\s+)+[*&]?\w+\s*\([^;=]*\)\s*(?:const\s*)?(?:throws [\w ,.]+)?(?:async\s*)?\{)"
+    r"|^\s*(?:function\s+)?\w+\s*\(\)\s*\{")
+
+
+_COMPILED = {}
+
+
+def compiled(lang):
+    """one language's rules, compiled once: fixed, sinks, and one test that fails where no sink rule can match"""
+    got = _COMPILED.get(lang)
+    if got is None:
+        params = PARAMS.get("jvm" if lang in JVM else lang)
+        got = _COMPILED[lang] = (re.compile(params) if params else None,
+                                 [(rule, re.compile(p)) for rule, p in FIXED[lang].items()],
+                                 [(rule, re.compile(p)) for rule, p in SINKS[lang].items()],
+                                 re.compile("|".join("(?:%s)" % p for p in SINKS[lang].values())))
+    return got
+
+
+def scan_text(text, lang, skipped=None):
+    """set of (rule, line). Very long statements (data tables, minified code) are not judged; their lines go in skipped."""
+    if lang in TEMPLATES:
+        return {("markup-xss-maybe", n) for _, n in markup.scan(text, "x." + lang)}
+    out, followed = set(), set()
+    params, fixed, sinks, any_sink = compiled(lang)
+    for line, stmt in statements(text, lang):
+        if len(stmt) > LONG:
+            if skipped is not None:
+                skipped.append(line)
+            continue
+        masked = mask(stmt, lang)
+        if NEW_FUNCTION.match(masked):
+            followed = set()
+        for m in params.finditer(stmt) if params else ():
+            g = m.groupdict()
+            name, kind = g.get("n") or g.get("n2"), g.get("t") or g.get("t2") or ""
+            if not SAFE_TYPE.match(kind):
+                followed.add(name)
+        for rule, pattern in fixed:
+            for m in pattern.finditer(stmt):
+                # inside a message is not code; a quote that opens the match is fine
+                if masked[m.start()] == stmt[m.start()]:
+                    out.add((rule, line))
+        for part in segments(stmt, lang):
+            masked = mask(part, lang)
+            a = assignment(part, lang)
+            new = filled(part, lang, followed)
+            for rule, pattern in sinks if any_sink.search(part) else ():
+                for m in pattern.finditer(part):
+                    if masked[m.start()] != part[m.start()] and not (lang == "shell" and "$(" in part[:m.start()]):
+                        continue
+                    if dirty(operand(rule, lang, part, m), lang, followed):
+                        out.add((rule, line))
+            if a:
+                names, value, adds = a
+                if dirty(value, lang, followed):
+                    followed.update(names)
+                elif not adds:
+                    followed.difference_update(names)
+            followed.update(new)
+    return out
+
+
+SAMPLES = {
+    "php": "$a = $_GET['a'];\nsystem('ping ' . $a);", "go": "a := r.FormValue(\"a\")\ndb.Query(\"select \" + a)",
+    "ruby": "a = params[:a]\nsystem(\"ping #{a}\")", "java": "String a = request.getParameter(\"a\");\nst.executeQuery(\"s\" + a);",
+    "kotlin": "val a = call.parameters[\"a\"]\nst.executeQuery(\"s $a\")", "scala": "val a = request.getQueryString(\"a\")\nst.executeQuery(s\"s $a\")",
+    "csharp": "var a = Request.Query[\"a\"];\nvar c = new SqlCommand($\"s {a}\");", "swift": "let a = req.query[\"a\"]\ndb.raw(\"s \\(a)\")",
+    "rust": "let a = req.query_string();\nsqlx::query(&format!(\"s {a}\"));", "c": "char *a = getenv(\"QUERY_STRING\");\nsystem(a);",
+    "cpp": "std::string a;\nstd::cin >> a;\nsystem(a.c_str());", "shell": "a=\"$QUERY_STRING\"\neval \"$a\"",
+    "dart": "var a = request.uri.queryParameters['a'];\ndb.rawQuery('s $a');",
+}
+
+
+def self_test():
+    if markup.self_test():
+        return markup.self_test()
+    for lang, sample in SAMPLES.items():
+        if not scan_text(sample, lang):
+            return "the %s rules did not find their planted problem" % lang
+
+
+# language -> the reader that follows values through it, and the label in the message
+FOLLOWERS = {"java": ("javaflow", "java"), "csharp": ("csflow", "csharp"), "c": ("cflow", "c"), "cpp": ("cflow", "c"),
+             "go": ("goflow", "go"), "php": ("phpflow", "php"), "ruby": ("rbflow", "ruby")}
+CFLOW_FILES = (".c", ".cpp", ".cc", ".cxx")     # headers keep the line rules only
+
+
+class Followed:
+    """Java, C#, C/C++, Go, PHP and Ruby files are also followed with vorwatch-javaflow, -csflow, -cflow, -goflow, -phpflow and -rbflow"""
+
+    def __init__(self, name):
+        path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-" + name)
+        loader = importlib.machinery.SourceFileLoader("vw" + name, path)
+        self.flow = importlib.util.module_from_spec(importlib.util.spec_from_loader("vw" + name, loader))
+        loader.exec_module(self.flow)
+        self.name, self.problem = name, self.flow.self_test()
+        self.flows, self.seen = {}, set()
+
+    def raw(self, root, path, text, lines):
+        """[(path, line, rule, followed?)] for one file; lines is what scan_text said about it"""
+        got = None
+        if not self.problem and (self.name != "cflow" or path.lower().endswith(CFLOW_FILES)):
+            if root not in self.flows:
+                self.flows[root] = self.flow.Flow(self.flow.Project(root))
+            try:
+                got = self.flows[root].scan_file(path, text)
+            except Exception:           # one file the reader trips on keeps its line rules
+                got = None
+        covers = getattr(self.flow, "COVERS", ())
+        out = [(path, line, rule, False) for rule, line in sorted(lines) if got is None or rule not in covers]
+        said = {(line, rule) for _, line, rule, _ in out}
+        for rule, where, line in sorted(got or (), key=lambda x: (x[1], x[2], x[0])):
+            if (rule, where, line) not in self.seen and not (where == path and (line, rule) in said):
+                self.seen.add((rule, where, line))
+                out.append((where, line, rule, True))
+        # markup put together without escaping, where the follower said nothing about the line
+        said = {line for where, line, rule, _ in out if where == path and rule.startswith("xss")}
+        out += [(path, line, "markup-xss-maybe", False) for _, line in markup.scan(text, path) if line not in said]
+        return out
+
+    def findings(self, root, path, text, lines, label="java"):
+        """[(path, line, severity, what, why, fix)]"""
+        out = []
+        for where, line, rule, followed in self.raw(root, path, text, lines):
+            sev, what, why, fix = self.flow.INFO[rule] if followed else INFO[rule]
+            out.append((where, line, sev.upper(), "%s [%s-%s]" % (what, label, rule), why, fix))
+        return out
+
+
+def scan(run):
+    readers = {}
+    count, long_files = {}, 0
+    for root in run.roots("code"):
+        for folder, dirs, files in run.walk(root, "code"):
+            for name in files:
+                lang = LANGS.get(os.path.splitext(name)[1].lower())
+                if not lang or name.endswith(("_test.go", "_spec.rb", "_test.rb", "_test.dart", "Test.java", "Tests.cs", "Test.kt")):
+                    continue
+                path = os.path.join(folder, name)
+                text = run.read(path, "code")
+                if text is None:
+                    continue
+                count[lang] = count.get(lang, 0) + 1
+                skipped = []
+                found = scan_text(text, lang, skipped)
+                long_files += bool(skipped)
+                if lang in FOLLOWERS:
+                    name_, label = FOLLOWERS[lang]
+                    reader = readers.get(name_)
+                    if reader is None:
+                        reader = readers[name_] = Followed(name_)
+                        if reader.problem:
+                            run.err("code", "self-test failed: " + reader.problem)
+                    for where, line, sev, what, why, fix in reader.findings(root, path, text, found, lang if label == "c" else label):
+                        run.find("code", sev, "%s:%d" % (where, line), what, why, fix)
+                    continue
+                for rule, line in found:
+                    sev, what, why, fix = INFO[rule]
+                    run.find("code", sev, "%s:%d" % (path, line), "%s [%s-%s]" % (what, lang, rule), why, fix)
+    run.stats.append("code files read: " + (", ".join("%s %d" % kv for kv in sorted(count.items())) or "none in these languages"))
+    if long_files:
+        run.err("code", "%d file(s) hold statements over %d characters, which were not judged" % (long_files, LONG))
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # file, advisory and model text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    vwp.main("code", self_test, scan)

@@ -20,6 +20,11 @@ set -uo pipefail
 # resolve links first: npm runs this as "vorwatch-install", a link to this file
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 MODE="${1:-wizard}"
+case "$MODE" in
+  --defaults|wizard) ;;
+  --help|-h) echo "usage: sudo bash install.sh [--defaults]   (--defaults asks nothing and keeps an existing config)"; exit 0 ;;
+  *) echo "install.sh: unknown option '$MODE'. Nothing was installed." >&2; exit 2 ;;
+esac
 # home folder of the person who ran sudo (or of root when run directly); never relies on $USER being set
 if [ -n "${SUDO_USER:-}" ]; then RUN_HOME="$(getent passwd "$SUDO_USER" | cut -d: -f6)"; fi
 RUN_HOME="${RUN_HOME:-${HOME:-/root}}"
@@ -29,7 +34,8 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
-for f in vorwatch vorwatch-probe vorwatch-rules vorwatch-web vorwatch-libscan vorwatch-eolscan; do
+FILES="vorwatch vorwatch-apicheck vorwatch-exclude vorwatch-explain vorwatch-malware vorwatch-newthings vorwatch-aiscan vorwatch-appscan vorwatch-artifactscan vorwatch-attackpath vorwatch-ci vorwatch-cicheck vorwatch-cloud vorwatch-cloudapi vorwatch-cloudposture vorwatch-cvehistory vorwatch-cflow vorwatch-coderules vorwatch-coderules-more vorwatch-confscan vorwatch-csflow vorwatch-context vorwatch-dataclass vorwatch-deprisk vorwatch-dkim vorwatch-engines vorwatch-eolscan vorwatch-export vorwatch-firewall vorwatch-fleetview vorwatch-flowcore vorwatch-gcommon vorwatch-goflow vorwatch-phpflow vorwatch-rbflow vorwatch-iacrules vorwatch-iam vorwatch-imagescan vorwatch-inventory vorwatch-javaflow vorwatch-jsflow vorwatch-k8s vorwatch-libscan vorwatch-markup vorwatch-mcp vorwatch-notify vorwatch-nxcommon vorwatch-ociscan vorwatch-onboard vorwatch-pcommon vorwatch-policy vorwatch-prcomment vorwatch-projects vorwatch-probe vorwatch-pull vorwatch-sigverify vorwatch-quantum vorwatch-review vorwatch-rules vorwatch-runtime vorwatch-sarif vorwatch-sbom vorwatch-schedule vorwatch-secrets2 vorwatch-taint vorwatch-tracee vorwatch-triage vorwatch-verify vorwatch-web vorwatch-webprobe vorwatch-notify-chat vorwatch-exporter vorwatch-check vorwatch_state.py vorwatch-keycheck vorwatch-bundle vorwatch-attest vorwatch-slim"
+for f in $FILES; do
   src="$SCRIPT_DIR/bin/$f"; dst="/usr/local/bin/$f"
   if [ "$src" -ef "$dst" ]; then
     chmod 755 "$src"   # npm already linked it here
@@ -38,12 +44,25 @@ for f in vorwatch vorwatch-probe vorwatch-rules vorwatch-web vorwatch-libscan vo
   fi
   echo "[OK] Installed $dst"
 done
+# library calls the JavaScript follower reads (data, not a program)
+install -m 644 "$SCRIPT_DIR/bin/vorwatch-jsspecs.json" /usr/local/bin/vorwatch-jsspecs.json || { echo "[FAIL] could not install the JavaScript call list" >&2; exit 1; }
+
+# the CI job templates, for: vorwatch ci --setup github|gitlab
+mkdir -p /usr/local/share/vorwatch/ci-templates
+install -m 644 "$SCRIPT_DIR"/ci-templates/*.yml /usr/local/share/vorwatch/ci-templates/
+# read by: vorwatch uninstall
+for f in $FILES; do echo "/usr/local/bin/$f"; done > /usr/local/share/vorwatch/installed-files
+echo /usr/local/bin/vorwatch-jsspecs.json >> /usr/local/share/vorwatch/installed-files
+chmod 644 /usr/local/share/vorwatch/installed-files
 
 mkdir -p /etc/vorwatch
+# the switch file holds no secrets; an earlier version could leave it unreadable to the user who runs the checks
+if [ -f /etc/vorwatch/cloud.conf ]; then chmod 755 /etc/vorwatch; chmod 644 /etc/vorwatch/cloud.conf; fi
 
 if [ -f /etc/vorwatch/vorwatch.conf ]; then
   echo "[OK] /etc/vorwatch/vorwatch.conf already exists."
-  read -rp "    Overwrite it with a fresh setup? [y/N] " overwrite
+  overwrite=""
+  [ "$MODE" = "--defaults" ] || read -rp "    Overwrite it with a fresh setup? [y/N] " overwrite
   if [[ ! "$overwrite" =~ ^[Yy]$ ]]; then
     echo "[OK] Leaving existing config untouched."
     MODE="skip-conf"
@@ -51,8 +70,11 @@ if [ -f /etc/vorwatch/vorwatch.conf ]; then
 fi
 
 if [ "$MODE" = "--defaults" ]; then
-  cp "$SCRIPT_DIR/vorwatch.conf.example" /etc/vorwatch/vorwatch.conf
-  echo "[OK] Wrote /etc/vorwatch/vorwatch.conf from the example template (edit it by hand to change anything)"
+  # 600 before any key is added to it
+  ( umask 077; cp "$SCRIPT_DIR/vorwatch.conf.example" /etc/vorwatch/vorwatch.conf )
+  chown "${SUDO_USER:-root}:${SUDO_USER:-root}" /etc/vorwatch/vorwatch.conf 2>/dev/null || true
+  chmod 600 /etc/vorwatch/vorwatch.conf
+  echo "[OK] Wrote /etc/vorwatch/vorwatch.conf from the example template, permissions 600 (edit it by hand to change anything)"
 elif [ "$MODE" != "skip-conf" ]; then
   echo
   echo "── Vorwatch setup ──────────────────────────────────────────"
@@ -120,7 +142,7 @@ elif [ "$MODE" != "skip-conf" ]; then
       echo "VORWATCH_EMAIL_FREQUENCY=\"$VORWATCH_EMAIL_FREQUENCY\""
       echo "VORWATCH_EMAIL_URGENT_COOLDOWN_HOURS=$VORWATCH_EMAIL_URGENT_COOLDOWN_HOURS"
     fi
-  } > /etc/vorwatch/vorwatch.conf
+  } | ( umask 077; cat > /etc/vorwatch/vorwatch.conf )
 
   chown "${SUDO_USER:-root}:${SUDO_USER:-root}" /etc/vorwatch/vorwatch.conf 2>/dev/null || true
   chmod 600 /etc/vorwatch/vorwatch.conf
@@ -137,7 +159,11 @@ if [ -z "$LOGROTATE_DIR" ] && [ -f /etc/vorwatch/vorwatch.conf ]; then
 fi
 LOGROTATE_DIR="${LOGROTATE_DIR:-${RUN_HOME}/.vorwatch}"
 
-cat > /etc/logrotate.d/vorwatch << ROTATE_EOF
+# a rotation file changed by hand is kept: it is replaced only while it is still the one this installer wrote
+ROTATE_FILE=/etc/logrotate.d/vorwatch
+ROTATE_RECORD=/etc/vorwatch/logrotate.sha256
+ROTATE_NEW="$(mktemp)"
+cat > "$ROTATE_NEW" << ROTATE_EOF
 # /etc/logrotate.d/vorwatch
 # Rotates vorwatch's growing log files. seen-outbound-ips.txt and
 # baseline.txt are deliberately NOT here -- they're state, not logs;
@@ -154,8 +180,20 @@ $LOGROTATE_DIR/cron.log
     copytruncate
 }
 ROTATE_EOF
-chmod 644 /etc/logrotate.d/vorwatch
-echo "[OK] Installed /etc/logrotate.d/vorwatch -> $LOGROTATE_DIR (weekly rotation, 8 weeks retained)"
+if [ ! -f "$ROTATE_FILE" ] || cmp -s "$ROTATE_FILE" "$ROTATE_NEW" \
+   || [ "$(sha256sum < "$ROTATE_FILE")" = "$(cat "$ROTATE_RECORD" 2>/dev/null)" ]; then
+  install -m 644 "$ROTATE_NEW" "$ROTATE_FILE"
+  sha256sum < "$ROTATE_FILE" > "$ROTATE_RECORD"
+  echo "[OK] Installed $ROTATE_FILE -> $LOGROTATE_DIR (weekly rotation, 8 weeks retained)"
+else
+  install -m 644 "$ROTATE_NEW" /etc/vorwatch/logrotate.suggested
+  echo "[OK] Kept your changed $ROTATE_FILE (the standard one is in /etc/vorwatch/logrotate.suggested)"
+fi
+rm -f "$ROTATE_NEW"
+
+# what was installed, so the file watch does not report Vorwatch's own upgrade as tampering
+( sha256sum $(for f in $FILES; do echo "/usr/local/bin/$f"; done) /etc/logrotate.d/vorwatch ) > /etc/vorwatch/installed.sha256
+chmod 644 /etc/vorwatch/installed.sha256
 
 if [ "$MODE" != "--defaults" ] && [ "$MODE" != "skip-conf" ]; then
   echo

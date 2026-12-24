@@ -1,0 +1,45 @@
+# Your own code rules
+
+You can write rules in a JSON file, test them, and run them over your code. To include them in the application scan (`vorwatch app` and the scheduled check), set `VORWATCH_CUSTOM_RULES=/path/to/my-rules.json` in `/etc/vorwatch/vorwatch.conf`. As with built-in results, only `HIGH` ones raise an alert.
+
+```
+vorwatch rules test my-rules.json
+vorwatch rules run my-rules.json /srv/app
+```
+
+`rules test` runs each rule on its own examples. It ends with 0 when all pass, 1 when one fails, 2 when the file cannot be read.
+`rules run` prints one `FIND` line per match. Start from [custom-rules-example.json](custom-rules-example.json).
+
+## A rule
+
+| Key | Meaning |
+|---|---|
+| `id` | Name of the rule (letters, digits, `.`, `-`, `_`) |
+| `message` | What was found |
+| `severity` | `HIGH`, `MEDIUM` (default) or `LOW` |
+| `languages` | Any of `py`, `js` (includes TypeScript), `go`, `java`, `php`, `ruby`, `c`, `cs` |
+| `pattern` or `patterns` | Code to look for. With `patterns`, any one is enough |
+| `not` | Patterns that cancel a match starting at the same place |
+| `where` | A regular expression for what a metavariable stood for, as tokens joined by spaces |
+| `why`, `fix` | Text shown with the finding |
+| `tests` | `match`: code that must be found. `clean`: code that must not |
+
+## Patterns
+
+A pattern is code. Spacing, line breaks inside brackets and comments do not matter.
+
+| Write | It stands for |
+|---|---|
+| `$NAME` (capitals) | One expression. The same name twice must be the same code |
+| `...` | Any code, including nothing, such as other arguments |
+| `"..."` | Any string. Other strings must have the same content; the kind of quote does not matter |
+
+- A pattern that starts with a name does not match a method: `eval(...)` is not found in `x.eval(1)`. Write `$X.eval(...)`.
+- Outside brackets, `$NAME` and `...` do not run on to another line.
+- `$NAME` stops at a comma or semicolon.
+
+## Limits
+
+Matching is by words and symbols, not by meaning. It does not follow values, know types or resolve imports
+(`from yaml import load` is not `yaml.load`). JavaScript regular expression literals can confuse it.
+A file that costs too much to match is reported as not checked.

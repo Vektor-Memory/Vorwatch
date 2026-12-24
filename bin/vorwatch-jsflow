@@ -1,0 +1,1609 @@
+#!/usr/bin/env python3
+"""vorwatch-jsflow: follow input through JavaScript and TypeScript code. Read only, standard library only.
+
+A small tokenizer and value follower, not a full parser. Two strengths of source:
+  REMOTE  request, event or address-bar input (express, koa, nest, next, lambda, browser)  -> default tier
+  PARAM   a function parameter or unknown value reaching a sink that should get fixed text -> extra tier
+Findings are (rule, detail, line). A detail ending in "?" belongs to the extra tier.
+
+  vorwatch-jsflow FILE [...]
+"""
+import bisect
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import sys
+
+sys.dont_write_bytecode = True   # no cache folder beside the installed scripts
+
+EXTS = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts")
+MAX_BYTES = 600000
+MAX_TOKENS = 120000
+REMOTE, PARAM, CLEAN = 2, 1, 0
+EXTRA_PER_FILE = 8
+MAX_WORK = 3000000          # tokens looked at in one file, so that no file can stall a scan
+MAX_LINKED, MAX_LINK_DEPTH = 40, 3      # imported files read for one file, and how far calls are followed between them
+IMPORT = re.compile(r"""(?m)^[ \t]*(?:import\s+(?:type\s+)?(?P<what>[\w${}\s,*]+?)\s+from\s+|(?:export\s+)?(?:const|let|var)\s+(?P<name>\{[^}=]*\}|[\w$]+)\s*=\s*require\(\s*)['"](?P<path>\.{1,2}(?:/[^'"\n]*)?)['"]""")
+
+# ---------------------------------------------------------------- tokens
+
+TOKEN = re.compile(r"""
+  (?P<ws>[ \t\r\f\v]+)|(?P<nl>\n)|(?P<lc>//[^\n]*)|(?P<bc>/\*.*?(?:\*/|\Z))
+ |(?P<str>'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*")
+ |(?P<id>(?:[A-Za-z_$\x80-\uffff])[\w$\x80-\uffff]*)
+ |(?P<num>\d[\w.]*)
+ |(?P<p>=>|===|!==|==|!=|<=|>=|&&=|\|\|=|\?\?=|&&|\|\||\?\?|\?\.|\.\.\.|\+\+|--|\+=|-=|\*=|/(?!/|\*)=|[{}()\[\];,.<>+\-*/%&|^!~?:=@\#`'"\\])
+""", re.S | re.X)
+REGEX = re.compile(r"/(?![*/>])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n\[])+/[a-z]*")
+BEFORE_REGEX = {"(", ",", "=", ":", "[", "!", "&", "|", "?", "{", "}", ";", "&&", "||", "??", "=>", "===", "!==", "==", "!=", "+", "return", None}
+
+
+class T:
+    __slots__ = ("k", "v", "line", "nl", "parts")
+
+    def __init__(self, k, v, line, nl, parts=None):
+        self.k, self.v, self.line, self.nl, self.parts = k, v, line, nl, parts
+
+
+def tokenize(text):
+    out, pos, line, nl, n = [], 0, 1, False, len(text)
+
+    def template(pos, line):
+        """pos is after the opening backtick; returns (fixed text, [token lists], end, line)"""
+        fixed, parts = [], []
+        while pos < n and text[pos] != "`":
+            if text[pos] == "\\":
+                fixed.append(text[pos:pos + 2])
+                line += text[pos:pos + 2].count("\n")
+                pos += 2
+            elif text.startswith("${", pos):
+                inner, pos, line = scan(pos + 2, line, True)
+                parts.append(inner)
+                fixed.append("\x00")
+            else:
+                if text[pos] == "\n":
+                    line += 1
+                fixed.append(text[pos])
+                pos += 1
+        return "".join(fixed), parts, pos + 1, line
+
+    def scan(pos, line, inner):
+        toks, depth, nl = [], 0, False
+        while pos < n and len(toks) < MAX_TOKENS:
+            c = text[pos]
+            if c == "`":
+                start = line
+                fixed, parts, pos, line = template(pos + 1, line)
+                toks.append(T("tpl", fixed, start, nl, parts))
+                nl = False
+                continue
+            if c == "/" and pos + 1 < n and text[pos + 1] not in "/*>" and (toks[-1].v if toks else None) in BEFORE_REGEX:
+                m = REGEX.match(text, pos)
+                if m:
+                    toks.append(T("re", m.group(0), line, nl))
+                    pos, nl = m.end(), False
+                    continue
+            m = TOKEN.match(text, pos)
+            if not m:
+                pos += 1
+                continue
+            kind, v = m.lastgroup, m.group(0)
+            pos = m.end()
+            if kind == "nl":
+                line, nl = line + 1, True
+            elif kind in ("ws", "lc"):
+                pass
+            elif kind == "bc":
+                line += v.count("\n")
+                nl = nl or "\n" in v
+            else:
+                if inner:
+                    if v == "{":
+                        depth += 1
+                    elif v == "}":
+                        if not depth:
+                            return toks, pos, line
+                        depth -= 1
+                toks.append(T(kind, v, line, nl))
+                nl = False
+        return toks, pos, line
+
+    return scan(pos, line, False)[0]
+
+
+def pairs(toks):
+    """match[i] is the index of the other bracket"""
+    match, stack = {}, []
+    close = {")": "(", "]": "[", "}": "{"}
+    for i, t in enumerate(toks):
+        if t.k != "p":
+            continue
+        if t.v in "([{":
+            stack.append(i)
+        elif t.v in close:
+            while stack and toks[stack[-1]].v != close[t.v]:
+                stack.pop()
+            if stack:
+                j = stack.pop()
+                match[i], match[j] = j, i
+    return match
+
+
+# ---------------------------------------------------------------- what is input, what cleans, what propagates
+
+REQ_NAMES = ("req", "request", "ctx")
+REQ_PARTS = {"query", "body", "params", "headers", "cookies", "param", "payload", "nextUrl", "rawBody"}
+LOCATION = re.compile(r"^(?:(?:window|document|self|top)\.)?location\.(?:hash|search|href|pathname)\b|^document\.(?:URL|documentURI|referrer)\b|^window\.name$")
+NEST = {"Query", "Param", "Body", "Headers", "Req", "Request", "Cookies", "UploadedFile"}
+NUMERIC = {"parseInt", "parseFloat", "Number", "Boolean", "isNaN", "indexOf", "search", "getTime", "ParseIntPipe", "BigInt"}
+CLEAN_ANY = NUMERIC | {"includes", "test", "startsWith", "endsWith", "has", "some", "every", "findIndex", "randomUUID"}
+CLEAN_FOR = {
+    "xss": re.compile(r"(?i)^(?:escape\w*html\w*|escape|escapeHTML|sanitize\w*|sanitizeHtml|purify|xss|encodeForHTML|encode|htmlEncode\w*|encodeURIComponent|stripTags|striptags)$"),
+    "redirect": re.compile(r"(?i)^(?:encodeURIComponent|sanitize\w*url\w*)$"),
+    "ssrf": re.compile(r"^(?:encodeURIComponent)$"),
+    "sqli": re.compile(r"(?i)^(?:escape|escapeId|escapeLiteral|escapeIdentifier|quote\w*)$"),
+    "cmdi": re.compile(r"(?i)^(?:shellescape|shell_escape|quote|escapeShellArg)$"),
+    "pathtraver": re.compile(r"(?i)^(?:basename|sanitize\w*|sanitizeFilename|parse)$"),
+}
+PROPAGATE = re.compile(r"^(?:String|Array|Object|decodeURI|decodeURIComponent|unescape|atob|btoa|format|join|resolve|normalize|concat|from|assign|values|entries|"
+                       r"stringify|parse|merge|template|raw|await|Promise|resolve|render|renderString|renderToString|VMScript)$")
+KEYWORDS = {"if", "for", "while", "switch", "catch", "with", "function", "return", "typeof", "new", "await", "yield", "void", "delete", "in", "of",
+            "instanceof", "else", "do", "try", "finally", "throw", "const", "let", "var", "class", "extends", "super", "import", "export",
+            "from", "as", "async", "static", "get", "set", "default", "case", "break", "continue", "satisfies", "true", "false", "null", "undefined"}
+MODIFIERS = {"public", "private", "protected", "readonly", "override"}
+
+
+CHILD = r"""require\(\s*['"](?:node:)?child_process['"]\s*\)"""
+# files that build or test a project: their shell commands are written for the developer's own machine
+TOOLING = re.compile(r"(?i)(?:^|/)(?:tests?|__tests__|spec|scripts|build|tools|examples?|benchmarks?)/|(?:^|/)(?:gulpfile|gruntfile|webpack[\w.]*)\.|\.(?:test|spec)\.")
+# test and third-party files are not the code a project ships: reported, one tier down
+ASIDE = re.compile(r"(?i)(?:^|/)(?:__tests__|__mocks__|tests?|spec|e2e|fixtures|vendors?|bower_components|third[_-]?party)/|[.-](?:test|spec)\.[cm]?[jt]sx?$")
+# the page's own address: going there again is not a redirect somebody else chooses
+OWN_ADDRESS = re.compile(r"^(?:(?:window|document|self|top) \. )?location (?:\. href )?(?:$|\. (?:replace \( /|split \( '[#?]' \) \[ 0 \]))"
+                         r"|^(?:(?:window|document|self|top) \. )?location \. href$")
+MESSAGES = re.compile(r"(?i)socket|^wss?$|^io$")
+KEY_GUARD = re.compile(r"""__proto__|['"](?:prototype|constructor)['"]|Object\.create\(\s*null|\bin Object\.prototype\b|(?i:is(?:safe|unsafe|forbidden|dangerous)\w*(?:key|prop))|\bnew (?:Map|Set)\b[^\n]*(?i:key)""")
+
+
+# ---------------------------------------------------------------- library call specs (data file beside this script)
+
+SPEC_FILE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-jsspecs.json")
+SPEC_CLASSES = ("code", "injection", "sqli", "xss", "redirect", "ssrf", "pathtraver")
+SAFE_KIND = {"code": "codeinj", "injection": "cmdi"}        # class -> the name Val.to() asks for
+SPECS = {}                                                  # (package, member) -> [spec]
+SPEC_PACKAGES = set()
+BOUND = re.compile(r"""(?:const|let|var)\s+(\{[^}=]*\}|[\w$]+)\s*=\s*require\(\s*['"]([^'"./][^'"]*)['"]\s*\)([ \t]*\.\s*[\w$]+)?([ \t]*\()?""")
+BOUND_ES = re.compile(r"""(?m)^[ \t]*import\s+(?!type\b)([\w$\s{},*]+?)\s+from\s+['"]([^'"./][^'"]*)['"]""")
+
+
+def load_specs(records):
+    """records: {package, call, role, class, arg, tier}; a bad record is skipped"""
+    SPECS.clear()
+    SPEC_PACKAGES.clear()
+    for r in records:
+        if not (isinstance(r, dict) and isinstance(r.get("package"), str) and isinstance(r.get("call"), str) and r["package"]
+                and r.get("role") in ("sink", "source", "sanitiser", "passthrough")):
+            continue
+        if r["role"] in ("sink", "sanitiser") and r.get("class") not in SPEC_CLASSES:
+            continue
+        if r["role"] == "sink" and not isinstance(r.get("arg"), int):
+            continue
+        SPECS.setdefault((r["package"], r["call"]), []).append(r)
+        SPEC_PACKAGES.add(r["package"])
+
+
+def bound_packages(text):
+    """local name -> (package, member path) for what the file imports from libraries"""
+    out = {}
+
+    def part(name):
+        return name[5:] if name.startswith("node:") else name
+
+    for m in BOUND.finditer(text):
+        what, package, member, called = m.group(1), part(m.group(2)), (m.group(3) or "").strip(" \t\n."), m.group(4)
+        base = member + ("()" if called else "")
+        if what.startswith("{"):
+            for piece in what[1:-1].split(","):
+                words = re.findall(r"[\w$]+", piece)
+                if words:
+                    out[words[-1]] = (package, (base + "." if base else "") + words[0])
+        else:
+            out[what] = (package, base)
+    for m in BOUND_ES.finditer(text):
+        what, package = m.group(1), part(m.group(2))
+        named = re.search(r"\{([^}]*)\}", what)
+        for piece in named.group(1).split(",") if named else ():
+            words = [w for w in re.findall(r"[\w$]+", piece) if w not in ("as", "type")]
+            if words:
+                out[words[-1]] = (package, words[0])
+        for w in re.findall(r"[\w$]+", re.sub(r"\{[^}]*\}|\*\s*as", "", what)):
+            out[w] = (package, "")
+    return out
+
+
+def read_specs(path=SPEC_FILE):
+    try:
+        with open(path, encoding="utf-8") as f:
+            load_specs(json.load(f)["specs"])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+
+
+read_specs()
+
+
+class Spent(Exception):
+    pass
+
+
+class Val:
+    """level, and the sink kinds this value has already been made safe for"""
+    __slots__ = ("level", "safe")
+
+    def __init__(self, level=CLEAN, safe=frozenset()):
+        self.level, self.safe = level, safe
+
+    def __or__(self, other):
+        if not other.level:
+            return self
+        if not self.level:
+            return other
+        return Val(max(self.level, other.level), self.safe & other.safe)
+
+    def to(self, kind):
+        return CLEAN if kind in self.safe else self.level
+
+
+NONE = Val()
+
+
+class Func:
+    __slots__ = ("name", "params", "start", "end", "decor", "ret")
+
+    def __init__(self, name, params, start, end, decor):
+        self.name, self.params, self.start, self.end, self.decor = name, params, start, end, decor
+
+
+class Linked:
+    """the files one file imports, read when a call leads to them"""
+
+    def __init__(self, path):
+        self.flows, self.depth, self.found = {path: None}, 0, {}
+
+    def flow(self, path):
+        if path not in self.flows:
+            if len(self.flows) > MAX_LINKED:
+                return None
+            flow = None
+            try:
+                if not os.path.islink(path) and os.path.getsize(path) <= MAX_BYTES:
+                    with open(path, encoding="utf-8", errors="replace") as f:
+                        flow = Flow(f.read(), path, self)
+            except (OSError, Spent, RecursionError):
+                pass
+            self.flows[path] = flow
+        return self.flows[path]
+
+
+def resolve_import(here, spec):
+    """the file a relative import names, or None"""
+    if spec.count("..") > 4 or "node_modules" in spec:
+        return None
+    base = os.path.normpath(os.path.join(os.path.dirname(here), spec))
+    stem = base[:-3] if base.endswith(".js") else base
+    for path in [base] + [stem + e for e in EXTS] + [os.path.join(base, "index" + e) for e in EXTS]:
+        if path.endswith(EXTS) and os.path.isfile(path):
+            return path
+    return None
+
+
+class Flow:
+    def __init__(self, text, path="", linked=None):
+        self.linked, self.shared = linked, {}
+        self.links = {}                 # local name -> (file, member or None for the module itself)
+        if linked is not None:
+            for m in IMPORT.finditer(text):
+                target = resolve_import(path, m.group("path"))
+                if not target:
+                    continue
+                what = (m.group("what") or m.group("name")).strip()
+                named = re.search(r"\{([^}]*)\}", what)
+                if named:
+                    for part in named.group(1).split(","):
+                        words = re.findall(r"[\w$]+", part)
+                        words = [w for w in words if w not in ("as", "type")]
+                        if words:
+                            self.links[words[-1]] = (target, words[0])
+                for w in re.findall(r"[\w$]+", re.sub(r"\{[^}]*\}|\*\s*as", "", what)):
+                    self.links[w] = (target, None)
+        self.text, self.path = text, path
+        self.work = [0]                 # shared with the copies that read ${...}
+        self.t = tokenize(text)
+        self.n = len(self.t)
+        self.m = pairs(self.t)
+        self.hits = {}
+        self.memo, self.depth, self.walked = {}, 0, set()
+        self.ext = set()                # names built from something nothing here gives a value to
+        self.tmpl = {}                  # name -> the fixed text it was built from
+        self.objs = {}                  # name -> token range of the object literal it holds
+        self.kind = {}                  # name -> library object kind (vm, parser, page, ...)
+        self.bound = bound_packages(text)
+        self.imports = set(re.findall(r"""(?:require\(\s*|from\s+|import\s+)['"]([@\w./:-]+)['"]""", text))
+        self.funcs, self.by_start = {}, {}
+        self.fed = set()                # starts of callbacks whose arguments arrive from outside
+        self.shell_modules, self.shell_funcs = {"cp", "child_process", "shell", "shelljs", "sh"}, set()
+        self.find_shell_names()
+        self.find_functions()
+        self.find_classes()
+        self.main = (self.t, self.n, self.m, self.by_start)
+
+    def find_shell_names(self):
+        """names that stand for the child_process module or for one of its shell functions"""
+        if "child_process" not in self.text:
+            return
+        self.shell_modules.update(re.findall(r"(?:const|let|var)\s+([\w$]+)\s*=\s*" + CHILD + r"(?!\s*\.)", self.text))
+        self.shell_modules.update(re.findall(r"""import\s+(?:\*\s*as\s+)?([\w$]+)\s+from\s+['"](?:node:)?child_process['"]""", self.text))
+        for name, member in re.findall(r"(?:const|let|var)\s+([\w$]+)\s*=\s*" + CHILD + r"\s*\.\s*(\w+)", self.text):
+            if member in ("exec", "execSync"):
+                self.shell_funcs.add(name)
+        for body in re.findall(r"(?:const|let|var)\s+\{([^}]*)\}\s*=\s*" + CHILD, self.text) + re.findall(
+                r"""import\s+\{([^}]*)\}\s+from\s+['"](?:node:)?child_process['"]""", self.text):
+            for part in body.split(","):
+                words = [w for w in re.findall(r"[\w$]+", part) if w != "as"]
+                if words and words[0] in ("exec", "execSync"):
+                    self.shell_funcs.add(words[-1])
+        for name, given in re.findall(r"(?:const|let|var)\s+([\w$]+)\s*=\s*(?:util\s*\.\s*)?promisify\(\s*([\w$.]+)\s*\)", self.text):
+            head, _, member = given.rpartition(".")
+            if given in self.shell_funcs | {"exec"} or head in self.shell_modules and member == "exec":
+                self.shell_funcs.add(name)
+
+    def has(self, *names):
+        return any(i == n or i.startswith(n + "/") for i in self.imports for n in names)
+
+    def spend(self, n=1):
+        self.work[0] += n
+        if self.work[0] > MAX_WORK:
+            raise Spent()
+
+    def v(self, i):
+        return self.t[i].v if 0 <= i < self.n else None
+
+    # ------------------------------------------------ functions
+
+    def split(self, a, b, seps=(",",)):
+        """top-level ranges of [a, b) separated by one of seps"""
+        out, start, i, angle = [], a, a, 0
+        while i < b:
+            self.spend()
+            t = self.t[i]
+            if t.k == "p":
+                if t.v in "([{" and i in self.m:
+                    i = self.m[i] + 1
+                    continue
+                if t.v == "<":
+                    angle += 1
+                elif t.v == ">" and angle:
+                    angle -= 1
+                elif t.v in seps and not angle:
+                    out.append((start, i))
+                    start = i + 1
+            i += 1
+        if start < b:
+            out.append((start, b))
+        return out
+
+    def params(self, a, b):
+        """[(names, decorator names, is destructured)] for the parameter list between a and b"""
+        out = []
+        for x, y in self.split(a, b):
+            decor, i = set(), x
+            while i < y and self.v(i) == "@":
+                decor.add(self.v(i + 1))
+                i += 2
+                if self.v(i) == "(" and i in self.m:
+                    decor.update(t.v for t in self.t[i:self.m[i]] if t.k == "id")
+                    i = self.m[i] + 1
+            while i < y and self.v(i) in MODIFIERS or self.v(i) == "...":
+                i += 1
+            if i >= y:
+                continue
+            if self.v(i) in "{[" and i in self.m:
+                names = []
+                for p, q in self.split(i + 1, self.m[i]):
+                    ids = [t.v for t in self.t[p:q] if t.k == "id"]
+                    if ids:
+                        names.append(ids[1] if len(ids) > 1 and self.v(p + 1) == ":" else ids[0])
+                out.append((names, decor, True))
+            elif self.t[i].k == "id":
+                out.append(([self.v(i)], decor, False))
+        return out
+
+    def expr_end(self, i, limit):
+        """end of the expression that starts at i: a top-level , ; or closing bracket, or a new line that starts a statement"""
+        start = i
+        while i < limit:
+            self.spend()
+            t = self.t[i]
+            if i > start and t.nl:
+                prev = self.t[i - 1]
+                if not (prev.k == "p" and prev.v not in (")", "]", "}", "++", "--")) and not (t.k == "p" and t.v not in ("(", "[", "{", "@", "`", "!")):
+                    return i
+            if t.k == "p":
+                if t.v in "([{":
+                    if i not in self.m:
+                        return limit
+                    i = self.m[i] + 1
+                    continue
+                if t.v in (",", ";", ")", "]", "}"):
+                    return i
+            i += 1
+        return limit
+
+    def find_functions(self):
+        for i, t in enumerate(self.t):
+            if t.v == "=>" and t.k == "p":
+                j = i - 1
+                if j > 1 and self.v(j - 1) != "(" and self.v(j) != ")":        # ): ReturnType =>
+                    k = j
+                    while k > max(0, j - 12) and not (self.v(k) == ":" and self.v(k - 1) == ")"):
+                        k -= 1
+                    if self.v(k) == ":" and self.v(k - 1) == ")":
+                        j = k - 1
+                if self.v(j) == ")" and j in self.m:
+                    head, params = self.m[j], self.params(self.m[j] + 1, j)
+                elif j >= 0 and self.t[j].k == "id":
+                    head, params = j, [([self.v(j)], set(), False)]
+                else:
+                    continue
+                if self.v(i + 1) == "{" and i + 1 in self.m:
+                    start, end = i + 2, self.m[i + 1]
+                else:
+                    start, end = i + 1, self.expr_end(i + 1, self.n)
+                self.add(head, params, start, end)
+            elif t.v == "{" and t.k == "p" and i in self.m and i:
+                j = i - 1
+                if self.v(j) != ")":
+                    k = j
+                    while k > max(1, j - 14) and not (self.v(k) == ":" and self.v(k - 1) == ")") and self.v(k) not in ("{", ";", "=>"):
+                        k -= 1
+                    if not (self.v(k) == ":" and self.v(k - 1) == ")"):
+                        continue
+                    j = k - 1
+                if j not in self.m:
+                    continue
+                o = self.m[j]
+                before = self.v(o - 1)
+                if before in ("if", "for", "while", "switch", "catch", "with", "await") or o == 0:
+                    continue
+                if self.t[o - 1].k != "id" and before != ">":
+                    continue
+                self.add(o, self.params(o + 1, j), i + 1, self.m[i])
+
+    def find_classes(self):
+        """the methods of each class, and which class a typed or constructed name holds"""
+        self.classes, self.types = {}, {}
+        funcs, starts = sorted(self.by_start.items()), sorted(self.by_start)
+        for i, t in enumerate(self.t):
+            if t.v == "class" and t.k == "id" and i + 1 < self.n and self.t[i + 1].k == "id":
+                j, implements = i + 2, []
+                while j < min(self.n, i + 60) and self.v(j) != "{":
+                    if self.v(j) == "implements":
+                        implements = [j]
+                    elif implements and self.t[j].k == "id":
+                        implements.append(self.v(j))
+                    j += 1
+                if self.v(j) != "{" or j not in self.m:
+                    continue
+                methods, done = {}, 0
+                for start, f in funcs[bisect.bisect_right(starts, j):]:
+                    self.spend()
+                    if start >= self.m[j]:
+                        break
+                    if start >= done:
+                        done = f.end
+                        if f.name:
+                            methods.setdefault(f.name, f)
+                self.classes[self.v(i + 1)] = methods
+                for name in implements[1:]:                         # an interface stands for the one class that implements it
+                    self.classes["\0" + name] = None if "\0" + name in self.classes else methods
+            elif t.k == "id" and i + 2 < self.n:
+                made = None
+                if (self.v(i + 1) == ":" and self.v(i - 1) in ("private", "public", "protected", "readonly", "const", "let", "var", "(", ",", ";", "{", "}")
+                        and self.t[i + 2].k == "id" and (i + 3 >= self.n or self.t[i + 3].nl or self.v(i + 3) in (",", ")", "=", ";", "<", "}"))):
+                    made = self.v(i + 2)
+                elif self.v(i + 1) == "=" and self.v(i + 2) == "new" and i + 3 < self.n and self.t[i + 3].k == "id":
+                    made = self.v(i + 3)
+                if made and made[:1].isupper():
+                    self.types[t.v] = made if self.types.get(t.v, made) == made else ""
+
+    def method(self, names):
+        """(flow, function) for svc.find() or this.repo.find(), where the class of svc or repo is written down"""
+        if len(names) == 3 and names[0] == "this":
+            names = names[1:]
+        if len(names) != 2:
+            return None
+        made = self.types.get(names[0])
+        if not made:
+            return None
+        flow = self
+        if made not in self.classes and "\0" + made not in self.classes:
+            if self.linked is None or made not in self.links:
+                return None
+            path, export = self.links[made]
+            flow = self.linked.flow(path)
+            made = export or made
+            if flow is None:
+                return None
+        methods = flow.classes.get(made) or flow.classes.get("\0" + made)
+        f = methods.get(names[1]) if methods else None
+        return (flow, f) if f else None
+
+    def add(self, head, params, start, end):
+        """head is the first token of the parameter list; look back for the name and decorators"""
+        k = head - 1
+        while self.v(k) in ("function", "*"):
+            k -= 1
+        if self.v(k) == "async":
+            k -= 1
+        name = None
+        if k >= 0 and self.t[k].k == "id" and self.v(k) not in KEYWORDS:
+            name = self.v(k)
+        elif self.v(k) in ("=", ":") and self.t[k - 1].k == "id":
+            name = self.v(k - 1)
+        decor, b = [], k - 1
+        while b >= 1 and len(decor) < 8:                                       # @Get('x') @Redirect(...) name(
+            if self.v(b) == ")" and b in self.m and self.v(self.m[b] - 2) == "@":
+                decor.append(self.v(self.m[b] - 1))
+                b = self.m[b] - 3
+            elif self.v(b) in ("async", "public", "private"):
+                b -= 1
+            else:
+                break
+        event = self.v(k - 1) if self.v(k) == "," and k > 3 and self.t[k - 1].k == "str" and self.v(k - 2) == "(" else None
+        if event:
+            event, method, target = event[1:-1], self.v(k - 3), self.v(k - 5) or ""
+            if (method == "on" and (event == "entry" or MESSAGES.search(target))) or (method == "addEventListener" and event == "message"):
+                self.fed.add(start)
+        f = Func(name, params, start, end, set(decor))
+        self.by_start[start] = f
+        if name:
+            self.funcs.setdefault(name, f)
+
+    # ------------------------------------------------ values
+
+    def dotted(self, i, b):
+        """name chain a.b.c starting at i -> ([names], index after)"""
+        names = [self.v(i)]
+        i += 1
+        while i + 1 < b and self.v(i) in (".", "?.") and self.t[i + 1].k == "id":
+            names.append(self.v(i + 1))
+            i += 2
+        if i < b and self.v(i) == "!" and self.v(i + 1) in (".", "["):
+            i += 1
+        return names, i
+
+    def source(self, names, env):
+        head = names[0]
+        if head in ("this", "window") and len(names) > 1 and ".".join(names[:2]) in env:
+            return env[".".join(names[:2])]
+        if LOCATION.search(".".join(names)):
+            return Val(REMOTE)
+        if len(names) > 1 and env.get("\0req:" + head):
+            if names[1] in REQ_PARTS:
+                if len(names) > 2 and names[1] == "headers" and names[2] in ("host",):
+                    return Val(PARAM)
+                return Val(REMOTE)
+            if names[1] in ("url", "originalUrl"):
+                return Val(REMOTE, frozenset(("redirect", "ssrf")))
+            return NONE
+        v = env.get(head)
+        if ".".join(names[:3]) in self.shared and len(names) > 2:     # res.locals.x set by an earlier handler
+            return self.shared[".".join(names[:3])]
+        for k in (2, 3):
+            if len(names) >= k and ".".join(names[:k]) in env:
+                v = env[".".join(names[:k])]
+        if v is None:
+            return NONE
+        if len(names) > 1 and names[-1] in ("length", "size"):
+            return NONE
+        return v
+
+    def value(self, a, b, env):
+        """the Val of the expression in [a, b); sinks and nested functions inside it are not visited here"""
+        self.spend()
+        out, i = NONE, a
+        compare = False
+        parts = self.split(a, b, ("?",))
+        if len(parts) > 1:                                  # condition ? x : y
+            rest = parts[1][0]
+            if rest >= b:
+                return NONE
+            arms = self.split(rest, b, (":",))
+            test = " ".join(t.v for t in self.t[a:parts[0][1]])
+            checked = re.findall(r"(?:/\^\S*\$/\w*|[A-Z_]{3,}) \. test \( ([A-Za-z_$][\w$]*) \)|\. (?:includes|has) \( ([A-Za-z_$][\w$]*) \)", test)
+            if len(arms) > 1 and "] . includes (" in test and self.t[arms[1][0]].k == "str":     # one of a fixed list, or a default
+                return NONE
+            if checked and len(arms) > 1 and "!" not in test.split():       # the first arm sees only allowed values
+                inside = dict(env)
+                for x, y in checked:
+                    inside[x or y] = NONE
+                return self.value(arms[0][0], arms[0][1], inside) | self.value(arms[1][0], b, env)
+            return self.value(rest, b, env)
+        while i < b:
+            self.spend()
+            t = self.t[i]
+            if i in self.by_start and i != a:               # an arrow function's body: not a value here
+                i = max(i + 1, self.by_start[i].end)
+                continue
+            if t.k == "tpl":
+                for p in t.parts:
+                    out |= self.inner(p, env)
+                i += 1
+            elif t.k == "id" and t.v not in KEYWORDS:
+                if self.v(i + 1) == ":" and self.v(i - 1) in ("{", ","):
+                    i += 2
+                    continue
+                v, i = self.chain(i, b, env)
+                out |= v
+            elif t.v == "new":
+                i += 1
+            elif t.v in ("(", "[", "{") and t.k == "p" and i in self.m:
+                j = min(self.m[i], b)
+                if t.v == "{" and i + 1 in self.by_start:
+                    i = j + 1
+                    continue
+                for p, q in self.split(i + 1, j):
+                    out |= self.value(p, q, env)
+                i = j + 1
+            else:
+                if t.v in ("===", "!==", "==", "!=", "<", ">", "<=", ">=", "instanceof", "typeof", "!") and not self.has_or(a, b):
+                    compare = True
+                i += 1
+        return NONE if compare else out
+
+    def has_or(self, a, b):
+        return any(t.v in ("||", "??", "+") for t in self.t[a:b])
+
+    def inner(self, toks, env):
+        """value of the tokens of one ${...}"""
+        if not toks:
+            return NONE
+        sub = Flow.__new__(Flow)
+        sub.__dict__.update(self.__dict__)
+        sub.t, sub.n, sub.m, sub.by_start = toks, len(toks), pairs(toks), {}
+        return sub.value(0, len(toks), env)
+
+    def library(self, names):
+        """(package, member) a call names through an import, also on an object made from one"""
+        head, rest = names[0], names[1:]
+        if head in self.bound:
+            package, base = self.bound[head]
+        else:
+            made = self.kind.get(head, "").split(".")
+            if not rest or made[0] not in self.bound:
+                return None
+            package, base = self.bound[made[0]]
+            base = ".".join(([base] if base else []) + made[1:]) + "()"
+        return package, ".".join(([base] if base else []) + rest)
+
+    def specs(self, names):
+        if not SPECS:
+            return ()
+        key = self.library(names)
+        return SPECS.get(key, ()) if key else ()
+
+    def chain(self, i, b, env):
+        names, j = self.dotted(i, b)
+        val = self.source(names, env)
+        while j < b:
+            if self.v(j) == "(" and j in self.m:
+                close = self.m[j]
+                args = [NONE if x in self.by_start else self.value(x, y, env) for x, y in self.split(j + 1, close)]
+                val = self.call(names, args, val, env)
+                if names[-1] in ("replace", "replaceAll") and val.level and self.t[j + 1].k == "re" and self.t[j + 1].v.startswith("/[^") and "g" in self.t[j + 1].v.rsplit("/", 1)[1]:
+                    kept = self.t[j + 1].v[3:].split("]")[0]                # everything but these characters is removed
+                    if not re.search(r"""[<>"'`;&|$\\ /]""", kept.replace("\\w", "").replace("\\-", "-").replace("\\.", ".").replace("\\s", " ")):
+                        val = Val(val.level, val.safe | frozenset(CLEAN_FOR))
+                j = close + 1
+            elif self.v(j) == "[" and j in self.m:
+                key = self.value(j + 1, self.m[j], env)
+                if key.level and not val.level:            # fixed table looked up with input: the result is the table's
+                    val = NONE
+                j = self.m[j] + 1
+            elif self.v(j) in (".", "?.") and j + 1 < b and self.t[j + 1].k == "id":
+                names = names + [self.v(j + 1)]
+                j += 2
+                continue
+            elif self.v(j) == "!":
+                j += 1
+                continue
+            else:
+                break
+        return val, j
+
+    def call(self, names, args, receiver, env):
+        last = names[-1]
+        joined = Val()
+        for x in args:
+            joined |= x
+        for spec in self.specs(names):
+            if spec["role"] == "source":
+                return Val(PARAM if spec.get("tier") == "extra" else REMOTE)
+            if spec["role"] == "passthrough":
+                return receiver | joined
+            if spec["role"] == "sanitiser":
+                kind = SAFE_KIND.get(spec["class"], spec["class"])
+                out = receiver | joined
+                return Val(out.level, out.safe | {kind}) if out.level else NONE
+        if last in CLEAN_ANY:
+            return NONE
+        kinds = frozenset(k for k, rx in CLEAN_FOR.items() if rx.match(last))
+        if last == "get" and len(names) > 1:
+            base = ".".join(names[:-1])
+            if base.endswith("searchParams") or env.get("\0usp:" + base):
+                return Val(REMOTE)
+            if env.get("\0req:" + names[0]) and names[-2] in ("headers", "searchParams", "cookies", "nextUrl"):
+                return Val(REMOTE)
+        if last in ("URLSearchParams", "URL") and joined.level:
+            return joined
+        if len(names) == 2 and env.get("\0req:" + names[0]) and last in ("json", "formData", "text", "param", "query", "header", "get"):
+            return Val(REMOTE)
+        f = self.funcs.get(last) if len(names) == 1 or (len(names) == 2 and names[0] == "this") else None
+        far = None
+        if not f:
+            far = self.method(names)
+            if far and far[0] is self:
+                f, far = far[1], None
+            elif not far:
+                far = self.imported(names)
+        if f:
+            out = self.run(f, args, env)
+        elif far:
+            out = self.run_imported(far, args)
+        elif kinds:
+            out = joined if joined.level else receiver
+        elif receiver.level and len(names) > 1:
+            out = receiver | joined
+        elif PROPAGATE.match(last):
+            out = joined
+        else:
+            out = NONE
+        if kinds and out.level:
+            out = Val(out.level, out.safe | kinds)
+        return out
+
+    def imported(self, names):
+        """(flow of another file, function) that a call names through an import"""
+        if self.linked is None or not self.links or len(names) > 2:
+            return None
+        head, member = names[0], names[-1] if len(names) == 2 else None
+        if head in self.links:
+            path, export = self.links[head]
+            member = member or export
+        elif member and self.kind.get(head) in self.links:          # const users = new Users(); users.byName()
+            path = self.links[self.kind[head]][0]
+        else:
+            return None
+        other = self.linked.flow(path)
+        if other is None:
+            return None
+        if member is None:                                          # the module is the function
+            named = re.search(r"(?m)^\s*(?:module\.exports\s*=|export\s+default)\s+(?:async\s+)?(?:function\s*\*?\s*)?([\w$]+)", other.text)
+            member = named.group(1) if named and named.group(1) in other.funcs else "exports"
+        f = other.funcs.get(member)
+        return (other, f) if f else None
+
+    def run_imported(self, far, args):
+        other, f = far
+        if self.linked.depth >= MAX_LINK_DEPTH or not any(a.level == REMOTE for a in args):
+            return NONE
+        kept = other.hits, other.memo, other.depth
+        other.hits, other.memo, other.depth = {}, {}, 0
+        self.linked.depth += 1
+        try:
+            return other.run(f, args, {})
+        finally:
+            self.linked.depth -= 1
+            for (rule, line), detail in other.hits.items():
+                if not detail.endswith("?"):
+                    self.linked.found[(rule, other.path, line)] = detail
+            other.hits, other.memo, other.depth = kept
+
+    def run(self, f, args, env):
+        """follow a function of this file with these argument values; returns what it returns"""
+        key = (f.start, tuple((a.level, a.safe) for a in args))
+        if key in self.memo:
+            return self.memo[key]
+        self.memo[key] = NONE
+        if self.depth >= 3 or not any(a.level for a in args):
+            return NONE
+        inside = {k: v for k, v in env.items() if k.startswith("\0req:")}
+        for n, (names, _, _) in enumerate(f.params):
+            for name in names:
+                inside[name] = args[n] if n < len(args) else NONE
+        here = (self.t, self.n, self.m, self.by_start)          # a call inside ${...} reads the file's tokens again
+        self.t, self.n, self.m, self.by_start = self.main
+        self.depth += 1
+        out = self.body(f.start, f.end, inside, f)
+        self.depth -= 1
+        self.t, self.n, self.m, self.by_start = here
+        self.memo[key] = out
+        return out
+
+    def open(self, f, env):
+        """the environment in which a function is read on its own"""
+        inside = dict(env)
+        names = [p[0][0] if p[0] else "" for p in f.params]
+        lambda_ = f.params and names[0] == "event" and (f.name in ("handler", "lambdaHandler") or "context" in names[1:2])
+        for k, (ns, decor, destructured) in enumerate(f.params):
+            for name in ns:
+                inside[name] = Val(PARAM)
+                inside.pop("\0req:" + name, None)
+                if k == 0 and (lambda_ or f.start in self.fed):
+                    inside[name] = Val(REMOTE)
+                if decor & NEST:
+                    if decor & {"Req", "Request"}:
+                        inside[name], inside["\0req:" + name] = NONE, True
+                    else:
+                        inside[name] = NONE if decor & {"ParseIntPipe", "ParseBoolPipe", "ParseUUIDPipe"} else Val(REMOTE)
+                elif not destructured and name in REQ_NAMES and (k == 0 or name == "ctx"):
+                    inside[name], inside["\0req:" + name] = NONE, True
+                elif not destructured and k == 0 and len(f.params) > 1 and names[1] in ("res", "response", "reply"):
+                    inside[name], inside["\0req:" + name] = NONE, True
+                elif name in ("res", "response", "reply", "next", "callback", "cb", "done", "resolve", "reject"):
+                    inside[name] = NONE
+                elif destructured and k == 0 and name in ("query", "body", "params", "headers", "cookies", "searchParams") and (
+                        len(f.params) > 1 or name == "searchParams" or re.search(r"(?:^|/)(?:app|pages)/.*(?:page|route)\.[jt]sx?$", self.path.replace("\\", "/"))):
+                    inside[name] = Val(REMOTE)
+        return inside
+
+    # ------------------------------------------------ walking and sinks
+
+    def hit(self, rule, detail, val, line):
+        level = val.to({"injection": "cmdi", "codeinj": "codeinj", "nosqli": "sqli", "code": "codeinj"}.get(rule, rule)) if isinstance(val, Val) else val
+        if not level:
+            return
+        if level == PARAM:
+            detail += "?"
+        old = self.hits.get((rule, line))
+        if old is None or old.endswith("?"):
+            self.hits[(rule, line)] = detail
+
+    def body(self, a, b, env, func=None):
+        """read statements of [a, b) in order; returns the value returned"""
+        returned, i = NONE, a
+        expr_body = func is not None and self.v(a - 1) == "=>"
+        if expr_body:
+            returned = self.value(a, b, env)
+        while i < b:
+            self.spend()
+            t = self.t[i]
+            f = self.by_start.get(i)
+            if f is not None and f is not func:
+                if not self.depth and f.start not in self.walked:
+                    self.walked.add(f.start)
+                    if len(self.walked) < 3000:
+                        self.body(f.start, f.end, self.open(f, env), f)
+                i = max(i + 1, f.end)
+                continue
+            if t.k == "tpl":
+                env["\0logging"] = self.v(i - 1) == "(" and self.v(i - 3) == "." and self.v(i - 4) in ("console", "logger", "log")
+                self.template_sinks(t, env)
+            elif t.k == "p":
+                if t.v == "[" and self.v(i - 1) in ("window", "global", "self", "globalThis") and self.v(self.m.get(i, i) + 1) == "(":
+                    self.hit("code", "method chosen by input", self.value(i + 1, self.m[i], env), t.line)
+                if t.v in ("=", "+=", "||=", "??="):
+                    self.assign(i, a, b, env)
+            elif t.k == "str":
+                self.string_sinks(t, i, env)
+            elif t.k == "id":
+                if t.v == "return" and i + 1 < b and not self.t[i + 1].nl:
+                    end = self.expr_end(i + 1, b)
+                    v = self.value(i + 1, end, env)
+                    returned |= v
+                    self.returns(i + 1, end, v, env, func, t.line)
+                elif t.v == "if" and self.v(i + 1) == "(" and i + 1 in self.m:
+                    self.guard(i + 1, env)
+                elif self.v(i - 1) not in (".", "?.") and t.v not in KEYWORDS:
+                    names, j = self.dotted(i, b)
+                    self.sinks(names, j, i, env)
+                elif self.v(i - 1) in (".", "?.") and self.v(i - 2) in (")", "]"):
+                    names, j = self.dotted(i, b)
+                    self.sinks(["()"] + names, j, i, env)
+            i += 1
+        return returned
+
+    def stops(self, c):
+        """does the statement after this condition leave: return, throw, continue, next(), process.exit()?"""
+        a = c + 1
+        if self.v(a) == "{" and a in self.m:
+            a, b = a + 1, self.m[a]
+        else:
+            b = self.expr_end(a, self.n)
+            if self.v(a) in ("return", "throw", "continue"):
+                return True
+        self.spend(max(0, b - a))
+        return any(t.k == "id" and t.v in ("return", "throw", "continue", "exit") for t in self.t[a:b])
+
+    def checked(self, s, env):
+        """(name, kinds) that a condition with an early exit has checked; kinds None means every kind"""
+        name = r"([A-Za-z_$][\w$]*)"
+        out = []
+        # one of a list, a table key, a strict pattern, a validator by name
+        for rx in (r"^! \( %s in [\w$]+ \)$" % name,
+                   r"^! Object \. (?:prototype \. hasOwnProperty \. call|hasOwn) \( [\w$]+ , %s \)$" % name,
+                   r"^! [\w$]+ \. hasOwnProperty \( %s \)$" % name,
+                   r"^! (?:[A-Z][A-Z0-9_]+|(?i:\w*(?:allow|valid|whitelist|safe)\w*)) \[ %s \]$" % name,
+                   r"^! %s \. match \( /\^\S*\$/\w* \)$" % name,
+                   r"^! (?:await )?(?:is(?:Valid|Safe|Allowed)\w*|(?:validate|isWhitelisted)\w*) \( %s (?:, [\w$. ]+ )?\)$" % name):
+            m = re.search(rx, s)
+            if m:
+                out.append((m.group(1), None))
+        parts = s.split(" && ")
+        same = [re.match(r"^%s !==? (?:'[^']*'|\"[^\"]*\")$" % name, p) for p in parts]
+        if all(same) and len({m.group(1) for m in same}) == 1:
+            out.append((same[0].group(1), None))
+        # a resolved path must stay inside its folder
+        for rx in (r"(?:^|\|\| )! %s \. startsWith \(" % name, r"(?:^|\|\| )%s \. indexOf \( [^|&]*\) (?:!==?|>) 0(?:$| \|)" % name):
+            for m in re.finditer(rx, s):
+                if env.get("\0norm:" + m.group(1)):
+                    out.append((m.group(1), ("pathtraver",)))
+        for m in re.finditer(r"(?:^|\|\| )%s \. startsWith \( (?:'\.\.[^']*'|\"\.\.[^\"]*\")" % name, s):
+            if env.get("\0rel:" + m.group(1)):
+                out += [(env["\0rel:" + m.group(1)], ("pathtraver",)), (m.group(1), ("pathtraver",))]
+        for rx in (r"(?:^|\|\| )%s \. (?:includes|indexOf) \( (?:'\.\.'|\"\.\.\")" % name, r"(?:^|\|\| )/(?:\\\.){2}/\w* \. test \( %s \)" % name):
+            out += [(m.group(1), ("pathtraver",)) for m in re.finditer(rx, s)]
+        # the host of an address is one of the known ones
+        for rx in (r"(?:^|\|\| )! [\w$]+ \. (?:includes|has) \( %s \. (?:hostname|host|origin) \)" % name,
+                   r"(?:^|\|\| )%s \. (?:hostname|host|origin) !==? ['\"A-Z]" % name):
+            for m in re.finditer(rx, s):
+                out.append((m.group(1), ("ssrf", "redirect")))
+                if env.get("\0url:" + m.group(1)):
+                    out.append((env["\0url:" + m.group(1)], ("ssrf", "redirect")))
+        return out
+
+    def guard(self, o, env):
+        """if (ALLOWED.includes(x)) / .has(x) / /^\\w+$/.test(x): x is one of the allowed values afterwards"""
+        c = self.m[o]
+        s = " ".join(t.v for t in self.t[o + 1:c])
+        for m in re.finditer(r"(?:^|[!(&| ])([A-Za-z_$][\w$]*) \. (?:includes|has|indexOf) \( ([A-Za-z_$][\w$]*) \)", s):
+            if not env.get(m.group(1), NONE).level:
+                env[m.group(2)] = NONE
+        for m in re.finditer(r"(?:/\^\S*\$/\w*|[A-Z_]{3,}) \. test \( ([A-Za-z_$][\w$]*) \)", s):
+            env[m.group(1)] = NONE
+        for m in re.finditer(r"(?:\] \. (?:includes|indexOf)) \( ([A-Za-z_$][\w$]*) \)", s):
+            env[m.group(1)] = NONE
+        found = self.checked(s, env)
+        if found and self.stops(c):
+            for name, kinds in found:
+                v = env.get(name, NONE)
+                env[name] = Val(v.level, v.safe | frozenset(kinds)) if kinds and v.level else NONE
+
+    def assign(self, i, a, b, env):
+        op = self.v(i)
+        end = self.expr_end(i + 1, b)
+        if end <= i + 1:
+            return
+        k = i - 1
+        names, destructured = [], False
+        lo = max(a, i - 40)
+        if self.v(k) in ("}", "]") and k in self.m and self.v(self.m[k] - 1) in ("const", "let", "var"):
+            destructured = True
+            o = self.m[k]
+            for p, q in self.split(o + 1, k):
+                ids = [x.v for x in self.t[p:q] if x.k == "id"]
+                if ids:
+                    names.append((ids[1] if len(ids) > 1 and self.v(p + 1) == ":" else ids[0], ids[0]))
+        else:
+            while k > lo and self.v(k - 1) not in ("const", "let", "var", ";", "{", "}", "(", ",") and not self.t[k].nl:
+                k -= 1
+            if self.t[k].k != "id":
+                return
+            chain, j = self.dotted(k, i)
+            names = [(".".join(chain), chain[-1])]
+            if j < i and self.v(j) not in (":", "?", "!", "["):
+                names = [(None, chain[-1])]
+        rhs = i + 1
+        val = self.value(rhs, end, env)
+        if end == rhs + 1 and self.t[rhs].k == "id":
+            self.alias(names, self.v(rhs), env)
+        self.sink_assign(k, i, rhs, end, val, env)
+        self.checkable(names, rhs, end, env)
+        first = self.v(rhs + 1) if self.v(rhs) == "await" else self.v(rhs)
+        head = rhs + (1 if self.v(rhs) in ("await", "new") else 0)
+        for name, key in names:
+            if name is None:
+                continue
+            if destructured:
+                src, _ = self.dotted(rhs, end) if self.t[rhs].k == "id" else (None, 0)
+                if src and env.get("\0req:" + src[0]) and len(src) == 1:
+                    env[name] = Val(REMOTE) if key in REQ_PARTS else NONE
+                else:
+                    env[name] = val
+                continue
+            new = val
+            if op != "=" or self.v(k - 1) not in ("const", "let", "var"):
+                if op != "=":
+                    new = env.get(name, NONE) | val
+            env[name] = new
+            if name.startswith("res.locals.") and new.level == REMOTE:
+                self.shared[name] = new
+            if not new.level and self.outside(rhs, end, env).level:
+                self.ext.add(name)
+            if self.t[rhs].v in ("window", "global", "self", "globalThis") and self.v(rhs + 1) == "[" and rhs + 1 in self.m:
+                key = self.value(rhs + 2, self.m[rhs + 1], env)
+                if key.level:
+                    env["\0member:" + name] = key
+            text = "".join((x.v if x.k in ("str", "tpl") else "\x00" if x.k == "id" else "") for x in self.t[rhs:end])
+            self.tmpl[name] = ((self.tmpl.get(name, "") if op != "=" else "") + text)[:2000]
+            if first == "{":
+                self.objs[name] = (rhs, end)
+            if self.t[head].k == "id":
+                made, j = self.dotted(head, end)
+                if made[-1] == "URLSearchParams" or (made[-1] == "URL" and val.level):
+                    env["\0usp:" + name] = True
+                if self.v(rhs) in ("new", "await") or self.v(j) == "(":
+                    self.kind[name] = ".".join(made)
+
+    def checkable(self, names, a, b, env):
+        """remember what a later check of this name would say about the value it was made from"""
+        s = " ".join(t.v for t in self.t[a:min(b, a + 40)])
+        for name, _ in names:
+            if not name:
+                continue
+            env["\0norm:" + name] = bool(re.match(r"(?:await )?(?:path \. (?:resolve|normalize|join)|fs \. (?:promises \. )?realpath(?:Sync)?) \(", s))
+            m = re.match(r"path \. relative \( .* , ([A-Za-z_$][\w$]*) \)$", s)
+            env["\0rel:" + name] = m.group(1) if m else None
+            m = re.match(r"new URL \( ([A-Za-z_$][\w$]*) [,)]", s)
+            env["\0url:" + name] = m.group(1) if m else None
+
+    def alias(self, names, other, env):
+        for name, _ in names:
+            if name:
+                if env.get("\0req:" + other):
+                    env["\0req:" + name] = True
+                if env.get("\0usp:" + other):
+                    env["\0usp:" + name] = True
+                if other in self.tmpl:
+                    self.tmpl[name] = self.tmpl[other]
+
+    def built(self, x, y):
+        """the fixed text of an expression: literals, plus what named parts were built from"""
+        out = []
+        self.spend(max(0, y - x))
+        for k in range(x, y):
+            t = self.t[k]
+            if t.k in ("str", "tpl"):
+                out.append(t.v)
+                for p in t.parts or ():
+                    out += [self.tmpl.get(s.v, "") for s in p if s.k == "id"]
+            elif t.k == "id" and self.v(k - 1) != ".":
+                out.append(self.tmpl.get(t.v, ""))
+        return " ".join(out)
+
+    HTMLISH = re.compile(r"<\s*/?\s*[a-zA-Z][\w-]*[^<>]*>|<[a-zA-Z][\w-]*[\s\x00]")
+    SQLISH = re.compile(r"(?is)^\W{0,3}(?:select\b.{0,200}\bfrom\b|insert\s+into\b|update\s+[\w.\"`\x00]+\s+set\b|delete\s+from\b)")
+
+    def string_sinks(self, t, i, env):
+        if not env.get("\0lambda") or not self.HTMLISH.search(t.v) or "+" not in (self.v(i - 1), self.v(i + 1)):
+            return
+        a = i
+        while a > 0 and self.v(a - 1) not in ("=", "(", ",", "return", ":", ";", "{") and not self.t[a].nl:
+            a -= 1
+        end = self.expr_end(a, self.n)
+        self.hit("xss", "HTML string", self.value(a, end, env), t.line)
+
+    def template_sinks(self, t, env):
+        for p in t.parts:
+            for k, x in enumerate(p):
+                if x.k == "tpl":
+                    self.template_sinks(x, env)
+        browser = not (self.has("express", "koa", "@nestjs/common") or env.get("\0lambda"))
+        if not browser and self.HTMLISH.search(t.v) and env.get("\0handler") and not env.get("\0logging"):
+            for p in t.parts:
+                self.hit("xss", "HTML string", self.inner(p, env), t.line)
+
+    def returns(self, a, b, val, env, func, line):
+        if func is None:
+            return
+        if env.get("\0lambda") and self.v(a) == "{" and a in self.m and re.search(r"(?i)text/html", self.text):
+            for p, q in self.split(a + 1, self.m[a]):
+                if self.v(p) == "body":
+                    a2 = p + 2 if q > p + 1 else p
+                    self.hit("xss", "response body", self.value(a2, q, env) | self.outside(a2, q, env), self.t[p].line)
+        if "Redirect" in func.decor and self.v(a) == "{" and a in self.m:
+            for p, q in self.split(a + 1, self.m[a]):
+                if self.v(p) == "url":
+                    self.hit("redirect", "nest redirect", self.value(p + 2 if q > p + 1 else p, q, env), line)
+
+    def sink_assign(self, k, i, a, b, val, env):
+        target = "".join(x.v for x in self.t[k:i])
+        line = self.t[i].line
+        if re.search(r"(?:\.|^)(?:inner|outer)HTML$", target):
+            v = val
+            if not v.level and not all(x.k in ("str", "num") or x.v == "+" for x in self.t[a:b]):
+                v = Val(PARAM if any(x.k == "id" and x.v in env and env[x.v].level for x in self.t[a:b]) else CLEAN)
+            self.hit("xss", "innerHTML", v, line)
+        elif re.search(r"(?:^|\$)(?:window\.|document\.|self\.|top\.)?location(?:\.href)?$", target) and self.v(k) in ("location", "window", "document", "$window", "self", "top") and self.v(k - 1) not in ("const", "let", "var"):
+            if not (self.t[a].k in ("str", "tpl") and re.match(r"['\"]?(?:https?://[^/\x00'\"]+)?/(?!/)|[?#]", self.t[a].v.strip("'\""))) and not OWN_ADDRESS.match(
+                    " ".join(x.v for x in self.t[a:b])):
+                self.hit("redirect", "location", val, line)
+        elif target.endswith(".escape") and re.search(r"(?i)mustache|handlebars|template|_", target):
+            src = " ".join(x.v for x in self.t[a:b])
+            if re.match(r"(?:function )?\( ?(\w+)[^)]*\) (?:=> )?(?:\{ return \1 ;? ?\}|\1)$", src):
+                self.hit("xss", "escaping turned off", PARAM, line)
+
+    def outside(self, x, y, env):
+        """PARAM if the expression uses a name that nothing here gives a value to"""
+        self.spend(max(0, y - x))
+        toks = self.t[x:y]
+        if any(t.k == "id" and t.v in self.ext for t in toks):
+            return Val(PARAM)
+        for k, t in enumerate(toks):
+            if t.k == "tpl":
+                for p in t.parts:
+                    if any(s.k == "id" and s.v not in KEYWORDS and s.v not in env and not s.v.isupper() and s.v not in self.funcs
+                           and not (j and p[j - 1].v == ".") for j, s in enumerate(p)):
+                        return Val(PARAM)
+            elif t.k == "id" and t.v not in KEYWORDS and t.v not in env and not t.v.isupper() and t.v not in self.funcs and not (
+                    k and toks[k - 1].v == ".") and not (k + 1 < len(toks) and toks[k + 1].v in ("(", ".", ":")):
+                return Val(PARAM)
+        return NONE
+
+    def is_function(self, x, y):
+        return any(self.v(k) in ("=>", "function") for k in range(x, min(y, x + 24)))
+
+    def args(self, j):
+        return self.split(j + 1, self.m[j])
+
+    def options(self, x, y):
+        """the text of an options argument, following one name to its object literal"""
+        self.spend(max(0, y - x))
+        if y == x + 1 and self.v(x) in self.objs:
+            x, y = self.objs[self.v(x)]
+        return " ".join(t.v for t in self.t[x:y])
+
+    def loose(self, x, y, env):
+        """value of an argument of a sink that expects fixed text: a non-fixed unknown counts as PARAM only if it came from a parameter"""
+        return self.value(x, y, env)
+
+    def sinks(self, names, j, start, env):
+        last, head, full = names[-1], names[0], ".".join(names)
+        line = self.t[max(start, j - 1)].line               # the method name, also in a chain over several lines
+        if "dangerouslySetInnerHTML" == last and self.v(j) == "=":
+            o = j + 1
+            if self.v(o) == "{" and o in self.m:
+                v = NONE
+                for p, q in self.split(o + 2, self.m[o] - 1):
+                    if self.v(p) == "__html":
+                        v = self.value(p + 2 if q > p + 1 else p, q, env)
+                self.hit("xss", "dangerouslySetInnerHTML", v, line)
+            return
+        if last == "href" and len(names) == 1 and self.v(j) == "=" and self.v(j + 1) == "{" and j + 1 in self.m:
+            self.hit("xss", "href", self.value(j + 2, self.m[j + 1], env), line)
+            return
+        if self.v(j) != "(" or j not in self.m:
+            return
+        args = self.args(j)
+        if not args or (self.v(self.m[j] + 1) == "{" and not self.t[self.m[j] + 1].nl) or self.v(start - 1) in ("function", "*"):
+            return
+        x, y = args[0]
+        first = NONE if x in self.by_start else self.value(x, y, env)
+        fixed = all(t.k in ("str", "num") or t.v == "+" for t in self.t[x:y])
+        base = names[-2] if len(names) > 1 else ""
+        kind = self.kind.get(base, "")
+        second = args[1] if len(args) > 1 else None
+
+        def arg(k):
+            return self.value(args[k][0], args[k][1], env) if k < len(args) and args[k][0] not in self.by_start else NONE
+
+        # ---- library calls listed in the spec file
+        for spec in self.specs(names):
+            if spec["role"] == "sink":
+                v = arg(spec["arg"])
+                if v.level and spec.get("tier") == "extra":
+                    v = Val(PARAM, v.safe)
+                self.hit(spec["class"], "library call %s %s" % (spec["package"], spec["call"] or "()"), v, line)
+
+        # ---- code
+        if (len(names) == 1 and last in ("eval", "Function")) or full in ("window.eval", "global.eval"):
+            v = first | self.outside(x, y, env)
+            if last == "Function":
+                for k in range(1, len(args)):
+                    v = v | arg(k)
+            self.hit("code", "eval", v, line)
+        elif head == "vm" and last in ("runInContext", "runInNewContext", "runInThisContext", "compileFunction", "Script"):
+            self.hit("code", "vm", first, line)
+        elif last == "VMScript":
+            self.hit("code", "vm2", first, line)
+        elif last == "run" and self.has("vm2") and (re.search(r"VM$", kind) or (self.v(start - 1) == "." and self.v(start - 2) == ")")):
+            self.hit("code", "vm2", first, line)
+        elif last in ("VM", "NodeVM") and self.has("vm2") and self.v(start - 1) == "new":
+            text = self.options(x, y)
+            v = NONE
+            for m in re.finditer(r"sandbox : ([\w$]+)|[{,] ([\w$]+)(?= [,}])", text):
+                name = m.group(1) or m.group(2)
+                if name in self.objs:
+                    v |= self.value(self.objs[name][0], self.objs[name][1], env)
+                elif name in env:
+                    v |= env[name]
+            self.hit("code", "vm2 sandbox", v, line)
+        elif last == "toFastProperties":
+            self.hit("code", "toFastProperties", first, line)
+        elif last == "launch" and head == "puppeteer" and re.search(r"--remote-debugging-(?:address|port)", self.built(x, y)):
+            self.hit("code", "debugging port open", PARAM, line)
+        elif last in ("setTimeout", "setInterval") and len(names) == 1 and x not in self.by_start and any(t.k in ("str", "tpl") for t in self.t[x:y]):
+            self.hit("code", "eval", first, line)
+        if len(names) == 1 and env.get("\0member:" + last):
+            self.hit("code", "method chosen by input", env["\0member:" + last], line)
+
+        # ---- shell
+        cp = self.has("child_process", "node:child_process", "shelljs", "execa")
+        direct = head == "()" and "child_process" in " ".join(t.v for t in self.t[max(0, start - 6):start])
+        if cp and ((last in ("exec", "execSync") and (head in self.shell_modules or len(names) == 1 or direct))
+                   or (len(names) == 1 and (last == "execaCommand" or last in self.shell_funcs))):
+            self.command(first, x, y, line)
+        elif cp and last in ("spawn", "spawnSync", "execFile", "execFileSync"):
+            prog = self.built(x, y).strip("'\" ")
+            as_code = second and re.search(r"""['"](?:-l?c|-Command|/[cC])['"]""", self.options(*second))
+            if as_code and re.match(r"(?:/bin/|/usr/bin/)?(?:sh|bash|zsh|cmd(?:\.exe)?|powershell(?:\.exe)?)\b", prog) and second:
+                self.hit("injection", "shell", arg(1) | self.outside(second[0], second[1], env), line)
+            elif first.level == REMOTE:          # running the program a wrapper was given is ordinary code
+                self.hit("injection", "shell", first, line)
+
+        # ---- database
+        if last in ("query", "execute", "raw", "$queryRawUnsafe", "$executeRawUnsafe", "unsafe") and len(names) > 1 and (
+                re.search(r"(?i)sequelize|^db$|client|pool|conn|knex|mysql|pg|database|prisma", base) or "Unsafe" in last):
+            sql = self.SQLISH.search(self.built(x, y))
+            if sql or first.level == REMOTE:
+                self.hit("sqli", "query", first | self.outside(x, y, env), line)
+
+        # ---- responses, redirects, pages
+        if last in ("send", "write", "end") and base in ("res", "response", "reply") or (head in ("res", "response", "reply") and last in ("send", "write", "end")):
+            json_like = x in self.by_start or self.v(x) in ("{", "[") or re.search(r"JSON \. stringify", self.options(x, y))
+            typed = re.search(r"""(?:content-type|type)['"]?\s*[,(:]\s*['"](?:text/plain|application/json|json|text)""", self.text, re.I)
+            if not json_like and not typed:
+                if self.HTMLISH.search(self.built(x, y)):
+                    self.hit("xss", "response", first, line)
+                elif first.level == REMOTE and not self.built(x, y).strip():          # nothing fixed around the value
+                    self.hit("xss", "response", PARAM if "xss" not in first.safe else CLEAN, line)
+        elif last == "redirect" and (base in ("res", "response", "ctx", "reply", "NextResponse", "Response") or
+                                     (len(names) == 1 and self.has("next"))):
+            target = args[-1] if len(args) > 1 and self.t[args[0][0]].k == "num" else args[0]
+            if not re.match(r"(?:/(?![/\\\x00])|https?://[^/\x00]+/|[?#])", self.built(*target).strip("'\"")):
+                self.hit("redirect", "redirect", self.value(target[0], target[1], env), line)
+
+        # ---- outgoing requests
+        if ((len(names) == 1 and last in ("fetch", "got", "axios", "needle", "request")) or (base in ("axios", "got", "needle", "superagent", "http", "https")
+                and last in ("get", "post", "put", "delete", "head", "patch", "request"))):
+            url = (x, y)
+            if self.v(x) == "{" and x in self.m:
+                for p, q in self.split(x + 1, self.m[x]):
+                    if self.v(p) in ("url", "uri", "hostname", "host", "baseURL"):
+                        url = (p + 2 if q > p + 1 else p, q)
+            if not re.match(r"(?:https?://[^/\x00]+/|/(?!/))", self.built(*url).strip("'\"")):
+                v = self.value(url[0], url[1], env)
+                if v.level == REMOTE or (last != "fetch" and self.has(head if head != "request" else "request")):
+                    self.hit("ssrf", "request", v, line)
+
+        # ---- headless browsers and renderers
+        if self.has("puppeteer", "puppeteer-core", "playwright", "playwright-core", "phantom"):
+            if last in ("goto", "setContent", "addInitScript", "evaluate", "evaluateHandle", "evaluateOnNewDocument", "open", "openUrl") and len(names) > 1 and re.search(
+                    r"(?i)page|context|frame|browser", base):
+                v = first | self.outside(x, y, env)
+                if self.is_function(x, y):
+                    v = arg(1)
+                if not v.level and last in ("setContent", "open") and self.v(x + 1) == "(":
+                    v = Val(PARAM)
+                self.hit("ssrf", "headless browser", v, line)
+            elif last == "property" and len(args) > 1 and self.v(x).strip("'\"") == "content":
+                v = arg(1)
+                if not v.level and self.v(args[1][0] + 1) == "(":
+                    v = Val(PARAM)
+                self.hit("ssrf", "headless browser", v, line)
+        if self.has("chrome-remote-interface") and last in ("evaluate", "compileScript", "callFunctionOn", "addScriptToEvaluateOnLoad") and self.v(x) == "{" and x in self.m:
+            for p, q in self.split(x + 1, self.m[x]):
+                if self.v(p) in ("expression", "functionDeclaration", "scriptSource"):
+                    self.hit("ssrf", "browser script", self.value(p + 2 if q > p + 1 else p, q, env), line)
+        if self.has("chrome-remote-interface") and last in ("navigate", "printToPDF") and self.v(x) == "{" and x in self.m:
+            for p, q in self.split(x + 1, self.m[x]):
+                if self.v(p) in ("url", "headerTemplate", "footerTemplate"):
+                    a2 = p + 2 if q > p + 1 else p
+                    self.hit("ssrf", "browser page", self.value(a2, q, env) | self.outside(a2, q, env), line)
+        if last == "generate" and re.search(r"(?i)wkhtmlto", head):
+            v = first
+            if not v.level and not fixed and self.v(x + 1) == "(":
+                v = Val(PARAM)
+            self.hit("ssrf", "renderer", v, line)
+
+        # ---- XML
+        if self.has("node-expat") and last in ("parse", "write") and "expat" in kind:
+            self.hit("xxe", "expat", first, line)
+        if self.has("xml2json") and last == "toJson":
+            self.hit("xxe", "xml2json", first, line)
+        if last in ("parseXml", "parseXmlString") and second and re.search(r"noent : (?:true|1)\b", self.options(*second)):
+            self.hit("xxe", "noent", first if first.level == REMOTE else PARAM, line)
+
+        # ---- files
+        if (head in ("fs", "fsp", "fsPromises") or (len(names) == 1 and self.has("fs", "fs/promises", "node:fs", "node:fs/promises"))) and re.match(
+                r"(?:readFile|writeFile|appendFile|open|unlink|rm|rmdir|mkdir|readdir|createReadStream|createWriteStream|access|stat)(?:Sync)?$", last):
+            if first.level == REMOTE:          # a function opening the path it was given is ordinary code
+                self.hit("pathtraver", "file", first, line)
+        elif last in ("sendFile", "download") and base in ("res", "response", "reply") and not re.search(r"\broot :", self.options(*second) if second else ""):
+            self.hit("pathtraver", "file", first, line)
+
+        # ---- weak password hashing
+        if base == "argon2" and last == "hash" and second and re.search(r"argon2 \. argon2[id]\b", self.options(*second)):
+            self.hit("hash", "argon2 weak variant", PARAM, line)
+
+        # ---- DOM, jQuery, Angular, React
+        if last == "insertAdjacentHTML" and len(args) > 1:
+            self.hit("xss", "insertAdjacentHTML", arg(1), line)
+        elif base == "document" and last in ("write", "writeln"):
+            v = NONE
+            for k in range(len(args)):
+                v |= arg(k)
+            self.hit("xss", "document.write", v, line)
+        elif last in ("trustAsHtml", "trustAsCss", "trustAsJs", "trustAsUrl", "trustAsResourceUrl"):
+            self.hit("xss", "$sce", first if first.level else Val(PARAM if not fixed else CLEAN), line)
+        elif last == "trustAs" and base == "$sce" and second:
+            v = arg(1)
+            self.hit("xss", "$sce", v if v.level else Val(CLEAN if self.t[second[0]].k == "str" else PARAM), line)
+        if len(names) == 1 and last in ("$", "jQuery") and not self.is_function(x, y):
+            joined = any(t.v == "+" for t in self.t[x:y])
+            v = first | self.outside(x, y, env) if (y == x + 1 or joined) else first
+            if v.level and (self.HTMLISH.search(self.built(x, y)) or y == x + 1 or joined or v.level == REMOTE):
+                # fixed text in front that is not a tag: jQuery reads the whole string as a selector, never as HTML
+                lead = self.t[x].v.strip("'\"`").lstrip() if self.t[x].k == "str" else ""
+                selector = bool(lead) and lead[0] != "<" and "<" not in self.built(x, y)
+                if not (y == x + 1 and self.v(x) in ("this", "document", "window")) and not selector:
+                    self.hit("xss", "jQuery", v, line)
+        if last == "createElement" and base == "React" and len(args) > 1 and self.v(x).strip("'\"") == "a":
+            p, q = args[1]
+            if q == p + 1 and self.v(p) in self.objs:
+                p, q = self.objs[self.v(p)]
+            if self.v(p) == "{" and p in self.m:
+                for p2, q2 in self.split(p + 1, self.m[p]):
+                    if self.v(p2) == "href" and q2 > p2 + 2:
+                        if not re.match(r"[#/?]|https?:", self.built(p2 + 2, q2).strip("'\" ")) and not re.search(
+                                r"startsWith \( ['\"]https?:", " ".join(t.v for t in self.t[max(0, start - 40):start])):
+                            self.hit("xss", "href", self.value(p2 + 2, q2, env), line)
+        if last == "Header" and self.v(start - 1) == "@" and re.search(r"X-XSS-Protection['\"] , ['\"]0", " ".join(t.v for t in self.t[j:self.m[j]])):
+            self.hit("xss", "browser XSS filter turned off", PARAM, line)
+        if last == "concat" and env.get("\0lambda") and self.HTMLISH.search(self.tmpl.get(base, "")):
+            self.hit("xss", "HTML string", first, line)
+        if self.v(start - 1) not in (".", "new"):
+            f = self.funcs.get(last) if len(names) == 1 or (len(names) == 2 and head == "this") else None
+            far = None
+            if not f:
+                far = self.method(names)
+                if far and far[0] is self:
+                    f, far = far[1], None
+                elif not far:
+                    far = self.imported(names)
+            if f or far:
+                given = [arg(k) for k in range(len(args))]
+                if any(v.level == REMOTE for v in given):
+                    self.run_imported(far, given) if far else self.run(f, given, env)
+        jq = self.v(start - 1) == "." and self.jquery_before(start) or head.startswith("$") and len(names) > 1
+        if jq and last in ("html", "append", "prepend", "after", "before", "replaceWith", "appendTo", "insertBefore", "insertAfter", "wrap", "wrapAll", "wrapInner"):
+            if not (x in self.by_start or (last.endswith(("To", "Before", "After")) and self.v(x) in ("$", "jQuery"))):
+                self.hit("xss", "jQuery", first, line)
+
+    def command(self, value, x, y, line):
+        """text handed to a shell. A command put together from fixed words and an argument of this code is reported
+        even without a request in sight: a caller of a library cannot know the argument is read by a shell."""
+        joined = any(t.v == "+" for t in self.t[x:y]) or any(t.k == "tpl" and t.parts for t in self.t[x:y]) or (
+            y == x + 1 and "\x00" in self.tmpl.get(self.v(x), ""))
+        if value.to("cmdi") == PARAM and joined and re.search(r"[A-Za-z]{2}", self.built(x, y).replace("\x00", " ")) and not TOOLING.search(
+                self.path.replace("\\", "/")):
+            value = Val(REMOTE)
+        self.hit("injection", "shell", value, line)
+
+    def pollution(self):
+        """a function that copies or walks keys it was given can write into Object.prototype"""
+        if KEY_GUARD.search(self.text):
+            return
+        for f in list(self.by_start.values()):
+            names = {n for p in f.params for n in p[0]}
+            if not names or f.end - f.start > 700:
+                continue
+            self.spend(3 * (f.end - f.start))
+            body = " ".join(t.v if t.k != "str" else "''" for t in self.t[f.start:f.end])
+            # recursive merge: for (k in from) { ... merge(to[k], from[k]) ... to[k] = from[k] }
+            keys = set(re.findall(r"for \( (?:(?:const|let|var) )?([\w$]+) (?:in [\w$]|of Object \. (?:keys|getOwnPropertyNames) \()", body))
+            keys |= set(re.findall(r"(?:Object \. (?:keys|getOwnPropertyNames) \( [\w$.]+ \)) \. (?:forEach|map|reduce) \( (?:function )?(?:\( )?(?:[\w$]+ , (?=[\w$]+ \) =>))?([\w$]+)", body))
+            for given in re.findall(r"(?:const|let|var) ([\w$]+) = Object \. (?:keys|getOwnPropertyNames) \(", body):
+                keys |= set(re.findall(r"for \( (?:const|let|var) ([\w$]+) of %s \)" % re.escape(given), body))
+                keys |= set(re.findall(r"(?<![\w$])%s \. (?:forEach|map) \( (?:function )?(?:\( )?([\w$]+)" % re.escape(given), body))
+            keys |= set(re.findall(r"(?:forOwn|forIn|each|forEach) \( [\w$]+ , (?:function )?\( [\w$]+ , ([\w$]+)", body))
+            recurses = f.name and re.search(r"(?<![\w$] \. )(?<![\w$])%s \(|this \. %s \(" % (re.escape(f.name), re.escape(f.name)), body)
+            for key in keys:
+                k = re.escape(key)
+                if recurses and re.search(r"%s \( [^;{}]*\[ %s \]" % (re.escape(f.name), k), body):
+                    self.pollution_write(f, k, "recursive merge of keys", level=PARAM)     # extra tier: as common in fixed code
+            # path walk: for (...) { node = node[part] } node[last] = value
+            for m in re.finditer(r"(?<![\w$.] )(?<![\w$])([\w$]+) = (?:\1 \[|[\w$]+ = \1 \[)", body):
+                node = m.group(1)
+                if re.search(r"(?:for|while) \(|\. (?:forEach|reduce) \(", body) and len(names) > 1:
+                    self.pollution_write(f, None, "walk along a path of keys", node)
+
+    def pollution_write(self, f, key, detail, node=None, level=REMOTE):
+        for i in range(f.start, f.end):
+            if self.v(i) != "[" or i not in self.m or self.v(self.m[i] + 1) != "=" or self.t[i - 1].k != "id":
+                continue
+            j = self.m[i]
+            inside = [t.v for t in self.t[i + 1:j]]
+            if (key and len(inside) == 1 and re.escape(inside[0]) == key) or (node and self.v(i - 1) == node and inside and self.t[i + 1].k == "id"
+                                                                              and self.v(j + 2) not in ("[", "{")):
+                self.hit("pollution", detail, level, self.t[i].line)
+
+    def jquery_before(self, start):
+        """is the receiver of this method a $(...) expression?"""
+        k = start - 2
+        for _ in range(6):
+            if self.v(k) == ")" and k in self.m:
+                k = self.m[k] - 1
+                if self.v(k) in ("$", "jQuery"):
+                    return True
+                if k >= 1 and self.v(k - 1) == ".":
+                    k -= 2
+                    continue
+            return False
+        return False
+
+    def analyse(self):
+        env = {}
+        if re.search(r"\bexports\.handler\b|\bAPIGatewayProxy|\bexport\s+(?:const|async function)\s+handler\b", self.text):
+            env["\0lambda"] = True
+        if re.search(r"\b(?:req|res|ctx|event)\b", self.text):
+            env["\0handler"] = True
+        self.body(0, self.n, env)
+        self.pollution()
+        return env
+
+
+JS_WORDS = re.compile(r"req\b|request|ctx|event|location|document\.|innerHTML|outerHTML|eval|Function|exec|spawn|query|redirect|send\(|\$\(|\$sce|"
+                      r"trustAs|dangerouslySetInnerHTML|href=|goto|setContent|evaluate|parse|fs\.|readFile|writeFile|vm2|argon2|launch|generate|"
+                      r"fetch|axios|@Redirect|toFastProperties|\.escape|insertAdjacentHTML|sendFile|download|runIn|for\s*\(|Object\.keys|\.split\(")
+
+
+_m = importlib.machinery.SourceFileLoader("markup", os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-markup"))
+markup = importlib.util.module_from_spec(importlib.util.spec_from_loader("markup", _m))
+_m.exec_module(markup)
+
+def worth_reading(path, text):
+    if not path.endswith(EXTS) or len(text) > MAX_BYTES or not (JS_WORDS.search(text) or any(p in text for p in SPEC_PACKAGES)):
+        return False
+    return len(text) / (text.count("\n") + 1) < 300          # minified or generated: skipped
+
+
+def inside_project(path):
+    """the part of a path below the repository it is in, so a checkout kept under tests/ is not read as test code"""
+    path = path.replace("\\", "/")
+    at = os.path.dirname(path)
+    while at and at != os.path.dirname(at):
+        if os.path.exists(os.path.join(at, ".git")):
+            return path[len(at):]
+        at = os.path.dirname(at)
+    return path
+
+
+def check_project(path, text, linked=None):
+    """yield (rule, detail, line, file) for a file on disk, following calls into the files it imports"""
+    if not worth_reading(path, text):
+        return
+    linked = linked or Linked(path)
+    for rule, detail, line in check_file(path, text, linked):
+        yield rule, detail, line, path
+    for (rule, where, line), detail in sorted(linked.found.items()):
+        yield rule, detail, line, where
+
+
+def check_file(path, text, linked=None):
+    """yield (rule, detail, line)"""
+    if not worth_reading(path, text):
+        return
+    written = {n for _, n in markup.scan(text, path)}     # markup put together without escaping
+    try:
+        flow = Flow(text, path, linked)
+    except (Spent, RecursionError):
+        return
+    try:
+        flow.analyse()
+    except (Spent, RecursionError):       # what was found before the limit is still reported
+        pass
+    for line in sorted(written - {n for r, n in flow.hits if r == "xss"}):
+        yield "xss", "markup built without escaping?", line
+    aside = ASIDE.search(inside_project(path))
+    shown = {}
+    for (rule, line), detail in sorted(flow.hits.items(), key=lambda x: (x[0][1], x[0][0])):
+        if aside and not detail.endswith("?"):
+            detail += "?"
+        if detail.endswith("?"):                            # a lower-precision rule says it a few times a file, not on every line
+            shown[rule] = shown.get(rule, 0) + 1
+            if shown[rule] > EXTRA_PER_FILE:
+                continue
+        yield rule, detail, line
+
+
+def is_extra(rule, detail):
+    return detail.endswith("?")
+
+
+TEXT = {"code": ("input is run as code", "HIGH"), "injection": ("input reaches a shell command", "HIGH"),
+        "sqli": ("input is built into a database query", "HIGH"), "xss": ("input is sent back as HTML", "MEDIUM"),
+        "redirect": ("input chooses where to redirect", "MEDIUM"), "ssrf": ("input chooses what this server or its browser loads", "HIGH"),
+        "xxe": ("input is parsed as XML that may read external entities", "HIGH"), "pathtraver": ("input chooses a file path", "HIGH"),
+        "hash": ("a password hash variant weaker than argon2id is used", "LOW"),
+        "pollution": ("keys from the caller can write into Object.prototype", "MEDIUM")}
+EXTRA_MARK = "(not shown to come from a request)"
+
+
+ADVICE = {"code": "do not evaluate input; parse it as data, or choose from a fixed list",
+          "injection": "pass arguments as a list without a shell",
+          "sqli": "use query parameters", "xss": "escape the value, or set it as text instead of HTML",
+          "redirect": "redirect to local paths or a fixed list only", "ssrf": "use an allow list of hosts and schemes",
+          "xxe": "turn off external entities", "pathtraver": "check the resolved path stays inside the folder",
+          "hash": "use argon2id",
+          "pollution": "refuse the keys __proto__, constructor and prototype, or copy into a Map or Object.create(null)"}
+
+
+def message(rule, detail):
+    """(what, severity) for one finding"""
+    what, sev = TEXT[rule]
+    what = "%s [%s]" % (what, detail.rstrip("?"))
+    return (what + " " + EXTRA_MARK, "LOW") if detail.endswith("?") else (what, sev)
+
+
+# planted problems and clean twins, assembled so this file does not match itself
+def canaries():
+    h = "const express = require('express');\napp.get('/a', (req, res) => {\n  const v = req.query.v;\n  "
+    e = "\n});\n"
+    pair = lambda bad, good: (h + bad + e, h + good + e)
+    return {
+        "code": pair("eval(v);", "eval('1');"),
+        "injection": pair("require('child_process').exec; exec(`ls ${v}`);", "execFile('ls', [v]);"),
+        "sqli": pair("db.query(`select * from t where a=${v}`);", "db.query('select * from t where a=?', [v]);"),
+        "xss": pair("res.send('<p>' + v + '</p>');", "res.send('<p>' + escapeHtml(v) + '</p>');"),
+        "redirect": pair("res.redirect(v);", "res.redirect('/x/' + v);"),
+        "ssrf": pair("fetch(v);", "fetch('https://host.invalid/a?q=' + v);"),
+        "xxe": pair("libxmljs.parseXml(v, { noent: true });", "libxmljs.parseXml(v, { noent: false });"),
+        "pathtraver": pair("fs.readFile(v, done);", "fs.readFile(path.basename(v), done);"),
+    }
+
+
+def self_test():
+    for rule, (bad, good) in canaries().items():
+        if not any(r == rule and not d.endswith("?") for r, d, _ in check_file("a.js", bad)):
+            return "the JavaScript %s follower missed its planted problem" % rule
+        if any(r == rule for r, _, _ in check_file("a.js", good)):
+            return "the JavaScript %s follower flagged a clean example" % rule
+    return None
+
+
+def main(argv):
+    if not argv:
+        print(__doc__)
+        return 2
+    found = 0
+    for p in argv:
+        try:
+            with open(p, encoding="utf-8", errors="replace") as f:
+                text = f.read(MAX_BYTES + 1)
+        except OSError as e:
+            print("ERR\t%s\t%s" % (p, e.strerror))
+            continue
+        for rule, detail, line in check_file(p, text):
+            found = 1
+            print("FIND\t%s\t%s:%d\t%s" % (message(rule, detail)[1], p, line, message(rule, detail)[0]))
+    return found
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # file, advisory and model text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

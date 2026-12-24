@@ -1,0 +1,361 @@
+#!/usr/bin/env python3
+"""vorwatch-confscan: risky settings in Dockerfile, compose, nginx, systemd, PM2, Kubernetes and Terraform files.
+
+Read only. Text rules and a small HCL reader (standard library only), so unusual layouts can be missed.
+Secret values are never printed. Output lines: see vorwatch-pcommon.
+"""
+import importlib.machinery
+import importlib.util
+import glob
+import os
+import re
+import stat
+import sys
+
+sys.dont_write_bytecode = True
+_p = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-pcommon")
+_l = importlib.machinery.SourceFileLoader("vwp", _p)
+vwp = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwp", _l))
+_l.exec_module(vwp)
+iac = vwp.load("vorwatch-iacrules")
+engines = vwp.load("vorwatch-engines")
+
+DB_PORTS = {"3306", "5432", "6379", "9200", "11211", "27017", "5984", "2375"}
+PIPE_SH = re.compile(r"\b(?:curl|wget)\b[^\n|;&]*\|\s*(?:sudo\s+)?(?:ba|z)?sh\b")
+DEBUG_OPEN = re.compile(r"--inspect(?:-brk)?=(?:0\.0\.0\.0|\[?::\]?)")
+
+R = {  # key: (severity, what, why, fix)
+    "debug": ("HIGH", "the Node debugger is open on all interfaces", "anyone who reaches the port can run code", "bind it to 127.0.0.1 or remove --inspect"),
+    "df-root": ("MEDIUM", "the image runs as root", "a flaw in the app gives root inside the container", "add a USER line with a non-root account"),
+    "df-pipe": ("MEDIUM", "a downloaded script is piped straight into a shell", "whoever controls the download controls the build", "download, verify a checksum, then run"),
+    "df-add": ("MEDIUM", "ADD fetches a URL without a checksum", "the file can change between builds", "use ADD --checksum, or curl and verify"),
+    "df-secret": ("HIGH", "a secret is written into the image", "everyone who has the image can read it", "pass it at run time or with a build secret, then rotate it"),
+    "df-tag": ("LOW", "the base image is not pinned to a version", "a rebuild can pull something different", "pin a version tag or digest"),
+    "df-777": ("MEDIUM", "files are made writable by everyone", "any process in the container can replace them", "grant only the owner write access"),
+    "df-ssh": ("MEDIUM", "the image exposes SSH", "another way in that needs its own keys and patching", "use docker exec instead"),
+    "c-priv": ("HIGH", "a container runs privileged", "it can take over the whole server", "remove privileged and add only the capability needed"),
+    "c-sock": ("HIGH", "the Docker socket is mounted into a container", "that container can control every container and the server", "remove the mount or use a read-limited proxy"),
+    "c-host": ("MEDIUM", "a container shares the host network or processes", "isolation from the server is gone", "publish only the ports needed"),
+    "c-cap": ("HIGH", "a container gets a very powerful capability", "it can escape its limits", "drop SYS_ADMIN and ALL"),
+    "c-unconf": ("MEDIUM", "a container security profile is switched off", "one less barrier against escape", "remove the unconfined setting"),
+    "c-db": ("HIGH", "a database port is published on all interfaces", "Docker bypasses most host firewalls", "publish as 127.0.0.1:port:port or not at all"),
+    "c-secret": ("MEDIUM", "a secret is written into the compose file", "anyone who reads the file or repository has it", "use an env file outside the repository"),
+    "n-index": ("MEDIUM", "folder listing is on", "visitors can browse files you did not link", "set autoindex off"),
+    "n-tls": ("MEDIUM", "old TLS versions are allowed", "they have known weaknesses", "allow only TLSv1.2 and TLSv1.3"),
+    "n-alias": ("HIGH", "a location without a trailing slash uses alias", "addresses like /static../ can read files outside the folder", "end the location with / too"),
+    "n-tokens": ("LOW", "the server announces its version", "attackers pick exploits by version", "set server_tokens off"),
+    "n-status": ("MEDIUM", "the status page has no address restriction", "it shows visitor activity to anyone", "add allow 127.0.0.1; deny all;"),
+    "s-root": ("MEDIUM", "a web application service runs as root", "a flaw in the app gives the whole server", "set User= to a dedicated account"),
+    "s-secret": ("MEDIUM", "a secret is written into the unit file", "unit files are readable by every local user", "use EnvironmentFile= with mode 600"),
+    "s-tmp": ("HIGH", "a service starts a program from a temporary folder", "any local user may be able to replace it", "move the program to a protected folder"),
+    "s-write": ("HIGH", "a unit file is writable by everyone", "any local user can make it run anything", "chmod 644 the file"),
+    "p-secret": ("MEDIUM", "a secret is written into the PM2 file", "it ends up in the repository and in pm2 dumps", "read it from an env file with mode 600"),
+    "p-watch": ("LOW", "PM2 watches files and restarts on change", "anyone who can write a file restarts your app", "turn watch off in production"),
+    "k-priv": ("HIGH", "a pod runs privileged or with a powerful capability", "it can take over the node", "remove it"),
+    "k-host": ("MEDIUM", "a pod shares the host network, processes or files", "isolation from the node is gone", "remove hostNetwork, hostPID and hostPath"),
+    "k-root": ("MEDIUM", "a pod is allowed to run as root or gain privileges", "a flaw gives more control than needed", "set runAsNonRoot: true and allowPrivilegeEscalation: false"),
+    "k-secret": ("MEDIUM", "a secret is written into a manifest", "anyone who reads the file has it", "use a Secret reference"),
+    "t-open": ("HIGH", "a sensitive port is open to the whole internet", "anyone can try to log in", "limit cidr_blocks to your own addresses"),
+    "t-public": ("HIGH", "storage or a database is made public", "data can be read by strangers", "make it private"),
+    "t-enc": ("LOW", "encryption at rest is switched off", "a copied disk can be read", "turn encryption on"),
+    "t-secret": ("HIGH", "a secret is written into Terraform", "it is kept in the repository and in state", "use a variable or secret manager, then rotate it"),
+}
+
+R.update(iac.R)
+
+
+def hits(pattern, text, key, flags=re.M):
+    found = pattern.finditer(text) if isinstance(pattern, re.Pattern) else re.finditer(pattern, text, flags)
+    for m in found:
+        yield key, vwp.line_of(text, m.start())
+
+
+def secret_pairs(text, pattern, key):
+    for m in re.finditer(pattern, text, re.M):
+        if vwp.SECRET_NAME.search(m.group(1)) and not re.search(r"(?i)(_file|_path|_name)$", m.group(1)) and vwp.literal(m.group(2)):
+            yield key, vwp.line_of(text, m.start())
+
+
+def uncomment(text, mark="#"):
+    return re.sub(r"(?m)^[ \t]*%s.*$" % mark, "", text)
+
+
+def _without(text, key):
+    """blank the list under `key:` so dropped capabilities are not read as added ones"""
+    out, indent = [], None
+    for line in text.split("\n"):
+        lead = len(line) - len(line.lstrip())
+        if indent is not None and line.strip() and (lead < indent or (lead == indent and not line.lstrip().startswith("-"))):
+            indent = None
+        if re.match(r"\s*%s:" % key, line):
+            indent, line = lead, ""
+        elif indent is not None:
+            line = ""
+        out.append(line)
+    return "\n".join(out)
+
+
+def dockerfile(text):
+    yield from iac.dockerfile(text)
+    joined = re.sub(r"\\\n", "  ", uncomment(text))
+    stages = re.split(r"(?im)^[ \t]*FROM\s+", joined)
+    if len(stages) > 1:
+        users = re.findall(r"(?im)^[ \t]*USER\s+(\S+)", stages[-1])
+        if not users or users[-1].split(":")[0] in ("root", "0"):
+            yield "df-root", 1
+    names = {m.lower() for m in re.findall(r"(?im)^[ \t]*FROM\s+.*\sAS\s+(\S+)", joined)}
+    for m in re.finditer(r"(?im)^[ \t]*FROM\s+(?:--\S+\s+)*(\S+)", joined):
+        image = m.group(1)
+        if image.lower() in names or image == "scratch" or "$" in image or "@sha256:" in image:
+            continue
+        if image.rsplit("/", 1)[-1].partition(":")[2] in ("", "latest"):
+            yield "df-tag", vwp.line_of(joined, m.start())
+    yield from hits(PIPE_SH, joined, "df-pipe")
+    yield from hits(r"^[ \t]*ADD\s+(?!--checksum)https?://", joined, "df-add", re.M | re.I)
+    yield from hits(r"\bchmod\s+(?:-R\s+)?0?777\b", joined, "df-777")
+    yield from hits(r"^[ \t]*EXPOSE\s+(?:.*\s)?22(?:/tcp)?\b", joined, "df-ssh", re.M | re.I)
+    yield from secret_pairs(joined, r"(?i:^[ \t]*(?:ENV|ARG))\s+([A-Za-z_]\w*)(?:=|\s+)(\S+)", "df-secret")
+
+
+def compose(text):
+    text = uncomment(text)
+    yield from hits(r"^[ \t]*privileged:\s*true\b", text, "c-priv")
+    yield from hits(r"^[ \t]*-\s*[\"']?/var/run/docker\.sock:|source:\s*/var/run/docker\.sock", text, "c-sock")
+    yield from hits(r"^[ \t]*(?:network_mode|pid):\s*[\"']?host\b", text, "c-host")
+    yield from hits(r"^[ \t]*-\s*[\"']?(?:CAP_)?(?:SYS_ADMIN|ALL)[\"']?[ \t]*$", _without(text, "cap_drop"), "c-cap")
+    yield from hits(r"(?:seccomp|apparmor)[:=]unconfined", text, "c-unconf")
+    for m in re.finditer(r"^[ \t]*-\s*[\"']?(?:0\.0\.0\.0:)?\d+:(\d+)(?:/\w+)?[\"']?[ \t]*$", text, re.M):
+        if m.group(1) in DB_PORTS:
+            yield "c-db", vwp.line_of(text, m.start())
+    yield from secret_pairs(text, r"^[ \t]*-?[ \t]*[\"']?([A-Za-z_]\w*)[\"']?[ \t]*[:=][ \t]*([^\s#]+)", "c-secret")
+
+
+def blocks(text, head):
+    """(header match, body) for each `head { ... }` block, braces matched"""
+    for m in re.finditer(head, text, re.M):
+        depth, i = 1, m.end()
+        while i < len(text) and depth:
+            depth += {"{": 1, "}": -1}.get(text[i], 0)
+            i += 1
+        yield m, text[m.end():i - 1]
+
+
+def nginx(text):
+    text = re.sub(r"(?m)(^|\s)#.*$", r"\1", text)
+    yield from hits(r"(?<![\w_])autoindex\s+on\s*;", text, "n-index")
+    yield from hits(r"ssl_protocols[^;]*(?:SSLv[23]|TLSv1(?:\.1)?(?=[\s;]))", text, "n-tls")
+    yield from hits(r"server_tokens\s+on\s*;", text, "n-tokens")
+    for m, body in blocks(text, r"\blocation\s+(?:\^~\s*)?(/[^\s{]*)\s*\{"):
+        if not m.group(1).endswith("/") and re.search(r"\balias\s+[^;]*/\s*;", body):
+            yield "n-alias", vwp.line_of(text, m.start())
+    for m, body in blocks(text, r"\blocation\s+[^{;]*\{"):
+        if re.search(r"\bstub_status\b", body) and not re.search(r"\b(?:allow|deny|auth_basic)\s+\S", body):
+            yield "n-status", vwp.line_of(text, m.start())
+
+
+def systemd(text):
+    text = re.sub(r"(?m)^[ \t]*[#;].*$", "", text)
+    start = re.search(r"(?m)^ExecStart=[-@+!:]*(\S+)", text)
+    user = re.search(r"(?m)^User=(\S+)", text)
+    if start:
+        program = start.group(1).rsplit("/", 1)[-1]
+        if re.match(r"(node|nodejs|npm|python[\d.]*|gunicorn|uvicorn|ruby|puma|java|bun|deno|php[\d.]*)$", program) \
+                and (not user or user.group(1) == "root") and not re.search(r"(?m)^DynamicUser=(yes|true|1)", text):
+            yield "s-root", vwp.line_of(text, start.start())
+        if re.match(r"/(tmp|var/tmp|dev/shm)/", start.group(1)):
+            yield "s-tmp", vwp.line_of(text, start.start())
+    yield from secret_pairs(text, r"^Environment=\"?([A-Za-z_]\w*)=([^\s\"]+)", "s-secret")
+    yield from hits(DEBUG_OPEN, text, "debug")
+
+
+def pm2(text):
+    text = re.sub(r"(?m)^[ \t]*//.*$", "", text)
+    yield from secret_pairs(text, r"[\"']?([A-Za-z_]\w*)[\"']?\s*:\s*[\"']([^\"'\n]+)[\"']", "p-secret")
+    yield from hits(r"\bwatch[\"']?\s*:\s*true\b", text, "p-watch")
+    yield from hits(DEBUG_OPEN, text, "debug")
+
+
+def kubernetes(text):
+    text = uncomment(text)
+    yield from hits(r"^[ \t]*privileged:\s*true\b", text, "k-priv")
+    yield from hits(r"^[ \t]*-\s*[\"']?(?:SYS_ADMIN|ALL)[\"']?[ \t]*$", _without(text, "drop"), "k-priv")
+    yield from hits(r"\badd:\s*\[[^\]]*(?:SYS_ADMIN|ALL)", text, "k-priv")
+    yield from hits(r"^[ \t]*(?:hostNetwork|hostPID|hostIPC):\s*true\b|^[ \t]*-?[ \t]*hostPath:", text, "k-host")
+    yield from hits(r"^[ \t]*(?:runAsUser:\s*0\b|allowPrivilegeEscalation:\s*true|runAsNonRoot:\s*false)", text, "k-root")
+    yield from secret_pairs(text, r"-[ \t]*name:[ \t]*[\"']?(\w+)[\"']?[ \t]*\n[ \t]*value:[ \t]*([^\n#]+)", "k-secret")
+
+
+def terraform(text, path=None):
+    opened = set()
+    for key, line in iac.terraform(text, path):
+        if key == "tf-open-port":
+            opened.add((key, line))   # reported below unless t-open already covers the same rule
+        else:
+            yield key, line
+    text = uncomment(re.sub(r"(?s)/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), text))
+    head = r"(?:\bingress\s*\{|resource\s+\"aws_(?:vpc_security_group_ingress_rule|security_group_rule)\"\s+\"[^\"]*\"\s*\{)"
+    for m, body in blocks(text, head):
+        # a network ACL entry that denies is the opposite of an open port
+        if re.search(r"type\s*=\s*\"egress\"|\b(?:rule_)?action\s*=\s*\"deny\"", body) or not re.search(r"\"(?:0\.0\.0\.0/0|::/0)\"", body):
+            continue
+        lo, hi = re.search(r"from_port\s*=\s*(-?\d+)", body), re.search(r"to_port\s*=\s*(-?\d+)", body)
+        every = re.search(r"(?:ip_)?protocol\s*=\s*\"-1\"", body)
+        if every or (lo and hi and any(int(lo.group(1)) <= int(p) <= int(hi.group(1)) for p in DB_PORTS | {"22", "3389"})):
+            opened.discard(("tf-open-port", vwp.line_of(text, m.start())))
+            yield "t-open", vwp.line_of(text, m.start())
+    yield from hits(r"acl\s*=\s*\"public-read(?:-write)?\"|publicly_accessible\s*=\s*true", text, "t-public")
+    yield from hits(r"\b(?:storage_)?encrypted\s*=\s*false", text, "t-enc")
+    yield from secret_pairs(text, r"^[ \t]*(\w+)\s*=\s*\"([^\"\n]+)\"", "t-secret")
+    yield from sorted(opened)
+
+
+RULES = {"dockerfile": dockerfile, "compose": compose, "nginx": nginx, "systemd": systemd, "pm2": pm2,
+         "kubernetes": kubernetes, "terraform": terraform}
+
+
+def kind_of(path, read):
+    name = os.path.basename(path).lower()
+    if name == "dockerfile" or name.startswith("dockerfile.") or name.endswith(".dockerfile"):
+        return "dockerfile"
+    if re.match(r"(docker-)?compose([.\-][\w.\-]+)?\.ya?ml$", name):
+        return "compose"
+    if re.match(r"(ecosystem|pm2)[\w.\-]*\.(c?js|json)$", name):
+        return "pm2"
+    if name.endswith(".tf"):
+        return "terraform"
+    if name.endswith((".yml", ".yaml")):
+        t = read(path) or ""
+        return "kubernetes" if re.search(r"(?m)^apiVersion:", t) and re.search(r"(?m)^kind:", t) else None
+    if name.endswith(".conf") and "nginx" in path.lower():
+        return "nginx"
+    return None
+
+
+def not_in_use(sys_root, path, real, kind, text):
+    """why a setting weighs less here: an nginx site that is switched off, or a unit the system itself ships"""
+    norm = path.replace(os.sep, "/")
+    if kind == "nginx" and "/sites-available/" in norm:
+        enabled = glob.glob(glob.escape(sys_root + "/etc/nginx/sites-enabled") + "/*")
+        if enabled and not any(os.path.realpath(p) == os.path.realpath(real) for p in enabled):
+            return "this site file is not enabled"
+    if kind == "systemd" and re.search(r"(?m)^ExecStart=[-@+!:]*\S+[ \t]+/usr/(?:lib|share)/", text) \
+            and re.search(r"/(?:usr/)?lib/systemd/", real.replace(os.sep, "/")):
+        return "a service the operating system ships"
+    return ""
+
+
+def topic_of(key):
+    return {"df-root": "root", "df-tag": "tag", "df-ssh": "ssh", "t-open": "open"}.get(key, "")
+
+
+def merge_engines(run, ours, files):
+    """add what installed scanners found. ours: [(path, line, topic, index in run.finds)]"""
+    if os.environ.get("VORWATCH_APP_EXTERNAL", "true") == "false" or not (files["dockerfile"] or files["terraform"]):
+        return
+    hits, used, problems = engines.run_config(files["dockerfile"], files["terraform"])
+    also, extra = {}, {}
+    for path, first, last, tool, rule, sev, title in hits:
+        topic = engines.topic(rule)
+        # "runs as root" is about the whole file; the others must point at our line
+        match = [i for p, line, t, i in ours if t and t == topic and p == path and (topic == "root" or first <= line <= last)]
+        label = "%s (%s)" % (tool, rule)
+        if match:
+            also.setdefault(match[0], []).append(label)
+        else:
+            extra.setdefault((path, first, topic or label), []).append((sev, label, title, tool))
+    for i, labels in also.items():   # in the "why" field, which every report shows
+        f = list(run.finds[i])
+        f[4] += "; also reported by " + ", ".join(sorted(set(labels)))
+        run.finds[i] = tuple(f)
+    for (path, line, _), got in sorted(extra.items()):
+        sev = min((g[0] for g in got), key=("HIGH", "MEDIUM", "LOW").index)
+        kind = kind_of(path, lambda p: "") or "config"
+        run.find(kind, sev, "%s:%d" % (path, line), "%s (reported by %s)" % (got[0][2] or "a problem", ", ".join(g[1] for g in got)),
+                 "found by a scanner you installed, not by a Vorwatch rule", "see that rule in the documentation of " + got[0][3], "")
+    for p in problems:
+        run.err("config", p)
+    if used:
+        run.stats.append("also ran " + " and ".join(used))
+
+
+def scan(run):
+    count, seen = 0, set()
+    ours, infra = [], {"dockerfile": [], "terraform": []}
+
+    def visit(path, kind=None):
+        nonlocal count
+        real = os.path.realpath(path)
+        if real in seen:
+            return
+        kind = kind or kind_of(path, lambda p: run.read(p, "config"))
+        if not kind:
+            return
+        seen.add(real)
+        text = run.read(path, "config")
+        if text is None:
+            return
+        count += 1
+        if kind in infra:
+            infra[kind].append(path)
+        idle = not_in_use(run.sys_root, path, real, kind, text)
+        for key, line in (terraform(text, path) if kind == "terraform" else RULES[kind](text)):
+            sev, what, why, fix = R[key]
+            if idle and key in ("n-alias", "n-index", "n-tls", "n-tokens", "n-status", "s-root"):
+                sev, why = "LOW", "%s (%s)" % (why, idle)
+            run.find(kind, sev, "%s:%d" % (path, line), what, why, fix, "extra tier (lower precision)" if key in iac.EXTRA else "")
+            ours.append((path, line, topic_of(key), len(run.finds) - 1))
+
+    for folder, kind in (("/etc/nginx", "nginx"), ("/etc/systemd/system", "systemd")):
+        folder = run.sys_root + folder
+        if not os.path.isdir(folder):
+            run.stats.append("%s not present, so no %s settings to check" % (folder, kind))
+            continue
+        for d, _, files in run.walk(folder, kind, skip=set()):
+            for f in files:
+                path = os.path.join(d, f)
+                if kind == "systemd":
+                    if not f.endswith(".service") or not os.path.isfile(path):
+                        continue
+                    if os.name == "posix" and os.stat(path).st_mode & stat.S_IWOTH:
+                        sev, what, why, fix = R["s-write"]
+                        run.find(kind, sev, path, what, why, fix)
+                elif f.endswith((".types", "_params", ".bak", ".dpkg-old")):
+                    continue
+                visit(path, kind)
+    for root in run.roots("config"):
+        for d, _, files in run.walk(root, "config"):
+            for f in files:
+                visit(os.path.join(d, f))
+    run.stats.append("%d configuration file(s)" % count)
+    merge_engines(run, ours, infra)
+
+
+# (rule kind, expected rule key, vulnerable text, clean text)
+CANARIES = [
+    ("dockerfile", "df-root", "FROM node:20\nCMD x\n", "FROM node:20\nUSER node\n"),
+    ("compose", "c-priv", "    privileged: true\n", "    privileged: false\n"),
+    ("compose", "c-db", "      - \"5432:5432\"\n", "      - \"127.0.0.1:5432:5432\"\n"),
+    ("nginx", "n-alias", "location /s {\n alias /a/;\n}\n", "location /s/ {\n alias /a/;\n}\n"),
+    ("systemd", "s-root", "ExecStart=/usr/bin/node a.js\n", "User=app\nExecStart=/usr/bin/node a.js\n"),
+    ("pm2", "p-secret", "env: { API_" + "TOKEN: 'abc123def' }\n", "env: { API_" + "TOKEN: process.env.T }\n"),
+    ("kubernetes", "k-priv", "  privileged: true\n", "  privileged: false\n"),
+    ("terraform", "t-open", "ingress {\n from_port = 22\n to_port = 22\n cidr_blocks = [\"0.0.0.0/0\"]\n}\n",
+     "ingress {\n from_port = 443\n to_port = 443\n cidr_blocks = [\"0.0.0.0/0\"]\n}\n"),
+    ("terraform", "tf000", "resource \"aws_db_instance\" \"a\" {\n}\n", "resource \"aws_db_instance\" \"a\" {\n storage_encrypted = true\n}\n"),
+    ("dockerfile", "d-sock", "VOLUME /var/run/docker.sock\n", "VOLUME /data\n"),
+]
+
+
+def self_test():
+    for kind, key, bad, good in CANARIES:
+        if key not in [k for k, _ in RULES[kind](bad)]:
+            return "the %s rules missed a planted problem (%s)" % (kind, key)
+        if key in [k for k, _ in RULES[kind](good)]:
+            return "the %s rules flagged a clean example (%s)" % (kind, key)
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # file, advisory and model text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    vwp.main("config", self_test, scan)

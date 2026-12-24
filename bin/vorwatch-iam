@@ -1,0 +1,474 @@
+#!/usr/bin/env python3
+"""vorwatch-iam: who can get in and what they can do. Read only.
+
+  vorwatch-iam                     local users, sudo rules, SSH keys, powerful groups, service accounts, file capabilities
+  vorwatch-iam cloud FILE.json ... exported cloud IAM (nothing is called):
+      aws iam get-account-authorization-details
+      az role assignment list --all            az role definition list --custom-role-only true
+      gcloud projects get-iam-policy PROJECT --format=json
+      gcloud iam service-accounts keys list --iam-account=A --format=json
+
+Password hashes, keys and key comments are never printed. Passphrases on private keys are not judged.
+SSH keys carry no creation date: the age shown is how long the file has been unchanged.
+"""
+import base64
+import glob
+import gzip
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.parse
+
+sys.dont_write_bytecode = True
+_p = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-gcommon")
+_l = importlib.machinery.SourceFileLoader("vwg", _p)
+vwg = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwg", _l))
+_l.exec_module(vwg)
+vwp = vwg.vwp
+
+OLD_DAYS = int(os.environ.get("VORWATCH_IAM_OLD_DAYS") or 365)
+POWER_GROUPS = {"docker": "HIGH", "lxd": "HIGH", "disk": "HIGH", "shadow": "MEDIUM"}
+ESCAPE = (r"(?:ba|da|z)?sh|su|vim?|nano|less|more|find|awk|perl|python[\d.]*|ruby|node|tar|zip|rsync|env|tee|cp|mv|chmod|chown|"
+          r"dd|docker|apt(?:-get)?|pip[\d]?|npm|systemctl|journalctl|git|editor|visudo")
+CAPS = r"cap_(?:setuid|setgid|sys_admin|sys_ptrace|sys_module|dac_override|dac_read_search|chown|fowner|sys_rawio|setfcap|bpf)"
+
+
+def lines_of(run, path, check):
+    """lines, or None when the file exists but cannot be read; [] when it is absent"""
+    if not os.path.exists(path):
+        return []
+    text = run.read(path, check)
+    if text is None:
+        run.err(check, "%s could not be read (run as root)" % path)
+        return None
+    return text.split("\n")
+
+
+def users(run):
+    out = []
+    for line in lines_of(run, run.sys_root + "/etc/passwd", "users") or []:
+        f = line.split(":")
+        if len(f) == 7 and f[2].isdigit():
+            out.append({"name": f[0], "uid": int(f[2]), "gid": f[3], "home": f[5], "shell": f[6]})
+    if not out:
+        run.err("users", "no user list was read, so accounts were not checked")
+    return out
+
+
+def fingerprint(blob):
+    return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+
+
+def rsa_bits(blob):
+    pos, parts = 0, []
+    while pos + 4 <= len(blob):
+        n = int.from_bytes(blob[pos:pos + 4], "big")
+        parts.append(blob[pos + 4:pos + 4 + n])
+        pos += 4 + n
+    return int.from_bytes(parts[2], "big").bit_length() if len(parts) > 2 else 0
+
+
+def public_keys(text):
+    """(type, blob, has from= or command= limit) per authorised key"""
+    for line in text.split("\n"):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = re.search(r"(?:^|\s)((?:sk-)?(?:ssh-(?:rsa|dss|ed25519)|ecdsa-sha2-\S+?)(?:@openssh\.com)?)\s+([A-Za-z0-9+/=]{20,})", line)
+        if not m:
+            continue
+        try:
+            yield m.group(1), base64.b64decode(m.group(2)), bool(re.search(r"(?:^|,)(?:from|command)=", line[:m.start()]))
+        except ValueError:
+            continue
+
+
+def login_records(run):
+    """(fingerprints seen logging in, days the records go back) - days 0 when there are none"""
+    seen, oldest = set(), None
+    files = glob.glob(run.sys_root + "/var/log/auth.log*") + glob.glob(run.sys_root + "/var/log/secure*")
+    texts = []
+    for path in files:
+        try:
+            # line by line, so a busy server's large record is read without holding it in memory
+            kept, dated = [], False
+            with (gzip.open if path.endswith(".gz") else open)(path, "rt", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if not dated and re.match(r"\d{4}-\d\d-\d\d|[A-Z][a-z]{2} [ \d]\d \d\d:", line):
+                        kept.append(line)
+                        dated = True
+                    elif "Accepted publickey" in line:
+                        kept.append(line)
+            texts.append(("".join(kept), os.path.getmtime(path)))
+        except (OSError, EOFError):
+            run.err("ssh", "some login records could not be read, so unused keys were not judged")
+            return set(), 0
+    if not files and not run.sys_root and shutil.which("journalctl"):
+        try:
+            r = subprocess.run(["journalctl", "-t", "sshd", "-t", "sshd-session", "-o", "short-iso", "--no-pager"],
+                               capture_output=True, text=True, errors="replace", timeout=20)
+            texts.append((r.stdout, time.time()))
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    for text, mtime in texts:
+        seen.update(re.findall(r"Accepted publickey for .* (SHA256:[A-Za-z0-9+/]+)", text))
+        first = re.search(r"(?m)^(\d{4}-\d\d-\d\d)|^([A-Z][a-z]{2} [ \d]\d) \d\d:", text)
+        if not first:
+            continue
+        try:
+            if first.group(1):
+                when = time.mktime(time.strptime(first.group(1), "%Y-%m-%d"))
+            else:
+                year = time.localtime(mtime).tm_year
+                when = time.mktime(time.strptime("%d %s" % (year, first.group(2)), "%Y %b %d"))
+                if when > mtime:
+                    when -= 365 * 86400
+        except ValueError:
+            continue
+        oldest = when if oldest is None else min(oldest, when)
+    return seen, int((time.time() - oldest) / 86400) if oldest else 0
+
+
+def ssh_keys(run, accounts):
+    seen, days = login_records(run)
+    if days < 30:
+        run.stats.append("login records go back less than 30 days, so unused keys were not judged")
+    owners = {}
+    for u in accounts:
+        folder = run.sys_root + u["home"].rstrip("/") + "/.ssh"
+        try:
+            names = sorted(os.listdir(folder))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            run.err("ssh", "some .ssh folders could not be read (run as root)")
+            continue
+        for name in names:
+            path = os.path.join(folder, name)
+            if not os.path.isfile(path):
+                continue
+            text = run.read(path, "ssh")
+            if text is None:
+                continue
+            if re.match(r"-----BEGIN [A-Z ]*PRIVATE KEY-----", text):
+                run.find("iam", "MEDIUM", path, "a private SSH key of account %s is stored on this server" % u["name"],
+                         "whoever controls the account or a backup can copy it and use it elsewhere",
+                         "remove it if the server does not need to log in elsewhere; otherwise limit what it may do")
+            if name not in ("authorized_keys", "authorized_keys2"):
+                continue
+            age = int((time.time() - os.path.getmtime(path)) / 86400)
+            if os.name == "posix" and os.stat(path).st_mode & 0o022:
+                run.find("iam", "HIGH", path, "the authorised keys of %s can be changed by other users" % u["name"],
+                         "they could add their own key", "chmod 600 the file")
+            keys = list(public_keys(text))
+            if keys and age > OLD_DAYS:
+                run.find("iam", "LOW", path, "the authorised keys of %s have not changed for %d days" % (u["name"], age),
+                         "old keys often belong to people or machines that are gone", "check each key still has an owner")
+            for kind, blob, limited in keys:
+                fp = fingerprint(blob)
+                short = fp[:19]
+                owners.setdefault(fp, {})[u["name"]] = path
+                if kind == "ssh-dss" or (kind == "ssh-rsa" and 0 < rsa_bits(blob) < 2048):
+                    run.find("iam", "HIGH", path, "account %s accepts a weak key (%s %s)" % (u["name"], kind, short),
+                             "it can be broken or is no longer considered safe", "replace it with an ed25519 key")
+                if u["uid"] == 0 and not limited:
+                    run.find("iam", "MEDIUM", path, "a key logs in directly as root (%s)" % short,
+                             "there is no record of which person it was", "log in as a named user and use sudo")
+                if days >= 30 and fp not in seen:
+                    run.find("iam", "LOW", path, "key %s of %s was not used to log in during the last %d days of records"
+                             % (short, u["name"], days), "an unused key is an open door nobody watches", "remove it if nobody needs it")
+    for fp, who in owners.items():
+        if len(who) > 1:
+            run.find("iam", "MEDIUM", sorted(who.values())[0],
+                     "one SSH key %s opens several accounts: %s" % (fp[:19], ", ".join(sorted(who))),
+                     "one stolen key gives all of them and hides who logged in", "give each person and account its own key")
+
+
+def accounts_and_groups(run, accounts):
+    shadow = {}
+    for line in lines_of(run, run.sys_root + "/etc/shadow", "users") or []:
+        f = line.split(":")
+        if len(f) > 1:
+            shadow[f[0]] = f[1]
+    for u in accounts:
+        name, pw = u["name"], shadow.get(u["name"])
+        where = run.sys_root + "/etc/passwd"
+        login = not re.search(r"(?:nologin|false|sync|shutdown|halt)$", u["shell"]) and u["shell"] != ""
+        if u["uid"] == 0 and name != "root":
+            run.find("iam", "HIGH", where, "account %s has root rights (UID 0)" % name, "it is a second root account",
+                     "remove it or give it its own UID")
+        if pw == "" and login:
+            run.find("iam", "HIGH", where, "account %s has an empty password" % name, "anyone can use it", "lock it: passwd -l " + name)
+        if 0 < u["uid"] < 1000 and login:
+            has_pw = bool(pw) and not pw.startswith(("!", "*"))
+            run.find("iam", "MEDIUM" if has_pw else "LOW", where,
+                     "service account %s has a login shell%s" % (name, " and a password" if has_pw else ""),
+                     "service accounts should not be used to log in", "set its shell to /usr/sbin/nologin")
+    by_gid = {}
+    for u in accounts:
+        by_gid.setdefault(u["gid"], []).append(u["name"])
+    for line in lines_of(run, run.sys_root + "/etc/group", "users") or []:
+        f = line.split(":")
+        if len(f) < 4 or f[0] not in POWER_GROUPS:
+            continue
+        members = sorted((set(x for x in f[3].split(",") if x) | set(by_gid.get(f[2], []))) - {"root"})
+        for m in members:
+            run.find("iam", POWER_GROUPS[f[0]], run.sys_root + "/etc/group", "account %s is in the %s group" % (m, f[0]),
+                     "that is as good as root on this server" if f[0] in ("docker", "lxd", "disk") else "it can read password hashes",
+                     "remove it unless it must manage the server: gpasswd -d %s %s" % (m, f[0]))
+
+
+def sudo_rules(run):
+    files = [run.sys_root + "/etc/sudoers"]
+    folder = run.sys_root + "/etc/sudoers.d"
+    try:
+        files += [os.path.join(folder, f) for f in sorted(os.listdir(folder)) if "." not in f and not f.endswith("~")]
+    except FileNotFoundError:
+        pass
+    except OSError:
+        run.err("sudo", "%s could not be listed (run as root)" % folder)
+    parsed = []
+    for path in files:
+        got = lines_of(run, path, "sudo")
+        if got:
+            parsed.append((path, re.sub(r"\\\n", " ", "\n".join(got))))
+    aliases = {}
+    for _, text in parsed:
+        for m in re.finditer(r"(?m)^\s*(?:User|Cmnd)_Alias\s+(\w+)\s*=\s*(.+)$", text):
+            aliases[m.group(1)] = m.group(2)
+    for path, text in parsed:
+        for n, line in enumerate(text.split("\n"), 1):
+            line = line.strip()
+            where = "%s:%d" % (path, n)
+            if re.match(r"Defaults\b.*!authenticate", line):
+                run.find("iam", "HIGH", where, "sudo asks nobody for a password", "any stolen session becomes root", "remove !authenticate")
+            if not line or line.startswith(("#", "@", "Defaults")) or re.match(r"\w+_Alias\b", line):
+                continue
+            m = re.match(r"(\S+)\s+[^=]+=\s*(.+)$", line)
+            if not m or m.group(1) == "root":
+                continue
+            who, rest = m.group(1), m.group(2)
+            nopass = "NOPASSWD:" in rest
+            cmds = re.sub(r"\([^)]*\)|\b[A-Z]+:", "", rest)
+            cmds = [c.strip() for c in ",".join(aliases.get(c.strip(), c) for c in cmds.split(",")).split(",") if c.strip()]
+            if "ALL" in cmds:
+                if nopass:
+                    run.find("iam", "HIGH", where, "%s can run anything as root without a password" % who,
+                             "taking over that account takes over the server", "require a password or list the few commands needed")
+                elif who not in ("%sudo", "%wheel", "%admin"):
+                    run.find("iam", "LOW", where, "%s can run anything as root" % who, "it is a full administrator", "check this is intended")
+                continue
+            for c in cmds:
+                program = c.split()[0].rsplit("/", 1)[-1]
+                if re.fullmatch(ESCAPE, program) or "*" in c:
+                    run.find("iam", "HIGH" if nopass else "MEDIUM", where,
+                             "%s may run %s with sudo, which can lead to a root shell" % (who, program),
+                             "many tools and wildcards allow more than the rule suggests", "allow a fixed script with fixed arguments instead")
+
+
+def capabilities(run):
+    cmd = os.environ.get("VORWATCH_GETCAP", "").split()
+    if not cmd:
+        if run.sys_root or not shutil.which("getcap"):
+            run.stats.append("file capabilities not checked (%s)" % ("test root" if run.sys_root else "getcap is not installed"))
+            return
+        cmd = ["getcap", "-r"] + [d for d in ("/usr", "/opt", "/srv", "/home", "/tmp", "/var") if os.path.isdir(d)]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=40).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        run.err("caps", "file capabilities could not be listed")
+        return
+    for line in out.splitlines():
+        m = re.match(r"^(\S+)\s+(?:=\s*)?(cap_.*)$", line.strip())
+        if not m:
+            continue
+        found = sorted(set(re.findall(CAPS, m.group(2))))
+        program = m.group(1).rsplit("/", 1)[-1]
+        unusual = bool(re.fullmatch(ESCAPE, program)) or m.group(1).startswith(("/tmp/", "/var/tmp/", "/home/"))
+        if found and program not in ("newuidmap", "newgidmap", "snap-confine"):
+            run.find("iam", "HIGH" if unusual else "MEDIUM", m.group(1),
+                     "the program has strong file capabilities: %s" % ", ".join(found),
+                     "anyone who runs it gets part of root's power", "remove with setcap -r unless you set it on purpose")
+
+
+def local(run):
+    accounts = users(run)
+    accounts_and_groups(run, accounts)
+    sudo_rules(run)
+    ssh_keys(run, accounts)
+    capabilities(run)
+    run.stats.append("%d account(s)" % len(accounts))
+
+
+# ------------------------------------------------------------ cloud exports
+
+def as_list(v):
+    return v if isinstance(v, list) else [] if v is None else [v]
+
+
+ESCALATE = {"iam:passrole", "iam:createaccesskey", "iam:createpolicyversion", "iam:setdefaultpolicyversion", "iam:attachuserpolicy",
+            "iam:attachrolepolicy", "iam:attachgrouppolicy", "iam:putuserpolicy", "iam:putrolepolicy", "iam:updateassumerolepolicy",
+            "iam:createloginprofile", "iam:updateloginprofile", "iam:addusertogroup"}
+
+
+def aws_statements(run, where, label, doc):
+    if isinstance(doc, str):
+        doc = json.loads(urllib.parse.unquote(doc))
+    for s in as_list((doc or {}).get("Statement")):
+        if s.get("Effect") != "Allow":
+            continue
+        actions = [a.lower() for a in as_list(s.get("Action"))]
+        star = "*" in as_list(s.get("Resource")) and not s.get("Condition")
+        if "NotAction" in s and star:
+            run.find("cloud-iam", "HIGH", where, "%s allows everything except a short list" % label,
+                     "new services are allowed automatically", "list the allowed actions instead")
+        if star and ("*" in actions or "*:*" in actions):
+            run.find("cloud-iam", "HIGH", where, "%s allows every action on every resource" % label,
+                     "whoever holds it owns the account", "grant only the actions needed")
+        elif star and (ESCALATE.intersection(actions) or "iam:*" in actions):
+            run.find("cloud-iam", "HIGH", where, "%s can raise its own rights (IAM changes on any resource)" % label,
+                     "it can turn itself into an administrator", "limit Resource and add conditions")
+        elif star and any(a.endswith(":*") for a in actions):
+            run.find("cloud-iam", "MEDIUM", where, "%s allows whole services on every resource" % label,
+                     "more than is likely needed", "name the actions and resources")
+
+
+def aws(run, where, data):
+    attached = {}
+    for kind, key, name_key, inline in (("user", "UserDetailList", "UserName", "UserPolicyList"),
+                                        ("group", "GroupDetailList", "GroupName", "GroupPolicyList"),
+                                        ("role", "RoleDetailList", "RoleName", "RolePolicyList")):
+        for who in data.get(key) or []:
+            name = who.get(name_key)
+            for p in who.get(inline) or []:
+                aws_statements(run, where, "%s %s (policy %s)" % (kind, name, p.get("PolicyName")), p.get("PolicyDocument"))
+            for p in who.get("AttachedManagedPolicies") or []:
+                attached.setdefault(p.get("PolicyArn"), []).append("%s %s" % (kind, name))
+                if p.get("PolicyName") == "AdministratorAccess":
+                    run.find("cloud-iam", "HIGH" if kind == "user" else "MEDIUM", where,
+                             "%s %s has full administrator access" % (kind, name),
+                             "one stolen credential gives the whole account", "use a narrower policy and short lived sessions")
+            trust = who.get("AssumeRolePolicyDocument") if kind == "role" else None
+            if isinstance(trust, str):
+                trust = json.loads(urllib.parse.unquote(trust))
+            for s in as_list((trust or {}).get("Statement")):
+                p = s.get("Principal")
+                if s.get("Effect") == "Allow" and not s.get("Condition") and \
+                        (p == "*" or (isinstance(p, dict) and "*" in as_list(p.get("AWS")))):
+                    run.find("cloud-iam", "HIGH", where, "role %s can be assumed by anyone" % name,
+                             "strangers can use its rights", "name the trusted accounts")
+    for pol in data.get("Policies") or []:
+        arn = pol.get("Arn") or ""
+        if ":iam::aws:" in arn or arn not in attached:
+            continue
+        for v in pol.get("PolicyVersionList") or []:
+            if v.get("IsDefaultVersion"):
+                aws_statements(run, where, "policy %s (used by %d)" % (pol.get("PolicyName"), len(attached[arn])), v.get("Document"))
+
+
+def azure(run, where, rows):
+    for r in rows:
+        if r.get("roleDefinitionName") is None and "permissions" in r:
+            if any("*" in (p.get("actions") or []) for p in r.get("permissions") or []):
+                run.find("cloud-iam", "HIGH", where, "custom role %s allows every action" % r.get("roleName"),
+                         "it is owner by another name", "list the actions needed")
+            continue
+        role, scope = r.get("roleDefinitionName"), r.get("scope") or ""
+        wide = bool(re.fullmatch(r"/|/subscriptions/[^/]+|/providers/Microsoft\.Management/managementGroups/[^/]+", scope))
+        if role not in ("Owner", "Contributor", "User Access Administrator") or not wide:
+            continue
+        who, kind = r.get("principalName") or r.get("principalId"), r.get("principalType") or ""
+        guest = "#EXT#" in str(who)
+        risky = kind == "ServicePrincipal" or guest or role == "User Access Administrator"
+        run.find("cloud-iam", "HIGH" if risky else "MEDIUM", where,
+                 "%s %s is %s on %s" % ("guest" if guest else kind or "principal", who, role, scope),
+                 "these rights cover everything below that level", "assign a narrower role on a resource group")
+
+
+def gcp(run, where, policy):
+    for b in policy.get("bindings") or []:
+        role = b.get("role") or ""
+        for m in b.get("members") or []:
+            if m in ("allUsers", "allAuthenticatedUsers"):
+                run.find("cloud-iam", "HIGH", where, "%s is granted %s" % (m, role), "anyone on the internet gets this role",
+                         "remove the public member")
+            elif role == "roles/owner" or (role == "roles/editor" and m.startswith("serviceAccount:")):
+                run.find("cloud-iam", "HIGH" if m.startswith("serviceAccount:") else "MEDIUM", where, "%s has %s" % (m, role),
+                         "far more than a workload or person usually needs", "use a predefined role for the job")
+            elif role in ("roles/iam.serviceAccountTokenCreator", "roles/iam.serviceAccountUser"):
+                run.find("cloud-iam", "MEDIUM", where, "%s can act as any service account in the project (%s)" % (m, role),
+                         "it gains their rights", "grant this on one service account only")
+
+
+def gcp_keys(run, where, rows):
+    for k in rows:
+        if k.get("keyType") != "USER_MANAGED" or k.get("disabled"):
+            continue
+        try:
+            age = int((time.time() - time.mktime(time.strptime(k["validAfterTime"][:10], "%Y-%m-%d"))) / 86400)
+        except (KeyError, ValueError):
+            continue
+        if age > 90:
+            m = re.search(r"serviceAccounts/([^/]+)/keys", k.get("name", ""))
+            run.find("cloud-iam", "MEDIUM", where, "a service account key of %s is %d days old" % (m.group(1) if m else "?", age),
+                     "long lived keys leak and stay valid", "delete it or rotate it; prefer attached identities")
+
+
+def cloud_file(run, path):
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and ("UserDetailList" in data or "RoleDetailList" in data):
+            aws(run, path, data)
+            if data.get("IsTruncated"):
+                run.err("cloud-iam", "%s is only the first page of the export" % path)
+        elif isinstance(data, dict) and "bindings" in data:
+            gcp(run, path, data)
+        elif isinstance(data, list) and data and "keyType" in data[0]:
+            gcp_keys(run, path, data)
+        elif isinstance(data, list) and (not data or "roleDefinitionName" in data[0] or "permissions" in data[0]):
+            azure(run, path, data)
+        else:
+            run.err("cloud-iam", "%s is not a recognised IAM export" % path)
+            return
+        run.stats.append("read %s" % path)
+    except (OSError, ValueError, AttributeError, TypeError, KeyError) as e:
+        run.err("cloud-iam", "%s could not be read (%s)" % (path, type(e).__name__))
+
+
+def self_test():
+    r = vwp.Run()
+    aws_statements(r, "x", "p", {"Statement": [{"Effect": "Allow", "Action": "*", "Resource": "*"}]})
+    gcp(r, "x", {"bindings": [{"role": "roles/viewer", "members": ["allUsers"]}]})
+    if len(r.finds) != 2:
+        return "a planted cloud rule was missed"
+    if not list(public_keys("ssh-ed25519 " + base64.b64encode(b"x" * 40).decode() + " c")):
+        return "an SSH key line was not read"
+
+
+def scan(run):
+    if sys.argv[1:2] == ["cloud"]:
+        if not sys.argv[2:]:
+            run.err("cloud-iam", "no export file was given")
+        for path in sys.argv[2:]:
+            cloud_file(run, path)
+    else:
+        local(run)
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # file, advisory and model text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    a = sys.argv[1:]
+    if not set(a) & {"--help", "-h"} and a[:1] not in ([], ["cloud"]):
+        print("usage: vorwatch iam [cloud EXPORT.json ...]. Nothing was done.", file=sys.stderr)
+        sys.exit(2)
+    vwp.main("iam", self_test, scan)

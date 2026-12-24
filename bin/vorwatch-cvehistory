@@ -1,0 +1,469 @@
+#!/usr/bin/env python3
+"""vorwatch-cvehistory: what was found, what has gone, and what to run to fix it.
+
+  record FOLDER libs|os|system [--not-checked] [--partial]   (the scanner calls this; libs reads its lines on stdin)
+  show   FOLDER [--json|--csv]
+  fix    FOLDER [CVE]
+  vex    FOLDER openvex|cyclonedx
+
+"running" means a process had a file of the package loaded at the last check. "installed only" is said only for
+compiled system packages when every process could be read. Anything else is "not known". Neither changes a VEX status.
+
+Nothing is invented: the history starts the day it is first recorded. "gone" means a completed check no longer
+finds it (upgraded or removed). "not_checked" means the latest run could not look, so nothing is claimed.
+The fix commands are printed for you to copy. Vorwatch never runs them.
+"""
+import csv
+import hashlib
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.parse
+
+FILE = "cve-history.json"
+MAX_GONE = 5000
+COLUMNS = ["first_seen", "last_seen", "gone", "status", "cve", "package", "version", "severity", "fixed_version", "found_in", "in_use"]
+IN_USE = {"running": "running", "installed": "installed only"}
+INTERPRETED = (".py", ".pl", ".pm", ".rb", ".js", ".sh", ".php", ".lua", ".jar")
+VERSION = re.compile(r"v?[0-9][A-Za-z0-9._+~:-]{0,99}")
+NAMES = {
+    "npm": re.compile(r"(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*"),
+    "PyPI": re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*"),
+    "crates.io": re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*"),
+    "RubyGems": re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*"),
+    "Packagist": re.compile(r"[a-z0-9][a-z0-9_.-]*/[a-z0-9][a-z0-9_.-]*"),
+    "Go": re.compile(r"[a-z0-9][a-z0-9.-]*(/[A-Za-z0-9_~-][A-Za-z0-9._~-]*)+"),
+    "os": re.compile(r"[A-Za-z0-9][A-Za-z0-9+._-]*"),
+}
+OS_TOOLS = {"dnf": "sudo dnf upgrade %s", "yum": "sudo yum update %s", "zypper": "sudo zypper update %s"}
+
+
+def clean(s):
+    return "".join(c for c in str(s) if c.isprintable())[:500]
+
+
+def fix_command(kind, name, fixed, tool=""):
+    """the upgrade command, or "" when it cannot be written safely. `kind` is an ecosystem or "os"."""
+    pattern = NAMES.get(kind)
+    if not pattern or not pattern.fullmatch(name) or len(name) > 200 or not VERSION.fullmatch(fixed):
+        return ""
+    if kind == "os":
+        return OS_TOOLS.get(tool, "") % name if tool in OS_TOOLS else ""
+    if kind == "npm":
+        return "npm install %s%s@%s" % ("-g " if tool == "global" else "", name, fixed)
+    if kind == "PyPI":
+        return 'python3 -m pip install "%s>=%s"' % (name, fixed)
+    if kind == "crates.io":
+        return "cargo update -p %s --precise %s" % (name, fixed)
+    if kind == "Go":
+        return "go get %s@v%s" % (name, fixed.lstrip("v"))
+    if kind == "RubyGems":
+        return "bundle update %s --conservative" % name
+    return 'composer require "%s:>=%s"' % (name, fixed)
+
+
+def cve_of(i):
+    at = i.find("CVE-")
+    return i[at:] if at >= 0 else i
+
+
+def observe(proc="/proc"):
+    """what processes have loaded: ({(dev, inode)}, {path: seen in our own mount view}, every process was read)"""
+    nodes, paths, complete = set(), {}, True
+    try:
+        pids = [p for p in os.listdir(proc) if p.isdigit()]
+        ours = os.readlink(os.path.join(proc, "self", "ns", "mnt")) if os.path.exists(os.path.join(proc, "self")) else None
+    except OSError:
+        return nodes, paths, False
+    for pid in pids:
+        base = os.path.join(proc, pid)
+        try:
+            with open(os.path.join(base, "maps"), errors="replace") as f:
+                lines = f.read().splitlines()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError:
+            complete = False
+            continue
+        try:
+            same = ours is None or os.readlink(os.path.join(base, "ns", "mnt")) == ours
+        except OSError:
+            same = False
+        for line in lines:
+            p = line.split(None, 5)
+            if len(p) < 6 or not p[5].startswith("/"):
+                continue
+            try:
+                major, minor = (int(x, 16) for x in p[3].split(":"))
+                nodes.add((major, minor, int(p[4])))
+            except ValueError:
+                continue
+            path = p[5][:-10] if p[5].endswith(" (deleted)") else p[5]
+            paths[path] = paths.get(path, False) or same
+    return nodes, paths, complete and bool(pids)
+
+
+def package_files(name):
+    """the files of a system package, or None when they cannot be listed"""
+    if not NAMES["os"].fullmatch(name):
+        return None
+    for tool in (["dpkg-query", "-L"], ["rpm", "-ql"]):
+        try:
+            done = subprocess.run(tool + [name], capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if done.returncode == 0:
+            return [x for x in done.stdout.splitlines() if x.startswith("/")]
+    return None
+
+
+def compiled(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+
+def in_use(e, seen, files=package_files):
+    """"running", "installed" or "unknown" for one entry"""
+    nodes, paths, complete = seen
+    if e["eco"] != "os":
+        # an interpreted library leaves no trace in the maps; only a loaded native part proves use
+        if e["eco"] not in ("npm", "PyPI") or not e["name"] or ".." in e["name"]:
+            return "unknown"
+        root = os.path.dirname(e["place"]).rstrip("/")
+        names = [e["name"], e["name"].lower().replace("-", "_")]
+        marks = ["/node_modules/%s/" % n for n in names] if e["eco"] == "npm" else ["site-packages/%s/" % n for n in names]
+        return "running" if root and any(p.startswith(root + "/") and any(m in p for m in marks) for p in paths) else "unknown"
+    listed = files(e["name"])
+    if not listed:
+        return "unknown"
+    elf, script, doubt = False, False, False
+    for path in listed:
+        real = os.path.realpath(path)
+        if not os.path.isfile(real):
+            continue
+        st = os.stat(real)
+        here = (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino) if hasattr(os, "major") else None
+        if here in nodes or paths.get(real) or paths.get(path):
+            return "running"
+        doubt = doubt or real in paths or path in paths
+        script = script or real.endswith(INTERPRETED)
+        elf = elf or compiled(real)
+    # the kernel is not in any process map, and a script leaves no trace
+    if complete and elf and not (script or doubt) and not e["name"].startswith(("linux-", "kernel")):
+        return "installed"
+    return "unknown"
+
+
+def rows(source, lines):
+    """the rows of one check, as the dashboard builds them"""
+    out = []
+    for line in lines:
+        if source == "os":
+            if line.startswith("#") or ": " not in line:
+                continue
+            pkg, ids = line.split(": ", 1)
+            if " " not in pkg:
+                continue
+            name, version = pkg.split(" ", 1)
+            for i in filter(None, (x.strip() for x in ids.split(","))):
+                out.append(dict(id=cve_of(i), advisory=i, name=name, package="os:" + name.lower(), version=version,
+                                severity="UNRATED", fixed="", place="this server", tool="", eco="os", aliases=i))
+            continue
+        p = line.split("\t")
+        if len(p) < 8 or p[0] != "FIND":
+            continue
+        aliases = [x for x in re.split("[, ]", p[8] if len(p) > 8 else "") if x]
+        ids = sorted({cve_of(x) for x in [p[4]] + aliases if "CVE-" in x}) or [p[4]]
+        system = source == "system"
+        for i in ids:
+            out.append(dict(id=i, advisory=p[4], name=p[2], package=("os" if system else p[1]) + ":" + p[2].lower(),
+                            version=p[3], severity={"MODERATE": "MEDIUM"}.get(p[5], p[5]),
+                            fixed=p[6] if VERSION.fullmatch(p[6]) else "", place=p[7],
+                            tool=p[7] if system else "", eco="os" if system else p[1], aliases=",".join([p[4]] + aliases)))
+    return [{k: clean(v) for k, v in r.items()} for r in out]
+
+
+def load(folder):
+    path = os.path.join(folder, FILE)
+    if not os.path.lexists(path):
+        return None
+    if os.path.islink(path):
+        raise ValueError("%s is a link" % path)
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
+        raise ValueError("%s is not a history file" % path)
+    return data
+
+
+def save(folder, data):
+    path = os.path.join(folder, FILE)
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+
+
+def key(source, r):
+    return (source, r["id"], r["package"], r["version"], r["place"])
+
+
+def record(folder, source, lines, today, not_checked=False, partial=False, roots=(), seen=None, files=package_files):
+    data = load(folder) or {"version": 1, "started": today, "entries": []}
+    mine = [e for e in data["entries"] if e["source"] == source and e["status"] != "gone"]
+    old_roots = data.get("roots", [])
+    if not_checked:
+        for e in mine:
+            e["status"] = "not_checked"
+    else:
+        gaps = [x.split("\t", 1)[1] for x in lines if x.startswith("GAP\t")]
+        # an error in a system check means the list may be short: nothing is called gone
+        partial = partial or any(x.startswith("ERR\t") for x in lines)
+        found = {key(source, r): r for r in rows(source, lines)}
+        known = {key(source, e): e for e in mine}
+        for k, r in found.items():
+            e = known.get(k)
+            if e is None:
+                e = dict(r, source=source, first_seen=today, gone="")
+                data["entries"].append(e)
+            e.update(r, last_seen=today, status="open")
+        for k, e in known.items():
+            if k in found:
+                continue
+            under = lambda rs: any(e["place"].startswith(x.rstrip("/") + "/") for x in rs)
+            dropped = source == "libs" and under(old_roots) and not under(roots)
+            unread = any(g.startswith(e["place"] + ":") or g.startswith(e["eco"] + ": ") for g in gaps)
+            if partial or dropped or unread:
+                e["status"] = "not_checked"
+            else:
+                e.update(status="gone", gone=today)
+    listed = {}
+    once = lambda name: listed[name] if name in listed else listed.setdefault(name, files(name))
+    for e in data["entries"]:
+        if e["source"] == source and e["status"] != "gone":
+            e["run"] = in_use(e, seen, once) if seen and e["status"] == "open" else "unknown"
+    if source == "libs" and not not_checked:
+        data["roots"] = list(roots)
+    gone = [e for e in data["entries"] if e["status"] == "gone"]
+    if len(gone) > MAX_GONE:
+        drop = {id(e) for e in sorted(gone, key=lambda e: e["gone"])[:len(gone) - MAX_GONE]}
+        data["entries"] = [e for e in data["entries"] if id(e) not in drop]
+    save(folder, data)
+
+
+def public(e):
+    return dict(first_seen=e["first_seen"], last_seen=e["last_seen"], gone=e["gone"], status=e["status"], cve=e["id"],
+                package=e["package"], version=e["version"], severity=e["severity"], fixed_version=e["fixed"], found_in=e["place"], in_use=IN_USE.get(e.get("run"), "not known"))
+
+
+def as_csv(entries):
+    out = io.StringIO()
+    w = csv.writer(out, lineterminator="\r\n", quoting=csv.QUOTE_ALL)
+    w.writerow(COLUMNS)
+    for e in entries:
+        row = public(e)
+        # a spreadsheet must not run a cell as a formula
+        w.writerow(["'" + v if v[:1] in "=+-@" else v for v in (str(row[c]) for c in COLUMNS)])
+    return out.getvalue()
+
+
+PURL = {"npm": "npm", "PyPI": "pypi", "crates.io": "cargo", "RubyGems": "gem", "Packagist": "composer", "Go": "golang", "Maven": "maven", "NuGet": "nuget"}
+
+
+def purl(e, release="/etc/os-release"):
+    quote = lambda s: urllib.parse.quote(s, safe="/.-_~+")
+    name = e["name"]
+    if e["eco"] == "os":
+        distro = "linux"
+        try:
+            with open(release) as f:
+                distro = next((l[3:].strip().strip('"') for l in f if l.startswith("ID=")), distro)
+        except OSError:
+            pass
+        kind = "%s/%s" % ("deb" if distro in ("ubuntu", "debian") else "rpm", quote(distro))
+    else:
+        kind = PURL.get(e["eco"], "generic")
+        if e["eco"] == "Maven":
+            name = name.replace(":", "/")
+        if e["eco"] == "PyPI":
+            name = re.sub(r"[-_.]+", "-", name).lower()
+    return "pkg:%s/%s@%s" % (kind, quote(name), quote(e["version"]))
+
+
+def finding_id(e):
+    """the id `vorwatch triage` and the dashboard give a library finding"""
+    first = min(filter(None, e.get("aliases", e["id"]).split(",")), key=lambda i: (not i.startswith("CVE-"), i), default=e["id"])
+    at = re.sub(r":[0-9]+$", "", e["place"]).replace("\\", "/")
+    at = at[2:] if at.startswith("./") else at
+    return "v" + hashlib.sha256(("vuln|%s|%s|%s" % (at, e["name"].lower(), first)).encode()).hexdigest()[:11]
+
+
+def decisions(folder):
+    path = os.environ.get("VORWATCH_DECISIONS") or os.path.join(folder, "decisions.json")
+    if not os.path.lexists(path):
+        return []
+    with open(path, encoding="utf-8") as f:
+        out = json.load(f)
+    if not isinstance(out, list):
+        raise ValueError("decisions.json is not a list")
+    return out
+
+
+def decision(e, listed, today):
+    """the last decision a person made that applies and has not expired"""
+    ids = {e["id"], finding_id(e)} if e["source"] == "libs" else {e["id"]}
+    aliases = set(e.get("aliases", "").split(",")) | {e["id"]}
+    for d in reversed(listed):
+        if not isinstance(d, dict):
+            continue
+        i, state, until = d.get("id"), d.get("state"), d.get("expires") or ""
+        package = str(d.get("package") or "").lower()
+        named = i in aliases and package == e["package"].lower() and d.get("version") in (None, "", e["version"])
+        if not (i and (i == finding_id(e) or named or (i in ids and not package))):
+            continue
+        if state not in ("not_affected", "false_positive", "resolved", "accepted", "in_triage", "exploitable") or (until and until < today):
+            continue
+        if state not in ("in_triage", "exploitable") and not str(d.get("detail") or "").strip():
+            continue
+        if (state == "accepted" and not until) or (state == "resolved" and not d.get("version")):
+            continue
+        return d
+    return None
+
+
+def command_for(e):
+    where = "global" if e["eco"] == "npm" and "(global)" in e["place"] else e["tool"]
+    return fix_command(e["eco"], e["name"], e["fixed"], where)
+
+
+def statement(e, d):
+    """(OpenVEX status, its extra fields, CycloneDX analysis). Whether it is running changes none of them."""
+    command = command_for(e)
+    action = "Upgrade to %s or later." % e["fixed"] if e["fixed"] else "No fixed version is recorded; follow the advisory."
+    if command:
+        action += " For example: " + command
+    if d:
+        state, why = d["state"], clean(d.get("detail") or "set by a person")
+        note = "Decision recorded by %s: %s" % (clean(d.get("by") or "a user"), why)
+        if state in ("not_affected", "false_positive"):
+            return "not_affected", {"impact_statement": note}, {"state": state, "detail": note}
+        if state == "resolved":
+            return "fixed", {"status_notes": note}, {"state": "resolved", "detail": note}
+        if state == "in_triage":
+            return "under_investigation", {"status_notes": note}, {"state": "in_triage", "detail": note}
+        if state == "accepted":
+            action = "Risk accepted until %s: %s" % (clean(d.get("expires")), why)
+        return "affected", {"action_statement": action}, {"state": "exploitable", "detail": action if state == "accepted" else note}
+    if e["status"] == "not_checked":
+        note = "The latest check could not look at this again."
+        return "under_investigation", {"status_notes": note}, {"state": "in_triage", "detail": note}
+    note = "The installed version matches the advisory; nobody has assessed it further."
+    return "affected", {"action_statement": action, "status_notes": note}, {"state": "in_triage", "detail": note}
+
+
+def vex(data, listed, kind, stamp):
+    """entries that are gone are left out: not being found is not a statement that a release fixes it"""
+    entries = sorted((e for e in data["entries"] if e["status"] != "gone"), key=lambda e: (e["id"], e["package"], e["version"], e["place"]))
+    made = []
+    for e in entries:
+        status, extra, analysis = statement(e, decision(e, listed, stamp[:10]))
+        made.append((e, purl(e), status, extra, analysis))
+    digest = hashlib.sha256(json.dumps([m[:3] for m in made], sort_keys=True).encode() + stamp.encode()).hexdigest()
+    if kind == "openvex":
+        # one statement per id and product: the same package in two places is one product
+        out = {}
+        for e, p, status, extra, _ in made:
+            out.setdefault((e["id"], p, status), dict({"vulnerability": {"name": e["id"]}, "products": [{"@id": p}], "status": status}, **extra))
+        return {"@context": "https://openvex.dev/ns/v0.2.0", "@id": "https://openvex.dev/docs/vorwatch-" + digest[:32],
+                "author": "Vorwatch", "timestamp": stamp, "version": 1, "statements": list(out.values())}
+    refs = sorted({(p, e["name"], e["version"]) for e, p, _, _, _ in made})
+    return {"bomFormat": "CycloneDX", "specVersion": "1.5", "version": 1,
+            "serialNumber": "urn:uuid:%s-%s-4%s-8%s-%s" % (digest[:8], digest[8:12], digest[13:16], digest[17:20], digest[20:32]),
+            "metadata": {"timestamp": stamp},
+            "components": [{"type": "library", "bom-ref": p, "name": n, "version": v, "purl": p} for p, n, v in refs],
+            "vulnerabilities": [{"id": e["id"], "analysis": a, "affects": [{"ref": p}],
+                                 "properties": [{"name": "vorwatch:found_in", "value": e["place"]},
+                                                {"name": "vorwatch:in_use", "value": IN_USE.get(e.get("run"), "not known")}]}
+                                for e, p, _, _, a in made]}
+
+
+def main(argv):
+    if len(argv) < 2 or argv[0] not in ("record", "show", "fix", "vex"):
+        print("usage: vorwatch history [--json|--csv]  |  vorwatch fix [CVE]  |  vorwatch vex openvex|cyclonedx", file=sys.stderr)
+        return 2
+    cmd, folder, rest = argv[0], argv[1], argv[2:]
+    try:
+        if cmd == "record":
+            source = rest[0]
+            if source not in ("libs", "os", "system"):
+                raise ValueError("unknown source")
+            lines = []
+            if "--not-checked" not in rest:
+                if source == "libs":
+                    lines = sys.stdin.read().splitlines()
+                else:
+                    name = "vuln-cache.txt" if source == "os" else "system-advisories.txt"
+                    with open(os.path.join(folder, name), encoding="utf-8", errors="replace") as f:
+                        lines = f.read().splitlines()
+            roots = os.environ.get("VORWATCH_LIB_ROOTS", "/home /opt /srv /var/www").split()
+            record(folder, source, lines, time.strftime("%Y-%m-%d", time.gmtime()),
+                   "--not-checked" in rest, "--partial" in rest, roots,
+                   None if "--not-checked" in rest else observe())
+            return 0
+        data = load(folder)
+        if cmd == "vex":
+            if rest[:1] not in (["openvex"], ["cyclonedx"]):
+                print("usage: vorwatch vex openvex|cyclonedx", file=sys.stderr)
+                return 2
+            if data is not None:
+                print(json.dumps(vex(data, decisions(folder), rest[0], time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())), indent=1))
+                return 0
+    except (OSError, ValueError, KeyError, IndexError) as e:
+        print("vorwatch: the CVE history could not be used: %s" % clean(e), file=sys.stderr)
+        return 2
+    if data is None:
+        print("No CVE history yet. It starts with the next completed package check (vorwatch check).", file=sys.stderr)
+        return 1
+    entries = sorted(data["entries"], key=lambda e: (e["status"] == "gone", e["first_seen"], e["package"], e["id"]))
+    if cmd == "show":
+        if "--json" in rest:
+            print(json.dumps({"history_started": data.get("started", ""), "entries": [public(e) for e in entries]}, indent=1))
+        elif "--csv" in rest:
+            sys.stdout.write(as_csv(entries))
+        else:
+            print("History since %s" % data.get("started", "unknown"))
+            for e in entries:
+                when = "gone %s" % e["gone"] if e["gone"] else e["status"].replace("_", " ")
+                use = "" if e["gone"] else "  [%s]" % IN_USE.get(e.get("run"), "not known")
+                print("%s  %-11s %-8s %-18s %s %s%s" % (e["first_seen"], when, e["severity"], e["id"], e["package"], e["version"], use))
+        return 0
+    wanted = rest[0].upper() if rest else ""
+    shown = set()
+    for e in entries:
+        if e["status"] == "gone" or (wanted and e["id"].upper() != wanted):
+            continue
+        command = command_for(e)
+        if command and (command, e["place"]) not in shown:
+            shown.add((command, e["place"]))
+            print("# %s, %s %s, found in %s" % (e["id"], e["package"], e["version"], e["place"]))
+            print(command)
+    if not shown:
+        print("No command can be given: no fixed version is recorded, or the name cannot be written safely.")
+    else:
+        print("\nNothing was run. Check each command, and run library commands in that project's folder.")
+    return 0
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # names from scanned files may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

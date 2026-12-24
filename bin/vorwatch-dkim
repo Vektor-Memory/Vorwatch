@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""vorwatch-dkim: DKIM keys of your mail domains, read from DNS. Uses the dns-mail switch.
+
+  VORWATCH_MAIL_DOMAINS     your mail domain(s)
+  VORWATCH_DKIM_SELECTORS   your selector(s), e.g. "google resend"; "name@example.com" ties one to a domain.
+                            Selectors cannot be listed from DNS. Without this a few common names are tried,
+                            and finding none is reported as "not checked", not as a problem.
+"""
+import base64
+import importlib.machinery
+import importlib.util
+import os
+import re
+import sys
+
+sys.dont_write_bytecode = True
+_l = importlib.machinery.SourceFileLoader("vwc", os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-cloud"))
+vwc = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwc", _l))
+_l.exec_module(vwc)
+vwp = vwc.vwp
+
+COMMON = ("default", "google", "selector1", "selector2", "k1", "s1", "s2", "resend", "mail", "dkim")
+
+
+def rsa_bits(der):
+    """size of the modulus in a DER public key, or ValueError"""
+    def item(pos):
+        tag, n = der[pos], der[pos + 1]
+        pos += 2
+        if n & 0x80:
+            k = n & 0x7F
+            n, pos = int.from_bytes(der[pos:pos + k], "big"), pos + k
+        if pos + n > len(der):
+            raise ValueError("cut off")
+        return tag, pos, n
+
+    try:
+        tag, pos, _ = item(0)
+        tag, at, n = item(pos)
+        if tag == 0x30:                      # SubjectPublicKeyInfo: algorithm, then a bit string
+            tag, at, n = item(at + n)
+            if tag != 0x03:
+                raise ValueError("not a key")
+            tag, pos, _ = item(at + 1)
+            tag, at, n = item(pos)
+        if tag != 0x02:
+            raise ValueError("not a key")
+        return int.from_bytes(der[at:at + n], "big").bit_length()
+    except IndexError:
+        raise ValueError("cut off")
+
+
+def judge(record):
+    """None if the key is fine, else (severity, what, why, fix)"""
+    tags = {}
+    for part in record.split(";"):
+        k, sep, v = part.partition("=")
+        if sep:
+            tags[k.strip()] = v.strip()
+    key = re.sub(r"\s+", "", tags.get("p", ""))
+    if not key:
+        return "MEDIUM", "the DKIM key is empty (revoked)", "mail signed with it fails", "publish the current key or remove the selector"
+    if tags.get("k", "rsa") == "rsa":
+        try:
+            bits = rsa_bits(base64.b64decode(key, validate=True))
+        except ValueError:
+            return "MEDIUM", "the DKIM key cannot be read", "receivers cannot verify your mail", "copy the record again from your mail provider"
+        if bits < 1024:
+            return "HIGH", "the DKIM key is only %d bits" % bits, "it can be broken and your mail forged", "make a 2048 bit key"
+        if bits < 2048:
+            return "LOW", "the DKIM key is %d bits" % bits, "2048 bits is the recommended size", "rotate to a 2048 bit key"
+    if "y" in tags.get("t", "").split(":"):
+        return "LOW", "DKIM is in testing mode (t=y)", "receivers may ignore the signature", "remove t=y"
+
+
+def selectors_for(run, domain):
+    mine, shared = [], []
+    for s in os.environ.get("VORWATCH_DKIM_SELECTORS", "").replace(",", " ").split():
+        name, _, tied = s.lower().partition("@")
+        if not re.match(r"^[a-z0-9_\-]{1,63}(\.[a-z0-9_\-]{1,63})*$", name):
+            run.err("cloud", "%s is not a selector name" % vwp.clean(s)[:60])
+        elif not tied:
+            shared.append(name)
+        elif tied == domain:
+            mine.append(name)
+    return mine, shared
+
+
+def check(run):
+    for domain in vwc.domains(run, "VORWATCH_MAIL_DOMAINS"):
+        mine, shared = selectors_for(run, domain)
+        names = mine or shared or list(COMMON)
+        found, failed = 0, False
+        for selector in names:
+            host = "%s._domainkey.%s" % (selector, domain)
+            try:
+                vwc.record("dns-mail", "DNS resolver", "TXT question for " + host)
+                records = [t for t in vwc.txt_records(host) if re.search(r"(^|;)\s*p\s*=", t)]
+            except OSError as e:
+                run.err("cloud", "%s could not be read (%s)" % (host, str(e)[:80]))
+                failed = True
+                continue
+            if not records:
+                if mine:
+                    run.find("cloud", "MEDIUM", host, "no DKIM key at this selector", "mail signed with it fails",
+                             "publish the record your mail provider gives you")
+                continue
+            found += 1
+            problem = judge(records[0])
+            if problem:
+                run.find("cloud", problem[0], host, *problem[1:])
+        if not found and not mine and not failed:
+            if shared:
+                run.find("cloud", "MEDIUM", domain, "no DKIM key at your selector(s) " + " ".join(shared),
+                         "your mail is not signed, or the record is gone", "publish the record your mail provider gives you")
+            else:
+                run.err("cloud", "no DKIM key at the common selector names for %s; set VORWATCH_DKIM_SELECTORS" % domain)
+        run.stats.append("DKIM of %s: %d key(s) read" % (domain, found))
+
+
+def self_test():
+    if (judge("v=DKIM1; p=") or ("",))[0] != "MEDIUM" or (judge("v=DKIM1; p=AAAA") or ("",))[0] != "MEDIUM":
+        return "a broken key was accepted"
+    if judge("v=DKIM1; k=ed25519; p=11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="):
+        return "a good key was rejected"
+
+
+def main(argv):
+    if argv:
+        sys.stderr.write(__doc__)
+        return 2
+
+    def scan(run):
+        ok, why = vwc.allowed("dns-mail")
+        if ok:
+            check(run)
+        else:
+            run.stats.append("not run: " + why)
+
+    vwp.main("cloud", self_test, scan)
+    return 0
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # file, advisory and model text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

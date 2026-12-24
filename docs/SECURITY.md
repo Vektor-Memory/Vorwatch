@@ -1,0 +1,46 @@
+# Security
+
+## What it is for
+
+Early signs of trouble and exposed mistakes on a Linux server you run. It alerts. It does not prevent.
+
+## Threat model
+
+| Concern | Handling |
+|---|---|
+| Vorwatch damaging the server | It does not ban, block or repair. It writes its own data, config, cron entries and log rotation |
+| Config used to run code | The config is shell code. It is used only if owned by root or you and not world writable |
+| Another user planting links in the data folder | As root it refuses a data folder owned by another user |
+| Other users reading results | Files are created with a restrictive umask. `baseline` copies passwd and shadow with mode 600 |
+| Data leaving the server | Switches, offline mode and a call record. See [CLOUD-AND-PRIVACY.md](CLOUD-AND-PRIVACY.md) |
+| Dashboard access | Loopback only, random token or team passwords, optional TOTP, Host header check, HttpOnly and SameSite=Strict cookie. A signed-in operator can only write set-aside decisions and team work notes |
+
+It is not designed to survive an attacker who already has root. Such an attacker can edit Vorwatch, its baseline or its alerts.
+
+## Known limits
+
+- The first baseline accepts what is already there, including anything already compromised.
+- Checks run on a schedule. Short-lived activity between runs can be missed.
+- Run as a normal user and it cannot see other users' processes.
+- Code rules are narrow and miss things. Python newer than the server's Python gets only the simpler rules.
+- `vorwatch app` also has pattern rules for PHP, Go, Ruby, Java, Kotlin, Scala, C#, Swift, Rust, C, C++, shell and Dart. They follow input only inside one function of one file.
+- Exposure ranking can be wrong: unusual start paths, code baked into container images or uncommon tunnels can make live code look unused.
+- "Served" proof covers files the web server hands out, not application routes.
+- Attack paths are likely chains, not proven ones.
+- Rootkit signs are a short list. Install rkhunter or chkrootkit for signature scans.
+- The dashboard uses plain http on loopback. Cookies are shared between ports on one host name, so do not run untrusted local web servers on the computer you browse from.
+- Syslog over udp or tcp is not encrypted.
+- Cross-file following of request input covers Python, and JavaScript in part. It has time and memory limits and says what it skipped.
+- Real-world detection rates have not been measured, and ranking scores are judgements.
+
+## Not verified for 0.17.0
+
+- Installed on one server (aarch64), where it runs from cron. Upgrade from 0.16.0 and rollback were run in a sandbox there and in WSL. No other server or distribution has been tried.
+- The dashboard runs on Linux: a static aarch64 build is installed on one server.
+- Tried live: Kubernetes checks on a local kind cluster, the Cloudflare posture check on a real zone, a connection to the Google Cloud API (results not checked), and pull request line notes posted from a PC to a private test repository (not from inside GitHub Actions).
+- Not tried: AWS, Azure, Hetzner, DigitalOcean, Slack, Telegram, EPSS, OSV, real GitHub or GitLab runners, an editor, a running Tracee, the Trivy database merge and the Checkov install. Registry pull was tried on one public image only.
+- TLS and local-socket syslog are untested.
+
+## Reporting a problem
+
+Open an issue at https://github.com/Vektor-Memory/Vorwatch. Do not post secrets or details of a live server.

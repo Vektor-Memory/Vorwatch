@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""vorwatch-apicheck: read-only checks of YOUR OWN API, driven by your own OpenAPI file. Off by default.
+
+  vorwatch api-check --list     show what would be asked; nothing is sent
+  vorwatch api-check            ask
+
+  VORWATCH_API_CHECK=true       needed before anything is sent
+  VORWATCH_API_SPEC             your OpenAPI or Swagger file (JSON; YAML needs PyYAML)
+  VORWATCH_API_BASE             where the API runs, e.g. http://127.0.0.1:8000
+  VORWATCH_API_HOSTS            your own host names; without it only this machine is asked
+  VORWATCH_API_BODY=true        also read answers (64 KB at most) to look for stack traces
+  VORWATCH_API_DELAY            seconds between requests (0.2, not under 0.05)
+
+Only GET, with no request body, no credentials and no redirects followed. Answers are not read unless you ask.
+Operations that need a value (a path or required parameter) are skipped and listed. Every run is written to the
+outside-call ledger first. An app that changes data on GET would still do so: use it only on your own apps.
+
+Exit: 0 nothing found, 1 findings, 2 not run or not everything could be checked.
+"""
+import http.client
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import ssl
+import sys
+import time
+import urllib.parse
+
+sys.dont_write_bytecode = True
+LOOPBACK = ("127.0.0.1", "::1", "localhost")
+MAX_OPS = 100
+TRACE = re.compile(r"Traceback \(most recent call last\)|\n\s+at [\w.$<>]+ \([^)\n]+:\d+:\d+\)|\bat [\w.$]+\([\w$]+\.java:\d+\)|goroutine \d+ \[")
+
+
+def helper(name):
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), os.path.join(os.path.dirname(os.path.realpath(__file__)), name))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+def clean(value):
+    return re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+", " ", str(value))[:200]
+
+
+def read_spec(path):
+    if not os.path.isfile(path) or os.path.getsize(path) > 16 * 1024 * 1024:
+        raise ValueError("not a plain file under 16 MB")
+    with open(path, encoding="utf-8-sig") as f:
+        text = f.read()
+    if text.lstrip().startswith("{"):
+        d = json.loads(text)
+    else:
+        try:
+            import yaml
+        except ImportError:
+            raise ValueError("this is not JSON and PyYAML is not installed: export the description as JSON")
+        try:
+            d = yaml.safe_load(text)
+        except yaml.YAMLError:
+            raise ValueError("the YAML could not be read")
+    if not isinstance(d, dict) or not isinstance(d.get("paths"), dict) or not (d.get("openapi") or d.get("swagger")):
+        raise ValueError("not an OpenAPI or Swagger description with paths")
+    return d
+
+
+def resolve(spec, node):
+    """a local $ref; anything else stays unknown (nothing is fetched)"""
+    for _ in range(5):
+        if not isinstance(node, dict) or "$ref" not in node:
+            return node
+        ref, node = str(node["$ref"]), spec
+        if not ref.startswith("#/"):
+            return None
+        for part in ref[2:].split("/"):
+            node = node.get(part.replace("~1", "/").replace("~0", "~")) if isinstance(node, dict) else None
+    return None
+
+
+def operations(spec):
+    """([(path, needs sign-in)], [(path, why skipped)])"""
+    ask, skipped = [], []
+    for path, item in spec["paths"].items():
+        item = resolve(spec, item)
+        if not isinstance(item, dict) or not isinstance(item.get("get"), dict):
+            continue
+        op = item["get"]
+        params = [resolve(spec, p) for p in list(item.get("parameters") or []) + list(op.get("parameters") or [])]
+        if not isinstance(path, str) or not re.match(r"^/(?!/)[A-Za-z0-9._~!$&'()*+,;=:@%/\-{}]*$", path):
+            skipped.append((path, "the path has characters that are not sent"))
+        elif "{" in path:
+            skipped.append((path, "needs a value in the path"))
+        elif any(p is None for p in params):
+            skipped.append((path, "a parameter points outside this file"))
+        elif any(p.get("required") for p in params):
+            skipped.append((path, "needs a parameter"))
+        elif len(ask) >= MAX_OPS:
+            skipped.append((path, "over the limit of %d requests" % MAX_OPS))
+        else:
+            security = op["security"] if "security" in op else spec.get("security")
+            ask.append((path, bool(security) and all(bool(s) for s in security)))
+    return ask, skipped
+
+
+def target(base, hosts):
+    u = urllib.parse.urlsplit(base)
+    if u.scheme not in ("http", "https") or not u.hostname or "@" in u.netloc or u.query or u.fragment:
+        raise ValueError("VORWATCH_API_BASE must look like http://127.0.0.1:8000")
+    if u.hostname not in LOOPBACK and u.hostname.lower() not in [h.lower() for h in hosts]:
+        raise ValueError("%s is not this machine and not in VORWATCH_API_HOSTS (list only hosts you own)" % clean(u.hostname))
+    return u
+
+
+def get(u, path, read_body, timeout=8):
+    """(status, body text or "")"""
+    host = "127.0.0.1" if u.hostname == "localhost" else u.hostname
+    if u.scheme == "http":
+        conn = http.client.HTTPConnection(host, u.port or 80, timeout=timeout)
+    else:
+        context = ssl.create_default_context()
+        if u.hostname in LOOPBACK:   # a local certificate is rarely issued for the address
+            context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
+        conn = http.client.HTTPSConnection(host, u.port or 443, timeout=timeout, context=context)
+    try:
+        conn.request("GET", u.path.rstrip("/") + path, headers={"User-Agent": "vorwatch-apicheck", "Connection": "close"})
+        r = conn.getresponse()
+        return r.status, r.read(65536).decode("latin-1") if read_body else ""
+    finally:
+        conn.close()
+
+
+def check(u, ask, read_body, delay):
+    """(findings, errors, notes)"""
+    finds, errors, open_ones, asked = [], [], [], 0
+    for path, needs_auth in ask:
+        if asked:
+            time.sleep(delay)
+        asked += 1
+        try:
+            status, body = get(u, path, read_body)
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            errors.append("%s was not answered (%s)" % (path, clean(e)[:80]))
+            if len(errors) >= 3:
+                errors.append("stopped after 3 failed requests")
+                break
+            continue
+        if status == 429:
+            errors.append("the API asked to slow down, so the rest was not asked (raise VORWATCH_API_DELAY)")
+            break
+        if 200 <= status < 300:
+            if needs_auth:
+                finds.append(("HIGH", path, "answers %d with no sign-in, though your description says it needs one" % status,
+                              "anyone who reaches the API can read it", "require authentication on this operation"))
+            else:
+                open_ones.append(path)
+        elif status >= 500:
+            finds.append(("MEDIUM", path, "answers %d to a plain request" % status,
+                          "an unhandled error can be used to probe or stall the service", "handle the error and return a 4xx"))
+        if body and TRACE.search(body):
+            finds.append(("MEDIUM", path, "the answer shows a stack trace", "it shows code paths and versions",
+                          "turn off debug output"))
+    notes = ["%d operation(s) asked" % asked]
+    if open_ones:
+        notes.append("open by your description and answering: %s" % ", ".join(open_ones[:30]))
+    return finds, errors, notes
+
+
+def main(args):
+    if args not in ([], ["--list"]):
+        print(__doc__)
+        return 0 if args and args[0] in ("--help", "-h") else 2
+    listing = bool(args)
+    if not listing and os.environ.get("VORWATCH_API_CHECK", "").lower() != "true":
+        print("not run: API checks are off (set VORWATCH_API_CHECK=true; see what would be asked: vorwatch api-check --list)", file=sys.stderr)
+        return 2
+    spec_path, base = os.environ.get("VORWATCH_API_SPEC", ""), os.environ.get("VORWATCH_API_BASE", "")
+    if not spec_path or (not base and not listing):
+        print("not run: set VORWATCH_API_SPEC (your OpenAPI file) and VORWATCH_API_BASE", file=sys.stderr)
+        return 2
+    try:
+        ask, skipped = operations(read_spec(spec_path))
+    except (OSError, ValueError, TypeError, AttributeError) as e:
+        print("not run: %s could not be used: %s" % (clean(spec_path), clean(e)), file=sys.stderr)
+        return 2
+    for path, why in skipped:
+        print("SKIPPED  %s: %s" % (clean(path), why))
+    if listing:
+        for path, needs_auth in ask:
+            print("WOULD GET  %s%s" % (path, "  (sign-in expected)" if needs_auth else ""))
+        print("%d operation(s) would be asked, %d skipped. Nothing was sent." % (len(ask), len(skipped)))
+        return 0
+    try:
+        u = target(base, os.environ.get("VORWATCH_API_HOSTS", "").split())
+        delay = max(0.05, float(os.environ.get("VORWATCH_API_DELAY") or 0.2))
+        cloud = helper("vorwatch-cloud")
+        conf, problem = cloud.settings()
+        if u.hostname not in LOOPBACK and cloud.offline(conf):
+            raise ValueError(problem or "offline mode is on")
+        cloud.record("api-check", u.netloc, "%d GET requests, no body, from your API description" % len(ask))
+    except (OSError, ValueError) as e:
+        print("not run: %s" % clean(e), file=sys.stderr)
+        return 2
+    finds, errors, notes = check(u, ask, os.environ.get("VORWATCH_API_BODY", "").lower() == "true", delay)
+    for sev, path, what, why, fix in finds:
+        print("%-6s %s: %s\n       why: %s\n       fix: %s" % (sev, path, what, why, fix))
+    for e in errors:
+        print("NOT CHECKED  " + e)
+    for note in notes:
+        print(note)
+    if not finds and not errors:
+        print("nothing found by these checks" if ask else "no operation could be asked")
+    if errors or not ask:
+        return 2
+    return 1 if finds else 0
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

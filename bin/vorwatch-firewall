@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""vorwatch-firewall hetzner|digitalocean: read-only check of your cloud firewalls, with your own token.
+
+Only GET requests. Off until turned on: vorwatch-cloud on hetzner-fw  /  vorwatch-cloud on do-fw
+Tokens (read-only ones) come from VORWATCH_HETZNER_TOKEN and VORWATCH_DO_TOKEN, never from the command line.
+"""
+import importlib.machinery
+import importlib.util
+import os
+import re
+import sys
+import urllib.parse
+
+sys.dont_write_bytecode = True
+_l = importlib.machinery.SourceFileLoader("vwc", os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-cloud"))
+vwc = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwc", _l))
+_l.exec_module(vwc)
+vwp = vwc.vwp
+
+# port: (severity, what usually listens there). Any other port open to the world is left alone.
+PORTS = {22: ("MEDIUM", "SSH"), 23: ("HIGH", "Telnet"), 2375: ("HIGH", "Docker API"), 2376: ("HIGH", "Docker API"),
+         3306: ("HIGH", "MySQL"), 3389: ("HIGH", "remote desktop"), 5432: ("HIGH", "PostgreSQL"), 5900: ("HIGH", "VNC"),
+         6379: ("HIGH", "Redis"), 6443: ("HIGH", "Kubernetes API"), 9200: ("HIGH", "Elasticsearch"),
+         11211: ("HIGH", "memcached"), 11434: ("HIGH", "Ollama"), 27017: ("HIGH", "MongoDB")}
+MAX_PAGES = 20
+
+
+def name_of(item):
+    return re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", str(item.get("name") or item.get("id")))[:80]
+
+
+def open_to_world(sources):
+    return any(str(s).endswith("/0") for s in sources or [])
+
+
+def judge(protocol, ports):
+    """(severity, text) for an inbound rule open to everyone, or None"""
+    if protocol not in ("tcp", "udp"):
+        return None
+    text = str(ports if ports is not None else "").strip().lower()
+    if text in ("", "0", "all", "any"):
+        return "HIGH", "all %s ports" % protocol.upper()
+    low, _, high = text.partition("-")
+    try:
+        low, high = int(low), int(high or low)
+    except ValueError:
+        return "LOW", "a port setting that could not be read"
+    if high - low >= 1000:
+        return "HIGH", "%s ports %d-%d" % (protocol.upper(), low, high)
+    hits = [(PORTS[p][0], "%s (port %d)" % (PORTS[p][1], p)) for p in sorted(PORTS) if low <= p <= high]
+    if not hits:
+        return None
+    return ("HIGH" if "HIGH" in [h[0] for h in hits] else "MEDIUM"), ", ".join(h[1] for h in hits)
+
+
+def report(run, provider, firewall, rule):
+    if rule:
+        run.find("cloud", rule[0], "%s firewall %s" % (provider, firewall), "open to the whole internet: " + rule[1],
+                 "anyone can try to connect", "limit the source addresses, or remove the rule")
+
+
+def unused(run, provider, firewall):
+    run.find("cloud", "LOW", "%s firewall %s" % (provider, firewall), "firewall is not applied to any server",
+             "its rules protect nothing", "apply it to your servers, or delete it")
+
+
+def bare(run, provider, server):
+    run.find("cloud", "MEDIUM", "%s server %s" % (provider, server), "no cloud firewall is applied",
+             "only a firewall on the server itself can be filtering it", "apply a cloud firewall that allows only what you serve")
+
+
+def fetch(run, service, base, path, key, token, more):
+    """every page of one list, or None if any of it could not be read. Pages are counted here: a
+    'next' address in the answer is never followed, so the token cannot be led elsewhere."""
+    out = []
+    try:
+        for page in range(1, MAX_PAGES + 1):
+            d = vwc.call(service, "%s/%s?per_page=50&page=%d" % (base, path, page), "token, to read " + path,
+                         {"Authorization": "Bearer " + token, "User-Agent": "vorwatch"})
+            out += d[key]
+            if not more(d):
+                return out
+        run.err("cloud", "the list of %s is longer than %d pages, so not all of it was checked" % (path, MAX_PAGES))
+        return out
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        why = vwc.why_failed(e) if isinstance(e, vwc.urllib.error.HTTPError) else type(e).__name__
+        run.err("cloud", "%s could not be read (%s)" % (path, why))
+        return None
+
+
+def setup(run, token_var, base_var, default):
+    token = os.environ.get(token_var, "").strip()
+    if not re.match(r"^[A-Za-z0-9_\-.]{8,}$", token):
+        run.err("cloud", "set %s to a read-only token" % token_var)
+        return None, None
+    base = (os.environ.get(base_var) or default).rstrip("/")
+    if urllib.parse.urlsplit(base).hostname not in vwc.LOOPBACK + (urllib.parse.urlsplit(default).hostname,):
+        run.err("cloud", "the address in %s is another host, so the token was not sent" % base_var)
+        return None, None
+    return token, base
+
+
+def check_hetzner(run):
+    token, base = setup(run, "VORWATCH_HETZNER_TOKEN", "VORWATCH_HETZNER_API_BASE", "https://api.hetzner.cloud/v1")
+    if not token:
+        return
+
+    def more(d):
+        return bool(((d.get("meta") or {}).get("pagination") or {}).get("next_page"))
+
+    firewalls = fetch(run, "hetzner-fw", base, "firewalls", "firewalls", token, more)
+    servers = fetch(run, "hetzner-fw", base, "servers", "servers", token, more)
+    for f in firewalls or []:
+        if not f.get("applied_to"):
+            unused(run, "Hetzner", name_of(f))
+            continue
+        for r in f.get("rules") or []:
+            if r.get("direction") == "in" and open_to_world(r.get("source_ips")):
+                report(run, "Hetzner", name_of(f), judge(r.get("protocol"), r.get("port")))
+    for s in servers or []:
+        net = s.get("public_net") or {}
+        if (net.get("ipv4") or net.get("ipv6")) and not net.get("firewalls"):
+            bare(run, "Hetzner", name_of(s))
+    if firewalls is not None and servers is not None:
+        run.stats.append("Hetzner: %d firewall(s), %d server(s) in this token's project" % (len(firewalls), len(servers)))
+
+
+def check_digitalocean(run):
+    token, base = setup(run, "VORWATCH_DO_TOKEN", "VORWATCH_DO_API_BASE", "https://api.digitalocean.com/v2")
+    if not token:
+        return
+
+    def more(d):
+        return bool(((d.get("links") or {}).get("pages") or {}).get("next"))
+
+    firewalls = fetch(run, "do-fw", base, "firewalls", "firewalls", token, more)
+    droplets = fetch(run, "do-fw", base, "droplets", "droplets", token, more)
+    ids, tags = set(), set()
+    for f in firewalls or []:
+        ids.update(f.get("droplet_ids") or [])
+        tags.update(f.get("tags") or [])
+        if not f.get("droplet_ids") and not f.get("tags"):
+            unused(run, "DigitalOcean", name_of(f))
+            continue
+        for r in f.get("inbound_rules") or []:
+            if open_to_world((r.get("sources") or {}).get("addresses")):
+                report(run, "DigitalOcean", name_of(f), judge(r.get("protocol"), r.get("ports")))
+    if firewalls is None or droplets is None:
+        return   # without both lists, "no firewall" cannot be told apart from "not read"
+    for d in droplets:
+        public = any(n.get("type") == "public" for kind in (d.get("networks") or {}).values() for n in kind)
+        if public and d.get("id") not in ids and not tags.intersection(d.get("tags") or []):
+            bare(run, "DigitalOcean", name_of(d))
+    run.stats.append("DigitalOcean: %d firewall(s), %d droplet(s) visible to this token" % (len(firewalls), len(droplets)))
+
+
+def self_test():
+    if (judge("tcp", "22") or ("",))[0] != "MEDIUM" or (judge("tcp", "6000-6400") or ("",))[0] != "HIGH":
+        return "an open sensitive port was not recognised"
+    if judge("tcp", "443") or not open_to_world(["::/0"]) or open_to_world(["10.0.0.0/8"]):
+        return "a safe rule and an open rule were mixed up"
+
+
+PROVIDERS = {"hetzner": ("hetzner-fw", check_hetzner), "digitalocean": ("do-fw", check_digitalocean)}
+
+
+def main(argv):
+    if len(argv) != 1 or argv[0] not in PROVIDERS:
+        sys.stderr.write(__doc__)
+        return 2
+    service, check = PROVIDERS[argv[0]]
+
+    def scan(run):
+        ok, why = vwc.allowed(service)
+        if ok:
+            check(run)
+        else:
+            run.stats.append("not run: " + why)
+
+    vwp.main("cloud", self_test, scan)
+    return 0
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # file, advisory and model text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

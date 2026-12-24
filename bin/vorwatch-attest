@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""vorwatch-attest: write an in-toto statement with SLSA provenance fields for a file you built.
+
+  vorwatch attest ARTIFACT [--source FOLDER] [--builder ID] [--build-type URI] [--out FILE] [--sign --key KEY]
+
+The statement is written after the build from what you give it, so it claims no SLSA level.
+It is unsigned unless --sign is used with your installed cosign and your own key. No transparency-log upload
+is asked for. Environment variables are never recorded.
+"""
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+USAGE = ("usage: vorwatch attest ARTIFACT [--source FOLDER] [--builder ID] [--build-type URI] [--out FILE] "
+         "[--sign --key KEY]")
+BUILD_TYPE = "urn:vorwatch:after-the-build:v1"
+BUILDER = "urn:vorwatch:unverified-local-builder"
+LOCKS = ("package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "Pipfile.lock", "requirements.txt",
+         "uv.lock", "go.sum", "Cargo.lock", "Gemfile.lock", "composer.lock", "packages.lock.json", "gradle.lockfile")
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def git(folder, *args):
+    try:
+        p = subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", folder] + list(args), capture_output=True,
+                           text=True, errors="replace", timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return p.stdout.strip() if p.returncode == 0 else ""
+
+
+def statement(artifact, source="", builder=BUILDER, build_type=BUILD_TYPE):
+    deps, external = [], {}
+    if source:
+        if not os.path.isdir(source):
+            raise ValueError("%s is not a folder" % source)
+        commit = git(source, "rev-parse", "HEAD")
+        if commit:
+            # a password or token in the address must not end up in the statement
+            url = re.sub(r"(?<=://)[^/]*@", "", git(source, "config", "--get", "remote.origin.url")).split("?")[0]
+            entry = {"name": "source", "digest": {"gitCommit": commit}}
+            if url:
+                entry["uri"] = url
+                external["repository"] = url
+            deps.append(entry)
+        for name in LOCKS:
+            path = os.path.join(source, name)
+            if os.path.isfile(path) and not os.path.islink(path):
+                deps.append({"name": name, "digest": {"sha256": sha256(path)}})
+    return {
+        "_type": "https://in-toto.io/Statement/v1",
+        "subject": [{"name": os.path.basename(artifact), "digest": {"sha256": sha256(artifact)}}],
+        "predicateType": "https://slsa.dev/provenance/v1",
+        "predicate": {
+            "buildDefinition": {"buildType": build_type, "externalParameters": external,
+                                "internalParameters": {"writtenBy": "vorwatch attest, after the build",
+                                                       "workingTreeClean": "not checked"},
+                                "resolvedDependencies": deps},
+            "runDetails": {"builder": {"id": builder},
+                           "metadata": {"finishedOn": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                                                    time.gmtime(os.path.getmtime(artifact)))}},
+        },
+    }
+
+
+def sign(path, key):
+    """"" when signed, else why not"""
+    exe = shutil.which(os.environ.get("VORWATCH_COSIGN") or "cosign")
+    if not exe:
+        return "cosign is not installed"
+    bundle = path + ".sigstore.json"
+    if os.path.lexists(bundle):
+        return "%s is already there" % bundle
+    base = [exe, "sign-blob", "--yes", "--key", key, "--tlog-upload=false", "--bundle", bundle]
+    # cosign 3 needs --use-signing-config=false to skip the log; cosign 2 does not know that flag
+    for extra in (["--use-signing-config=false"], []):
+        p = subprocess.run(base + extra + [path], stderr=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True, errors="replace")
+        if p.returncode == 0 and os.path.exists(bundle):
+            return ""
+        if "unknown flag" not in (p.stderr or ""):
+            break
+    return "cosign did not sign: %s" % " ".join((p.stderr or "").split())[-300:]
+
+
+def main(argv):
+    if not argv or set(argv) & {"-h", "--help"}:
+        print(USAGE, file=sys.stderr)
+        return 0 if argv else 2
+    opts, rest, files, want_sign = {}, list(argv), [], False
+    while rest:
+        a = rest.pop(0)
+        if a == "--sign":
+            want_sign = True
+        elif a in ("--source", "--builder", "--build-type", "--out", "--key") and rest and not rest[0].startswith("-"):
+            opts[a] = rest.pop(0)
+        elif not a.startswith("-"):
+            files.append(a)
+        else:
+            files = []
+            break
+    if len(files) != 1 or want_sign != ("--key" in opts):
+        print(USAGE + ". Nothing was done.", file=sys.stderr)
+        return 2
+    out = opts.get("--out") or files[0] + ".intoto.json"
+    try:
+        doc = statement(files[0], opts.get("--source", ""), opts.get("--builder", BUILDER), opts.get("--build-type", BUILD_TYPE))
+        with open(out, "x", encoding="utf-8") as f:     # never replaces a file
+            json.dump(doc, f, indent=1)
+    except (OSError, ValueError) as e:
+        print("vorwatch: no statement was written: %s" % e, file=sys.stderr)
+        return 2
+    print("Statement written to %s" % out)
+    if not want_sign:
+        print("It is NOT signed. To sign it: --sign --key YOUR_COSIGN_KEY")
+        return 0
+    why = sign(out, opts["--key"])
+    if why:
+        print("It is NOT signed: %s" % why, file=sys.stderr)
+        return 2
+    print("Signed: %s.sigstore.json" % out)
+    return 0
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # names and paths may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

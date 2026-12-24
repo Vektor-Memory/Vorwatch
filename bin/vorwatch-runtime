@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""vorwatch-runtime: which programs listen, run as root, or run from deleted or temporary files. Read only.
+
+  vorwatch-runtime [SCAN ...]     scan files (Vorwatch output or SARIF) are tied to the running programs
+
+TCP only. Only the program name is printed, never its arguments or environment. Also prints
+  LIVE <folder> <public|local> <root|user>   for vorwatch-triage to rank with.
+"""
+import glob
+import importlib.machinery
+import importlib.util
+import os
+import re
+import sys
+
+sys.dont_write_bytecode = True
+_p = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-gcommon")
+_l = importlib.machinery.SourceFileLoader("vwg", _p)
+vwg = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwg", _l))
+_l.exec_module(vwg)
+vwp = vwg.vwp
+context = vwg.load("vorwatch-context")
+
+TEMP = ("/tmp/", "/var/tmp/", "/dev/shm/")
+SYSTEM = ("/usr/", "/bin/", "/sbin/", "/lib", "/proc")
+SCRIPT = re.compile(r"\.(js|mjs|cjs|ts|py|rb|jar|php|sh)$")
+EXPECTED_ROOT = ("sshd", "systemd", "nginx", "apache2", "httpd", "docker-proxy", "master")
+
+
+def listeners(root):
+    """socket inode -> (port, open beyond this machine)"""
+    out = {}
+    for table in ("tcp", "tcp6"):
+        for line in (context.read_text(root + "/proc/net/" + table) or "").splitlines()[1:]:
+            f = line.split()
+            if len(f) < 10 or f[3] != "0A":
+                continue
+            addr, port = f[1].rsplit(":", 1)
+            local = (len(addr) == 8 and addr.endswith("7F")) or addr == "0" * 24 + "01000000" or \
+                    (len(addr) == 32 and addr[16:24] == "FFFF0000" and addr.endswith("7F"))
+            out[f[9]] = (int(port, 16), not local)
+    return out
+
+
+def processes(run):
+    root, socks = run.sys_root, listeners(run.sys_root)
+    out, blind = [], 0
+    for proc in glob.glob(root + "/proc/[0-9]*"):
+        raw = context.read_text(proc + "/cmdline") or ""
+        argv = [a for a in re.split(r"[\0\n]", raw) if a]
+        if not argv:
+            continue                     # kernel threads
+        status = context.read_text(proc + "/status") or ""
+        uid = re.search(r"(?m)^Uid:\s+\d+\s+(\d+)", status)
+        ports = []
+        try:
+            exe = context.link(proc + "/exe", root)
+            cwd = context.link(proc + "/cwd", root)
+            for fd in glob.glob(proc + "/fd/*"):
+                try:
+                    m = re.match(r"socket:\[(\d+)\]", context.link(fd, root))
+                except FileNotFoundError:
+                    continue
+                if m and m.group(1) in socks:
+                    ports.append(socks[m.group(1)])
+        except PermissionError:
+            blind += 1
+            continue
+        except OSError:
+            continue
+        scripts = [a if a.startswith("/") else cwd.rstrip("/") + "/" + a for a in argv[1:]
+                   if SCRIPT.search(a) and not a.startswith("-") and " " not in a]
+        name = os.path.basename(exe.replace(" (deleted)", "")) or "?"
+        out.append({"pid": os.path.basename(proc), "name": name, "exe": exe, "cwd": cwd, "scripts": scripts,
+                    "root": bool(uid and uid.group(1) == "0"), "ports": sorted(set(ports))})
+    if blind:
+        run.err("runtime", "%d program(s) could not be inspected (run as root)" % blind)
+    if not out:
+        run.err("runtime", "the list of running programs could not be read")
+    return out
+
+
+def where_of(p):
+    """the folder that holds what this program runs, when it is not a system folder"""
+    exe = p["exe"].replace(" (deleted)", "")
+    for folder in [s.rsplit("/", 1)[0] for s in p["scripts"]] + [p["cwd"], exe.rsplit("/", 1)[0]]:
+        if len([x for x in folder.split("/") if x]) >= 2 and not (folder + "/").startswith(SYSTEM):
+            return folder
+    return ""
+
+
+def own_processes(root):
+    """the running Vorwatch and everything it started, found by process tree, not by name"""
+    if root:
+        return set()
+    parent = {}
+    for proc in glob.glob("/proc/[0-9]*"):
+        m = re.search(r"(?m)^PPid:\s+(\d+)", context.read_text(proc + "/status") or "")
+        if m:
+            parent[os.path.basename(proc)] = m.group(1)
+    me = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch")
+    top = pid = str(os.getpid())
+    while pid in parent:
+        argv = (context.read_text("/proc/%s/cmdline" % pid) or "").split("\0")
+        if any(a.startswith("/") and os.path.realpath(a) == me for a in argv[:3]):
+            top = pid
+        pid = parent[pid]
+    own = {top}
+    while True:
+        more = {p for p, pp in parent.items() if pp in own} - own
+        if not more:
+            return own
+        own |= more
+
+
+def judge(run, procs, finds, emit_live):
+    live = {}
+    for p in procs:
+        exe = p["exe"]
+        gone = exe.endswith(" (deleted)")
+        path = exe.replace(" (deleted)", "")
+        public = sorted({port for port, open_ in p["ports"] if open_})
+        who = "%s (pid %s%s)" % (p["name"], p["pid"], ", root" if p["root"] else "")
+        temp = [x for x in [path] + p["scripts"] if x.startswith(TEMP)]
+        if path.startswith("/memfd:"):
+            run.find("runtime", "HIGH", path, "%s runs from memory, with no file on disk" % who,
+                     "malware hides this way; a few tools do it on purpose", "find what started it before you stop it")
+        elif temp:
+            run.find("runtime", "HIGH", temp[0], "%s runs from a temporary folder" % who,
+                     "attackers drop programs where anyone can write", "find what started it, then move or remove it")
+        elif gone and path.startswith(SYSTEM):
+            run.find("runtime", "LOW", path, "%s still runs a program that was replaced or removed" % who,
+                     "usually an update that needs a restart", "restart the service")
+        elif gone:
+            run.find("runtime", "MEDIUM", path, "%s runs a program that was deleted" % who,
+                     "an update, or someone hiding a file", "check what replaced it, then restart")
+        folder = where_of(p)
+        if public and p["root"] and p["name"] not in EXPECTED_ROOT:
+            run.find("runtime", "MEDIUM", path, "%s listens beyond this machine as root on port %s"
+                     % (p["name"], ",".join(map(str, public))), "a flaw in it gives the whole server",
+                     "run it as its own user or listen on 127.0.0.1")
+        if p["ports"] and folder:
+            state = live.setdefault(folder, [False, False])
+            state[0] |= bool(public)
+            state[1] |= p["root"]
+        if folder and (p["ports"] or p["root"]):
+            worst = [f for f in finds if f["sev"] in ("HIGH", "CRITICAL")
+                     and f["path"].replace("\\", "/").startswith(folder.rstrip("/") + "/")]
+            if worst:
+                words = ("listens %s" % ("beyond this machine" if public else "on this machine")) if p["ports"] else "is running"
+                run.find("runtime", "HIGH" if public or p["root"] else "MEDIUM", folder,
+                         "%s %s%s and its folder has %d high finding(s)" % (p["name"], words, " as root" if p["root"] else "", len(worst)),
+                         "these weaknesses are in code that runs now: first is " + sorted(f["what"] for f in worst)[0],
+                         "fix these first")
+    public = sorted({port for p in procs for port, open_ in p["ports"] if open_})
+    run.stats.append("%d program(s), listening ports beyond this machine: %s" % (len(procs), ",".join(map(str, public)) or "none seen"))
+    if emit_live:
+        for folder, (is_public, root) in sorted(live.items()):
+            print("LIVE\t%s\t%s\t%s" % (vwp.clean(folder), "public" if is_public else "local", "root" if root else "user"))
+
+
+def self_test():
+    r = vwp.Run()
+    judge(r, [{"pid": "1", "name": "x", "exe": "/tmp/x (deleted)", "cwd": "/", "scripts": [], "root": True, "ports": []}], [], False)
+    if len(r.finds) != 1 or r.finds[0][1] != "HIGH":
+        return "a planted program in a temporary folder was missed"
+
+
+def scan(run):
+    finds, problems, _ = vwg.read_inputs(sys.argv[1:])
+    for p in problems:
+        run.err("runtime", "an input scan was incomplete: %s" % p[:150])
+    own = own_processes(run.sys_root)
+    judge(run, [p for p in processes(run) if p["pid"] not in own], finds, True)
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # file, advisory and model text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    vwp.main("runtime", self_test, scan)

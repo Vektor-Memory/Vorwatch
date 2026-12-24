@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+"""vorwatch-policy: the merge gate, the A-E grade, the licence policy and OWASP/CWE tags used by vorwatch-ci.
+
+A policy file is JSON; every key is optional:
+  {"max": {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 10, "LOW": null},   most open findings allowed; null = no limit
+   "known_exploited": true,        any CISA KEV finding fails (needs the KEV list: --kev F)
+   "new_only": true,               count only findings not in the baseline (needs --baseline F)
+   "licences": {"allow": ["MIT", "Apache-2.0"], "deny": ["AGPL-3.0"], "unknown": "report" or "fail"}}
+
+The CI owner's file is given with --policy F or VORWATCH_POLICY. A vorwatch-policy.json in the scanned
+repository can only make the gate stricter; anything in it that would loosen it is ignored and printed.
+"""
+import json
+import re
+
+SEVS = ("CRITICAL", "HIGH", "MEDIUM", "LOW")
+KEYS = ("max", "known_exploited", "new_only", "licences")
+NAME = "vorwatch-policy.json"
+
+GRADE_RULE = ("grade rule: E = any critical or known exploited finding; D = any high; C = more than 5 medium; "
+              "B = 1 to 5 medium; A = no critical, high or medium (low findings and set-aside ones do not count)")
+
+
+def read(path):
+    """(policy, problem). A policy that cannot be understood is a problem, never an empty policy."""
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            d = json.load(f)
+        assert isinstance(d, dict), "it is not a JSON object"
+        odd = sorted(set(d) - set(KEYS))
+        assert not odd, "unknown key %s" % ", ".join(odd)
+        limits = d.get("max", {})
+        assert isinstance(limits, dict) and not set(limits) - set(SEVS), "max takes %s" % ", ".join(SEVS)
+        for v in limits.values():
+            assert v is None or (type(v) is int and v >= 0), "max values are whole numbers or null"
+        for key in ("known_exploited", "new_only"):
+            assert type(d.get(key, False)) is bool, "%s is true or false" % key
+        lic = d.get("licences", {})
+        assert isinstance(lic, dict) and not set(lic) - {"allow", "deny", "unknown"}, "licences takes allow, deny, unknown"
+        for key in ("allow", "deny"):
+            assert isinstance(lic.get(key, []), list) and all(isinstance(x, str) for x in lic.get(key, [])), \
+                "licences.%s is a list of names" % key
+        assert lic.get("unknown", "report") in ("report", "fail"), "licences.unknown is report or fail"
+        return d, None
+    except (OSError, ValueError, AssertionError) as e:
+        why = e.strerror if isinstance(e, OSError) else str(e)
+        return {}, "the policy %s could not be used (%s)" % (path, why)
+
+
+def base_gate(owner, fail_on, fail_given, ranks, baseline):
+    """the gate set by the CI owner: the owner policy, else --fail-on. An explicit --fail-on also applies."""
+    limits = dict.fromkeys(SEVS)
+    limits.update((owner or {}).get("max", {}))
+    if (owner is None or fail_given) and fail_on != "NONE":
+        for sev in SEVS:
+            if ranks[sev] >= ranks[fail_on]:
+                limits[sev] = 0
+    lic = dict((owner or {}).get("licences", {}))
+    return {"max": limits, "known_exploited": bool((owner or {}).get("known_exploited")),
+            "new_only": bool((owner or {}).get("new_only", baseline)), "licences": lic}
+
+
+def tighten(gate, repo):
+    """(gate, loosenings ignored): the repository's policy applied only where it is stricter"""
+    out, ignored = dict(gate, max=dict(gate["max"]), licences=dict(gate["licences"])), []
+    for sev, want in repo.get("max", {}).items():
+        have = out["max"][sev]
+        if want is not None and (have is None or want <= have):
+            out["max"][sev] = want
+        elif want != have:
+            ignored.append("max %s %s (the gate allows %d)" % (sev, "without limit" if want is None else want, have))
+    for key in ("known_exploited", "new_only"):
+        if repo.get(key):
+            out[key] = True
+        elif key in repo and out[key]:
+            ignored.append("%s false (the gate has it on)" % key)
+    mine, lic = repo.get("licences", {}), out["licences"]
+    if "allow" in mine:
+        if "allow" not in lic:
+            lic["allow"] = mine["allow"]
+        else:
+            have = {norm(x) for x in lic["allow"]}
+            extra = [x for x in mine["allow"] if norm(x) not in have]
+            if extra:
+                ignored.append("licences allow %s (not allowed by the gate)" % ", ".join(extra))
+            keep = {norm(x) for x in mine["allow"]}
+            lic["allow"] = [x for x in lic["allow"] if norm(x) in keep]
+    if mine.get("deny"):
+        lic["deny"] = list(lic.get("deny", [])) + mine["deny"]
+    if mine.get("unknown") == "fail":
+        lic["unknown"] = "fail"
+    elif mine.get("unknown") == "report" and lic.get("unknown") == "fail":
+        ignored.append("licences unknown report (the gate fails on unknown)")
+    return out, ignored
+
+
+def describe(gate):
+    limits = ", ".join("%s <= %d" % (s.lower(), gate["max"][s]) for s in SEVS if gate["max"][s] is not None)
+    words = [limits or "no severity limit"]
+    if gate["known_exploited"]:
+        words.append("no known exploited")
+    if gate["new_only"]:
+        words.append("new findings only")
+    if gate["licences"]:
+        words.append("licence policy")
+    return "; ".join(words)
+
+
+def is_kev(entry):
+    return entry["ranked"].startswith("known exploited")
+
+
+def breaches(gate, entries):
+    """reasons the findings (already limited to new ones when asked) break the gate"""
+    open_now = [e for e in entries if not e["ignored"]]
+    out = []
+    for sev in SEVS:
+        n = sum(1 for e in open_now if e["sev"] == sev)
+        if gate["max"][sev] is not None and n > gate["max"][sev]:
+            out.append("%d %s finding(s), %d allowed" % (n, sev.lower(), gate["max"][sev]))
+    n = sum(1 for e in open_now if is_kev(e))
+    if gate["known_exploited"] and n:
+        out.append("%d known exploited finding(s), none allowed" % n)
+    return out
+
+
+def grade(entries, not_run):
+    """("A".."E", why) or (None, why not)"""
+    if not_run:
+        return None, "not graded: " + not_run
+    open_now = [e for e in entries if not e["ignored"]]
+    n = {s: sum(1 for e in open_now if e["sev"] == s) for s in SEVS}
+    kev = sum(1 for e in open_now if is_kev(e))
+    letter = "E" if n["CRITICAL"] or kev else "D" if n["HIGH"] else "C" if n["MEDIUM"] > 5 else "B" if n["MEDIUM"] else "A"
+    return letter, "%d critical, %d high, %d medium, %d known exploited" % (n["CRITICAL"], n["HIGH"], n["MEDIUM"], kev)
+
+
+# ---- licences
+
+def norm(name):
+    return re.sub(r"(-only|-or-later|\+)$", "", name.strip().lower())
+
+
+def _verdict(name, allow, deny):
+    if norm(name) in deny:
+        return "denied"
+    return "not approved" if allow is not None and norm(name) not in allow else ""
+
+
+def judge(expression, allow, deny):
+    """"" when acceptable, else "denied" or "not approved". OR needs one acceptable side, AND needs all."""
+    whole = _verdict(expression, allow, deny)
+    if not whole and allow is not None:
+        return ""
+    words = re.findall(r"\(|\)|[^\s()]+", expression)
+    if not any(w in ("AND", "OR") for w in words):
+        return whole
+    pos = [0]
+
+    def peek():
+        return words[pos[0]] if pos[0] < len(words) else ""
+
+    def take():
+        pos[0] += 1
+        return words[pos[0] - 1]
+
+    def atom():
+        if peek() == "(":
+            take()
+            got = either()
+            take()
+            return got
+        name = []
+        while peek() not in ("", "AND", "OR", "(", ")"):
+            name.append(take())
+        return _verdict(" ".join(name), allow, deny)
+
+    def both():
+        got = [atom()]
+        while peek() == "AND":
+            take()
+            got.append(atom())
+        return "denied" if "denied" in got else "not approved" if "not approved" in got else ""
+
+    def either():
+        got = [both()]
+        while peek() == "OR":
+            take()
+            got.append(both())
+        return "" if "" in got else "not approved" if "not approved" in got else "denied"
+
+    try:
+        result = either()
+    except (IndexError, RecursionError):
+        return whole
+    return result if pos[0] == len(words) else whole
+
+
+def licence_results(rules, components, licence_of):
+    """([(verdict, package, version, licence)], number unknown)"""
+    allow = {norm(x) for x in rules["allow"]} if "allow" in rules else None
+    deny = {norm(x) for x in rules.get("deny", [])}
+    out, unknown = [], 0
+    for c in components:
+        if c.get("type") != "library":
+            continue
+        lic = licence_of(c)
+        verdict = judge(lic, allow, deny) if lic else "unknown"
+        unknown += verdict == "unknown"
+        if verdict:
+            out.append((verdict, c["name"], c["version"], lic or "unknown"))
+    return out, unknown
+
+
+# ---- OWASP Top 10 (2021) and CWE, only where a finding's title says which weakness it is
+
+TAGS = [(re.compile(rx, re.I), cwe, owasp) for rx, cwe, owasp in (
+    (r"built into a database (query|\$where)|reaches a (database query|\$where)", "CWE-89", "A03"),
+    (r"(reaches|reach) a (system|shell) command|reaches a command or code call", "CWE-78", "A03"),
+    (r"input (is run as code|is compiled as a template|is used as a template)", "CWE-94", "A03"),
+    (r"input (chooses a file|is used as a file path)", "CWE-22", "A01"),
+    (r"(written|put) (in|into) (the|a) page (unescaped|without escaping)|sent back as HTML", "CWE-79", "A03"),
+    (r"LDAP filter", "CWE-90", "A03"),
+    (r"XPath query", "CWE-643", "A03"),
+    (r"external entities", "CWE-611", "A05"),
+    (r"deserializ|unpickled|turned back into objects", "CWE-502", "A08"),
+    (r"chooses (the|an|which) (outgoing )?address|address the server fetches|what this server or its browser loads",
+     "CWE-918", "A10"),
+    (r"chooses (where to redirect|a redirect target)", "CWE-601", "A01"),
+    (r"certificate checks are off", "CWE-295", "A07"),
+    (r"without a signature( check)?$|accepted without a signature", "CWE-347", "A02"),
+    (r"broken hash", "CWE-327", "A02"),
+    (r"predictable random", "CWE-338", "A02"),
+    (r"without the Secure flag", "CWE-614", "A05"),
+    (r"looks like it contains", "CWE-798", "A07"),
+)]
+
+
+def tags(entry):
+    if entry["category"] == "vuln":
+        return ["OWASP-A06:2021"]
+    for rx, cwe, owasp in TAGS:
+        if rx.search(entry["what"]):
+            # "SQL database" rules above cover NoSQL wording too; its own CWE is used
+            if cwe == "CWE-89" and "$where" in entry["what"]:
+                cwe = "CWE-943"
+            return [cwe, "OWASP-%s:2021" % owasp]
+    return []
+
+
+def tag_sarif(sarif, entries):
+    run = sarif["runs"][0]
+    rules = {r["id"]: r for r in run["tool"]["driver"]["rules"]}
+    for e, res in zip(entries, run["results"]):
+        if e.get("tags"):
+            res.setdefault("properties", {})["tags"] = e["tags"]
+            rules[res["ruleId"]].setdefault("properties", {})["tags"] = e["tags"]

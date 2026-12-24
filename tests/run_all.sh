@@ -1,0 +1,14 @@
+#!/bin/bash
+# every python test, from the release folder: bash tests/run_all.sh [python]
+cd "$(dirname "$0")/.." || exit 1
+PY="${1:-python3}"; fail=0
+# a checkout made on Windows holds no executable bits; npm and install.sh set them on a real install
+chmod +x bin/* install.sh tests/fake_cli.py 2>/dev/null
+for t in test_appscan.py test_coderules.py parity/test_parity.py parity/test_cloud.py tests/test_next.py tests/test_gaps.py tests/test_gaps_merge.py \
+         tests/test_dtrack.py tests/test_code.py tests/test_medium.py tests/test_image.py tests/test_taint.py tests/test_dataclass.py tests/test_devflow.py tests/test_review.py tests/test_mcp.py tests/test_quantum.py tests/test_security.py tests/test_javaflow.py tests/test_webflow.py tests/test_jsflow.py tests/test_jsspecs.py tests/test_depth.py tests/test_qa017.py tests/test_schedule.py tests/test_output.py tests/test_iacrules.py tests/test_k8sdepth.py tests/test_userrules.py tests/test_markup.py tests/test_maven.py tests/test_falsealarm.py tests/test_exposure_bench.py tests/test_triage_noise.py tests/test_hostchecks.py tests/test_cloudapi.py tests/test_oci.py tests/test_artifacts.py tests/test_secrets2.py tests/test_incremental.py tests/test_prcomment.py tests/test_stdio.py tests/test_aiscan.py tests/test_limits.py tests/test_wiring.py tests/test_pull_sig.py tests/test_iacgaps.py integrations/tests/test_integrations.py tests/test_keycheck.py tests/test_annotate_active.py tests/test_engines.py tests/test_tracee.py tests/test_cvehistory.py tests/test_langgap.py tests/test_trivy_pains.py tests/test_trivygap.py tests/test_swiss.py tests/test_malware.py tests/test_watchmore.py tests/test_policy.py; do
+  s=$SECONDS
+  if out=$("$PY" "$t" 2>&1); then echo "PASS $t ($((SECONDS - s))s)"; else echo "FAIL $t"; printf '%s\n' "$out" | tail -n 30; fail=1; fi
+done
+command -v node >/dev/null 2>&1 && { node tests/test_vscode.js || fail=1; }
+find . -name __pycache__ -prune -exec rm -rf {} +
+exit $fail

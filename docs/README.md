@@ -1,0 +1,103 @@
+# Vorwatch 0.17.0
+
+Status: 0.17.0 is not yet released. These pages describe the 0.17.0 source tree.
+
+Vorwatch watches a Linux server and tells you what looks wrong. It is free and open source (Apache 2.0). It is alert only: it never bans, blocks, fixes or deletes anything it watches. It has no telemetry.
+
+It runs from cron as a bash script with helper programs. It looks at files, ports, processes, logs, installed software, libraries, your application folders and server configuration.
+
+It is not a certification, an audit or a penetration test.
+
+## Requirements
+
+- Linux with bash, coreutils, `ss`, `ps`, `curl`
+- `python3` for library, application, posture and helper checks. Code rules need a Python at least as new as the code they read
+- root, so it can see what other users run
+- Optional, used if present: `docker`, `journalctl`, `fail2ban-client`, `chkrootkit` or `rkhunter`, `gitleaks`, `trivy`, `semgrep`
+- Rust and cargo only if you build the dashboard
+
+## Quick start
+
+From the source folder:
+
+```bash
+sudo bash install.sh --defaults   # no questions, copies the example config
+```
+
+Edit `/etc/vorwatch/vorwatch.conf` and set one data folder, so your runs and cron use the same one:
+
+```bash
+VORWATCH_DIR="/var/lib/vorwatch"
+```
+
+Then:
+
+```bash
+sudo chown root:root /etc/vorwatch/vorwatch.conf   # root's cron only reads a config that root owns
+sudo vorwatch cloud list      # what may be contacted; to block everything: sudo vorwatch cloud offline on
+sudo vorwatch baseline        # record the current state as normal
+sudo vorwatch check           # run every check once
+sudo vorwatch report today    # read what it found
+sudo vorwatch install         # cron job, every 15 minutes by default
+sudo vorwatch status          # confirm it is set up
+```
+
+Look at what the first run records: the baseline treats what is already there as normal.
+
+`sudo bash install.sh` without `--defaults` asks questions instead. Its last question offers to run `baseline` and `install` as the user who ran `sudo`, not as root. Answer `n` and use the `sudo` commands above.
+
+Releases are published at https://github.com/Vektor-Memory/Vorwatch and as the npm package `@vektormemory/vorwatch` (then `sudo vorwatch-install`). Until 0.17.0 is released, those give an earlier version.
+
+## Outside calls
+
+**On by default.** These make calls during `check` or `report` with no setup:
+
+| Lookup | Goes to | Sends |
+|---|---|---|
+| Vulnerabilities in system packages and libraries | api.osv.dev | names and versions |
+| Known-exploited list | www.cisa.gov | nothing, a download |
+| End-of-life dates | endoflife.date | product and Docker image names |
+| Node releases | nodejs.org | nothing, a download |
+| Threat blocklist | raw.githubusercontent.com | nothing, a download |
+
+**On, but idle until you give a key or address:** email, webhook, AbuseIPDB, CrowdSec, trusted address ranges, Cloudflare edge and token checks, dashboard forwarding.
+
+**Opt-in.** Every other outside service is off until `sudo vorwatch cloud on NAME`: chat and paging channels, cloud accounts, Cloudflare settings, certificate and mail records, EPSS, Kubernetes, registry pull, signature checks, Fedora and Amazon Linux advisories, Maven Central, pull request comments, remote syslog, the live key check and anything that uses a model.
+
+Also opt-in, without a switch of their own: personal data search (`vorwatch data`), extra-tier results (`--extra-tier`), active site checks (`VORWATCH_PROBE_ACTIVE=true`), and dashboard team sign-in and second factor.
+
+Full list: [CLOUD-AND-PRIVACY.md](CLOUD-AND-PRIVACY.md).
+
+## Not tried live
+
+- Installed on one server (aarch64), where it runs from cron. `install.sh` and cron were also run in WSL. No other server or distribution has been tried.
+- AWS, Azure, Hetzner and DigitalOcean accounts have not been tried. The Google Cloud API connects; its results have not been checked. The Cloudflare posture check has run against a real zone. crt.sh, DNS and model endpoint checks through `vorwatch cloud` have not been tried.
+- Kubernetes checks have run live on a local kind cluster only.
+- Slack, Telegram, EPSS and OSV calls, VS Code, TLS and local-socket syslog have not been tried.
+- The CI templates have not been run on real GitHub or GitLab runners.
+- Not proven: a running Tracee, merging results with the Trivy database, and installing Checkov with `vorwatch engines install`.
+- Registry pull was tried on one public Docker Hub image. Sign-in to a registry was tried against mocks. Signature checks were tried with cosign 3.1.7 on Windows against public signed images and release files.
+- Line notes on pull requests have been posted from a PC to a private test repository, not from inside GitHub Actions.
+- The dashboard runs on Linux: a static aarch64 build is installed on one server.
+
+## Limits
+
+- It finds common signs and known problems, and will miss things.
+- The first baseline accepts anything already compromised. Activity between runs can be missed. An attacker with root can edit Vorwatch and its records.
+- Code results have two precision tiers. The default shows the higher-precision ones. The extra tier is always counted and is shown with `--extra-tier`; it finds more, with more false alarms in some categories.
+- Coverage for JavaScript, TypeScript, Go, PHP and Ruby is **basic**: expect missed problems. None of the benchmarks measures these languages.
+- The rules were tuned on the benchmarks they are measured with, so those figures are not detection rates for your code. See [BENCHMARKS.md](BENCHMARKS.md).
+- Severity, confidence and ranking are judgements, not measured rates.
+
+## Uninstall
+
+```bash
+sudo vorwatch uninstall           # removes cron jobs and installed files; keeps settings and data
+sudo vorwatch uninstall --purge   # also deletes settings and data
+```
+
+`--purge` only deletes a data folder whose name contains `vorwatch`. For an npm install, also run `sudo npm uninstall -g @vektormemory/vorwatch`.
+
+## More
+
+[Commands](COMMANDS.md), [Configuration](CONFIG.md), [Cloud and privacy](CLOUD-AND-PRIVACY.md), [Dashboard](GUI.md), [MCP server](MCP.md), [Security](SECURITY.md), [Benchmarks](BENCHMARKS.md)

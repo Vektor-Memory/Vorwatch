@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""vorwatch-quantum [report]: quantum-safe readiness of this machine. Read only, information only.
+
+Looks at the OpenSSH and OpenSSL versions, the key exchange methods the SSH server offers, and, for the
+https addresses in VORWATCH_PROBE_URLS (loopback only), hybrid ML-KEM support and the certificate.
+Every finding is LOW: nothing here is urgent. What cannot be checked is reported as "not checked".
+"""
+import fnmatch
+import glob
+import importlib.machinery
+import importlib.util
+import os
+import re
+import shutil
+import ssl
+import subprocess
+import sys
+import time
+import urllib.parse
+
+sys.dont_write_bytecode = True
+_p = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-pcommon")
+_l = importlib.machinery.SourceFileLoader("vwp", _p)
+vwp = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwp", _l))
+_l.exec_module(vwp)
+
+LOOPBACK = ("127.0.0.1", "::1", "localhost")
+MAX_SITES = 8
+PQ_KEX = ("mlkem768x25519-sha256", "mlkem768nistp256-sha256", "mlkem1024nistp384-sha384",
+          "sntrup761x25519-sha512", "sntrup761x25519-sha512@openssh.com")
+TLS_GROUPS = "X25519MLKEM768:SecP256r1MLKEM768:SecP384r1MLKEM1024"
+SSH_FIX = ("OpenSSH 9.9 or later offers mlkem768x25519-sha256 (9.0 or later: sntrup761x25519-sha512). Upgrade, or remove the "
+           "KexAlgorithms line that drops it, or add it: KexAlgorithms ^mlkem768x25519-sha256 ; test with 'sshd -t' and keep "
+           "a session open while you restart")
+TLS_FIX = ("the web server must use OpenSSL 3.5 or later (3.5.6 or a patched distribution build if the list uses DEFAULT) with "
+           "TLS 1.3; nginx: ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1:secp384r1;  keep the classical groups for older visitors")
+CERT_NOTE = ("certificates: no action for post-quantum. Public CAs do not yet generally issue TLS certificates with "
+             "post-quantum signatures")
+
+
+def run_cmd(args, timeout=6):
+    """(exit code, output and errors together), or (None, '') when it cannot be run"""
+    try:
+        r = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None, ""
+    return r.returncode, r.stdout.decode("utf-8", "replace").replace("\r\n", "\n")
+
+
+def version_of(text, name):
+    m = re.search(name + r"[_ ](?:for_Windows_)?(\d+)\.(\d+)(?:\.(\d+))?", text)
+    return tuple(int(x or 0) for x in m.groups()) if m else None
+
+
+def default_kex(ssh):
+    """the post-quantum methods an OpenSSH server offers when nothing is configured"""
+    if ssh >= (9, 9):
+        return ["mlkem768x25519-sha256", "sntrup761x25519-sha512", "sntrup761x25519-sha512@openssh.com"]
+    if ssh >= (9, 0):
+        return ["sntrup761x25519-sha512@openssh.com"]
+    return []
+
+
+def apply_kex(value, ssh):
+    """the post-quantum methods left after a KexAlgorithms value, or None when it depends on an unknown version"""
+    mode = value[:1] if value[:1] in "+-^" else ""
+    names = [n for n in value[len(mode):].lower().split(",") if n]
+    if not mode:
+        return [n for n in names if n in PQ_KEX]
+    added = [n for n in names if n in PQ_KEX]
+    if mode != "-" and added:
+        return added
+    if ssh is None:
+        return None
+    if mode == "-":
+        return [d for d in default_kex(ssh) if not any(fnmatch.fnmatchcase(d, n) for n in names)]
+    return default_kex(ssh)
+
+
+def config_kex(run, path, depth=0):
+    """(found, value): the first KexAlgorithms outside a Match block, following Include. found None: unreadable"""
+    text = run.read(path, "quantum") if depth < 5 else None
+    if text is None:
+        return None, ""
+    for line in text.split("\n"):
+        parts = re.split(r"[\s=]+", line.strip(), maxsplit=1)
+        if len(parts) < 2 or parts[0].startswith("#"):
+            continue
+        key, value = parts[0].lower(), parts[1].split("#")[0].strip().strip('"')
+        if key == "match":
+            break
+        if key == "kexalgorithms":
+            return True, value
+        if key == "include":
+            for pattern in value.split():
+                full = run.sys_root + pattern if pattern.startswith("/") else os.path.join(run.sys_root + "/etc/ssh", pattern)
+                for name in sorted(glob.glob(full)):
+                    found, got = config_kex(run, name, depth + 1)
+                    if found is not False:
+                        return found, got
+    return False, ""
+
+
+def ssh_server(run, ssh, note):
+    offered, source = None, ""
+    if not run.sys_root:
+        sshd = shutil.which("sshd") or "/usr/sbin/sshd"
+        for cmd in ([sshd, "-T"], ["sudo", "-n", sshd, "-T"]):
+            code, out = run_cmd(cmd)
+            m = re.search(r"(?mi)^kexalgorithms (\S+)", out) if code == 0 else None
+            if m:
+                offered, source = [n for n in m.group(1).lower().split(",") if n in PQ_KEX], "sshd -T"
+                break
+    if offered is None:
+        path = run.sys_root + "/etc/ssh/sshd_config"
+        if not os.path.isfile(path):
+            return note("SSH server: no sshd -T answer and no sshd_config")
+        found, value = config_kex(run, path)
+        if found is None:
+            return note("SSH server: sshd_config or a file it includes could not be read (run as root)")
+        offered = apply_kex(value, ssh) if found else (None if ssh is None else default_kex(ssh))
+        if offered is None:
+            return note("SSH server: the OpenSSH version is unknown, so its defaults are too")
+        source = "sshd_config"
+    if offered:
+        run.stats.append("SSH server offers post-quantum key exchange (%s): %s" % (source, ", ".join(offered)))
+    else:
+        run.find("quantum", "LOW", "SSH server", "no post-quantum key exchange offered (%s)" % source,
+                 "traffic recorded now could be decrypted by a future quantum computer", SSH_FIX)
+
+
+def certificate(run, where, pem, openssl):
+    code, out = run_cmd_input([openssl, "x509", "-noout", "-text"], pem)
+    sig = re.search(r"Signature Algorithm: (\S+)", out)
+    key = re.search(r"Public Key Algorithm: (\S+)", out)
+    end = re.search(r"Not After ?: (.+)", out)
+    if code != 0 or not (sig and key and end):
+        return False
+    bits = re.search(r"Public-Key: \((\d+) bit", out)
+    try:
+        days = int((ssl.cert_time_to_seconds(end.group(1).strip()) - time.time()) // 86400)
+    except ValueError:
+        return False
+    run.stats.append("%s certificate: key %s%s, signature %s, %d day(s) left" %
+                     (where, key.group(1), " %s bit" % bits.group(1) if bits else "", sig.group(1), days))
+    if days <= 14:
+        run.find("quantum", "LOW", where, "certificate has expired" if days < 0 else "certificate ends in %d day(s)" % days,
+                 "visitors get a warning", "renew it")
+    if re.search(r"(?i)md5|sha1(?!\d)", sig.group(1)):
+        run.find("quantum", "LOW", where, "certificate is signed with " + sig.group(1), "old hash, rejected by browsers",
+                 "reissue it with SHA-256 or better")
+    if key.group(1) == "rsaEncryption" and bits and int(bits.group(1)) < 2048:
+        run.find("quantum", "LOW", where, "certificate RSA key is only %s bits" % bits.group(1), "too short today",
+                 "reissue it with ECDSA P-256 or RSA 2048 or more")
+    return True
+
+
+def run_cmd_input(args, data, timeout=6):
+    try:
+        r = subprocess.run(args, input=data.encode(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None, ""
+    return r.returncode, r.stdout.decode("utf-8", "replace").replace("\r\n", "\n")
+
+
+def site(run, entry, openssl, can_pq, note):
+    url, _, name = entry.partition("|")
+    try:
+        u = urllib.parse.urlsplit(url)
+        host, port = u.hostname, u.port or 443
+    except ValueError:
+        return note("an address in VORWATCH_PROBE_URLS could not be read")
+    if u.scheme != "https":
+        return
+    if host not in LOOPBACK or (name and not re.match(r"^[A-Za-z0-9_.\-]{1,253}$", name)):
+        return note("TLS: only loopback addresses with a plain host name are checked")
+    where = "%s:%d%s" % (host, port, " (%s)" % name if name else "")
+    target = "[%s]:%d" % (host, port) if ":" in host else "%s:%d" % (host, port)
+    base = [openssl, "s_client", "-connect", target]
+    if name:
+        base += ["-servername", name]
+    _, out = run_cmd(base)
+    pem = re.search(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", out, re.S)
+    if not pem:
+        return note("TLS %s: no handshake" % where)
+    if not certificate(run, where, pem.group(0) + "\n", openssl):
+        note("certificate of %s: it could not be decoded" % where)
+    if not can_pq:
+        return
+    code, out = run_cmd(base + ["-tls1_3", "-groups", TLS_GROUPS])
+    got = re.search(r"Negotiated TLS1\.3 group: (\S*MLKEM\S*)", out)
+    if got:
+        run.stats.append("%s: hybrid key exchange works (%s)" % (where, got.group(1)))
+    elif code is not None and re.search(r"(?i)alert|handshake failure|no suitable key share|unsupported protocol", out):
+        run.find("quantum", "LOW", where, "no hybrid post-quantum (ML-KEM) key exchange",
+                 "traffic recorded now could be decrypted by a future quantum computer", TLS_FIX)
+    else:
+        note("TLS %s: the hybrid handshake gave no clear answer" % where)
+
+
+def check(run):
+    def note(text):
+        run.stats.append("not checked: " + text)
+
+    _, out = run_cmd(["ssh", "-V"])
+    ssh = version_of(out, "OpenSSH")
+    openssl = shutil.which("openssl")
+    _, text = run_cmd([openssl, "version"]) if openssl else (None, "")
+    tls = version_of(text, r"^OpenSSL")
+    for label, v, raw in (("OpenSSH", ssh, out), ("OpenSSL", tls, text)):
+        if v:
+            run.stats.append("%s version: %s" % (label, vwp.clean(raw.strip())[:100]))
+        else:
+            note("%s version" % label)
+    ssh_server(run, ssh, note)
+    sites = [e for e in os.environ.get("VORWATCH_PROBE_URLS", "").split() if e.lower().startswith("https:")]
+    if not sites:
+        return note("TLS: no https address in VORWATCH_PROBE_URLS")
+    if not tls:
+        return note("TLS: no usable openssl")
+    can_pq = tls >= (3, 5)
+    if not can_pq:
+        note("TLS hybrid ML-KEM: the installed openssl %d.%d.%d cannot test it (needs 3.5 or later)" % tls)
+    for entry in sites[:MAX_SITES]:
+        if run.late("quantum"):
+            return
+        site(run, entry, openssl, can_pq, note)
+    if len(sites) > MAX_SITES:
+        note("TLS: only the first %d addresses" % MAX_SITES)
+    run.stats.append(CERT_NOTE)
+
+
+def self_test():
+    if apply_kex("curve25519-sha256", (10, 0)) != [] or apply_kex("-mlkem*,sntrup*", (10, 0)) != [] or default_kex((8, 9)):
+        return "a classical-only setting was accepted"
+    if not apply_kex("^mlkem768x25519-sha256", (9, 9)) or version_of("OpenSSH_9.6p1 Ubuntu", "OpenSSH") != (9, 6, 0):
+        return "a good setting was rejected"
+
+
+def show(run):
+    print("Quantum-safe readiness (information only, nothing here is urgent)")
+    for s in run.stats:
+        print("  " + vwp.clean(s))
+    for c, m in run.errors:
+        print("  not checked: " + m)
+    for f in sorted(set(run.finds)):
+        print("  note  %s: %s\n        why: %s\n        how: %s" % (f[2], f[3], f[4], f[5]))
+    if not run.finds:
+        print("  nothing to change in what was checked")
+
+
+def main(argv):
+    if argv == ["report"]:
+        if self_test():
+            print("self-test failed: " + self_test())
+            return 1
+        run = vwp.Run()
+        check(run)
+        show(run)
+        return 0
+    if argv:
+        sys.stderr.write(__doc__)
+        return 2
+    vwp.main("quantum", self_test, check)
+    return 0
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # file, advisory and model text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

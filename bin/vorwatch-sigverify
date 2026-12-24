@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""vorwatch-sigverify: check cosign (Sigstore) signatures on images and release files.
+
+  vorwatch-sigverify image IMAGE  (--key PUB.pem | --identity WHO --issuer URL) [--no-tlog]
+  vorwatch-sigverify release FILE --bundle BUNDLE (--key PUB.pem | --identity WHO --issuer URL) [--no-tlog]
+  vorwatch-sigverify release FILE --signature SIG --key PUB.pem [--no-tlog]
+
+Uses your installed cosign (or VORWATCH_COSIGN). cosign calls outside services, so it is off until:
+vorwatch cloud on signature-verify. Without cosign an image is NOT verified; a release file with a plain
+signature and public key is checked with openssl (the transparency log is then not checked).
+--no-tlog skips the transparency log, for signatures that were never logged.
+Exit: 0 verified, 1 verification failed, 2 could not be checked.
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+_l = importlib.machinery.SourceFileLoader("nx", os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-nxcommon"))
+nx = importlib.util.module_from_spec(importlib.util.spec_from_loader("nx", _l))
+_l.exec_module(nx)
+cloud = nx.cloud
+
+SERVICE = "signature-verify"
+# cosign's words for "checked, and it does not hold"; anything else is "could not be checked"
+FAILED = re.compile(r"(?i)no matching (signatures|attestations)|invalid signature|failed to verify signature|"
+                    r"signature mismatch|none of the expected identities|failed to verify certificate identity|"
+                    r"no matching CertificateIdentity|verifying blob.*(invalid|verification)")
+
+
+def clean(s):
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", str(s))[:300]
+
+
+def unchecked(label, why):
+    print("ERR\tverify\t%s: NOT verified: %s" % (clean(label), clean(why)))
+    return 2
+
+
+def failed(label, why):
+    print("FIND\tverify\tHIGH\t%s\t%s\tit may have been replaced, or signed by someone else\t"
+          "do not use it; check the key or identity and get it again from the publisher" % (clean(label), clean(why)))
+    return 1
+
+
+def options(argv):
+    opts, rest, i = {}, [], 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("--key", "--identity", "--issuer", "--bundle", "--signature"):
+            if i + 1 >= len(argv) or argv[i + 1].startswith("-") or not argv[i + 1]:
+                raise ValueError(a + " needs a value")
+            opts[a] = argv[i + 1]
+            i += 1
+        elif a == "--no-tlog":
+            opts[a] = True
+        elif a.startswith("-"):
+            raise ValueError("unknown option " + a)
+        else:
+            rest.append(a)
+        i += 1
+    return opts, rest
+
+
+def cosign():
+    return shutil.which(os.environ.get("VORWATCH_COSIGN") or "cosign")
+
+
+def command(kind, target, opts):
+    argv = ["verify" if kind == "image" else "verify-blob"]
+    if "--key" in opts:
+        argv += ["--key", opts["--key"]]
+    else:
+        argv += ["--certificate-identity", opts["--identity"], "--certificate-oidc-issuer", opts["--issuer"]]
+    for name in ("--bundle", "--signature"):
+        if name in opts:
+            argv += [name, opts[name]]
+    if "--no-tlog" in opts:
+        argv.append("--insecure-ignore-tlog=true")
+    if kind == "image":
+        argv += ["--output", "json"]
+    return argv + [target]
+
+
+def digests(text):
+    try:
+        rows = json.loads(text)
+        return sorted({r["critical"]["image"]["docker-manifest-digest"] for r in rows})
+    except (ValueError, KeyError, TypeError):
+        return []
+
+
+def openssl_check(path, opts):
+    v = nx.load("vorwatch-verify")
+    try:
+        v.key(path, opts["--signature"], opts["--key"])
+    except v.Mismatch as e:
+        return failed(path, e)
+    except v.Unchecked as e:
+        return unchecked(path, "cosign is not installed, and " + str(e))
+    print("OK\t%s: signature matches the public key (checked with openssl; the transparency log was NOT checked)" % clean(path))
+    return 0
+
+
+def main(argv):
+    try:
+        opts, rest = options(argv)
+    except ValueError as e:
+        sys.stderr.write("%s\n%s" % (e, __doc__))
+        return 2
+    keyed = "--key" in opts and not {"--identity", "--issuer"} & set(opts)
+    keyless = "--identity" in opts and "--issuer" in opts and "--key" not in opts
+    if len(rest) != 2 or rest[0] not in ("image", "release") or not (keyed or keyless):
+        sys.stderr.write(__doc__)
+        return 2
+    kind, target = rest
+    given = {"--bundle", "--signature"} & set(opts)
+    if (kind == "image" and given) or (kind == "release" and len(given) != 1) or ("--signature" in opts and not keyed):
+        sys.stderr.write(__doc__)
+        return 2
+    for name in ("--key", "--bundle", "--signature"):
+        # a key may also be a kms:// or k8s:// reference, which cosign resolves itself
+        if name in opts and "://" not in opts[name] and not os.path.isfile(opts[name]):
+            return unchecked(target, "%s was not found" % opts[name])
+    if kind == "release" and not os.path.isfile(target):
+        return unchecked(target, "the file was not found")
+    exe = cosign()
+    if not exe:
+        if kind == "release" and "--signature" in opts:
+            return openssl_check(target, opts)
+        return unchecked(target, "cosign is not installed. Neither the signature, the signer nor the transparency log "
+                                 "was checked")
+    ok, why = cloud.allowed(SERVICE)
+    if not ok:
+        return unchecked(target, why)
+    cloud.record(SERVICE, "the image registry and Sigstore, through cosign",
+                 ("image name " if kind == "image" else "signature data of ") + clean(os.path.basename(target)))
+    try:
+        r = subprocess.run([exe] + command(kind, target, opts), capture_output=True, timeout=600, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return unchecked(target, "cosign did not run (%s)" % type(e).__name__)
+    err = r.stderr.decode("utf-8", "replace")
+    if r.returncode:
+        lines = [l for l in err.splitlines() if l.strip()]
+        said = lines[-1] if lines else "cosign exit %d" % r.returncode
+        return (failed if FAILED.search(err) else unchecked)(target, "cosign: " + said)
+    who = "key %s" % opts["--key"] if keyed else "identity %s from %s" % (opts["--identity"], opts["--issuer"])
+    found = digests(r.stdout.decode("utf-8", "replace")) if kind == "image" else []
+    print("OK\t%s: cosign verified the signature for %s%s%s" % (
+        clean(target), clean(who), "".join(" " + clean(d) for d in found),
+        " (transparency log NOT checked)" if "--no-tlog" in opts else ""))
+    return 0
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

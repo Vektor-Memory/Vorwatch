@@ -1,0 +1,710 @@
+//! Reads the files Vorwatch keeps in its data folder. Nothing here writes anything.
+//! Every string is cleaned and redacted on the way in, so pages, reports and messages never carry a secret value.
+
+use serde::Deserialize;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+
+/// largest part of any one file that is read (the end of it)
+const MAX_FILE: u64 = 4 * 1024 * 1024;
+const MAX_ALERTS: usize = 2000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Sev {
+    Critical,
+    High,
+    Medium,
+    Low,
+    Unrated,
+}
+
+impl Sev {
+    pub const ALL: [Sev; 5] = [Sev::Critical, Sev::High, Sev::Medium, Sev::Low, Sev::Unrated];
+    pub fn parse(s: &str) -> Sev {
+        match s {
+            "CRITICAL" => Sev::Critical,
+            "HIGH" => Sev::High,
+            "MEDIUM" | "MODERATE" => Sev::Medium,
+            "LOW" => Sev::Low,
+            _ => Sev::Unrated,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Sev::Critical => "CRITICAL",
+            Sev::High => "HIGH",
+            Sev::Medium => "MEDIUM",
+            Sev::Low => "LOW",
+            Sev::Unrated => "UNRATED",
+        }
+    }
+    /// a different shape per level, so severity never depends on colour
+    pub fn shape(self) -> &'static str {
+        match self {
+            Sev::Critical => "\u{25C6}",
+            Sev::High => "\u{25B2}",
+            Sev::Medium => "\u{25A0}",
+            Sev::Low => "\u{25CF}",
+            Sev::Unrated => "\u{25CB}",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Finding {
+    pub source: &'static str,
+    pub check: String,
+    pub sev: Sev,
+    pub title: String,
+    pub place: String,
+    pub why: String,
+    pub fix: String,
+    /// served, public, local, blocked, dormant or unknown
+    pub exposure: String,
+    pub note: String,
+    pub tried: String,
+    pub first: String,
+    /// the id `vorwatch triage` gives this finding
+    pub id: String,
+    /// advisory ids, "ecosystem:name" and version: libraries only
+    pub advisories: Vec<String>,
+    pub package: String,
+    pub version: String,
+}
+
+/// a finding that a decision in decisions.json sets aside
+#[derive(Debug, Clone)]
+pub struct Aside {
+    pub finding: Finding,
+    pub state: String,
+    pub until: String,
+    pub reason: String,
+    pub by: String,
+}
+
+impl Finding {
+    pub fn key(&self) -> String {
+        format!("{}|{}|{}|{}", self.source, self.check, self.place, self.title)
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Fixed {
+    pub check: String,
+    #[serde(rename = "where")]
+    pub place: String,
+    pub what: String,
+    pub fixed: String,
+    pub first: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Alert {
+    pub time: String,
+    pub message: String,
+    pub sev: Sev,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Point {
+    pub time: i64,
+    pub high: u32,
+    pub medium: u32,
+    pub low: u32,
+}
+
+/// one recorded outside call
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Call {
+    pub time: String,
+    pub service: String,
+    pub to: String,
+    pub sent: String,
+}
+
+#[derive(Debug, Default)]
+pub struct Snapshot {
+    pub cve: crate::cve::Data,
+    /// newest first, at most 50
+    pub calls: Vec<Call>,
+    /// (group, ran|off|error, text) from the posture checks
+    pub posture: Vec<(String, String, String)>,
+    pub findings: Vec<Finding>,
+    pub aside: Vec<Aside>,
+    pub fixed: Vec<Fixed>,
+    pub not_checked: Vec<String>,
+    /// results in the lower-precision tier, not in `findings`
+    pub extra_tier: u32,
+    pub alerts: Vec<Alert>,
+    pub history: Vec<Point>,
+    /// per project folder results and their trend
+    pub projects: crate::projects::Data,
+    /// (advisory, place) of libraries the history shows as running
+    pub projects_running: Vec<(String, String)>,
+    /// time of the last application scan, seconds since 1970; 0 if unknown
+    pub scanned_at: i64,
+    /// what was found in the data folder; empty means "no data", which is not the same as "clean"
+    pub sources: Vec<&'static str>,
+    /// how many admin URLs the last scan tested, when the scan says
+    pub admin_tested: Option<u32>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Scan {
+    time: i64,
+    findings: Vec<ScanFind>,
+    fixed: Vec<Fixed>,
+    errors: Vec<ScanErr>,
+    tested: Tested,
+    #[serde(rename = "extraTier")]
+    extra_tier: ExtraTier,
+}
+
+/// lower-precision results: listed by `vorwatch app --extra-tier`, counted here
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ExtraTier {
+    count: u32,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Tested {
+    admin: Option<u32>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ScanFind {
+    check: String,
+    sev: String,
+    #[serde(rename = "where")]
+    place: String,
+    what: String,
+    why: String,
+    fix: String,
+    exposure: String,
+    note: String,
+    tried: String,
+    first: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ScanErr {
+    check: String,
+    message: String,
+}
+
+fn secretish_name(n: &str) -> bool {
+    let n = n.to_ascii_lowercase();
+    ["secret", "token", "password", "passwd", "apikey", "api_key", "api-key", "access_key", "private_key", "_key"]
+        .iter()
+        .any(|k| n.contains(k))
+}
+
+fn looks_like_key(w: &str) -> bool {
+    const PREFIX: [&str; 12] = ["sk-", "sk_live_", "rk_live_", "ghp_", "gho_", "ghs_", "github_pat_", "glpat-", "xox", "AKIA", "AIza", "eyJ"];
+    let w = w.trim_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+    w.len() >= 16 && PREFIX.iter().any(|p| w.starts_with(p))
+}
+
+/// "123456789:AA..." as Telegram bot tokens are written
+fn bot_token(w: &str) -> bool {
+    w.split_once(':').is_some_and(|(a, b)| {
+        a.len() >= 6 && a.bytes().all(|c| c.is_ascii_digit()) && b.len() >= 30 && b.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+    })
+}
+
+fn redact_word(w: &str) -> String {
+    if bot_token(w) || w.split(['=', ':', ',', '"', '\'']).any(looks_like_key) {
+        return "[redacted]".into();
+    }
+    // credentials and query strings inside addresses
+    if let Some(i) = w.find("://") {
+        let (head, rest) = w.split_at(i + 3);
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (mut host, tail) = (rest[..end].to_string(), &rest[end..]);
+        if let Some(at) = host.rfind('@') {
+            host = format!("[redacted]{}", &host[at..]);
+        }
+        // the path of a chat webhook is itself the secret
+        let lower = host.to_ascii_lowercase();
+        if (lower.contains("hooks.slack.com") || lower.contains("discord.com") || lower.contains("api.telegram.org")) && tail.len() > 1 {
+            return format!("{head}{host}/[redacted]");
+        }
+        let tail = match tail.find('?') {
+            Some(q) => format!("{}?[redacted]", &tail[..q]),
+            None => tail.to_string(),
+        };
+        return format!("{head}{host}{tail}");
+    }
+    if let Some(i) = w.find('=') {
+        let (name, value) = (&w[..i], &w[i + 1..]);
+        if secretish_name(name) && value.len() >= 4 {
+            return format!("{name}=[redacted]");
+        }
+    }
+    // password:value and "password":"value"
+    if let Some((name, value)) = w.split_once(':') {
+        let bare = name.trim_matches(['"', '\'', '{', ',']);
+        if secretish_name(bare) && !bare.contains(['/', '.', '-']) && value.trim_matches(['"', '\'', ',', '}']).len() >= 4 {
+            return format!("{name}:[redacted]");
+        }
+    }
+    w.to_string()
+}
+
+/// drop control and text-direction characters, then mask anything that looks like a secret value
+pub fn clean(s: &str) -> String {
+    let s: String = s
+        .chars()
+        .map(|c| if c == '\t' { ' ' } else { c })
+        .filter(|c| !c.is_control() && !matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}' | '\u{FEFF}'))
+        .take(1500)
+        .collect();
+    if s.contains("PRIVATE KEY-----") {
+        return "[redacted private key]".into();
+    }
+    let mut out = Vec::new();
+    let mut hide_next = false;
+    for w in s.split(' ') {
+        if hide_next && w.len() >= 8 {
+            out.push("[redacted]".to_string());
+        } else {
+            out.push(redact_word(w));
+        }
+        let l = w.to_ascii_lowercase();
+        hide_next = matches!(l.as_str(), "bearer" | "--password" | "--token" | "--secret" | "password:" | "passwd:" | "token:" | "secret:" | "api_key:" | "apikey:")
+            || (l == "basic" && out.len() > 1 && out[out.len() - 2].eq_ignore_ascii_case("authorization:"));
+    }
+    out.join(" ")
+}
+
+fn read_tail(path: &Path) -> Option<String> {
+    let limit = if path.ends_with("cve-history.json") { 8 * MAX_FILE } else { MAX_FILE };
+    // a link is not followed: whoever owns the data folder must not choose what else is shown
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mut f = File::open(path).ok()?;
+    if meta.len() > limit {
+        f.seek(SeekFrom::Start(meta.len() - limit)).ok()?;
+    }
+    let mut buf = Vec::new();
+    f.take(limit).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+pub fn load(dir: &Path) -> Snapshot {
+    let mut s = from_reader(|name| {
+        let p = dir.join(name);
+        match read_tail(&p) {
+            Some(t) => Ok(Some(t)),
+            // "not there" is fine; anything else (usually permissions) must be shown
+            None => match std::fs::symlink_metadata(&p) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                _ => Err(()),
+            },
+        }
+    });
+    s.not_checked.dedup();
+    if let Some(h) = &s.cve.history {
+        s.projects_running = h.entries.iter().filter(|e| e.run == "running" && e.gone.is_empty()).map(|e| (e.id.clone(), e.place.clone())).collect();
+    }
+    crate::triage::apply(&mut s, &crate::triage::path(dir), crate::server::now());
+    s
+}
+
+/// sample data built into the binary, for --demo
+pub fn demo() -> Snapshot {
+    from_reader(|name| {
+        Ok(match name {
+            "app-scan.json" => Some(include_str!("../demo/app-scan.json")),
+            "vuln-cache.txt" => Some(include_str!("../demo/vuln-cache.txt")),
+            "kev-cache.txt" => Some(include_str!("../demo/kev-cache.txt")),
+            "epss-cache.json" => Some(include_str!("../demo/epss-cache.json")),
+            "cve-history.json" => Some(include_str!("../demo/cve-history.json")),
+            "app-history.jsonl" => Some(include_str!("../demo/app-history.jsonl")),
+            "libs-findings.txt" => Some(include_str!("../demo/libs-findings.txt")),
+            "projects.json" => Some(include_str!("../demo/projects.json")),
+            "projects-history.jsonl" => Some(include_str!("../demo/projects-history.jsonl")),
+            "libs-stats.txt" => Some("npm: 214 packages from 1 source(s)"),
+            "software-findings.txt" => Some(include_str!("../demo/software-findings.txt")),
+            "software-error-state.txt" => Some(include_str!("../demo/software-error-state.txt")),
+            "alerts.log" => Some(include_str!("../demo/alerts.log")),
+            _ => None,
+        }
+        .map(str::to_string))
+    })
+}
+
+fn from_reader(read: impl Fn(&str) -> Result<Option<String>, ()>) -> Snapshot {
+    let mut s = Snapshot::default();
+    let mut unreadable = Vec::new();
+    let mut get = |name: &'static str, sources: &mut Vec<&'static str>| match read(name) {
+        Ok(Some(t)) => {
+            sources.push(name);
+            Some(t)
+        }
+        Ok(None) => None,
+        Err(()) => {
+            unreadable.push(format!("{name} could not be read (check file permissions)"));
+            None
+        }
+    };
+
+    let json = get("app-scan.json", &mut s.sources);
+    match json.as_deref().map(serde_json::from_str::<Scan>) {
+        Some(Ok(scan)) => app_from_json(&mut s, scan),
+        other => {
+            if other.is_some() {
+                s.not_checked.push("app-scan.json is damaged; showing the text results instead".into());
+            }
+            // written by Vorwatch without the JSON export: four lines per finding
+            if let Some(t) = get("app-findings.txt", &mut s.sources) {
+                app_from_text(&mut s, &t);
+            }
+        }
+    }
+    if let Some(t) = get("libs-findings.txt", &mut s.sources) {
+        libs(&mut s, &t);
+    }
+    get("libs-stats.txt", &mut s.sources);
+    if let Some(t) = get("projects.json", &mut s.sources) {
+        if !crate::projects::read(&mut s.projects, &t) {
+            s.not_checked.push("projects.json is damaged, so project results are not shown".into());
+        }
+    }
+    if let Some(t) = get("projects-history.jsonl", &mut s.sources) {
+        crate::projects::read_history(&mut s.projects, &t);
+    }
+    type Reader = fn(&mut crate::cve::Data, &str);
+    let cve_files: [(&'static str, Reader); 4] = [
+        ("system-advisories.txt", crate::cve::read_advisories),
+        ("vuln-cache.txt", crate::cve::read_os_cache),
+        ("kev-cache.txt", crate::cve::read_kev),
+        ("epss-cache.json", crate::cve::read_epss),
+    ];
+    for (name, read_into) in cve_files {
+        if let Some(t) = get(name, &mut s.sources) {
+            read_into(&mut s.cve, &t);
+        }
+    }
+    if let Some(t) = get("cve-history.json", &mut s.sources) {
+        crate::cve::read_history(&mut s.cve, &t);
+    }
+    get("software-stats.txt", &mut s.sources);
+    if let Some(t) = get("software-findings.txt", &mut s.sources) {
+        software(&mut s, &t);
+    }
+    for (file, what) in [("libs-error-state.txt", "libraries"), ("software-error-state.txt", "software"), ("app-error-state.txt", "applications")] {
+        if let Some(t) = get(file, &mut s.sources) {
+            for l in t.lines().filter(|l| !l.trim().is_empty()) {
+                let l = clean(l);
+                if !s.not_checked.iter().any(|x| x.ends_with(&l)) {
+                    s.not_checked.push(format!("{what}: {l}"));
+                }
+            }
+        }
+    }
+    if let Some(t) = get("alerts.log", &mut s.sources) {
+        let mut a: Vec<Alert> = t.lines().filter_map(alert).collect();
+        let skip = a.len().saturating_sub(MAX_ALERTS);
+        a.drain(..skip);
+        a.reverse();
+        s.alerts = a;
+    }
+    if let Some(t) = get("extra-stats.txt", &mut s.sources) {
+        for line in t.lines() {
+            let p: Vec<&str> = line.splitn(3, '\t').collect();
+            if p.len() == 3 {
+                s.posture.push((clean(p[0]), clean(p[1]), clean(p[2])));
+                if p[1] == "error" {
+                    s.not_checked.push(format!("{}: {}", clean(p[0]), clean(p[2])));
+                }
+            }
+        }
+    }
+    if let Some(t) = get("extra-findings.txt", &mut s.sources) {
+        posture(&mut s, &t);
+    }
+    if let Some(t) = get("outbound.jsonl", &mut s.sources) {
+        s.calls = t.lines().rev().filter_map(|l| serde_json::from_str::<Call>(l).ok()).take(50)
+            .map(|c| Call { time: clean(&c.time), service: clean(&c.service), to: clean(&c.to), sent: clean(&c.sent) }).collect();
+    }
+    if let Some(t) = get("app-history.jsonl", &mut s.sources) {
+        s.history = t.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    }
+    s.not_checked.extend(unreadable);
+    s.findings.sort_by(|a, b| {
+        let rank = |f: &Finding| match f.exposure.as_str() {
+            "served" => 0,
+            "public" => 1,
+            "unknown" => 2,
+            "local" => 3,
+            _ => 4,
+        };
+        (a.sev, rank(a), &a.title).cmp(&(b.sev, rank(b), &b.title))
+    });
+    s
+}
+
+fn dash(s: &str) -> String {
+    if s == "-" {
+        String::new()
+    } else {
+        clean(s)
+    }
+}
+
+fn app_from_json(s: &mut Snapshot, scan: Scan) {
+    s.scanned_at = scan.time;
+    s.admin_tested = scan.tested.admin;
+    s.extra_tier = scan.extra_tier.count;
+    for f in scan.findings {
+        s.findings.push(Finding {
+            id: crate::triage::fingerprint(&f.check, &f.place, &f.what),
+            advisories: Vec::new(),
+            package: String::new(),
+            version: String::new(),
+            source: "application",
+            check: clean(&f.check),
+            sev: Sev::parse(&f.sev),
+            title: clean(&f.what),
+            place: clean(&f.place),
+            why: clean(&f.why),
+            fix: clean(&f.fix),
+            exposure: clean(&f.exposure),
+            note: dash(&f.note),
+            tried: dash(&f.tried),
+            first: clean(&f.first),
+        });
+    }
+    for x in scan.fixed {
+        s.fixed.push(Fixed { check: clean(&x.check), place: clean(&x.place), what: clean(&x.what), fixed: clean(&x.fixed), first: clean(&x.first) });
+    }
+    for e in scan.errors {
+        s.not_checked.push(format!("{}: {}", clean(&e.check), clean(&e.message)));
+    }
+}
+
+fn app_from_text(s: &mut Snapshot, text: &str) {
+    let mut open = false;
+    for line in text.lines() {
+        if let Some((sev, rest)) = line.split_once(" APP-WATCH: ") {
+            let (check, rest) = rest.split_once(" - ").unwrap_or(("", rest));
+            let (place, what) = rest.split_once(": ").unwrap_or(("", rest));
+            open = true;
+            s.findings.push(Finding {
+                id: crate::triage::fingerprint(check, place, what),
+                advisories: Vec::new(),
+                package: String::new(),
+                version: String::new(),
+                source: "application",
+                check: clean(check),
+                sev: Sev::parse(sev),
+                title: clean(what),
+                place: clean(place),
+                why: String::new(),
+                fix: String::new(),
+                exposure: "unknown".into(),
+                note: String::new(),
+                tried: String::new(),
+                first: String::new(),
+            });
+        } else if let (true, Some(f)) = (open, s.findings.last_mut()) {
+            let t = line.trim_start();
+            if let Some(v) = t.strip_prefix("why it matters: ") {
+                f.why = clean(v);
+            } else if let Some(v) = t.strip_prefix("how to fix: ") {
+                f.fix = clean(v);
+            } else if let Some(v) = t.strip_prefix("tried: ") {
+                f.tried = dash(v);
+            }
+        }
+    }
+}
+
+/// FIND, ecosystem, name, version, advisory, severity, fixed in, where, CVEs
+fn libs(s: &mut Snapshot, text: &str) {
+    for line in text.lines() {
+        let p: Vec<&str> = line.split('\t').collect();
+        if p.len() < 8 || p[0] != "FIND" {
+            continue;
+        }
+        let cves = p.get(8).copied().unwrap_or("");
+        // a fixed version starts with a digit (or v1.2); anything else is a sentence or a blank
+        let fix = if p[6].trim_start_matches('v').starts_with(|c: char| c.is_ascii_digit()) {
+            format!("Upgrade {} to {} or later, then restart what uses it.", p[2], p[6])
+        } else {
+            format!("No fixed version is listed. Read https://osv.dev/vulnerability/{}", p[4])
+        };
+        let advisories: Vec<String> = std::iter::once(p[4]).chain(cves.split([',', ' ']).filter(|x| !x.is_empty())).map(str::to_string).collect();
+        let package = p[2].to_lowercase();
+        let fixed = if p[6].trim_start_matches('v').starts_with(|c: char| c.is_ascii_digit()) { clean(p[6]) } else { String::new() };
+        s.findings.push(Finding {
+            id: crate::triage::library_id(p[7], &package, &advisories),
+            advisories,
+            package: format!("{}:{package}", p[1]),
+            version: p[3].to_string(),
+            source: "library",
+            check: clean(p[1]),
+            sev: Sev::parse(p[5]),
+            title: clean(&format!("{} {} has {}{}", p[2], p[3], p[4], if cves.is_empty() { String::new() } else { format!(" ({cves})") })),
+            place: clean(p[7]),
+            why: "A published vulnerability affects the installed version of this library.".into(),
+            fix: clean(&fix),
+            exposure: "unknown".into(),
+            note: String::new(),
+            tried: String::new(),
+            first: String::new(),
+        });
+        if let Some(f) = s.findings.last() {
+            s.cve.fixed.insert(f.key(), (fixed, clean(p[2])));
+        }
+    }
+}
+
+fn software(s: &mut Snapshot, text: &str) {
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let (kind, msg) = line.split_once(": ").unwrap_or(("SOFTWARE", line));
+        let (title, fix) = msg.split_once(" - ").unwrap_or((msg, "Upgrade to a supported release."));
+        s.findings.push(Finding {
+            id: crate::triage::fingerprint(kind, "this server", title),
+            advisories: Vec::new(),
+            package: String::new(),
+            version: String::new(),
+            source: "software",
+            check: clean(kind),
+            sev: if msg.contains("out of support") { Sev::High } else { Sev::Medium },
+            title: clean(title),
+            place: "this server".into(),
+            why: "Old releases stop getting security fixes.".into(),
+            fix: clean(fix),
+            exposure: "unknown".into(),
+            note: String::new(),
+            tried: String::new(),
+            first: String::new(),
+        });
+    }
+}
+
+/// group, check, severity, where, what, why, fix
+fn posture(s: &mut Snapshot, text: &str) {
+    for line in text.lines() {
+        let p: Vec<&str> = line.split('\t').collect();
+        if p.len() < 7 {
+            continue;
+        }
+        s.findings.push(Finding {
+            id: crate::triage::fingerprint(p[1], p[3], p[4]),
+            advisories: Vec::new(),
+            package: String::new(),
+            version: String::new(),
+            source: "posture",
+            check: clean(p[0]),
+            sev: Sev::parse(p[2]),
+            title: clean(p[4]),
+            place: clean(p[3]),
+            why: clean(p[5]),
+            fix: clean(p[6]),
+            exposure: "unknown".into(),
+            note: String::new(),
+            tried: String::new(),
+            first: String::new(),
+        });
+    }
+}
+
+/// "[2026-12-23 10:00:00 UTC] ALERT: message [T1190]"
+fn alert(line: &str) -> Option<Alert> {
+    let (time, msg) = line.strip_prefix('[')?.split_once("] ALERT: ")?;
+    let has = |w: &[&str]| w.iter().any(|x| msg.contains(x));
+    let sev = if has(&["threat blocklist", "KNOWN-BAD IP", "Critical file hash", "Rootkit scan", "Known Exploited", "ROOTKIT-SIGNS", "(CRITICAL)"]) {
+        Sev::Critical
+    } else if msg.starts_with("APP-WATCH") || has(&["(HIGH)", "-SCAN-ERROR", "Path-scanning", "EXPOSURE-WATCH"]) {
+        Sev::High
+    } else {
+        Sev::Medium
+    };
+    Some(Alert { time: clean(time), message: clean(msg), sev })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demo_loads_every_source() {
+        let s = demo();
+        assert!(s.findings.iter().any(|f| f.source == "application" && f.exposure == "served"));
+        assert!(s.findings.iter().any(|f| f.source == "library" && f.sev == Sev::Critical));
+        assert!(s.findings.iter().any(|f| f.source == "software"));
+        assert!(!s.fixed.is_empty() && !s.alerts.is_empty() && !s.history.is_empty() && !s.not_checked.is_empty());
+        assert_eq!(s.findings[0].sev, Sev::Critical);
+    }
+
+    #[test]
+    fn text_results_are_read_when_there_is_no_json() {
+        let s = from_reader(|n| {
+            Ok((n == "app-findings.txt").then(|| {
+                "HIGH APP-WATCH: files - /var/www/a.sql: database dump in a web folder\r\n      why it matters: anyone can fetch it\r\n      how to fix: move it\r\n      tried: -\r\n".to_string()
+            }))
+        });
+        let f = &s.findings[0];
+        assert_eq!((f.place.as_str(), f.fix.as_str(), f.tried.as_str()), ("/var/www/a.sql", "move it", ""));
+    }
+
+    #[test]
+    fn secrets_are_masked() {
+        for bad in [
+            "remote https://bob:hunter2pass@github.com/x.git",
+            "GET https://x.test/a?token=hunter2pass",
+            "API_TOKEN=hunter2pass",
+            "Authorization: Bearer hunter2passhunter2",
+            "key ghp_hunter2passhunter2pass",
+            "https://hooks.slack.com/services/T0/B0/hunter2pass",
+            "password:hunter2pass",
+            "{\"password\":\"hunter2pass\"}",
+            "Password: hunter2pass",
+            "mysql --password hunter2pass",
+            "Authorization: Basic hunter2passhunter2",
+            "AUTH=ghp_hunter2passhunter2pass",
+            "123456789:hunter2passhunter2passhunter2pass",
+        ] {
+            assert!(!clean(bad).contains("hunter2"), "{bad} -> {}", clean(bad));
+        }
+        assert_eq!(clean("process.env.STRIPE_SECRET is compared"), "process.env.STRIPE_SECRET is compared");
+        assert_eq!(clean("TOKEN-WATCH: CF_API_TOKEN has not been rotated"), "TOKEN-WATCH: CF_API_TOKEN has not been rotated");
+        assert_eq!(clean("/srv/a/api_key.txt:1234 is readable"), "/srv/a/api_key.txt:1234 is readable");
+        assert_eq!(clean("a\u{1b}[31m\u{202e}b"), "a[31mb");
+    }
+
+    #[test]
+    fn posture_and_calls_are_read() {
+        let s = from_reader(|n| {
+            Ok(match n {
+                "extra-findings.txt" => Some("config\tdocker\tHIGH\t/srv/a/Dockerfile:3\truns as root\tw\tf\nshort\tline\n"),
+                "extra-stats.txt" => Some("config\tran\t2 files\nrepo\terror\tcould not read\ncloud\toff\tct is off\n"),
+                "outbound.jsonl" => Some("{\"time\":\"t1\",\"service\":\"kev\",\"to\":\"www.cisa.gov\",\"sent\":\"nothing\"}\nbroken\n"),
+                _ => None,
+            }
+            .map(str::to_string))
+        });
+        assert_eq!((s.findings.len(), s.findings[0].check.as_str(), s.calls.len(), s.posture.len()), (1, "config", 1, 3));
+        assert!(s.not_checked.iter().any(|m| m == "repo: could not read"));
+    }
+
+    #[test]
+    fn missing_folder_is_no_data() {
+        let s = load(Path::new("definitely-not-here"));
+        assert!(s.sources.is_empty() && s.findings.is_empty());
+    }
+}

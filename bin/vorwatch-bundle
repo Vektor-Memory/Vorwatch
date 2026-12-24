@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""vorwatch-bundle: a folder of records that helps gather evidence for an audit or a report.
+
+  vorwatch evidence bundle [--out NEW_FOLDER] [--no-sbom]
+
+It only reads what earlier checks saved, and writes the SBOM with vorwatch-sbom. It does not judge
+compliance with anything. A source that is missing is listed as not checked, never as clean.
+"""
+import csv
+import importlib.machinery
+import importlib.util
+import io
+import os
+import subprocess
+import sys
+import time
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.realpath(__file__))
+USAGE = "usage: vorwatch evidence bundle [--out NEW_FOLDER] [--no-sbom]"
+PLAN = ["id", "weakness", "source_of_finding", "affected_asset", "severity", "first_identified", "current_status",
+        "planned_action", "target_date", "owner", "milestones"]
+LOG = ["date", "event", "identifier", "component", "version", "where", "detail"]
+
+# topics are written in our own words. "checked" says how far each reference was checked.
+CIS = "name checked against the CIS public list"
+CRA = "checked against a public copy of the annex, not the Official Journal"
+NONE = "topic only; not checked against the text"
+MAP = [
+    ("vorwatch sbom", "sbom.cdx.json", "CIS Controls", "2, inventory of software", CIS),
+    ("vorwatch sbom", "sbom.cdx.json", "EU Cyber Resilience Act", "Annex I Part II(1): know and record components", CRA),
+    ("vorwatch libs, app, check", "action-plan.csv", "CIS Controls", "7, continuous vulnerability management", CIS),
+    ("vorwatch libs, app, check", "action-plan.csv", "PCI DSS", "finding and fixing known vulnerabilities", NONE),
+    ("vorwatch libs, app, check", "action-plan.csv", "EU Cyber Resilience Act", "Annex I Part II(2): fix without undue delay", CRA),
+    ("vorwatch history", "handling-log.csv", "EU Cyber Resilience Act", "vulnerability handling records", NONE),
+    ("vorwatch posture", "action-plan.csv", "CIS Controls", "4, secure configuration", CIS),
+    ("vorwatch posture", "action-plan.csv", "PCI DSS", "secure system configuration", NONE),
+    ("vorwatch check (file, port, process changes)", "handling-log.csv", "PCI DSS", "change and intrusion detection", NONE),
+    ("vorwatch check (file, port, process changes)", "handling-log.csv", "DORA", "ICT risk management: detection", NONE),
+    ("vorwatch check (alert log)", "handling-log.csv", "CIS Controls", "8, audit log management", CIS),
+    ("incident report template", "incident-report.md", "CIS Controls", "17, incident response management", CIS),
+    ("incident report template", "incident-report.md", "EU Cyber Resilience Act", "Article 14 reporting time limits",
+     "time limits checked against the European Commission's reporting page"),
+    ("incident report template", "incident-report.md", "DORA", "ICT incident management and reporting", NONE),
+]
+
+TEMPLATE = """# Incident report (template)
+
+Fill in what you know. Write "unknown" where you do not know yet.
+
+## Summary
+- Reference:
+- Reported by (name, role, contact):
+- Became aware (date and time, UTC):
+- Kind: actively exploited vulnerability / severe incident / other
+
+## What happened
+- Affected systems, products and versions:
+- Identifiers (CVE, advisory):
+- How it was noticed:
+- Personal or customer data involved:
+- Countries or users affected:
+
+## Actions
+| Time (UTC) | Action | Who |
+|---|---|---|
+
+## Cause and fix
+- Cause:
+- Corrective measure and the date it became available:
+- What users were told, and when:
+
+## Time limits to check
+For manufacturers within the EU Cyber Resilience Act (Article 14), the European Commission describes: an early
+warning within 24 hours of becoming aware, a fuller notification within 72 hours, and a final report within 14 days
+of a corrective measure being available (exploited vulnerability) or within one month of the notification (severe
+incident). Other rules (DORA, data protection, contracts) have their own limits. Confirm which apply to you.
+
+Vorwatch sends nothing to any authority.
+"""
+
+
+def load(name):
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), os.path.join(HERE, name))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+def cell(v):
+    v = "".join(c for c in str(v) if c.isprintable())[:1000]
+    return "'" + v if v[:1] in "=+-@" else v     # a spreadsheet must not run a cell as a formula
+
+
+def table(header, rows):
+    out = io.StringIO()
+    w = csv.writer(out, lineterminator="\r\n", quoting=csv.QUOTE_ALL)
+    w.writerow(header)
+    w.writerows([cell(v) for v in r] for r in rows)
+    return out.getvalue()
+
+
+def lines_of(state, name):
+    try:
+        with open(os.path.join(state, name), encoding="utf-8", errors="replace") as f:
+            return f.read().splitlines()
+    except OSError:
+        return None
+
+
+def collect(state, history):
+    """(action plan rows, handling log rows, notes on what was not there)"""
+    plan, log, gaps = [], [], []
+    try:
+        data = history.load(state)
+    except (OSError, ValueError) as e:
+        data = None
+        gaps.append("CVE history could not be read: %s" % history.clean(e))
+    if data is None:
+        gaps.append("CVE history: not checked (none saved yet; run vorwatch check)")
+    else:
+        for e in data["entries"]:
+            try:
+                log.append([e["first_seen"], "found", e["id"], e["package"], e["version"], e["place"], e["severity"]])
+                if e["status"] == "gone":
+                    log.append([e["gone"], "no longer found", e["id"], e["package"], e["version"], e["place"], ""])
+                    continue
+                command = history.fix_command(e["eco"], e["name"], e["fixed"], e["tool"])
+                action = command or ("upgrade to %s" % e["fixed"] if e["fixed"] else "")
+                plan.append([e["id"], "known vulnerability in %s %s" % (e["package"], e["version"]), e["source"] + " check",
+                             e["place"], e["severity"], e["first_seen"],
+                             "open" if e["status"] == "open" else "not checked in the last run", action, "", "", ""])
+            except (KeyError, TypeError):
+                gaps.append("CVE history: an entry was damaged and is left out")
+    posture = lines_of(state, "extra-findings.txt")
+    if posture is None:
+        gaps.append("posture findings: not checked (none saved yet; run vorwatch posture)")
+    for n, line in enumerate(posture or []):
+        p = line.split("\t")
+        if len(p) >= 6:
+            fix = p[6] if len(p) > 6 else ""
+            plan.append(["posture-%d" % (n + 1), p[4] if len(p) < 8 else "%s (%s)" % (p[4], p[7]), p[1] + " check", p[3],
+                         p[2], "", "open", fix, "", "", ""])
+    for line in lines_of(state, "extra-stats.txt") or []:
+        p = line.split("\t", 2)
+        if len(p) == 3 and p[1] in ("off", "error"):
+            gaps.append("posture %s: %s" % (p[0], p[2]))
+    alerts = lines_of(state, "alerts.log")
+    if alerts is None:
+        gaps.append("alert log: not there")
+    for line in alerts or []:
+        if line.startswith("[") and "] ALERT: " in line:
+            when, what = line[1:].split("] ALERT: ", 1)
+            log.append([when, "alert", "", "", "", "", what])
+    log.sort(key=lambda r: r[0])
+    return plan, log, gaps
+
+
+def put(folder, name, text):
+    fd = os.open(os.path.join(folder, name), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+        f.write(text)
+
+
+def sbom(folder):
+    """"" when written, else why not"""
+    out = os.path.join(folder, "sbom.cdx.json")
+    try:
+        p = subprocess.run([sys.executable, "-I", os.path.join(HERE, "vorwatch-sbom"), "--out", out, "--licences",
+                            os.path.join(folder, "licences.txt")], capture_output=True, text=True, errors="replace", timeout=900)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return str(e)[:200]
+    if not os.path.exists(out):
+        return " ".join((p.stdout + p.stderr).split())[:300] or "no file was written"
+    # the SBOM helper reports partial coverage on ERR lines
+    return "; ".join(l.replace("\t", " ") for l in p.stdout.splitlines() if l.startswith("ERR\t"))[:300]
+
+
+def main(argv):
+    if not argv or set(argv) & {"-h", "--help"}:
+        print(USAGE, file=sys.stderr)
+        return 0 if argv else 2
+    state, rest, out, with_sbom = argv[0], argv[1:], "", True
+    while rest:
+        a = rest.pop(0)
+        if a == "--no-sbom":
+            with_sbom = False
+        elif a == "--out" and rest and not rest[0].startswith("-"):
+            out = rest.pop(0)
+        else:
+            print(USAGE + ". Nothing was done.", file=sys.stderr)
+            return 2
+    out = out or "vorwatch-evidence-" + time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+    try:
+        os.mkdir(out, 0o700)     # never written into a folder that is already there
+        plan, log, gaps = collect(state, load("vorwatch-cvehistory"))
+        put(out, "action-plan.csv", table(PLAN, plan))
+        put(out, "handling-log.csv", table(LOG, log))
+        put(out, "control-map.csv", table(["vorwatch_check", "file", "framework", "topic", "how_checked"], MAP))
+        put(out, "incident-report.md", TEMPLATE)
+        why = sbom(out) if with_sbom else "left out (--no-sbom)"
+        if why:
+            gaps.append("SBOM: " + why)
+        put(out, "README.txt", "\n".join(
+            ["Vorwatch evidence bundle, made %s UTC" % time.strftime("%Y-%m-%d %H:%M", time.gmtime()), "",
+             "This helps gather evidence. It does not show compliance with CIS, PCI DSS, the EU Cyber Resilience",
+             "Act, DORA or anything else. An auditor or your own advisers decide that.",
+             "The topics in control-map.csv are our own summaries. Read the official texts.",
+             "An empty table means nothing was recorded, not that nothing is wrong.",
+             "Accepted risks and ignored findings are not applied here: see 'vorwatch evidence'.", "",
+             "Not checked or not included:"] + ["- " + "".join(c for c in g if c.isprintable()) for g in gaps or ["nothing noted"]]) + "\n")
+    except (OSError, ValueError) as e:
+        print("vorwatch: the bundle was not completed: %s" % e, file=sys.stderr)
+        return 2
+    print("Written to %s: %d action(s), %d log line(s), %d note(s) on what was not checked." % (out, len(plan), len(log), len(gaps)))
+    return 2 if gaps else 0
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # names and paths may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))
