@@ -153,7 +153,7 @@ pub(crate) fn notices(s: &Snapshot, o: &mut String, open: bool) {
         o.push_str("<section class=\"notice\"><h2>No data yet</h2><p>No Vorwatch results were found in the data folder. This does not mean the server is clean. Run <code>vorwatch check</code>, or point the dashboard at the right folder with <code>--data</code>.</p></section>");
     }
     if s.extra_tier > 0 {
-        let _ = write!(o, "<section class=\"notice\"><p>{} more result(s) in the extra tier (lower precision, not shown here). See them with <code>vorwatch app --extra-tier</code>.</p></section>", s.extra_tier);
+        let _ = write!(o, "<section class=\"notice\"><p>{} more result(s) in the extra tier (lower precision, not shown here). See them with <code>vorwatch report --extra-tier</code>.</p></section>", s.extra_tier);
     }
     if !s.not_checked.is_empty() {
         let n = s.not_checked.len();

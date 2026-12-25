@@ -605,6 +605,11 @@ fn posture(s: &mut Snapshot, text: &str) {
         if p.len() < 7 {
             continue;
         }
+        // lower precision: counted, not listed, as the command line does
+        if p.get(7).is_some_and(|n| n.starts_with("extra tier")) {
+            s.extra_tier += 1;
+            continue;
+        }
         s.findings.push(Finding {
             id: crate::triage::fingerprint(p[1], p[3], p[4]),
             advisories: Vec::new(),
@@ -687,6 +692,12 @@ mod tests {
         assert_eq!(clean("TOKEN-WATCH: CF_API_TOKEN has not been rotated"), "TOKEN-WATCH: CF_API_TOKEN has not been rotated");
         assert_eq!(clean("/srv/a/api_key.txt:1234 is readable"), "/srv/a/api_key.txt:1234 is readable");
         assert_eq!(clean("a\u{1b}[31m\u{202e}b"), "a[31mb");
+    }
+
+    #[test]
+    fn extra_tier_posture_results_are_counted_not_listed() {
+        let s = from_reader(|n| Ok((n == "extra-findings.txt").then(|| "config\tdocker\tLOW\t/srv/a:1\tx\tw\tf\textra tier\n".to_string())));
+        assert_eq!((s.findings.len(), s.extra_tier), (0, 1));
     }
 
     #[test]
