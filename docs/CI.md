@@ -31,7 +31,7 @@ None has been run on its host.
 ## Which Vorwatch runs
 
 No release of 0.17.0 is published yet. As copied, the templates fetch one commit of the public repository,
-`ae3e9628e22ba547a0080f5d6ece5421315cfe96`, and check that the checked-out commit has that hash. The job needs `git` and access to github.com.
+`abe12facd54278f3be26983a6ab46afb06467433`, and check that the checked-out commit has that hash. The job needs `git` and access to github.com.
 The pin does not move: fixes made after that commit are not in it until you change `VORWATCH_COMMIT`.
 
 | Setting | Before release (default) | After release |
@@ -64,8 +64,7 @@ These templates are separate from `vorwatch ci --setup`, which commits the helpe
 ## Library tickets (GitHub Issues)
 
 `templates/ci/github-tickets.yml` scans the lockfiles, files an issue for each HIGH or CRITICAL finding and closes it
-when a complete scan no longer reports it. Set `VORWATCH_COMMIT` to a commit that has
-`vorwatch-notify-more --from-libscan`; the pin of the scan templates is older. Private repositories only.
+when a complete scan no longer reports it. It runs the commit in `VORWATCH_COMMIT`, which pins the scanner as the scan templates do. Private repositories only.
 At most 5 new issues are filed a run, so a long list arrives over several runs.
 
 Only findings in files of the repository are filed, not packages installed on the runner.
