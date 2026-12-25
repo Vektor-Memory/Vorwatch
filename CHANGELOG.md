@@ -75,6 +75,7 @@ One release after 0.16.0. It holds the work that was numbered 0.17.0 to 0.19.0 a
   - Request history now gives the date of the last successful download. No client addresses.
 - Fewer false alerts: a plain user name (or one with an empty password) in a git URL is not a credential; missing values in code that nothing runs or serves are in the extra tier; the "more findings not listed" line stays in the tier it counts.
 
+- Secrets: the second pass now scores name and value pairs locally (weights fitted on half of Samsung CredData). On the other half precision went from 80.1% to 89.0% and recall from 37.7% to 44.8%. On five clean projects it lists 273 findings against 328 before. That other half was scored three times, with tuning in between, so it is not a clean hold-out.
 - `vorwatch posture` and the daily check also run a second secret pass (`vorwatch-secrets2`) and image, download and release integrity checks (`vorwatch-artifactscan`). Fixed token formats are reported as usual; name-and-value guesses, weaker formats and test folders are in the extra tier. Neither was measured for precision on real projects.
 - `vorwatch cloud api aws|azure|gcp|hetzner|digitalocean`: the account checks over the provider's API, no vendor tool. Off until switched on. AWS and Azure have connected live, with most rules untested on real resources; Google Cloud connects; Hetzner and DigitalOcean are not tried.
 - `vorwatch image` also reads OCI layout tars. Tried on test files only.
