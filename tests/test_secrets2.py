@@ -80,6 +80,13 @@ report("value never printed", V not in out)
 report("first pass lines left out", ".env:2" not in out)
 check("no: analytics beacon token", "a.html", "<script data-cf-beacon='{\"token\": \"%s\"}'></script>\n" % V, False)
 
+# local scoring: adds pairs the rules miss, drops weak guesses, stays in the extra tier
+report("scoring adds a pair", s2.find("a.yml", "cookie: \"%s\"\n" % V) == [(1, s2.SCORED)])
+report("scoring drops a weak guess", not s2.find("a.js", "client_secret=\"Abc123xy\"\n"))
+report("scoring skips text files", not s2.find("a.txt", "cookie: \"%s\"\n" % V))
+report("a scored value is extra tier", s2.SCORED not in s2.SURE)
+check("setting a variable in code is still a rule", "a.py", "os.environ.setdefault(\"API_TOKEN\", \"%s\")\n" % V)
+
 # schedules, units and logs that every account can read
 root = tempfile.mkdtemp(prefix="vwsys-")
 for name, text in (("etc/cron.d/job", "* * * * * root sshpass -p %s ssh x\n" % V),
