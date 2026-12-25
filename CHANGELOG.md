@@ -6,6 +6,7 @@ All notable changes to Vörwatch are documented here.
 
 - A check that did not run no longer reads as clean: `vorwatch ci` exits 3 when something was not read (`--allow-incomplete` passes it), and the report says "not checked" in place of zero.
 - Fixed: deleted secret files are found in git history, a request value sent straight back is reported, a failed rootkit scan is said and retried, and watching no critical files is a warning.
+- Fixed: secrets with a known name or shape are now masked on every alert channel, including Slack, Telegram, webhooks, email and syslog. A failed send is tried again, shown by `vorwatch status`, and no longer mutes the urgent email.
 - Fewer false alarms in the Go, PHP and Ruby "maybe" rules. A private key or written password in docs, example or test files is now LOW, so it no longer fails a HIGH gate; vendor key formats stay HIGH.
 - Fixed: setup no longer reports success when nothing is scheduled; a config or report folder you cannot use is said plainly.
 

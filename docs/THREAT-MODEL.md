@@ -33,7 +33,7 @@ A break of any of these is a bug. Please report it.
 
 1. Vorwatch's own readers never run scanned code. They read it as text or parse it.
 2. Scans have limits on time, size and depth, and should say when a limit cut a scan short. Not every helper has a time limit yet (`vorwatch reach` has none).
-3. Secrets are masked where they are shown or sent. Masking works on patterns, so a secret written in an unusual way can get through. Versions of this branch before 2026-12-25 missed forms such as `DB_PASSWORD=...`.
+3. Known secret names and token shapes are masked in what is shown or sent. Masking works on patterns: a bare secret with no name and no known prefix, or one written in an unusual way, gets through. Do not treat an alert channel as safe for secrets. Versions of this branch before 2026-12-25 missed forms such as `DB_PASSWORD=...`.
 4. Outside calls made by Vorwatch are listed (`vorwatch cloud list`) and can be switched off. Scanners you installed yourself are separate programs, and Vorwatch cannot block what they send.
 5. The config file is shell code. It is used only if it belongs to root or to the person running Vorwatch and others cannot write it.
 6. The dashboard only listens on a loopback address. Sign-in through a proxy header is off by default.
@@ -51,6 +51,7 @@ A break of any of these is a bug. Please report it.
 - Many languages use pattern rules without data-flow tracing.
 - Cloud checks and several integrations are tested on mocks only.
 - No outside security review has been done.
+- A failing alert channel is tried four times, with 26 seconds of waits plus time-outs, before the next one; several dead channels delay the urgent email.
 
 ## Reporting a problem
 Report privately: on this repository's Security tab, choose "Report a vulnerability". Please do not open a public issue for a security problem.

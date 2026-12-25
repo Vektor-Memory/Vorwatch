@@ -82,6 +82,8 @@ Everything goes to a local log. You can also send alerts to:
 
 Each needs your own key or address, and most need switching on. `vorwatch schedule` sends the full report daily, weekly, monthly, quarterly or on a cron line. `vorwatch notify --test` tests the extra channels.
 
+Known secret names and token shapes are masked before an alert is sent. A secret with no name and no known prefix is not recognised and goes through. A channel that fails is tried again and `vorwatch status` says so; several dead channels delay the urgent email.
+
 ## Dashboard and AI clients
 
 A local web dashboard shows findings, CVEs, projects, attack paths, coverage, history, reports, servers and team work. It listens on loopback only, so reach it over an SSH tunnel. It has optional team sign-in with three roles, a second factor, and sign-in through a reverse proxy.

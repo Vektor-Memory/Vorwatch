@@ -323,8 +323,42 @@ alert() {
 "
 }
 
+# Secrets are taken out of alert text before it leaves. Without python3 the text stays on this machine.
+_scrub() {   # text on stdin
+  local bin text out; text=$(cat); bin=$(_helper_bin vorwatch-cloud)
+  if [ -n "$bin" ] && command -v python3 >/dev/null 2>&1 && out=$(printf '%s' "$text" | python3 -I "$bin" scrub 2>/dev/null); then
+    printf '%s' "$out"
+  else
+    printf '%s alert line(s) not included: python3 is needed to remove secrets. Read the report on the server.' "$(printf '%s\n' "$text" | grep -c .)"
+  fi
+}
+
+# the last send of a channel, for status: "" removes the mark
+_notify_state() {
+  local f="$DIR/notify-state/$1"
+  if [ -z "$2" ]; then rm -f "$f"; return 0; fi
+  mkdir -p "$DIR/notify-state" && printf '%s %s\n' "$(date -u '+%Y-%m-%dT%H:%MZ')" "$2" > "$f"
+}
+
+# POST with curl, tried again after a dropped connection, a timeout, HTTP 429 or 5xx.
+# The curl config (it holds the secret) goes on stdin, so it does not show in the process list.
+_post() {   # <channel> <curl config> [curl args...]
+  local channel="$1" conf="$2" wait code rc; shift 2
+  for wait in 0 ${VORWATCH_RETRY_WAITS:-1 5 20}; do
+    sleep "$wait"
+    rc=0; code=$(printf '%s\n' "$conf" | curl -s --config - --max-time 15 -o /dev/null -w '%{http_code}' "$@" 2>/dev/null) || rc=$?
+    if [ "$rc" = 0 ]; then
+      case "$code" in 2*) _notify_state "$channel" ""; return 0 ;; 429|5*) ;; *) break ;; esac
+    fi
+  done
+  if [ "$rc" = 0 ]; then code="HTTP $code"; else code="curl error $rc"; fi
+  _notify_state "$channel" "$code"
+  echo "vorwatch: $channel not sent ($code)" >&2
+  return 2
+}
+
 # Sends a plain-text email via Resend's REST API. No-op (returns 1) if
-# EMAIL_TO or RESEND_EMAIL_KEY isn't configured. Never blocks or exits
+# EMAIL_TO or RESEND_EMAIL_KEY isn't configured, 2 if the send failed. Never exits
 # the script on failure -- a broken email path shouldn't take down
 # monitoring itself.
 send_email() {
@@ -333,17 +367,18 @@ send_email() {
   [ -n "$RESEND_EMAIL_KEY" ] || return 1
 
   local subject_esc body_esc to_json
-  subject_esc=$(echo -n "$subject" | json_escape)
-  body_esc=$(echo -n "$body" | json_escape)
+  subject_esc=$(printf '%s' "$subject" | _scrub | json_escape)
+  body_esc=$(printf '%s' "$body" | _scrub | json_escape)
   to_json=$(echo "$EMAIL_TO" | tr ',' '\n' | sed 's/^ *//;s/ *$//' | grep -v '^$' | awk '{printf "\"%s\",", $0}' | sed 's/,$//')
   [ -n "$to_json" ] || return 1
   _gate email || return 1
 
-  printf 'header = "Authorization: Bearer %s"\n' "$RESEND_EMAIL_KEY" | curl -s --config - -X POST https://api.resend.com/emails \
-    --max-time 15 \
+  local url=https://api.resend.com/emails
+  # a stand-in on this machine, for tests (the same rule as vorwatch-review)
+  [[ "${VORWATCH_EMAIL_API_URL:-}" =~ ^http://127\.0\.0\.1:[0-9]+/ ]] && url="$VORWATCH_EMAIL_API_URL"
+  _post email "header = \"Authorization: Bearer $RESEND_EMAIL_KEY\"" -X POST "$url" \
     -H "Content-Type: application/json" \
-    -d "{\"from\":\"$EMAIL_FROM\",\"to\":[$to_json],\"subject\":\"$subject_esc\",\"text\":\"$body_esc\"}" \
-    -f >/dev/null 2>&1
+    -d "{\"from\":\"$EMAIL_FROM\",\"to\":[$to_json],\"subject\":\"$subject_esc\",\"text\":\"$body_esc\"}"
 }
 
 # The digest with the evidence report: HTML, a plain-text part and the full report attached. Same switches as
@@ -381,7 +416,7 @@ check_urgent_and_notify() {
   local URGENT_ALSO=() extra n=0
   local IFS_OLD="$IFS"; IFS=','; for extra in ${VORWATCH_URGENT_ALSO:-}; do [ -n "$extra" ] && URGENT_ALSO+=("also$((n+=1))|$extra"); done; IFS="$IFS_OLD"
 
-  local now to_send=""
+  local now to_send="" sent_cats=()
   now=$(date +%s)
 
   local pair cat pattern matched last_sent age_h
@@ -410,13 +445,23 @@ check_urgent_and_notify() {
 
     to_send="${to_send}${matched}
 "
-    grep -v "^$cat " "$EMAIL_URGENT_STATE" 2>/dev/null > "$EMAIL_URGENT_STATE.tmp" || true
-    echo "$cat $now" >> "$EMAIL_URGENT_STATE.tmp"
-    mv "$EMAIL_URGENT_STATE.tmp" "$EMAIL_URGENT_STATE"
+    sent_cats+=("$cat")
   done
 
-  [ -n "$to_send" ] || return
-  send_email "Vorwatch URGENT - $(hostname) - possible attack activity" "$to_send"
+  [ -n "$to_send" ] || return 0
+  local rc=0
+  send_email "Vorwatch URGENT - $(hostname) - possible attack activity" "$to_send" || rc=$?
+  # the cooldown starts only once the email has gone: a failed one is tried again on the next check
+  if [ "$rc" = 0 ]; then
+    for cat in "${sent_cats[@]}"; do
+      grep -v "^$cat " "$EMAIL_URGENT_STATE" 2>/dev/null > "$EMAIL_URGENT_STATE.tmp" || true
+      echo "$cat $now" >> "$EMAIL_URGENT_STATE.tmp"
+      mv "$EMAIL_URGENT_STATE.tmp" "$EMAIL_URGENT_STATE"
+    done
+  elif [ "$rc" = 2 ]; then
+    echo "[$DATE] EMAIL-ERROR: urgent email not sent; it will be tried again on the next check" >> "$LOG"
+  fi
+  return 0
 }
 
 refresh_blocklist() {
@@ -2496,16 +2541,18 @@ check_inventory() {
 
 # also send this run's alerts to Slack, Discord or any JSON webhook
 notify_webhook() {
-  [ -n "$WEBHOOK_URL" ] && [ -n "$RUN_ALERTS" ] || return 0
-  case "$WEBHOOK_URL" in https://*) ;; *) return 0 ;; esac
+  [ -n "$WEBHOOK_URL" ] || { _notify_state webhook ""; return 0; }
+  [ -n "$RUN_ALERTS" ] || return 0
+  # plain http only to this machine
+  [[ "$WEBHOOK_URL" == https://* || "$WEBHOOK_URL" =~ ^http://127\.0\.0\.1:[0-9]+/ ]] || return 0
   local body="$RUN_ALERTS" esc
   [ "$WEBHOOK_LEVEL" = "all" ] || body=$(printf '%s' "$RUN_ALERTS" | grep -E "CRITICAL|threat blocklist|KNOWN-BAD IP|Critical file hash|Rootkit scan|Known Exploited" || true)
   [ -n "$body" ] || return 0
   # no <!channel> or link syntax from a file name or log line
-  esc=$(printf 'Vorwatch on %s\n%s' "$(hostname)" "$(printf '%s' "$body" | head -c 1500)" | tr '<>' '()' | json_escape)
+  esc=$(printf 'Vorwatch on %s\n%s' "$(hostname)" "$(printf '%s' "$body" | _scrub | head -c 1500)" | tr '<>' '()' | json_escape)
   _gate webhook || return 0
   # the address is a secret: it is passed on a pipe so it does not show in the process list
-  printf 'url = "%s"\n' "$WEBHOOK_URL" | curl -s --max-time 15 --config - -H "Content-Type: application/json" -d "{\"text\":\"$esc\",\"content\":\"$esc\",\"allowed_mentions\":{\"parse\":[]}}" >/dev/null 2>&1 || true
+  _post webhook "url = \"$WEBHOOK_URL\"" -H "Content-Type: application/json" -d "{\"text\":\"$esc\",\"content\":\"$esc\",\"allowed_mentions\":{\"parse\":[]}}" || true
 }
 
 # Slack, Telegram, a second webhook and syslog: each only when switched on or set
@@ -3578,6 +3625,10 @@ cmd_status() {
   else
     warn "No log rotation — run install.sh again, or add /etc/logrotate.d/vorwatch manually"
   fi
+  local failed_send
+  for failed_send in "$DIR"/notify-state/*; do
+    [ -f "$failed_send" ] && warn "Alerts not delivered by ${failed_send##*/}: last try $(head -c 200 "$failed_send" | tr -d '[:cntrl:]') (see $CRONLOG)"
+  done
   if [ "${VORWATCH_OFFLINE:-}" = "true" ] || _cloud is-offline >/dev/null 2>&1; then warn "Offline mode is on: no vulnerability, end-of-life or KEV lookups are made"; fi
   local gap gap_n=0 gap_max="${VORWATCH_STATUS_GAPS:-10}"
   while IFS= read -r gap; do
