@@ -124,20 +124,21 @@ def mask(code, lang):
                         out[j] = out[j + 1] = " "
                     j += 2
                     continue
-                if interp and (code.startswith("#{", j) and lang == "ruby" or code.startswith("{$", j) and lang == "php"):
-                    depth, k = 0, j + (1 if lang == "ruby" else 0)
+                if interp and (code.startswith("#{", j) and lang == "ruby" or code.startswith("{$", j) and lang == "php"
+                               or code.startswith("${", j) and lang == "kotlin"):
+                    depth, k = 0, j + (1 if lang != "php" else 0)
                     while k < n:
                         depth += {"{": 1, "}": -1}.get(code[k], 0)
                         k += 1
                         if not depth:
                             break
-                    inside = code[j + 2:k - 1] if lang == "ruby" else code[j + 1:k - 1]
-                    at = j + 2 if lang == "ruby" else j + 1
+                    inside = code[j + 2:k - 1] if lang != "php" else code[j + 1:k - 1]
+                    at = j + 2 if lang != "php" else j + 1
                     out[at:at + len(inside)] = mask(inside, lang)     # a fixed string in there is not a name
                     j = k
                     continue
-                if interp and lang == "php" and code[j] == "$":
-                    m = re.compile(r"\$\w+(?:\[[^\]\n]*\]|->\w+)*").match(code, j)
+                if interp and lang in ("php", "kotlin") and code[j] == "$":
+                    m = re.compile(r"\$\w+(?:\[[^\]\n]*\]|->\w+)*" if lang == "php" else r"\$[A-Za-z_]\w*").match(code, j)
                     if m:
                         j = m.end()
                         continue
@@ -313,6 +314,8 @@ class Unit:
         self.body = []                             # [(line, indent, code, masked)]
         self.env, self.depth, self.returns = {}, {}, FIXED_VALUE
         self.cls, self.types, self.tables = "", {}, set()
+        self.closures = []                         # [(line of the body it comes before, closure unit, names it takes)]
+        self.taken = {}                            # a closure: what those names held where it was written
 
 
 class Reader:
@@ -334,7 +337,10 @@ class Reader:
                 current = self.units[0]
             head = lang.parameters(self, code, masked)
             if head is not None:
-                current = Unit(head[0], head[1])
+                outer, current = current, Unit(head[0], head[1])
+                use = lang.name == "php" and head[0] == "{closure}" and re.search(r"\)\s*use\s*\(([^()]*)\)", masked)
+                if use:
+                    outer.closures.append((len(outer.body), current, re.findall(r"\$\w+", use.group(1))))
                 inside = [c[1] for c in classes if c[0] < indent]
                 current.cls = inside[-1] if inside else ""
                 closes = indent
@@ -586,7 +592,7 @@ class Reader:
                 after = code[m.end():]
                 # "!" directly before the check, possibly with its receiver in between
                 negated = bool(re.search(r"!\s*(?:(?:%[wi])?\[[^\]\n]*\]\.?|[\w:$>\-]+\.?|\(\s*)?$", before)) \
-                    or bool(re.search(r"(?:^|\s)unless\s", before)) or "!~" in m.group(0) \
+                    or bool(re.search(r"(?:^|\s)unless\s", before)) or "!~" in m.group(0) or " !in " in m.group(0) \
                     or bool(re.match(r"[^;{&|]*?(?:===?\s*(?:false|0)\b|!==?\s*(?:true|1)\b)", after))
                 if m.groupdict().get("ok"):
                     negated = bool(re.search(r"!\s*%s\b" % m.group("ok"), code))
@@ -598,6 +604,8 @@ class Reader:
     def run_unit(self, unit, params=None, fields=None):
         lang = self.lang
         unit.env = dict(unit.params if params is None else params)
+        if params is None:
+            unit.env.update(unit.taken)
         seeds = dict(self.fields.get(unit.cls, {}))
         seeds.update(fields or {})
         for name, v in seeds.items():
@@ -607,11 +615,13 @@ class Reader:
         unit.depth, unit.types, unit.tables = {}, {}, set()
         unit.returns = FIXED_VALUE
         branched = set()
+        empty = set()              # names that began as an empty list or table
         held = []                  # (indent, name, value) for checks that hold inside a block or a line only
         body = unit.body
         for at, (line, indent, code, masked) in enumerate(body):
             while held and indent <= held[-1][0]:
                 release(unit, held.pop())
+            self.take(unit, at)
             if re.match(r"\s*\}?\s*(?:else|elsif|elseif|case|default|when)\b", masked):
                 branched = set(unit.env)
             for name, cats, negated in self.checks(code):
@@ -661,6 +671,15 @@ class Reader:
                         unit.tables.add(name)
                     elif not adds:
                         unit.tables.discard(name)
+                    if not adds:
+                        if re.match(r"\s*(?:\[\s*\]|\{\s*\}|array\(\s*\)|Hash\.new\b)\s*;?\s*$", vmask):
+                            empty.add(name)
+                        else:
+                            empty.discard(name)
+                    elif v.user and name in empty:
+                        unit.tables.discard(name)      # input was stored in it: no longer a table of the program
+                    if not adds and old is not None and old.user and self.one_branch(body, at, name, vmask):
+                        v = old | v                    # the other way through keeps the old value
                     if adds:
                         joined = (old or FIXED_VALUE) | v
                         if '"' in code or "'" in code or "`" in code or (old and old.built):
@@ -681,6 +700,32 @@ class Reader:
                 release(unit, held.pop())      # a check written on one line holds for that line
         while held:
             release(unit, held.pop())
+        self.take(unit, len(body))
+
+    def take(self, unit, at):
+        for where, closure, names in unit.closures:
+            if where == at:
+                closure.taken = {n: unit.env[n] for n in names if n in unit.env}
+
+    def one_branch(self, body, at, name, vmask):
+        """x = clean(x) under a condition on something else, written on one line, with no else"""
+        masked = body[at][3]
+        own = r"(?<![\w$@])%s(?!\w)" % re.escape(name)
+        if self.lang.name == "ruby":
+            m = re.match(r"(.*?\S)\s+(?:if|unless)\s+(.+)$", vmask)
+            if not m or re.match(r"(?:if|unless|case)\b", vmask):
+                return False
+            value, condition = m.group(1), m.group(2)
+        elif self.lang.name == "php":
+            m = re.match(r"\s*if\s*\(", masked)
+            if not m:
+                return False
+            value, condition = vmask, masked[m.end():closing(masked, m.end() - 1)]
+            if any(re.match(r"\s*\}?\s*else", s[3]) for s in body[at + 1:at + 3]):
+                return False
+        else:
+            return False
+        return bool(re.search(own, value)) and not re.search(own, condition)
 
     def choices(self, unit, body, at):
         """the value of case or if used as a value: what the branches give, not what is tested"""

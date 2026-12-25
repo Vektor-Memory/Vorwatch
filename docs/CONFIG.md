@@ -38,7 +38,7 @@ File: `/etc/vorwatch/vorwatch.conf` (another path: `VORWATCH_CONFIG`). It is run
 | `VORWATCH_TAINT` | `true` | Follow request input across files |
 | `VORWATCH_LIB_ROOTS` | `/home /opt /srv /var/www` | Folders searched for lockfiles |
 | `VORWATCH_LIB_MIN_SEVERITY` | `HIGH` | Lowest library severity that alerts |
-| `VORWATCH_PROBE_URLS` | unset | Your sites on this machine, for `posture` |
+| `VORWATCH_PROBE_URLS` | unset | Your sites on this machine, for `posture`: one GET each plus TLS handshakes; headers, cookies, certificate and page content are checked |
 | `VORWATCH_PROBE_SITES` | unset | Sites `probe` may check |
 
 ## Opt-in checks

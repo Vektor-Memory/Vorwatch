@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
-"""vorwatch-webprobe: a passive look at your own sites on this machine: headers, cookies, TLS.
+"""vorwatch-webprobe: a passive look at your own sites on this machine: headers, cookies, TLS, page content.
 
   VORWATCH_PROBE_URLS="https://127.0.0.1/|example.com http://127.0.0.1:3000/" vorwatch-webprobe
 
 One GET per address, no redirects followed, nothing sent but the Host name. Only loopback addresses are accepted.
-Cookie values are never printed.
+Cookie values are never printed. The one answer is also read (first 256 KB) for plain HTTP content on HTTPS pages,
+outside scripts without integrity, password forms sent in the clear, directory listings and error traces. Nothing
+it links to is fetched. With "|host" set, the certificate must name that host.
 
 VORWATCH_PROBE_ACTIVE=true also asks each listed address a few more GET questions: open redirect, cross-origin
 trust, unescaped echo of an inert marker, and debug endpoints. Redirects are never followed, at most 30 requests
 per address, VORWATCH_PROBE_DELAY seconds apart (0.5; not under 0.1); it stops on "429". Use it only on your own
 apps: an app that changes data on GET would still do so.
 """
+import html.parser
 import http.client
 import http.server
+import ipaddress
 import socket
 import ssl
 import tempfile
@@ -55,6 +59,25 @@ def judge(headers, https):
         yield "LOW", "the Server header shows a version", "attackers pick exploits by version", "hide the version"
     if "x-powered-by" in h:
         yield "LOW", "the X-Powered-By header names the software", "it helps an attacker choose", "remove the header"
+    age = re.search(r"(?i)max-age\s*=\s*\"?(\d+)", h.get("strict-transport-security", ""))
+    if https and "strict-transport-security" in h and (not age or int(age.group(1)) < 15552000):
+        yield "LOW", "Strict-Transport-Security lasts under 180 days", "the protection soon lapses between visits", "set max-age=31536000"
+    policy = {}
+    for part in h.get("content-security-policy", "").lower().split(";"):
+        words = part.split()
+        if words:
+            policy.setdefault(words[0], words[1:])
+    scripts = policy.get("script-src", policy.get("default-src", []))
+    if "text/html" in h.get("content-type", "") and (
+            "*" in scripts or ("'unsafe-inline'" in scripts and not any(w.startswith(("'nonce-", "'sha")) for w in scripts))):
+        yield "LOW", "the Content-Security-Policy still lets injected scripts run", "the policy gives little protection", \
+            "remove 'unsafe-inline' and * from script-src"
+    if h.get("referrer-policy", "").split(",")[-1].strip().lower() == "unsafe-url":
+        yield "LOW", "Referrer-Policy sends full addresses to other sites", "tokens in addresses can leak", "use strict-origin-when-cross-origin"
+    if h.get("access-control-allow-origin", "").strip().lower() == "null":
+        yield "MEDIUM", "cross-origin rule trusts a null origin", "sandboxed pages from any site can read the answers", "list the allowed origins"
+    if https and h.get("location", "").strip().lower().startswith("http://"):
+        yield "MEDIUM", "the HTTPS page redirects to plain HTTP", "the visit continues unprotected", "redirect to https addresses"
     if h.get("access-control-allow-origin") == "*" and h.get("access-control-allow-credentials", "").lower() == "true":
         yield "MEDIUM", "cross-origin rule allows any site with credentials", "it shows a confused access policy", "list the allowed origins"
     for k, v in headers:
@@ -65,20 +88,129 @@ def judge(headers, https):
         session = bool(re.search(r"(?i)sess|sid$|auth|token|jwt", name))
         missing = [label for label, ok in (("Secure", not https or "secure" in attrs), ("HttpOnly", "httponly" in attrs),
                                            ("SameSite", any(a.startswith("samesite=") for a in attrs))) if not ok]
+        if "samesite=none" in attrs and "secure" not in attrs:
+            yield "LOW", "cookie %s uses SameSite=None without Secure" % name, "browsers refuse it", "add Secure or use SameSite=Lax"
+        path_ok = "path=/" in attrs and not any(a.startswith("domain=") for a in attrs)
+        if (name.startswith("__Secure-") and "secure" not in attrs) or (name.startswith("__Host-") and not ("secure" in attrs and path_ok)):
+            yield "LOW", "cookie %s breaks the rules of its name prefix" % name, "browsers refuse it", "set Secure, and for __Host- Path=/ and no Domain"
         if missing:
             yield ("MEDIUM" if session else "LOW"), "cookie %s lacks %s" % (name, ", ".join(missing)), \
                 "the cookie can be stolen or sent by other sites", "set those flags on the cookie"
 
 
-def certificate_days(der):
-    """days until the certificate ends, or None when it cannot be decoded here"""
+class Page(html.parser.HTMLParser):
+    """counts only: nothing from the page is kept or printed"""
+
+    def __init__(self, https, name):
+        super().__init__(convert_charrefs=True)
+        self.https, self.name = https, name.lower()
+        self.active = self.passive = self.outside = self.clear_form = 0
+        self.form_action, self.in_form = "", False
+
+    def handle_starttag(self, tag, attrs):
+        a = {k: (v or "").strip() for k, v in attrs}
+        if tag == "form":
+            self.form_action, self.in_form = a.get("action", "").lower(), True
+        if tag == "input" and a.get("type", "").lower() == "password":
+            action = a.get("formaction", "").lower() or (self.form_action if self.in_form else "")
+            if action.startswith("http://") and not local(action):
+                self.clear_form += 1
+        rel = a.get("rel", "").lower().split()
+        src = a.get({"object": "data", "form": "action", "link": "href"}.get(tag, "src"), "")
+        if tag == "link" and not {"stylesheet", "preload", "modulepreload"} & set(rel):
+            return
+        if self.https and src.lower().startswith("http://") and not local(src):
+            if tag in ("script", "iframe", "link", "object", "embed", "form"):
+                self.active += 1
+            elif tag in ("img", "audio", "video", "source"):
+                self.passive += 1
+        if tag == "script" and "integrity" not in a and src.lower().startswith(("https://", "http://", "//")):
+            if host_of(src) not in ("", self.name) and not local(src):
+                self.outside += 1
+
+    def handle_endtag(self, tag):
+        if tag == "form":
+            self.in_form = False
+
+
+def host_of(url):
+    try:
+        return urllib.parse.urlsplit(url).hostname or ""
+    except ValueError:
+        return ""
+
+
+def local(url):
+    return host_of(url) in LOOPBACK
+
+
+def judge_page(headers, body, https, name):
+    """body: the start of the one answer already received. yields (sev, what, why, fix)"""
+    kind = next((v for k, v in headers if k.lower() == "content-type"), "").lower()
+    if "html" not in kind and "text/plain" not in kind:
+        return
+    if re.search(r"(?m)^Traceback \(most recent call last\):|<title>[^<]{0,200}// Werkzeug Debugger</title>|<b>Fatal error</b>:\s+Uncaught ", body):
+        yield "MEDIUM", "the page shows an error trace", "it shows code paths and may show secrets", "switch debug output off"
+    if "html" not in kind:
+        return
+    if re.search(r"(?i)<title>\s*(Index of /|Directory listing for /)", body):
+        yield "MEDIUM", "the address lists a folder's files", "anyone can browse what is stored there", "turn directory listing off"
+    page = Page(https, name)
+    try:
+        page.feed(body)
+    except (AssertionError, ValueError):   # the parser gives up on some broken markup
+        pass
+    if page.active:
+        yield "MEDIUM", "%d script, frame, style or form address(es) use plain HTTP on an HTTPS page" % page.active, \
+            "they can be changed on the way", "use https addresses"
+    if page.passive:
+        yield "LOW", "%d image or media address(es) use plain HTTP on an HTTPS page" % page.passive, \
+            "they can be seen and swapped on the way", "use https addresses"
+    if page.clear_form:
+        yield "HIGH", "a password form sends to a plain HTTP address", "the password can be read on the way", "send forms over https"
+    if page.outside:
+        yield "LOW", "%d script(s) from other sites have no integrity check" % page.outside, \
+            "a changed script at that site runs in your page", "add integrity and crossorigin, or serve the script yourself"
+
+
+def read_start(response, seconds, limit=262144):
+    """the start of the body; a slow or endless answer is cut, never waited out"""
+    end, got = time.monotonic() + seconds, b""
+    try:
+        while len(got) < limit and time.monotonic() < end:
+            part = response.read1(min(65536, limit - len(got)))
+            if not part:
+                break
+            got += part
+    except (OSError, http.client.HTTPException):
+        pass
+    return got.decode("utf-8", "replace")
+
+
+def names_host(info, name):
+    """True when the decoded certificate lists this host name or address"""
+    for kind, value in info.get("subjectAltName", ()):
+        if kind == "DNS":
+            v, n = value.lower(), name.lower()
+            if v == n or (v.startswith("*.") and "." in n and n.split(".", 1)[1] == v[2:]):
+                return True
+        elif kind == "IP Address":
+            try:
+                if ipaddress.ip_address(value.strip()) == ipaddress.ip_address(name):
+                    return True
+            except ValueError:
+                pass
+    return False
+
+
+def certificate_info(der):
+    """the decoded certificate, or None when it cannot be decoded here"""
     fd, path = tempfile.mkstemp(prefix="vorwatch-cert-")
     try:
         with os.fdopen(fd, "w") as f:
             f.write(ssl.DER_cert_to_PEM_cert(der))
-        info = ssl._ssl._test_decode_cert(path)  # CPython's own decoder; the standard library has no public one
-        return int((ssl.cert_time_to_seconds(info["notAfter"]) - time.time()) // 86400)
-    except (AttributeError, KeyError, ValueError, ssl.SSLError):
+        return ssl._ssl._test_decode_cert(path)  # CPython's own decoder; the standard library has no public one
+    except (AttributeError, ValueError, ssl.SSLError):
         return None
     finally:
         os.remove(path)
@@ -114,7 +246,14 @@ def probe(run, entry, timeout=8):
         try:
             if https:
                 sock = context_for().wrap_socket(sock, server_hostname=name)
-                days = certificate_days(sock.getpeercert(True))
+                info = certificate_info(sock.getpeercert(True))
+                try:
+                    days = int((ssl.cert_time_to_seconds(info["notAfter"]) - time.time()) // 86400)
+                except (KeyError, TypeError, ValueError):
+                    days = None
+                if info and host and not names_host(info, host):
+                    run.find("web", "MEDIUM", shown, "the certificate does not name the host",
+                             "visitors will see a warning", "issue a certificate for that name")
                 if days is None:
                     run.err("web", "%s: the certificate end date could not be read" % shown)
                 elif days < 14:
@@ -127,7 +266,11 @@ def probe(run, entry, timeout=8):
             conn.putheader("Host", name)
             conn.putheader("Connection", "close")
             conn.endheaders()
-            for sev, what, why, fix in judge(conn.getresponse().getheaders(), https):
+            response = conn.getresponse()
+            headers = response.getheaders()
+            found = list(judge(headers, https))
+            found += judge_page(headers, read_start(response, timeout), https, name)
+            for sev, what, why, fix in found:
                 run.find("web", sev, shown, what, why, fix)
         finally:
             sock.close()

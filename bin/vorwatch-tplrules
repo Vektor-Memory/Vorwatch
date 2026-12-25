@@ -5,11 +5,19 @@ Written from the AWS CloudFormation and Azure resource reference documentation (
 A value that is computed (Ref, Fn::*, [parameters()], a Bicep expression) is not known and is not reported.
 Helm: values.yaml is applied to plain {{ .Values.x }}, "toYaml .Values.x" and "if .Values.x"; other template logic
 is not run, so settings built by helpers are not seen.
+Optionally a helm you installed renders the whole chart too (Linux): set VORWATCH_HELM to its full path and
+VORWATCH_HELM_SHA256 to the checksum of that file. It runs on a copy of the chart, with no network and limits.
 """
+import hashlib
 import json
 import os
 import re
+import shutil
+import signal
+import stat
+import subprocess
 import sys
+import tempfile
 
 sys.dont_write_bytecode = True
 
@@ -498,6 +506,115 @@ def helm(text, rules, path):
         if found not in seen:
             seen.add(found)
             yield found
+
+
+# ------------------------------------------------------------ optional: render with an installed helm
+HELM_FILES, HELM_BYTES, HELM_OUTPUT, HELM_BINARY, HELM_SECONDS = 2000, 20000000, 5000000, 300000000, 30
+
+
+def _plain(path, limit):
+    """the bytes of a plain file that is not a link, at most limit of them"""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise ValueError("it holds something that is not a plain file")
+        data = f.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("it is too large")
+    return data
+
+
+def helm_copy(chart, target):
+    """copy the chart, refusing links and packed subcharts; returns the files copied, relative to the chart"""
+    copied, total, seen = set(), 0, 0
+
+    def failed(e):
+        raise ValueError("a folder in it could not be read")
+    if os.path.islink(chart):
+        raise ValueError("the chart folder is a link")
+    for folder, dirs, files in os.walk(chart, onerror=failed):
+        for name in dirs + files:
+            if os.path.islink(os.path.join(folder, name)):
+                raise ValueError("it holds a link, which helm would follow out of the chart")
+        rel = os.path.relpath(folder, chart)
+        os.makedirs(os.path.join(target, rel), exist_ok=True)
+        seen += len(dirs) + len(files)
+        if seen > HELM_FILES:
+            raise ValueError("it holds too many files")
+        for name in files:
+            if name.lower().endswith((".tgz", ".tar.gz", ".tar", ".zip")):
+                raise ValueError("it holds a packed archive")
+            data = _plain(os.path.join(folder, name), HELM_BYTES - total)
+            total += len(data)
+            with open(os.path.join(target, rel, name), "wb") as f:
+                f.write(data)
+            copied.add(os.path.normpath(os.path.join(rel, name)).replace(os.sep, "/"))
+    return copied
+
+
+def helm_limits():
+    import resource
+    for what, value in ((resource.RLIMIT_CPU, HELM_SECONDS), (resource.RLIMIT_DATA, 1 << 30),
+                        (resource.RLIMIT_FSIZE, HELM_OUTPUT), (resource.RLIMIT_CORE, 0)):
+        hard = resource.getrlimit(what)[1]
+        value = value if hard == resource.RLIM_INFINITY else min(value, hard)
+        resource.setrlimit(what, (value, value))
+
+
+def helm_wanted():
+    return bool(os.environ.get("VORWATCH_HELM"))
+
+
+def helm_render(chart):
+    """{template path relative to the chart: rendered text}. ValueError says why the chart was not rendered."""
+    helm_path, want = os.environ.get("VORWATCH_HELM", ""), os.environ.get("VORWATCH_HELM_SHA256", "").strip().lower()
+    if not os.path.isabs(helm_path):
+        raise ValueError("VORWATCH_HELM is not a full path")
+    if not re.match(r"^[0-9a-f]{64}$", want):
+        raise ValueError("VORWATCH_HELM_SHA256 is not set to a SHA-256 checksum")
+    unshare = next((p for p in ("/usr/bin/unshare", "/bin/unshare") if os.path.isfile(p)), "")
+    if os.name != "posix" or not unshare:
+        raise ValueError("the network cannot be cut off on this system, so helm was not run")
+    with tempfile.TemporaryDirectory(prefix="vorwatch-helm-") as top:
+        try:
+            binary = _plain(os.path.realpath(helm_path), HELM_BINARY)
+        except OSError:
+            raise ValueError("VORWATCH_HELM could not be read")
+        if hashlib.sha256(binary).hexdigest() != want:
+            raise ValueError("the checksum of VORWATCH_HELM does not match, so it was not run")
+        program, copy, out, err = (os.path.join(top, n) for n in ("helm", "chart", "out", "err"))
+        with open(program, "wb") as f:       # the bytes that were checked are the bytes that run
+            f.write(binary)
+        os.chmod(program, 0o700)
+        try:
+            copied = helm_copy(chart, copy)
+        except OSError:
+            raise ValueError("a file in it could not be copied")
+        env = {"PATH": "", "HOME": top, "KUBECONFIG": os.devnull, "TMPDIR": top, "HELM_CACHE_HOME": top + "/cache",
+               "HELM_CONFIG_HOME": top + "/config", "HELM_DATA_HOME": top + "/data", "HELM_PLUGINS": top + "/plugins"}
+        with open(out, "wb") as o, open(err, "wb") as e:
+            run = subprocess.Popen([unshare, "-rn", "--", program, "template", "vorwatch", copy], stdin=subprocess.DEVNULL,
+                                   stdout=o, stderr=e, env=env, cwd=top, start_new_session=True, preexec_fn=helm_limits)
+            try:
+                code = run.wait(timeout=HELM_SECONDS)
+            except subprocess.TimeoutExpired:
+                raise ValueError("helm did not finish in %d seconds" % HELM_SECONDS)
+            finally:
+                try:
+                    os.killpg(run.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                run.wait()
+        if code:
+            raise ValueError("helm could not render it, or the network could not be cut off (exit %d)" % code)
+        text = _plain(out, HELM_OUTPUT).decode("utf-8", "replace")
+    got = {}
+    for part in re.split(r"(?m)^---[ \t]*$", text):
+        m = re.match(r"\s*# Source: [^/\n]+/([^\n]+)", part)
+        name = m.group(1).strip() if m else ""
+        name = name if name in copied else "Chart.yaml"    # a template cannot name a file that is not in the chart
+        got[name] = got.get(name, "") + "---\n" + part.strip("\n") + "\n"
+    return got
 
 
 def kind_of(path, name, read):

@@ -10,6 +10,26 @@ vorwatch rules run my-rules.json /srv/app
 `rules test` runs each rule on its own examples. It ends with 0 when all pass, 1 when one fails, 2 when the file cannot be read.
 `rules run` prints one `FIND` line per match. Start from [custom-rules-example.json](custom-rules-example.json).
 
+## Starter library
+
+`starter.json` holds 15 rules for Python, JavaScript, Go, PHP, Ruby, Java, C# and C, each with a sample that must be found and one that must not. An install puts it in `/usr/local/share/vorwatch/rules/`; in a copy of this project it is `rules/starter.json`. Nothing uses it until you name it.
+
+```
+vorwatch rules test /usr/local/share/vorwatch/rules/starter.json
+vorwatch rules run /usr/local/share/vorwatch/rules/starter.json /srv/app
+```
+
+Copy it before editing: an upgrade replaces it. Some rules overlap built-in checks, so a line can be listed twice.
+
+## Your own data-flow records
+
+`vorwatch userflow` (sources, sinks and sanitisers) is tested with small samples in JavaScript, Go, Ruby and PHP. It follows values, not every path:
+
+- a list or table is one value: input stored under one key counts for every key
+- a value cleaned under an `if` still counts when the `if` tests something else and has no `else`
+
+No result is not proof of safety.
+
 ## A rule
 
 | Key | Meaning |
