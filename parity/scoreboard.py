@@ -56,6 +56,10 @@ def sh(args, env=None, timeout=600, cwd=None, stdin=None, ok=None):
     return r.returncode, r.stdout
 
 
+class Narrow(Exception):
+    """it ran, but with a fault that keeps the row at basic"""
+
+
 class Box:
     """a private folder with its own data, settings and switches"""
 
@@ -97,8 +101,9 @@ def library_scan(b):
     bom = {"bomFormat": "CycloneDX", "specVersion": "1.5",
            "components": [{"type": "library", "name": "django", "version": "2.0.0", "purl": "pkg:pypi/django@2.0.0"}]}
     out = b.vw("libs", "--sbom", b.put("bom.json", json.dumps(bom)), ok=(0, 1))[1]
-    need("FIND" in out, "no advisory came back for an old django")
-    return "%d finding lines for an old django" % out.count("FIND")
+    found = sum(int(n) for n in re.findall(r"(?m)^total \S+: (\d+)", out))
+    need(found, "no advisory came back for an old django")
+    return "%d advisories for an old django, live" % found
 
 
 def licence_online(b):
@@ -194,8 +199,10 @@ def images(b):
 
 def registry_pull(b):
     b.on("registry-pull")
-    out = b.vw("image", "--pull", "alpine:3.19", "--list")[1]
-    need("musl" in out, "the pulled image gave no package list")
+    rc, out = b.vw("image", "--pull", "alpine:3.19", "--list", ok=(0, 2))
+    need("musl" in out and not re.search(r"(?m)^ERR", out), "the pulled image gave no clean package list")
+    if rc:
+        raise Narrow("real pull works, but the command ends with 2 (not checked) even on success")
     return "real pull of a public image"
 
 
@@ -223,7 +230,7 @@ def server_checks(b):
     os.rmdir(work)
     out = sh(["sudo", "bash", os.path.join(ROOT, "tests", "linux-e2e.sh"), "--sandbox", work, "--new", ROOT],
              ok=(0,), timeout=1200)[1]
-    tail = re.findall(r"(\d+) passed, (\d+) failed, (\d+) skipped", out)
+    tail = re.findall(r"passed (\d+), failed (\d+), skipped (\d+)", out)
     need(tail and tail[-1][1] == "0", "the end-to-end run did not report zero failures")
     return "root end-to-end run: %s passed, %s failed, %s skipped" % tail[-1]
 
@@ -293,7 +300,8 @@ def sso_proxy(b):
     if not shutil.which("nginx"):
         sh(["sudo", "apt-get", "install", "-y", "-q", "nginx"], ok=(0,))
     data = b.env["VORWATCH_DIR"]
-    sh([ui, "user", "add", "ada", "--role", "viewer", "--data", data], stdin=secrets.token_hex(16) + "\n", ok=(0,))
+    for name, role in (("root-admin", "admin"), ("ada", "viewer")):   # the first user must be an admin
+        sh([ui, "user", "add", name, "--role", role, "--data", data], stdin=secrets.token_hex(16) + "\n", ok=(0,))
     shared = secrets.token_hex(20)
     app = subprocess.Popen([ui, "--data", data, "--port", "7878", "--allow-host", "localhost:8088"],
                            env=dict(b.env, VORWATCH_UI_PROXY_HEADER="X-Remote-User", VORWATCH_UI_PROXY_SECRET=shared),
@@ -479,6 +487,7 @@ def main():
     only = sys.argv[2].split(",") if sys.argv[1:2] == ["--only"] else None
     for name in os.listdir(BIN):
         os.chmod(os.path.join(BIN, name), 0o755)
+    os.chmod(os.path.join(ROOT, "tests", "fake_cli.py"), 0o755)
     results, broken = [], False
     for rid, title, best, wanted, tests, live in ROWS:
         if only and rid not in only:
@@ -492,6 +501,8 @@ def main():
             try:
                 note = live(Box())
                 why = wanted + ("; " if wanted else "") + note
+            except Narrow as e:
+                grade, why = B, str(e)
             except Exception as e:   # anything unexpected is a row that did not pass, never a pass
                 grade = P if best != M else M
                 why = "live check failed: %s" % (e if isinstance(e, Failed) else type(e).__name__)
