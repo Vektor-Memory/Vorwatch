@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""vorwatch-reach: say whether the app's own code imports a vulnerable package.
+
+Usage: vorwatch-libscan | vorwatch-reach
+Every input line is passed through unchanged; no finding is removed. After each Python, JavaScript, Go, Ruby or
+Java FIND line comes:   REACH  <ecosystem>  <name>  <version>  <advisory id>  <label>  <detail>
+  imported  an import of the package is in the project's own code
+  not seen  the code was read and holds no direct import (the package may still be used by another package)
+  unknown   it could not be told (no project code, unread files, dynamic loading, unclear package name)
+Go advisories that name affected packages and functions are checked at that level.
+"""
+import ast
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import sys
+
+sys.dont_write_bytecode = True
+_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-libscan")
+_loader = importlib.machinery.SourceFileLoader("vw_libscan", _path)
+libscan = importlib.util.module_from_spec(importlib.util.spec_from_loader("vw_libscan", _loader))
+_loader.exec_module(libscan)
+
+EXT = {"PyPI": (".py",), "npm": (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".vue", ".svelte"),
+       "Go": (".go",), "RubyGems": (".rb", ".rake", ".ru"), "Maven": (".java", ".kt", ".scala", ".groovy")}
+SKIP = libscan.SKIP_DIRS | {"vendor", "venv", ".venv", "env", "site-packages", "dist", "build", ".tox"}
+MAX_FILES, MAX_SOURCE = 5000, 2 * 1024 * 1024
+PY_NAMES = {"pyyaml": "yaml", "pillow": "pil", "beautifulsoup4": "bs4", "scikit-learn": "sklearn",
+            "python-dateutil": "dateutil", "pyjwt": "jwt", "python-jose": "jose", "opencv-python": "cv2",
+            "opencv-python-headless": "cv2", "pycryptodome": "crypto", "pycryptodomex": "cryptodome",
+            "djangorestframework": "rest_framework", "protobuf": "google.protobuf", "python-dotenv": "dotenv",
+            "psycopg2-binary": "psycopg2", "pymysql": "pymysql", "mysqlclient": "mysqldb", "setuptools": "setuptools",
+            "python-multipart": "multipart", "pyopenssl": "openssl", "msgpack-python": "msgpack", "gitpython": "git"}
+JAVA_NAMES = {"com.google.guava:guava": ("com.google.common",),
+              "com.fasterxml.jackson.core:jackson-databind": ("com.fasterxml.jackson.databind",),
+              "com.fasterxml.jackson.core:jackson-core": ("com.fasterxml.jackson.core",),
+              "org.apache.logging.log4j:log4j-core": ("org.apache.logging.log4j",),
+              "org.yaml:snakeyaml": ("org.yaml.snakeyaml",),
+              "commons-collections:commons-collections": ("org.apache.commons.collections",),
+              "commons-io:commons-io": ("org.apache.commons.io",),
+              "org.apache.commons:commons-text": ("org.apache.commons.text",),
+              "com.thoughtworks.xstream:xstream": ("com.thoughtworks.xstream",)}
+RUBY_NAMES = {"activesupport": "active_support", "activerecord": "active_record", "actionpack": "action_controller",
+              "actionview": "action_view", "activejob": "active_job", "actionmailer": "action_mailer",
+              "activestorage": "active_storage"}
+JS_IMPORT = re.compile(r"""(?:\brequire\s*\(\s*|\bimport\s*\(\s*|\bfrom\s+|\bimport\s+)(['"`])([^'"`\n$]+)\1""")
+JS_DYNAMIC = re.compile(r"""\b(?:require|import)\s*\(\s*(?![\s'"`)])|\b(?:require|import)\s*\(\s*`[^`]*\$\{""")
+GO_BLOCK = re.compile(r"(?ms)^import[ \t]*\(((?:(?!^import\b).){0,20000}?)^[ \t]*\)|^import[ \t]+([^(\n]+)$")
+GO_SPEC = re.compile(r'(?:([\w.]+)[ \t]+)?"([^"\n]+)"')
+RB_IMPORT = re.compile(r"""(?m)^[ \t]*require(?:_dependency)?[\s(]+['"]([^'"]+)['"]""")
+JAVA_IMPORT = re.compile(r"(?m)^[ \t]*import\s+(?:static\s+)?([\w.]+)")
+
+
+def read(path):
+    with libscan.open(path, encoding="utf-8", errors="replace") as f:
+        text = f.read(MAX_SOURCE + 1)
+    if len(text) > MAX_SOURCE:
+        raise OSError("large")
+    return text
+
+
+class Code:
+    """the imports of one project folder in one language"""
+
+    def __init__(self, root, eco):
+        self.names, self.files, self.why, self.go = set(), 0, "", []
+        for d, dirs, files in os.walk(root, onerror=lambda e: self.miss("unread folder")):
+            dirs[:] = [x for x in dirs if x not in SKIP and not os.path.islink(os.path.join(d, x))]
+            for name in files:
+                if not name.lower().endswith(EXT[eco]) or name.endswith((".min.js", ".d.ts")):
+                    continue
+                if self.files >= MAX_FILES:
+                    self.miss("too many files")
+                    return
+                self.files += 1
+                try:
+                    self.add(eco, read(os.path.join(d, name)))
+                except (OSError, SyntaxError, ValueError, RecursionError):
+                    self.miss("a source file could not be read")
+
+    def miss(self, why):
+        self.why = self.why or why
+
+    def add(self, eco, text):
+        if eco == "PyPI":
+            for node in ast.walk(ast.parse(text)):
+                if isinstance(node, ast.Import):
+                    self.names.update(a.name.lower() for a in node.names)
+                elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                    self.names.add(node.module.lower())
+                    self.names.update((node.module + "." + a.name).lower() for a in node.names)
+                elif isinstance(node, ast.Call):
+                    f = node.func
+                    if getattr(f, "id", getattr(f, "attr", "")) in ("__import__", "import_module"):
+                        arg = node.args[0] if node.args else None
+                        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                            self.names.add(arg.value.lower())
+                        else:
+                            self.miss("modules are loaded by computed name")
+        elif eco == "npm":
+            code = re.sub(r"(?m)^[ \t]*(?://|\*|/\*).*$", "", text)
+            self.names.update(m.group(2) for m in JS_IMPORT.finditer(code))
+            if JS_DYNAMIC.search(code):
+                self.miss("modules are loaded by computed name")
+        elif eco == "Go":
+            code = re.sub(r"(?s)/\*(?:(?!/\*).)*?\*/", "", re.sub(r"(?m)^[ \t]*//.*$", "", text))
+            found = {}
+            for m in GO_BLOCK.finditer(code):
+                for alias, path in GO_SPEC.findall(m.group(1) or m.group(2)):
+                    found[path] = alias
+            self.names.update(found)
+            self.go.append((found, GO_BLOCK.sub("", code)))
+        elif eco == "RubyGems":
+            self.names.update(RB_IMPORT.findall(text))
+            if "Bundler.require" in text:
+                self.miss("Bundler loads the gems")
+        else:
+            self.names.update(JAVA_IMPORT.findall(text))
+
+
+def under(names, prefix, sep):
+    return any(n == prefix or n.startswith(prefix + sep) for n in names)
+
+
+def go_alias(path):
+    parts = path.split("/")
+    last = parts[-2] if len(parts) > 1 and re.match(r"^v\d+$", parts[-1]) else parts[-1]
+    return re.sub(r"\.v\d+$", "", last).split("-")[-1]
+
+
+def go_symbols(code, path, symbols):
+    """affected functions written in files that import the package; methods are matched by method name only"""
+    hit = set()
+    for imports, body in code.go:
+        if path not in imports:
+            continue
+        alias = imports[path] or go_alias(path)
+        for symbol in symbols:
+            if "." in symbol:
+                pattern = r"\.%s\s*\(" % re.escape(symbol.split(".")[-1])
+            elif alias == ".":
+                pattern = r"(?<![\w.])%s\b" % re.escape(symbol)
+            else:
+                pattern = r"(?<![\w.])%s\.%s\b" % (re.escape(alias), re.escape(symbol))
+            if re.search(pattern, body):
+                hit.add(symbol)
+    return sorted(hit)
+
+
+def judge(eco, name, code, advisory):
+    """(label, detail) for one package in one project"""
+    if not code.files:
+        return "unknown", "no source code beside the manifest"
+    seen, detail, sure = False, "", True
+    if eco == "PyPI":
+        low = name.lower().replace("_", "-")
+        module = PY_NAMES.get(low, low.replace("-", "_"))
+        options = {module, low.replace("-", ".")}
+        if low.startswith("python-"):
+            options.add(low[7:].replace("-", "_"))
+        seen = any(under(code.names, o, ".") for o in options)
+    elif eco == "npm":
+        wanted = name[7:].replace("__", "/") if name.startswith("@types/") else name
+        seen = under(code.names, wanted, "/")
+    elif eco == "RubyGems":
+        options = {name, name.replace("-", "/"), name.replace("-", "_"), RUBY_NAMES.get(name, name)}
+        seen = any(under(code.names, o, "/") for o in options)
+    elif eco == "Maven":
+        group = name.split(":")[0]
+        prefixes = JAVA_NAMES.get(name, (group,))
+        seen = any(under(code.names, p, ".") for p in prefixes)
+        sure = name in JAVA_NAMES
+    else:
+        affected = []
+        for a in (advisory or {}).get("affected") or []:
+            if (a.get("package") or {}).get("name") == name:
+                affected += (a.get("ecosystem_specific") or {}).get("imports") or []
+        paths = {i["path"]: i.get("symbols") or [] for i in affected if isinstance(i, dict) and i.get("path")}
+        if paths:
+            used = [p for p in paths if p in code.names]
+            seen = bool(used)
+            symbols = sorted({s for p in used for s in go_symbols(code, p, paths[p])})
+            if symbols:
+                detail = "affected function seen: " + ", ".join(symbols[:5])
+            elif used and all(paths[p] for p in used):
+                detail = "affected functions not seen: " + ", ".join(used[:3])
+        elif name == "stdlib":
+            return "unknown", "the advisory names no package"
+        else:
+            seen = under(code.names, name, "/")
+    if seen:
+        return "imported", detail
+    if code.why:
+        return "unknown", code.why
+    if not sure:
+        return "unknown", "Java package name cannot be told from the library name"
+    return "not seen", ""
+
+
+def projects(wanted):
+    """{package: every manifest that lists it}; the scan itself keeps only one per package"""
+    found = {}
+    for path in libscan.walk_lockfiles():
+        try:
+            parsed = libscan.PARSERS[os.path.basename(path)](path)
+        except Exception:
+            continue
+        for key in parsed:
+            if tuple(key) in wanted:
+                found.setdefault(tuple(key), set()).add(path)
+    return found
+
+
+def label(finds, cache, listed):
+    """finds: [(eco, name, version, id, where)] -> [(eco, name, version, id, label, detail)]"""
+    codes, out = {}, []
+    for eco, name, version, vid, where in finds:
+        results = []
+        for path in sorted({where} | listed.get((eco, name, version), set())):
+            folder, base = os.path.split(path)
+            parts = path.replace("\\", "/").split("/")
+            if "node_modules" in parts or "site-packages" in parts or not os.path.isfile(path) \
+                    or not libscan.is_manifest(folder, base):
+                results.append(("unknown", "installed package, not tied to a project"))
+                continue
+            if (folder, eco) not in codes:
+                codes[(folder, eco)] = Code(folder, eco)
+            results.append(judge(eco, name, codes[(folder, eco)], cache.get(vid)))
+        best = min(results, key=lambda r: ("imported", "unknown", "not seen").index(r[0]))
+        out.append((eco, name, version, vid) + best)
+    return out
+
+
+def main():
+    lines = sys.stdin.read().splitlines()
+    finds = []
+    for line in lines:
+        f = line.split("\t")
+        if f[0] == "FIND" and len(f) >= 8 and f[1] in EXT:
+            finds.append((f[1], f[2], f[3], f[4], f[7].replace(" (found by trivy)", "")))
+    for line in lines:
+        print(line)
+    if not finds:
+        return
+    try:
+        cache = json.load(open(libscan.CACHE))
+    except Exception:
+        cache = {}
+    for row in label(finds, cache, projects({f[:3] for f in finds})):
+        print("REACH\t" + "\t".join(map(libscan.field, row)))
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdin, sys.stdout):
+        if hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    if set(sys.argv[1:]) & {"--help", "-h"}:
+        print(__doc__)
+        sys.exit(0)
+    try:
+        main()
+    except Exception as e:
+        print("ERR\tthe reachability check crashed: %s: %s" % (type(e).__name__, str(e)[:80]))

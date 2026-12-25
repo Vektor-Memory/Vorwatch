@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""vorwatch-gobin: check the module versions built into compiled Go programs against OSV.dev.
+
+Usage: vorwatch-gobin [--list] [folder or file ...]   (default: /usr/local/bin /usr/local/sbin /opt /srv /home)
+Output is the same as vorwatch-libscan (STAT, FIND, GAP, ERR, OK). --list prints the modules and asks nothing.
+"""
+import importlib.machinery
+import importlib.util
+import os
+import stat
+import sys
+
+sys.dont_write_bytecode = True
+
+
+def _load(name):
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), name)
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), path)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+image = _load("vorwatch-imagescan")   # already holds the build-info reader
+libscan = image.libscan
+MAGICS = (b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe")
+ROOTS = ["/usr/local/bin", "/usr/local/sbin", "/opt", "/srv", "/home"]
+
+
+def read_binary(path, notes):
+    """[(ecosystem, name, version, "")] of one Go program; [] for anything else"""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+        with os.fdopen(fd, "rb") as f:
+            info = os.fstat(f.fileno())
+            if stat.S_ISREG(info.st_mode) and info.st_size > image.MAX_BINARY:
+                notes.append("%s is too large and was not read" % path)
+            if not stat.S_ISREG(info.st_mode) or not 1024 <= info.st_size <= image.MAX_BINARY:
+                return []
+            head = f.read(4)
+            if head not in MAGICS and head[:2] != b"MZ":
+                return []
+            found = image.go_modules(head, f)
+    except OSError:
+        notes.append("%s could not be read" % path)
+        return []
+    if found == "old":
+        notes.append("%s was built with Go older than 1.18 and was not read" % path)
+        return []
+    return found or []
+
+
+def collect(targets, notes):
+    pk = {}
+    for target in targets:
+        if os.path.isfile(target):
+            paths = [target]
+        else:
+            paths = []
+            if not os.path.isdir(target):
+                notes.append("%s was not found" % target)
+            for d, dirs, files in os.walk(target, onerror=lambda e: notes.append("%s could not be read" % e.filename)):
+                dirs[:] = [x for x in dirs if x not in libscan.SKIP_DIRS]
+                for name in files:
+                    p = os.path.join(d, name)
+                    try:
+                        mode = os.lstat(p).st_mode
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(mode) and (mode & 0o111 or name.lower().endswith(".exe")):
+                        paths.append(p)
+        for p in paths:
+            for eco, name, version, _ in read_binary(p, notes):
+                pk.setdefault((eco, name, version), p)
+    return pk
+
+
+def main(argv):
+    if "--help" in argv or "-h" in argv:
+        print(__doc__)
+        return
+    notes = []
+    pk = collect([a for a in argv if not a.startswith("--")] or ROOTS, notes)
+    for note in notes[:20]:
+        print("GAP\t%s" % libscan.field(note))
+    if len(notes) > 20:
+        print("GAP\t%d more program(s) were not read" % (len(notes) - 20))
+    if "--list" in argv:
+        for (eco, name, version), path in sorted(pk.items()):
+            print("MOD\t%s\t%s\t%s\t%s" % tuple(map(libscan.field, (eco, name, version, path))))
+        return
+    # libscan does the matching; only its package sources are swapped for the binaries
+    libscan.walk_lockfiles = lambda notes=None: []
+    libscan.npm_global = libscan.pip_installed = lambda: {}
+    libscan.dist_infos = lambda: pk
+    libscan.trivy_added = lambda _pk: []
+    libscan.main()
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    try:
+        main(sys.argv[1:])
+    except Exception as e:
+        print("ERR\tthe Go program scan crashed: %s: %s" % (type(e).__name__, str(e)[:80]))
