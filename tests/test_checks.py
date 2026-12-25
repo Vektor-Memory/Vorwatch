@@ -38,7 +38,7 @@ with tempfile.TemporaryDirectory(prefix="vwchk-") as tmp:
             json.dump(c, f)
         return path
 
-    examples = glob.glob(os.path.join(HERE, "..", "package", "checks-examples", "*.json"))
+    examples = glob.glob(os.path.join(os.path.dirname(os.path.dirname(BIN)), "checks-examples", "*.json"))
     report("there are examples", len(examples) >= 6)
     for path in examples:
         rc, out = run("test", path)
