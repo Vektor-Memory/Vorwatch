@@ -111,8 +111,8 @@ def licence_online(b):
     b.put("app/package-lock.json", json.dumps(lock))
     # a small clean container, so the runner's own few thousand packages are not looked up as well
     said = sh(["docker", "run", "--rm", "-v", ROOT + ":/vw:ro", "-v", b.dir + ":/w", "-e", "VORWATCH_LIB_ROOTS=/w/app",
-               "-e", "VORWATCH_CLOUD_CONF=/w/cloud.conf", "-e", "VORWATCH_DIR=/w/data", "python:3.13-slim", "bash", "-c",
-               "bash /vw/bin/vorwatch cloud on licences && bash /vw/bin/vorwatch sbom --online --out /w/bom.json; chmod a+r /w/bom.json"])[1]
+               "-e", "VORWATCH_CLOUD_CONF=/tmp/cloud.conf", "-e", "VORWATCH_DIR=/tmp/data", "python:3.13-slim", "bash", "-c",
+               "bash /vw/bin/vorwatch cloud on licences && bash /vw/bin/vorwatch sbom --online --out /tmp/bom.json; cp /tmp/bom.json /w/bom.json && chmod a+r /w/bom.json"])[1]
     parts = []
     if os.path.exists(b.path("bom.json")):
         with open(b.path("bom.json")) as f:
