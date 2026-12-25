@@ -116,6 +116,15 @@ class Purge(unittest.TestCase):
         self.assertTrue(os.path.islink(link))
         self.assertTrue(os.path.isfile(os.path.join(target, "baseline.txt")))
 
+    def test_purge_keeps_a_link_written_with_a_slash(self):
+        target = self.data("vorwatch-target")
+        link = os.path.join(self.t, "vorwatch-link")
+        os.symlink(target, link)
+        for tail in ("/", "/.", "//", "/./"):
+            r = self.uninstall(link + tail, "--purge")
+            self.assertTrue(os.path.isfile(os.path.join(target, "baseline.txt")), (tail, r.stdout))
+            self.assertIn("it is a link", r.stdout, tail)
+
     def test_purge_keeps_a_folder_not_named_for_vorwatch(self):
         d = self.data("my-files")
         self.uninstall(d, "--purge")
