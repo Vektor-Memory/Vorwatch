@@ -98,6 +98,13 @@
     // links from other pages arrive as #exploitable, #area=code or #exposure=dormant
     function fromAddress() {
       var h = location.hash.slice(1), m;
+      // a long list is filtered by the server, so a link from another page asks it
+      if (byId("paged")) {
+        var ask = h === "exploitable" ? "show=now" : (m = /^area=([a-z]+)$/.exec(h)) ? "area=" + m[1]
+          : (m = /^exposure=(dormant|running|tried)$/.exec(h)) ? "show=" + m[1] : "";
+        if (ask) location.replace("/findings?" + ask);
+        return;
+      }
       if (h === "exploitable") { reset(); show = "now"; apply(); }
       else if ((m = /^area=([a-z]+)$/.exec(h)) && area) { reset(); area.value = m[1]; apply(); }
       else if ((m = /^exposure=(dormant|running|tried)$/.exec(h))) { reset(); exposure = m[1]; apply(); }

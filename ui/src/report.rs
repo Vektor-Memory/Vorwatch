@@ -73,7 +73,7 @@ pub fn model(s: &Snapshot, host: &str, now: i64, demo: bool) -> Vec<Block> {
     o.push(if actions.is_empty() { P("Nothing to act on in this data.".into()) } else { List(true, actions) });
 
     o.push(H2("Findings"));
-    for (i, f) in s.findings.iter().enumerate() {
+    for (i, f) in s.findings.iter().take(50).enumerate() {
         let (short, long) = exposure(&f.exposure);
         let mut proof = format!("{short}: {long}");
         if !f.note.is_empty() {
@@ -94,6 +94,8 @@ pub fn model(s: &Snapshot, host: &str, now: i64, demo: bool) -> Vec<Block> {
     }
     if s.findings.is_empty() {
         o.push(P("None.".into()));
+    } else if s.findings.len() > 50 {
+        o.push(P(format!("The 50 most urgent are listed above. {} more are not listed here: download the findings CSV or JSON for all of them.", s.findings.len() - 50)));
     }
 
     o.push(H2("Not checked"));
@@ -142,7 +144,8 @@ pub fn model(s: &Snapshot, host: &str, now: i64, demo: bool) -> Vec<Block> {
 fn md_text(v: &str, label: &str) -> String {
     let low = v.to_ascii_lowercase();
     if matches!(label, "Where" | "Evidence" | "Check") || ["://", "www.", "@", "mailto:"].iter().any(|x| low.contains(x)) {
-        return format!("`{}`", if v.is_empty() { "-".into() } else { v.replace('`', "'") });
+        // a pipe ends a table cell even inside a code span, and what follows would be live
+        return format!("`{}`", if v.is_empty() { "-".into() } else { v.replace('`', "'").replace('|', "\u{00A6}").replace(['\r', '\n'], " ") });
     }
     let mut o = String::new();
     let digits = v.len() - v.trim_start_matches(|c: char| c.is_ascii_digit()).len();
@@ -322,6 +325,20 @@ mod tests {
             assert!(r.contains("not a certification") && r.to_lowercase().contains("sample data") && r.contains("EXPOSED"));
         }
         assert!(t.lines().all(|l| l.chars().count() <= 78 || l.split_whitespace().count() <= 2), "{t}");
+    }
+
+    #[test]
+    fn a_pipe_cannot_break_out_of_a_table_cell() {
+        let md = markdown(&[Block::Table(vec![vec!["Finding".into()], vec!["a@b | <img src=x>".into()]])]);
+        assert!(md.contains("| `a@b \u{00A6} <img src=x>` |"), "{md}");
+    }
+
+    #[test]
+    fn a_long_report_lists_the_top_50() {
+        let mut s = demo();
+        s.findings = vec![s.findings[0].clone(); 60];
+        let t = text(&model(&s, "h", 1_798_000_000, false));
+        assert!(t.contains("50. ") && !t.contains("51. ") && t.contains("10 more are not listed"), "{t}");
     }
 
     #[test]

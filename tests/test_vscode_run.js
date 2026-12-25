@@ -31,16 +31,16 @@ const vscode = {
     findFiles: async () => [], createFileSystemWatcher: () => ({ onDidCreate: noop, onDidChange: noop, onDidDelete: noop, dispose() {} }),
     onDidChangeConfiguration: noop }
 };
-let write = true;
+let write = true, exit = null, empty = false;
 cp.execFile = (file, args, options, done) => {
   calls.push({ file, args, options });
   if (write) {
     const result = level => ({ ruleId: 'r' + level, level, message: { text: level + ' finding' },
       locations: [{ physicalLocation: { artifactLocation: { uri: 'a.py' }, region: { startLine: 2 } } }] });
     fs.writeFileSync(path.join(args[3], 'vorwatch.sarif'), JSON.stringify({ runs: [{ tool: { driver: { name: 'Vorwatch' } },
-      results: [result('note'), result('error')] }] }));
+      results: empty ? [] : [result('note'), result('error')] }] }));
   }
-  done(write ? null : new Error('boom'));
+  done(write ? exit : new Error('boom'));
 };
 const original = Module._load;
 Module._load = function (request, ...rest) { return request === 'vscode' ? vscode : original.call(this, request, ...rest); };
@@ -57,6 +57,13 @@ const extension = require('../vscode/extension.js');
   assert(!fs.existsSync(calls[0].options.cwd));                 // temporary output removed
   assert.strictEqual(status.text, 'Vorwatch: 2');
   assert.deepStrictEqual(notes.map(n => n.renderOptions.after.contentText), ['  Vorwatch: error finding (+1 more)']);
+  empty = true;
+  await commands['vorwatch.scan']();
+  assert.strictEqual(status.text, 'Vorwatch: 0 (scan clean)');
+  exit = new Error('exit 3');
+  await commands['vorwatch.scan']();
+  assert.strictEqual(status.text, 'Vorwatch: 0 (incomplete)');     // never "clean" after a failing exit
+  exit = null; empty = false;
   write = false;
   await commands['vorwatch.scan']();
   assert(status.text.endsWith('(incomplete)') && errors.pop().includes('boom'));

@@ -212,7 +212,11 @@ fi
 rm -f "$ROTATE_NEW"
 
 # what was installed, so the file watch does not report Vorwatch's own upgrade as tampering
-( sha256sum $(for f in $FILES; do echo "/usr/local/bin/$f"; done) /etc/logrotate.d/vorwatch ) > /etc/vorwatch/installed.sha256
+OWN="$(for f in $FILES; do echo "/usr/local/bin/$f"; done) /usr/local/bin/vorwatch-jsspecs.json /etc/logrotate.d/vorwatch"
+for f in "$ROTATE_RECORD" /etc/vorwatch/logrotate.suggested; do
+  if [ -f "$f" ]; then chmod 644 "$f"; OWN="$OWN $f"; fi
+done
+( sha256sum $OWN ) > /etc/vorwatch/installed.sha256
 chmod 644 /etc/vorwatch/installed.sha256
 
 if [ "$MODE" != "--defaults" ] && [ "$MODE" != "skip-conf" ]; then
@@ -236,6 +240,14 @@ command -v ss >/dev/null 2>&1 || echo "[WARN] ss is missing, so ports and connec
 command -v crontab >/dev/null 2>&1 || echo "[WARN] crontab is missing, so checks cannot be scheduled. Install cron (cronie on Fedora and Alpine-like systems)."
 
 echo
+# an upgrade: a new baseline would accept every change made since the last good one
+if [ "$MODE" = "skip-conf" ] && [ -f "$LOGROTATE_DIR/baseline.txt" ]; then
+  echo "Upgrade done. Keep your baseline. Next:"
+  echo "  sudo vorwatch check       # compare this server with what was recorded"
+  echo "  sudo vorwatch report      # read what it found"
+  echo "  sudo vorwatch status      # confirm the schedule is still set"
+  exit 0
+fi
 echo "Next steps, as root so your runs and cron share one data folder:"
 if ! grep -q '^VORWATCH_DIR=' /etc/vorwatch/vorwatch.conf 2>/dev/null; then
   echo "  echo 'VORWATCH_DIR=\"/var/lib/vorwatch\"' | sudo tee -a /etc/vorwatch/vorwatch.conf"
