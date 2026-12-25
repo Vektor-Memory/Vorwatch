@@ -73,7 +73,7 @@ class Shell(Base):
 
     def test_a_full_disk_alerts_once_until_it_has_room_again(self):
         df = 'df() { printf "h\\na b c d %s /data\\n" "$P"; }\nDISK_WARN_PCT=90\n'
-        r = self.sh(["check_disk_space"], df + "P=95%; check_disk_space; check_disk_space; "
+        r = self.sh(["_save_state", "check_disk_space"], df + "STATE_WRITE_FAILED=; P=95%; check_disk_space; check_disk_space; "
                     "P=10%; check_disk_space; P=96%; check_disk_space")
         self.assertEqual(r.stdout.count("DISK-WATCH"), 2, r.stdout + r.stderr)
 

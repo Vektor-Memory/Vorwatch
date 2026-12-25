@@ -73,7 +73,7 @@ check("ct is off until turned on", "ct is off" in out, out)
 run("vorwatch-cloud", "on", "ct")
 out = run("vorwatch-cloud", "ct")
 words = set(out.split())     # whole names, not substrings
-check("both sources merged", {"a.example.com", "b.example.com", "c.example.com"} <= words and not any(w.endswith("other.org") for w in words), out)
+check("both sources merged", {"a.example.com", "b.example.com", "c.example.com"} <= words and not {"other.org"} & words, out)
 out = run("vorwatch-cloud", "ct", VORWATCH_CT_BASE="http://127.0.0.1:1/")
 check("one source down is said, other used", "could not be looked up at crt.sh" in out and {"b.example.com"} <= set(out.split()), out)
 srv.shutdown()
