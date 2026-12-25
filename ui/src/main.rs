@@ -5,6 +5,7 @@ mod fleet;
 mod http;
 mod notify;
 mod projects;
+mod proxy;
 mod render;
 mod report;
 mod server;

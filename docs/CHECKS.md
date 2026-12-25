@@ -35,3 +35,15 @@ Every check needs `id`, `title`, `severity` (high, medium, low), `fix` and `test
 - Patterns: 200 characters, no repeat inside a repeated group, stopped after a time limit.
 - Findings give the file and line number, never the line's text.
 - The dashboard's Checks page lists and switches checks (team admin only). It cannot add them.
+
+## More cloud posture checks
+
+`vorwatch cloud aws|azure|gcp` also runs `vorwatch-cloudrules`: 106 more read-only checks (storage, network, identity, logging, encryption), using the same switches and CLI sign-in. `vorwatch-cloudrules list` shows them and `vorwatch-cloudrules commands` shows every command. Refused or unsupported calls are reported as not checked. Tested against mock answers only, not tried on live accounts.
+
+## Package behaviour
+
+`vorwatch-behave` reads installed JavaScript and Python package files for credential or environment data sent to collector addresses, decoded or obfuscated code that is run, risky install scripts and look-alike names. Package code is read, never run. These are text signs, not proof; hidden variants are missed.
+
+## Cross-file tracing
+
+Cross-file tracing also follows Python star re-exports, src/lib layouts and function aliases, and request values returned by a JavaScript helper. Limits are reported when reached.

@@ -4,6 +4,12 @@ All notable changes to Vörwatch are documented here.
 
 ## [0.17.0]
 
+- Your own code rules can also say what a match must or must not be inside, what a metavariable must contain, and match statements with others in between (docs/RULES.md).
+- 106 more read-only cloud posture checks for AWS, Azure and Google Cloud. Tested against mock answers only, not tried on live accounts.
+- Package behaviour checks: installed JavaScript and Python package files are read, never run, for signs such as secrets sent to a collector address.
+- Dashboard sign-in through your own reverse proxy (off by default; loopback only; active team members only). Not tried with a real proxy.
+- A reusable pull request review workflow to copy, and a "Scan workspace" command and inline notes in the VS Code extension. Neither has been run on GitHub or inside VS Code.
+- Cross-file tracing also follows Python star re-exports, src/lib layouts, function aliases and request values returned by a JavaScript helper.
 - Your own checks, written as data (`vorwatch checks`, docs/CHECKS.md), `vorwatch doctor`, and a Checks page in the dashboard.
 - Hardening: a scanned repository cannot run programs through its git settings or send writes through links; a config file owned by another account is not run as root. `sudo vorwatch` on an install kept in your own folder now runs as you, and `install.sh` makes root the owner of the config, readable by your group.
 - The report starts with what is open now; alert counts are labelled as alerts logged. SSH password sign-in being enabled is reported. Debian and Ubuntu get an `apt-get install --only-upgrade` command to copy. The system package check now asks about every package and reads every page of answers. On Debian and Ubuntu it asks by source package, so libraries such as libssl3 are no longer missed.

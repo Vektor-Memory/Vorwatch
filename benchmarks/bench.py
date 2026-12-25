@@ -9,6 +9,8 @@ import re, shutil, subprocess, sys, tarfile, time, urllib.request, zipfile
 from concurrent.futures import ProcessPoolExecutor
 
 sys.dont_write_bytecode = True
+# NIST's CDN refuses urllib's default agent with 403; say who we are instead.
+USER_AGENT = "vorwatch-benchmarks (+https://github.com/Vektor-Memory/Vorwatch)"
 HERE = os.path.dirname(os.path.abspath(__file__))
 RESULTS = os.path.join(HERE, "results")
 SOURCES = json.load(open(os.path.join(HERE, "sources.json"), encoding="utf-8"))
@@ -56,7 +58,9 @@ def repo(key, data, src=None):
 def download(url, digest, dest):
     if not os.path.exists(dest):
         os.makedirs(os.path.dirname(dest), exist_ok=True)
-        urllib.request.urlretrieve(url, dest + ".part")
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=60) as r, open(dest + ".part", "wb") as f:
+            shutil.copyfileobj(r, f, 1 << 20)
         os.replace(dest + ".part", dest)
     if sha(dest) != digest:
         sys.exit("checksum mismatch: " + os.path.basename(dest))
