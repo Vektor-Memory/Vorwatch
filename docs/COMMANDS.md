@@ -75,7 +75,7 @@ Entries that are gone are left out.
 | `vorwatch triage [SCAN...] [--json] [--top N] [--fail-on SEV]` | One ranked list. With no file, uses the latest results |
 | `vorwatch triage ignore ID --days N --reason "why"` | Set a finding aside for a time |
 | `vorwatch triage false-alarm ID --reason "why" [--report FILE]` | Mark a false alarm. With `--report`, also write a redacted file you can send yourself. Nothing is uploaded |
-| `vorwatch triage decide ID PACKAGE STATE --detail TEXT [--expires YYYY-MM-DD]` | Record a judgement (`not_affected`, `false_positive`, `resolved`, `accepted`, `in_triage`, `exploitable`) |
+| `vorwatch triage decide ID PACKAGE STATE [--version V] [--justification J] --detail TEXT [--expires YYYY-MM-DD]` | Record a judgement (`not_affected`, `false_positive`, `resolved`, `accepted`, `in_triage`, `exploitable`). `not_affected` needs `--justification` (run it without one to see the choices) |
 | `vorwatch triage import-vex VEX.cdx.json` | Import VEX decisions |
 | `vorwatch confirm [SCAN...] [--yes]` | Does a finding's address answer? Listed loopback sites only; `--yes` makes the requests |
 | `vorwatch opinion FILE [--number N] [--out F] [--dry-run]` | Your model's second opinion and patch, to a new file, never applied |
@@ -89,7 +89,7 @@ Entries that are gone are left out.
 | `vorwatch sarif FILE... [--base FOLDER] [--fail-on HIGH\|MEDIUM\|LOW]` | Convert findings to SARIF (writes to standard output) |
 | `vorwatch pr-comment FILE.sarif [--changed FILE] [--max N]` | Print pull-request comment text from SARIF. Posts nothing |
 | `vorwatch export json [FILE...]` / `vorwatch export syslog [FILE...]` | JSON lines, or send to syslog |
-| `vorwatch html [FILE] [--range R]` | One web page of the report |
+| `vorwatch html [FILE] [--range R]` | One web page of the report. `FILE` is the output (default `vorwatch-report.html`) and is written over |
 | `vorwatch inventory add SERVER sbom.cdx.json` | Store a server's SBOM |
 | `vorwatch inventory where NAME [--below V\|--version V]` | Where a library is used |
 | `vorwatch inventory policy RULES.json` | Check your own package rules |

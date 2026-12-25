@@ -87,7 +87,7 @@ LOCKNAMES = {"package-lock.json", "npm-shrinkwrap.json", "requirements.txt", "ya
              "Pipfile.lock", "gradle.lockfile", "packages.lock.json",
              "pom.xml", "Directory.Packages.props", "pyproject.toml", "pdm.lock", "packages.config",
              "bun.lock", "bun.lockb", "pubspec.lock", "mix.lock", "conan.lock", "Package.resolved", "pylock.toml",
-             "build.sbt.lock", "Manifest.toml"}
+             "build.sbt.lock", "Manifest.toml", "gems.locked"}
 PROJECT_FILES = (".csproj", ".fsproj", ".vbproj")
 
 
@@ -691,6 +691,17 @@ def _effective(root, path, missing, seen=()):
     return props, table, certain
 
 
+def deps_json(path):
+    """a .NET build's <app>.deps.json: the NuGet packages it was built with"""
+    pk = {}
+    with open(path, encoding="utf-8-sig") as f:
+        for key, meta in json.load(f)["libraries"].items():
+            name, _, version = key.partition("/")
+            if version and meta.get("type") == "package":
+                pk[("NuGet", name, version)] = path
+    return pk
+
+
 def pom_xml(path):
     """the dependencies a pom.xml names with a version that can be worked out from POM files (not their own dependencies)"""
     pk = {}
@@ -993,7 +1004,7 @@ GRADLE = (".gradle", ".gradle.kts")
 
 
 def is_manifest(folder, name):
-    if name in LOCKNAMES or name.endswith(PROJECT_FILES) or name.endswith(GRADLE + (".versions.toml", ".egg")):
+    if name in LOCKNAMES or name.endswith(PROJECT_FILES) or name.endswith(GRADLE + (".versions.toml", ".egg", ".deps.json")):
         return True
     if REQUIREMENTS.match(name) or name.endswith(".txt") and os.path.basename(folder) == "requirements":
         return True
@@ -1208,7 +1219,7 @@ def _pkg_info(text, path):
 
 
 OTHER_MANIFESTS = {"package.json": package_json, "setup.py": setup_py, "setup.cfg": setup_cfg, "PKG-INFO": pkg_info}
-OTHER_ENDINGS = ((PROJECT_FILES, project_file), (GRADLE, gradle_build), ((".versions.toml",), version_catalog),
+OTHER_ENDINGS = (((".deps.json",), deps_json), (PROJECT_FILES, project_file), (GRADLE, gradle_build), ((".versions.toml",), version_catalog),
                  ((".egg",), egg), ((".txt",), pypi_from_requirements))
 
 
@@ -1234,7 +1245,7 @@ PARSERS = _Parsers({
     "pom.xml": pom_xml, "Directory.Packages.props": packages_props, "pyproject.toml": pyproject,
     "package-lock.json": npm_from_lock, "npm-shrinkwrap.json": npm_from_lock,
     "requirements.txt": pypi_from_requirements, "yarn.lock": yarn_lock, "pnpm-lock.yaml": pnpm_lock,
-    "go.mod": go_mod, "Cargo.lock": cargo_lock, "composer.lock": composer_lock, "Gemfile.lock": gemfile_lock,
+    "go.mod": go_mod, "Cargo.lock": cargo_lock, "composer.lock": composer_lock, "Gemfile.lock": gemfile_lock, "gems.locked": gemfile_lock,
     "poetry.lock": poetry_like, "uv.lock": poetry_like, "Pipfile.lock": pipfile_lock,
     "gradle.lockfile": gradle_lock, "packages.lock.json": nuget_lock, "pdm.lock": poetry_like,
     "packages.config": packages_config, "bun.lock": bun_lock, "bun.lockb": bun_lockb, "pubspec.lock": pubspec_lock,
@@ -1462,7 +1473,60 @@ def trivy_added(pk):
     return [dict(v, where=os.path.join(root, v["where"])) for v in vulns if v["eco"] in ECOSYSTEMS]
 
 
+# purl type -> OSV ecosystem. Operating system packages are not matched from a purl.
+PURL_ECO = {"npm": "npm", "pypi": "PyPI", "golang": "Go", "cargo": "crates.io", "composer": "Packagist", "gem": "RubyGems",
+            "maven": "Maven", "nuget": "NuGet", "pub": "Pub", "hex": "Hex", "swift": "SwiftURL", "julia": "Julia",
+            "cran": "CRAN", "hackage": "Hackage", "conan": "ConanCenter", "cpan": "CPAN", "cocoapods": "CocoaPods"}
+
+
+def purl_package(purl):
+    """(ecosystem, name, version), or None"""
+    m = re.match(r"^pkg:([a-z]+)/([^?#]+)@([^?#@/]+)(?:[?#].*)?$", str(purl))
+    eco = m and PURL_ECO.get(m.group(1))
+    if not eco:
+        return None
+    name, version = urllib.parse.unquote(m.group(2)).strip("/"), urllib.parse.unquote(m.group(3))
+    if eco == "Maven":
+        name = name.replace("/", ":")
+    elif eco == "PyPI":
+        name = re.sub(r"[-_.]+", "-", name).lower()
+    return eco, name, version
+
+
+def sbom_packages(path):
+    """packages of a CycloneDX JSON file, nested components included; None when it cannot be used"""
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            doc = json.load(f)
+        if doc.get("bomFormat") != "CycloneDX":
+            raise ValueError("not CycloneDX JSON")
+        pk, missed, todo = {}, [], list(doc.get("components") or [])
+        while todo:
+            c = todo.pop()
+            if not isinstance(c, dict):
+                missed.append("?")
+                continue
+            todo += c.get("components") or []
+            found = purl_package(c.get("purl"))
+            if found:
+                pk[found] = path
+            elif c.get("type") != "file":
+                missed.append(str(c.get("name")))
+    except Exception as e:
+        print("ERR\tthe SBOM %s was not read (%s: %s)" % (field(path), type(e).__name__, field(e)[:60]))
+        return None
+    gap(path, missed, "component(s) with no usable package address, not checked")
+    return pk
+
+
 def main():
+    sbom = None
+    if "--sbom" in sys.argv[1:]:
+        at = sys.argv.index("--sbom")
+        if len(sys.argv) != at + 2:
+            print("ERR\tusage: --sbom FILE (CycloneDX JSON); nothing was checked")
+            return
+        sbom = sys.argv[at + 1]
     if "--system" in sys.argv[1:]:
         try:
             info = os_release()
@@ -1483,16 +1547,21 @@ def main():
 
     pk = {}
     notes = []
-    locks = walk_lockfiles(notes)
+    if sbom:
+        pk = sbom_packages(sbom)
+        if pk is None:
+            return
+    locks = [] if sbom else walk_lockfiles(notes)
     for note in notes:
         print("GAP\t%s" % note)
     for p in locks:
         pk.update(parse_file(p))
-    pk.update(npm_global())
-    pk.update(pip_installed())
-    pk.update(dist_infos())
+    if not sbom:
+        pk.update(npm_global())
+        pk.update(pip_installed())
+        pk.update(dist_infos())
 
-    theirs = trivy_added(pk)
+    theirs = [] if sbom else trivy_added(pk)
     by_eco = {}
     for (eco, name, ver), src in pk.items():
         by_eco.setdefault(eco, []).append((name, ver, src))
@@ -1501,6 +1570,8 @@ def main():
         srcs = len({s for _, _, s in by_eco.get(eco, [])})
         print("STAT\t%s\t%d\t%d source(s)" % (eco, n, srcs))
     if not pk:
+        if sbom:
+            print("ERR\tthe SBOM lists no package that can be looked up, so nothing was checked")
         return
 
     items = [(eco, name, ver, src) for (eco, name, ver), src in pk.items() if eco not in NO_ADVISORIES]

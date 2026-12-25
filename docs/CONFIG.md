@@ -86,6 +86,7 @@ Used only when the matching service is switched on. Use read-only credentials.
 | `VORWATCH_DOMAINS`, `VORWATCH_CT_KNOWN` | Domains and known names for certificate records |
 | `VORWATCH_MAIL_DOMAINS`, `VORWATCH_DKIM_SELECTORS` | Mail record checks |
 | `VORWATCH_AI_URL`, `VORWATCH_AI_MODEL`, `VORWATCH_AI_KEY` | Your model for `cloud explain` and `ai-scan` |
+| `VORWATCH_AI_TIMEOUT` | Seconds `opinion` and `cloud explain` wait for your model (default 600) |
 | `VORWATCH_AI_EFFORT` | Thinking level sent by `ai-scan` (default `low`; `none` sends nothing) |
 | `VORWATCH_AI_PRICE_IN`, `VORWATCH_AI_PRICE_OUT` | Your model's USD price per million tokens, for the `ai-scan` estimate and limit. Both are needed to send to another machine |
 | `VORWATCH_AI_STRINGS` | `keep` lets `ai-scan` send strings to another machine; recognised secrets are still removed |
@@ -113,3 +114,9 @@ All off until turned on with `vorwatch cloud on discord|teams|ntfy|pagerduty`. A
 | `VORWATCH_NOTIFY_NAME` | what to call this server |
 
 Monitoring: `vorwatch-check --dir DATA` (Nagios, Zabbix) and `vorwatch-exporter --dir DATA` (Prometheus textfile).
+
+## Setuid programs
+
+Every check looks for new setuid programs. Folders under `/home` can hold millions of files, so they are walked once a
+day (`VORWATCH_SUID_FULL_HOURS`, default 24). A new setuid file there is reported within that time; `vorwatch check --now`
+looks at once.

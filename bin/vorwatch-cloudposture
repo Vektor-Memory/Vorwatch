@@ -89,18 +89,37 @@ class Cli:
             code = re.search(r"\(([A-Za-z]+)\)|\b(AccessDenied\w*|PERMISSION_DENIED|AuthorizationFailed|UnauthorizedOperation)\b", r.stderr)
             self.run.err("cloud", "%s could not be read (%s)" % (what, (code.group(1) or code.group(2)) if code else "exit %d" % r.returncode))
             return None
+        if not r.stdout.strip() and self.provider == "aws":
+            return {}   # aws prints nothing for a setting that was never made; az and gcloud always answer
         try:
-            return json.loads(r.stdout or "[]")
+            answer = json.loads(r.stdout)
+            if answer is not None:
+                return answer
         except ValueError:
-            self.run.err("cloud", "%s did not answer with JSON" % what)
-            return None
+            pass
+        self.run.err("cloud", "%s did not answer with JSON" % what)
+        return None
+
+
+def listed(cli, run, command, key, extra=(), label="", absent=()):
+    """the list in an answer; [] with an ERR line when the answer holds none, so it never reads as clean"""
+    answer = cli.get(command, extra, label, absent)
+    if answer is None:
+        return []
+    found = (answer.get(key) if isinstance(answer, dict) else None) if key else answer
+    if isinstance(found, list):
+        return found
+    run.err("cloud", "%s answered in a shape that was not expected" % (label or command))
+    return []
 
 
 def check_aws(cli, run):
     who = cli.get("sts get-caller-identity")
     if who is None:
         return
-    account = str(who.get("Account", ""))
+    account = str(who.get("Account", "")) if isinstance(who, dict) else ""
+    if not re.match(r"^\d{12}$", account):
+        run.err("cloud", "the account id could not be read, so the account-wide S3 block was not checked")
     if re.match(r"^\d{12}$", account):
         r = cli.get("s3control get-public-access-block", ["--account-id", account], absent=("NoSuchPublicAccessBlockConfiguration",))
         if r is not None:
@@ -108,7 +127,7 @@ def check_aws(cli, run):
             if not all(c.get(k) for k in ("BlockPublicAcls", "IgnorePublicAcls", "BlockPublicPolicy", "RestrictPublicBuckets")):
                 run.find("cloud", "MEDIUM", "aws account", "S3 public access is not blocked for the whole account",
                          "one wrong bucket setting can publish your files", "turn on all four S3 Block Public Access settings")
-    buckets = (cli.get("s3api list-buckets") or {}).get("Buckets") or []
+    buckets = listed(cli, run, "s3api list-buckets", "Buckets")
     for b in buckets[:200]:
         name = str(b.get("Name", ""))
         if not re.match(r"^[a-z0-9][a-z0-9.\-]{1,61}[a-z0-9]$", name):
@@ -120,18 +139,20 @@ def check_aws(cli, run):
     if len(buckets) > 200:
         run.err("cloud", "only the first 200 buckets were checked")
     summary = (cli.get("iam get-account-summary") or {}).get("SummaryMap")
-    if summary is not None:
+    if not isinstance(summary, dict):
+        run.err("cloud", "iam get-account-summary could not be checked")
+    else:
         if not summary.get("AccountMFAEnabled"):
             run.find("cloud", "HIGH", "aws root user", "no multi-factor sign-in", "one stolen password takes the account", "turn on MFA for root")
         if summary.get("AccountAccessKeysPresent"):
             run.find("cloud", "HIGH", "aws root user", "an access key exists", "it cannot be limited", "delete the root access key")
     now = datetime.datetime.now(datetime.timezone.utc)
-    users = (cli.get("iam list-users") or {}).get("Users") or []
+    users = listed(cli, run, "iam list-users", "Users")
     for u in users[:200]:
         name = str(u.get("UserName", ""))
         if not re.match(r"^[\w+=,.@][\w+=,.@\-]{0,63}$", name):
             continue
-        for k in (cli.get("iam list-access-keys", ["--user-name", name], "keys of " + name) or {}).get("AccessKeyMetadata") or []:
+        for k in listed(cli, run, "iam list-access-keys", "AccessKeyMetadata", ["--user-name", name], "keys of " + name):
             try:
                 made = datetime.datetime.fromisoformat(str(k.get("CreateDate")).replace("Z", "+00:00"))
                 age = (now - made).days
@@ -149,7 +170,7 @@ def check_aws(cli, run):
             run.err("cloud", "a region name in VORWATCH_AWS_REGIONS is not valid")
             continue
         at, label = (["--region", region] if region else []), (region or "default region")
-        for g in (cli.get("ec2 describe-security-groups", at, "security groups, " + label) or {}).get("SecurityGroups") or []:
+        for g in listed(cli, run, "ec2 describe-security-groups", "SecurityGroups", at, "security groups, " + label):
             where = "security group %s (%s)" % (g.get("GroupId"), label)
             for p in g.get("IpPermissions") or []:
                 if not (any(x.get("CidrIp") == "0.0.0.0/0" for x in p.get("IpRanges") or []) or
@@ -161,12 +182,14 @@ def check_aws(cli, run):
                 elif proto in ("tcp", "6", "udp", "17"):
                     lo, hi = p.get("FromPort", 0), p.get("ToPort", 65535)
                     port_find(run, where, exposed(lo, hi), lo <= 1 and hi >= 65535)
-        for d in (cli.get("rds describe-db-instances", at, "databases, " + label) or {}).get("DBInstances") or []:
+        for d in listed(cli, run, "rds describe-db-instances", "DBInstances", at, "databases, " + label):
             if d.get("PubliclyAccessible"):
                 run.find("cloud", "MEDIUM", "database %s (%s)" % (d.get("DBInstanceIdentifier"), label), "it has a public address",
                          "databases should not be reachable from the internet", "turn off public accessibility")
         trails = cli.get("cloudtrail describe-trails", at, "audit trails, " + label)
-        if trails is not None and not trails.get("trailList"):
+        if trails is not None and not isinstance(trails.get("trailList") if isinstance(trails, dict) else None, list):
+            run.err("cloud", "audit trails, %s answered in a shape that was not expected" % label)
+        elif trails is not None and not trails["trailList"]:
             run.find("cloud", "MEDIUM", "aws " + label, "no CloudTrail trail", "there is no lasting record of who did what", "create a trail")
     run.stats.append("AWS: account, %d bucket(s), %d user(s), %d region(s); bucket ACLs and IAM policies were not read"
                      % (len(buckets), len(users), len(regions)))
@@ -178,7 +201,7 @@ def check_azure(cli, run):
         run.err("cloud", "VORWATCH_AZURE_SUBSCRIPTION is not valid")
         return
     sub = ["--subscription", value] if value else []
-    groups = cli.get("network nsg list", sub, "network security groups")
+    groups = listed(cli, run, "network nsg list", "", sub, "network security groups")
     for g in groups or []:
         for r in g.get("securityRules") or []:
             if str(r.get("direction")).lower() != "inbound" or str(r.get("access")).lower() != "allow":
@@ -194,7 +217,7 @@ def check_azure(cli, run):
                 if m:
                     names.update(exposed(int(m.group(1)), int(m.group(2) or m.group(1))))
             port_find(run, "nsg %s rule %s" % (g.get("name"), r.get("name")), sorted(names), everything)
-    accounts = cli.get("storage account list", sub, "storage accounts")
+    accounts = listed(cli, run, "storage account list", "", sub, "storage accounts")
     for a in accounts or []:
         where = "storage account %s" % a.get("name")
         if a.get("allowBlobPublicAccess") is not False:
@@ -204,7 +227,7 @@ def check_azure(cli, run):
             run.find("cloud", "MEDIUM", where, "plain HTTP is accepted", "data can be read on the way", "require secure transfer")
         if a.get("minimumTlsVersion") in ("TLS1_0", "TLS1_1"):
             run.find("cloud", "LOW", where, "old TLS versions are accepted", "they have known weaknesses", "set the minimum to TLS 1.2")
-    servers = cli.get("sql server list", sub, "SQL servers")
+    servers = listed(cli, run, "sql server list", "", sub, "SQL servers")
     for s in servers or []:
         if str(s.get("publicNetworkAccess")).lower() == "enabled":
             run.find("cloud", "LOW", "sql server %s" % s.get("name"), "public network access is on",
@@ -219,7 +242,7 @@ def check_gcp(cli, run):
         run.err("cloud", "set VORWATCH_GCP_PROJECT to your project id")
         return
     at = ["--project", project]
-    rules = cli.get("compute firewall-rules list", at, "firewall rules")
+    rules = listed(cli, run, "compute firewall-rules list", "", at, "firewall rules")
     for r in rules or []:
         if r.get("disabled") or r.get("direction", "INGRESS") != "INGRESS" or \
                 not set(r.get("sourceRanges") or []) & {"0.0.0.0/0", "::/0"}:
@@ -234,17 +257,20 @@ def check_gcp(cli, run):
                 if m and proto in ("tcp", "udp"):
                     names.update(exposed(int(m.group(1)), int(m.group(2) or m.group(1))))
         port_find(run, "firewall rule %s" % r.get("name"), sorted(names), everything)
-    buckets = cli.get("storage buckets list", at, "storage buckets")
+    buckets = listed(cli, run, "storage buckets list", "", at, "storage buckets")
     for b in buckets or []:
         if b.get("public_access_prevention") != "enforced":
             run.find("cloud", "LOW", "bucket %s" % b.get("name"), "public access prevention is not enforced",
                      "the bucket can be made public", "enforce public access prevention")
     policy = cli.get("projects get-iam-policy", [project], "project access policy")
+    if policy is not None and not (isinstance(policy, dict) and ("bindings" in policy or "etag" in policy)):
+        run.err("cloud", "project access policy answered in a shape that was not expected")
+        policy = None
     for binding in (policy or {}).get("bindings") or []:
         if set(binding.get("members") or []) & {"allUsers", "allAuthenticatedUsers"}:
             run.find("cloud", "HIGH", "project " + project, "%s is granted to everyone" % binding.get("role"),
                      "strangers have rights in your project", "remove allUsers and allAuthenticatedUsers")
-    dbs = cli.get("sql instances list", at, "SQL instances")
+    dbs = listed(cli, run, "sql instances list", "", at, "SQL instances")
     for d in dbs or []:
         nets = ((d.get("settings") or {}).get("ipConfiguration") or {}).get("authorizedNetworks") or []
         if any(n.get("value") in ("0.0.0.0/0", "::/0") for n in nets):

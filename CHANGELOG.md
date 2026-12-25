@@ -17,6 +17,8 @@ All notable changes to Vörwatch are documented here.
 - New checks: XML readers left open to outside entities (Java, Kotlin, Scala; default tier). Extra tier: folder checks by text prefix, one-pass removal of `../`, archive extraction without a filter, archive entry names used as paths.
 - Fixed: SBOM no longer crashes on `renv.lock`, `cpanfile.snapshot` or `Podfile.lock`; `projects` no longer files other folders' findings under one project; `fleet export` creates the folder; `doctor` reads VORWATCH_CONFIG.
 - Server checks: port, account and critical file alerts are said once, not every 15 minutes; a firewall that is off and a weak sshd setting are no longer missed; one check runs at a time. Deep JSON, a very large change in git history and control codes in file names no longer crash a scan, hide later commits or erase output lines.
+- New: secrets inside one level of base64 and inside zip and tar files are found; `vorwatch libs --sbom FILE` checks a CycloneDX file; `*.deps.json`, `gems.locked`, cabal and stack lock files are read.
+- Server and cloud checks: a full disk is said, not read as a change; an empty cloud answer is not clean; `VORWATCH_DIR` wins over the config file; setuid programs under /home are walked once a day; sshd `Include` patterns are read under the right folder. `vorwatch ci` runs its helpers side by side.
 
 - Also: `vorwatch ticket-close`, `vorwatch userflow` (your own data-flow records), OpenVEX import and `renv.lock`, `Podfile.lock` and `cpanfile.snapshot` readers.
 - Opt-in commands: `vorwatch deep-secrets` (git history and image layers), `vorwatch reach` (which vulnerable packages your code imports) and `vorwatch gobin` (module versions inside Go programs).

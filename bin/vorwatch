@@ -37,6 +37,7 @@ case "$_cmd" in
   check)
     [ $# -le 1 ] || { [ $# -eq 2 ] && [ "$2" = "--now" ]; } || { echo "vorwatch check: unknown option. Nothing was done." >&2; _usage_of check >&2; exit 2; } ;;
   baseline|libs|software|posture|quantum|status|install)
+    [ "$_cmd" = libs ] && [ "${2:-}" = --sbom ] && [ $# -eq 3 ] ||
     [ $# -le 1 ] || { echo "vorwatch $1: unknown option '$2'. Nothing was done." >&2; _usage_of "$1" >&2; exit 2; } ;;
   app)
     for _a in "${@:2}"; do case "$_a" in --new|--extra-tier) ;; *) echo "usage: vorwatch app [--new] [--extra-tier]" >&2; exit 2 ;; esac; done ;;
@@ -88,10 +89,12 @@ fi
 if [ -f "$CONFIG_FILE" ] && [ ! -r "$CONFIG_FILE" ]; then
   echo "vorwatch: $CONFIG_FILE cannot be read by $(id -un), so nothing was done. Run it with sudo." >&2; exit 2
 fi
+_env_dir="${VORWATCH_DIR:-}"   # a data folder given in the environment wins over the config file (as docs/MCP.md says)
 if [ -f "$CONFIG_FILE" ]; then
   if _trusted_file "$CONFIG_FILE"; then
     bash -n "$CONFIG_FILE" || { echo "vorwatch: $CONFIG_FILE has a syntax error (above), so nothing was done" >&2; exit 2; }
     source "$CONFIG_FILE"
+    [ -n "$_env_dir" ] && VORWATCH_DIR="$_env_dir"
   else echo "vorwatch: $CONFIG_FILE is not used: it must belong to root or to whoever runs vorwatch, and others must not be able to write it (with sudo: sudo chown root:root $CONFIG_FILE; sudo chmod 600 $CONFIG_FILE)" >&2; fi
 fi
 
@@ -769,7 +772,7 @@ _alert_once() {
   local state="$DIR/once-$1.txt"
   [ -n "$2" ] || { rm -f "$state"; return 0; }
   [ -n "$(comm -23 <(printf '%s\n' "$2" | sort) <(sort "$state" 2>/dev/null))" ] && alert "$3"
-  printf '%s\n' "$2" > "$state"
+  _save_state "$state" "$2"
 }
 
 check_listening_ports() {
@@ -791,7 +794,7 @@ check_listening_ports() {
     fi
     filtered="${filtered}${portspec} "
   done <<< "$new"
-  _alert_once ports "$(tr ' ' '\n' <<< "$filtered" | sed '/^$/d')" "New listening port(s) not in baseline: $filtered"
+  _alert_once ports "$(tr ' ' '\n' <<< "$filtered" | sed '/^$/d')" "New listening port(s) not in baseline: $filtered- if expected, run: vorwatch baseline; otherwise stop the program (ss -tlnp shows it)"
 }
 
 check_file_integrity() {
@@ -804,7 +807,7 @@ check_file_integrity() {
   known=$(echo "$known" | awk '{print $2, $1}' | sort)
   current=$(echo "$current" | awk '{print $2, $1}' | sort)
   changed=$( { comm -23 <(echo "$known") <(echo "$current") | sed 's/^/< /'; comm -13 <(echo "$known") <(echo "$current") | sed 's/^/> /'; } )
-  _alert_once integrity "$changed" "Critical file hash changed since baseline: $(echo "$changed" | tr '\n' ' | ')"
+  _alert_once integrity "$changed" "Critical file hash changed since baseline: $(echo "$changed" | tr '\n' ' | ') - if you made the change, run: vorwatch baseline"
 }
 
 # addresses that never leave your own network (loopback, link-local and the reserved private and shared ranges)
@@ -920,7 +923,8 @@ _sshd_lines() {   # <file> [depth]
       ""|"#"*) ;;
       match) break ;;
       include)
-        for g in $rest; do
+        local -a incs; read -ra incs <<< "$rest"   # no file name matching here: the pattern belongs under SYS_ROOT
+        for g in "${incs[@]}"; do
           case "$g" in /*) g="$SYS_ROOT$g" ;; *) g="$SYS_ROOT/etc/ssh/$g" ;; esac
           for f in $g; do [ -e "$f" ] && _sshd_lines "$f" $(( ${2:-0} + 1 )); done
         done ;;
@@ -1022,14 +1026,13 @@ check_dropper_files() {
     found="${found}$(find "$d" -xdev -type f -perm /111 -mtime -1 2>/dev/null)\n"
   done
   found=$(echo -e "$found" | grep -v '^$' | sort -u)
-  [ -n "$found" ] || return
-  local new_hash prev_hash
-  new_hash=$(echo -n "$found" | sha256sum | awk '{print $1}')
-  prev_hash=$(cat "$DROPPER_STATE" 2>/dev/null || true)
-  if [ "$new_hash" != "$prev_hash" ]; then
-    echo "$new_hash" > "$DROPPER_STATE"
-    alert "CRITICAL: Executable file(s) dropped in volatile storage in the last 24h: $(echo "$found" | tr '\n' ' | ')"
-  fi
+  # only files not reported before; a file that ages out or is deleted does not repeat the others
+  local list="$DROPPER_STATE.list" new n
+  new=$(comm -13 <(sort -u "$list" 2>/dev/null) <(printf '%s\n' "$found" | grep -v '^$'))
+  _save_state "$list" "$found"
+  [ -n "$new" ] || return 0
+  n=$(grep -c . <<< "$new")
+  alert "CRITICAL: Executable file(s) dropped in volatile storage in the last 24h: $(head -n 20 <<< "$new" | tr '\n' ' ')$([ "$n" -gt 20 ] && echo "and $((n - 20)) more (find $DROPPER_PATHS -type f -perm /111 -mtime -1)")"
 }
 
 # Tracks first-seen queried domains from a resolver log, the same
@@ -1529,6 +1532,14 @@ SUID_STATE="$DIR/suid-state.txt"
 DISK_WARN_PCT="${VORWATCH_DISK_WARN_PCT:-90}"
 
 # compare_state <state file> <new list> <message>: alerts once for every line not seen before
+# state is replaced whole or not at all: a full disk must not leave a short file that makes every line "new"
+# (a flood of false alerts once space returns) or an empty one that hides changes
+STATE_WRITE_FAILED=""
+_save_state() {   # <file> <content>
+  if printf '%s\n' "$2" > "$1.new" 2>/dev/null && mv -f "$1.new" "$1"; then return 0; fi
+  rm -f "$1.new"; STATE_WRITE_FAILED="${STATE_WRITE_FAILED}${1##*/} "; return 1
+}
+
 compare_state() {
   local state="$1" now="$2" msg="$3" line
   if [ -f "$state" ]; then
@@ -1536,7 +1547,7 @@ compare_state() {
       [ -n "$line" ] && alert "$msg ${line##*  }"
     done < <(comm -13 <(sort "$state") <(printf '%s\n' "$now" | sort))
   fi
-  printf '%s\n' "$now" > "$state"
+  _save_state "$state" "$now"
 }
 
 check_persistence() {
@@ -1546,10 +1557,22 @@ check_persistence() {
   compare_state "$PERSIST_STATE" "$now" "PERSISTENCE-WATCH: new or changed start-up file (cron, service or SSH key) -"
 }
 
+# home folders can hold millions of files, so they are walked once a day; every other root on every check
+SUID_FULL_HOURS="${VORWATCH_SUID_FULL_HOURS:-24}"
 check_suid() {
-  local now
+  local now r roots="" slow="" keep="" stamp="$DIR/suid-stamp"
+  if [ -f "$stamp" ] && [ -f "$SUID_STATE" ] && [ -z "$(find "$stamp" -mmin +$((SUID_FULL_HOURS * 60 - 1)) 2>/dev/null)" ]; then
+    for r in $SUID_ROOTS; do
+      case "$r" in /home|/home/*) slow="$slow $r" ;; *) roots="$roots $r" ;; esac
+    done
+    # what the last full walk saw in the folders left out now
+    for r in $slow; do keep="$keep$(grep -F -- "${r%/}/" "$SUID_STATE" 2>/dev/null | awk -v p="${r%/}/" 'index($0, p)==1')"$'\n'; done
+  else
+    roots="$SUID_ROOTS"
+    touch "$stamp"
+  fi
   # shellcheck disable=SC2086
-  now=$(sudo -n find $SUID_ROOTS -xdev -type f -perm -4000 2>/dev/null | sort)
+  now=$( { [ -n "$roots" ] && sudo -n find $roots -xdev -type f -perm -4000 2>/dev/null; printf '%s' "$keep"; } | sed '/^$/d' | sort -u)
   compare_state "$SUID_STATE" "$now" "SUID-WATCH: new setuid program -"
 }
 
@@ -1681,7 +1704,7 @@ scan_libraries() {
   [ -n "$bin" ] || { echo "ERR	the vorwatch-libscan helper is missing (expected next to vorwatch)"; return; }
   command -v python3 >/dev/null 2>&1 || { echo "ERR	python3 is not installed, so libraries cannot be scanned"; return; }
   local res rc
-  res=$(VORWATCH_DIR="$DIR" VORWATCH_CLOUD_CONF="$CLOUD_CONF" VORWATCH_LIB_CACHE="$DIR/osv-detail-cache.json" python3 "$bin" 2>&1); rc=$?
+  res=$(VORWATCH_DIR="$DIR" VORWATCH_CLOUD_CONF="$CLOUD_CONF" VORWATCH_LIB_CACHE="$DIR/osv-detail-cache.json" python3 "$bin" "$@" 2>&1); rc=$?
   printf '%s\n' "$res"
   [ "$rc" -eq 0 ] || printf 'ERR\tthe library scan exited with code %s\n' "$rc"
 }
@@ -1767,12 +1790,20 @@ report_libraries_text() {
 cmd_libs() {
   local out
   _gate library-cve || { echo "not run: library lookups are switched off or offline mode is on (see: vorwatch cloud list)"; return 2; }
-  echo "Scanning libraries (npm lockfiles, global npm, Python) against OSV.dev ..."
-  out=$(scan_libraries)
+  local bad=1
+  if [ "${1:-}" = "--sbom" ]; then
+    [ -f "${2:-}" ] && [ "$#" -eq 2 ] || { echo "usage: vorwatch libs --sbom FILE (CycloneDX JSON). Nothing was checked." >&2; return 2; }
+    bad=2
+    echo "Checking the packages listed in $2 against OSV.dev ..."
+  else
+    set --
+    echo "Scanning libraries (npm lockfiles, global npm, Python) against OSV.dev ..."
+  fi
+  out=$(scan_libraries "$@")
   local partial=0
   if grep -q '^ERR' <<< "$out"; then
     printf '%s\n' "$out" | awk -F'\t' '$1=="ERR"{print "ERROR: "$2}'
-    grep -qx $'OK\tcomplete' <<< "$out" || return 1
+    grep -qx $'OK\tcomplete' <<< "$out" || { [ "$bad" = 1 ] || echo "NOT CHECKED: this is not a clean result"; return "$bad"; }
     partial=1; echo "Some things were not checked (above). The rest is listed below."
   fi
   printf '%s\n' "$out" | awk -F'\t' '$1=="STAT"{print "scanned "$2": "$3" packages from "$4} $1=="GAP"{print "NOT CHECKED: "$2}'
@@ -1785,6 +1816,7 @@ cmd_libs() {
       printf '%s\n' "$out" | lib_kev_lines | awk -F'\t' '{printf "EXPLOITED IN THE WILD, patch first: %s %s %s  %s\n", $2, $3, $4, $10}'
     else kev_note; fi
   fi
+  [ "$bad" = 1 ] || [ "$partial" = 0 ] || return 2
 }
 
 # --- Software and Docker image watch (added in 0.15.0) ---
@@ -2600,7 +2632,7 @@ check_inventory() {
     while IFS= read -r line; do [ -n "$line" ] && alert "INVENTORY-WATCH: added $line"; done < <(LC_ALL=C comm -13 "$state" <(printf '%s\n' "$now"))
     while IFS= read -r line; do [ -n "$line" ] && alert "INVENTORY-WATCH: removed $line"; done < <(LC_ALL=C comm -23 "$state" <(printf '%s\n' "$now"))
   fi
-  printf '%s\n' "$now" > "$state"
+  _save_state "$state" "$now"
 }
 
 # also send this run's alerts to Slack, Discord or any JSON webhook
@@ -2719,7 +2751,7 @@ check_file_tree() {
         seen[$1]=1 }
       END {for (p in old) if (!(p in seen)) print "removed " p}' "$state" <(printf '%s\n' "$now") | _drop_own | head -n 50)
   fi
-  printf '%s\n' "$now" > "$state"
+  _save_state "$state" "$now"
 }
 
 check_hardening() {
@@ -2737,6 +2769,7 @@ check_process_files() {
     exe=$(readlink "$link" 2>/dev/null || sudo -n readlink "$link" 2>/dev/null) || continue
     case "$exe" in
       /tmp/*|/var/tmp/*|/dev/shm/*|"/memfd:"*) now="$now$exe"$'\n' ;;
+      /usr/local/*" (deleted)") now="$now$exe"$'\n' ;;   # no package manager replaces files here
       /usr/*|/bin/*|/sbin/*|/lib*|/opt/*|/snap/*) ;;   # replaced by an upgrade
       *" (deleted)") now="$now$exe"$'\n' ;;
     esac
@@ -2774,7 +2807,7 @@ cmd_check() {
   case "${1:-}" in
     "") ;;
     --now) rm -f "$DIR/app-stamp" "$DIR/libs-stamp" "$DIR/software-stamp" "$DIR/extra-stamp" "$DIR/perms-stamp" \
-             "$DIR/nodewatch-stamp" "$DIR/pkgverify-stamp" ;;
+             "$DIR/nodewatch-stamp" "$DIR/pkgverify-stamp" "$DIR/suid-stamp" ;;
     *) echo "usage: vorwatch check [--now]" >&2; return 2 ;;
   esac
   # someone at a terminal is told what is happening; cron's log stays as it was
@@ -2831,10 +2864,17 @@ cmd_check() {
   check_hidden
   check_file_tree
   prune_seen_ips
+  # the log may be on the full disk too: this still reaches the webhook, chat and urgent email of this run
+  [ -n "$STATE_WRITE_FAILED" ] && alert "DATA-WATCH: the data folder $DIR could not be written (full disk?), so these checks kept their last state and may miss changes: $STATE_WRITE_FAILED"
   notify_webhook
   notify_more
   check_urgent_and_notify
   run_schedules
+  if [ -n "$STATE_WRITE_FAILED" ]; then
+    # not marked as a finished check, so vorwatch-check and the exporter see it as stale
+    echo "[FAIL] the data folder $DIR could not be written (full disk?): ${STATE_WRITE_FAILED}kept from the last run. Free space, then run: vorwatch check" >&2
+    return 2
+  fi
   touch "$DIR/last-check"   # read by vorwatch-check and vorwatch-exporter
   if [ -t 1 ]; then
     local after=0
@@ -3833,6 +3873,7 @@ Usage:
   vorwatch history [--json|--csv]  CVEs found and gone, with dates
   vorwatch fix [CVE]             the upgrade command to copy (never run for you)
   vorwatch vex openvex|cyclonedx  VEX export from the history and your triage decisions
+  vorwatch libs --sbom FILE      check the packages of a CycloneDX JSON file against OSV.dev
   vorwatch libs                  scan libraries (npm, Python, Go, Rust, PHP, Ruby, Java, .NET) for known vulnerabilities now
   vorwatch software              check installed tools and Docker images against end-of-life dates now
   vorwatch app [--new] [--extra-tier]
