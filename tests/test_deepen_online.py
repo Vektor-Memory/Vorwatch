@@ -30,6 +30,8 @@ class Api(http.server.BaseHTTPRequestHandler):
             body = {"": [{"id": "1", "dns_names": ["b.example.com", "other.org"]}], "1": [{"id": "2", "dns_names": ["c.example.com"]}]}.get(after, [])
         elif "/packages/lodash/" in self.path:
             body = {"licenses": ["MIT"]}
+        elif "/packages/flask/" in self.path:
+            body = {"licenses": ["non-standard"]}     # what the real service answers for flask 3.0.0
         else:
             code, body = 404, {}
         self.send_response(code)
@@ -45,7 +47,7 @@ threading.Thread(target=srv.serve_forever, daemon=True).start()
 url = "http://127.0.0.1:%d" % srv.server_port
 top = tempfile.mkdtemp()
 with open(os.path.join(top, "requirements.txt"), "w") as f:
-    f.write("lodash==4.17.15\nnope==1.0\n")
+    f.write("lodash==4.17.15\nnope==1.0\nflask==3.0.0\n")
 env = dict(os.environ, VORWATCH_DIR=top, VORWATCH_CLOUD_CONF=os.path.join(top, "cloud.conf"), VORWATCH_CONFIG=os.path.join(top, "none"),
            VORWATCH_PAR_ROOTS=top, VORWATCH_PAR_NO_PIP="1", VORWATCH_DEPSDEV_BASE=url, VORWATCH_DOMAINS="example.com",
            VORWATCH_CT_BASE=url + "/ct1", VORWATCH_CT2_BASE=url + "/ct2")
@@ -68,6 +70,7 @@ out = run("vorwatch-sbom", "--online", VORWATCH_OFFLINE="true")
 check("offline blocks the lookup", not seen and "offline" in out, (seen, out))
 out = run("vorwatch-sbom", "--online")
 check("licence filled in", "MIT" in report() and "1 package(s) without a licence" in out, (out, report()))
+check("a licence the service cannot name is said, not dropped quietly", "deps.dev does not name" in out and "flask 3.0.0" in out, out)
 out = run("vorwatch-cloud", "ct")
 check("ct is off until turned on", "ct is off" in out, out)
 run("vorwatch-cloud", "on", "ct")
@@ -77,5 +80,13 @@ check("both sources merged", {"a.example.com", "b.example.com", "c.example.com"}
 out = run("vorwatch-cloud", "ct", VORWATCH_CT_BASE="http://127.0.0.1:1/")
 check("one source down is said, other used", "could not be looked up at crt.sh" in out and {"b.example.com"} <= set(out.split()), out)
 srv.shutdown()
+# the real service, only when asked for: VORWATCH_LIVE_TESTS=1 (sends these public names to api.deps.dev)
+if os.environ.get("VORWATCH_LIVE_TESTS") == "1":
+    with open(os.path.join(top, "requirements.txt"), "w") as f:
+        f.write("requests==2.31.0\nflask==3.0.0\nvw-made-up-pkg-zzq==1.0.0\n")
+    del env["VORWATCH_DEPSDEV_BASE"]
+    out = run("vorwatch-sbom", "--online")
+    check("live: licence named", "Apache-2.0" in report(), (out, report()))
+    check("live: unnamed licence and unpublished name are said", "deps.dev does not name" in out and "1 package(s) without a licence" in out, out)
 print("%d failed" % len(failed))
 sys.exit(1 if failed else 0)

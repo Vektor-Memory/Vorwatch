@@ -28,19 +28,23 @@ They take the same three required settings, post no comment, and keep the report
 Each pins the `python:3.12` image by digest and uses no third-party actions, pipes or orbs.
 None has been run on its host.
 
-## Required settings
+## Which Vorwatch runs
 
-No release is published yet, so the templates have no download address. The job stops until all three are set.
+No release of 0.17.0 is published yet. As copied, the templates fetch one commit of the public repository,
+`ae3e9628e22ba547a0080f5d6ece5421315cfe96`, and check that the checked-out commit has that hash. The job needs `git` and access to github.com.
+The pin does not move: fixes made after that commit are not in it until you change `VORWATCH_COMMIT`.
 
-| Setting | Value |
-|---|---|
-| `VORWATCH_VERSION` | exact version, checked against the package |
-| `VORWATCH_URL` | https address of the `.tgz` made by `npm pack` in the repository root, on a host you control |
-| `VORWATCH_SHA256` | `sha256sum` of that file |
+| Setting | Before release (default) | After release |
+|---|---|---|
+| `VORWATCH_VERSION` | `0.17.0` | exact version |
+| `VORWATCH_COMMIT` | full commit hash | ignored once the two below are set |
+| `VORWATCH_URL` | empty | https address of the release `.tgz` |
+| `VORWATCH_SHA256` | empty | `sha256sum` of that file |
 
-To upgrade, change all three together. The URL must be readable without a login.
+`VORWATCH_VERSION` is checked against `package.json` of what was fetched. Setting only one of URL and SHA256 stops
+the job. The package URL must be readable without a login. `VORWATCH_REPO` (https) points at a mirror.
 
-The scanner comes from this checked download, not from the repository being scanned.
+The scanner comes from this checked commit or download, not from the repository being scanned.
 These templates are separate from `vorwatch ci --setup`, which commits the helpers into the repository instead.
 
 ## Comment token
@@ -56,6 +60,20 @@ These templates are separate from `vorwatch ci --setup`, which commits the helpe
   Do not switch to `pull_request_target`.
 - **GitLab:** the pipeline runs in the fork without your variables, so there is no comment.
   Running a fork's pipeline in your project gives its CI file your variables. Read the change first.
+
+## Library tickets (GitHub Issues)
+
+`templates/ci/github-tickets.yml` scans the lockfiles, files an issue for each HIGH or CRITICAL finding and closes it
+when a complete scan no longer reports it. Set `VORWATCH_COMMIT` to a commit that has
+`vorwatch-notify-more --from-libscan`; the pin of the scan templates is older. Private repositories only.
+At most 5 new issues are filed a run, so a long list arrives over several runs.
+
+Only findings in files of the repository are filed, not packages installed on the runner.
+
+An issue gives the lockfile path from the repository top, for example `app/package-lock.json`. On a server, a path
+inside a git checkout starts with the checkout folder's name; elsewhere only the last folder and file are given.
+Parts that look like a secret, address or host name are shown as `[redacted]`. A folder or file name that is private
+but looks ordinary is shown as it is.
 
 ## What the job does not protect against
 

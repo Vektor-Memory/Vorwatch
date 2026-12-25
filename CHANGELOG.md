@@ -10,6 +10,11 @@ All notable changes to Vörwatch are documented here.
 - New: `vorwatch reach` notes whether listed affected functions are used (Python, JavaScript). None of 486 real npm and PyPI records checked listed any, so it rarely helps yet.
 - New, optional: an offline advisory database (`vorwatch-osvdb sync`, then set `VORWATCH_OSV_DB`). Compared with online lookups on a small sample; the full OSV download is not yet tried.
 - Fixed: `vorwatch fix-plan` runs from the `vorwatch` command, and with the offline database both it and `vorwatch reach` read advisories from it.
+- New: secrets inside zip and tar files, in git history and in base64 are found; bare 40-character keys and `.pgpass` passwords are masked.
+- New: starter code rules, a Kotlin data-flow reader, CPAN advisories (off by default), optional Helm rendering (real Helm not tried), more personal data types and more checks of your own web pages.
+- Fixed: the GitLab template no longer reports GitLab's own job token.
+- New: the CI templates work without a release by fetching one pinned commit; a GitHub Issues ticket template.
+- Fixed: the Docker audit no longer drops checks when a field is empty, CVSS 3 advisories get a level, card numbers followed by another number are found, and more missed flows in your own data-flow records are reported.
 - Fixed: `vorwatch install` keeps your own cron lines that mention `vorwatch check`.
 - Fixed: `uninstall` removes only the cron lines `vorwatch install` wrote. Other users' crontabs are never changed.
 - Fixed: `uninstall --purge` deletes only data folders Vorwatch made (marked `.vorwatch-data`). Folders from older versions are kept.

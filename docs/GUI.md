@@ -65,7 +65,7 @@ The dashboard runs on Linux: a static aarch64 build is installed on one server. 
 
 ## Sign-in through a reverse proxy
 
-Off unless `VORWATCH_UI_PROXY_HEADER` and `VORWATCH_UI_PROXY_SECRET` (24 or more letters and digits) are set. Your proxy must overwrite that header and `X-Vorwatch-Proxy-Secret` on every request and pass an allowed Host (`--allow-host`). The user must already be an active team member (names are a-z 0-9 . - _). Sign out happens at the proxy. The dashboard listens on loopback only. Not tried with a real proxy.
+Off unless `VORWATCH_UI_PROXY_HEADER` and `VORWATCH_UI_PROXY_SECRET` (24 or more letters and digits) are set. Your proxy must overwrite that header and `X-Vorwatch-Proxy-Secret` on every request and pass an allowed Host (`--allow-host`). The user must already be an active team member (names are a-z 0-9 . - _). Sign out happens at the proxy. The dashboard listens on loopback only. Tried with nginx 1.24 password sign-in on one machine; not with an OIDC or SAML proxy.
 
 ## VS Code: Scan workspace
 

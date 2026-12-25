@@ -212,6 +212,6 @@ None of these run in the scheduled check.
 ## Tickets, lock files, your own flow records
 
 - `vorwatch ticket-close [--dry-run] [--comment-only]` closes Jira or GitHub library tickets whose finding a complete scan no longer reports. Library tickets only, first 100 open, 20 a run. Not tried against a live tracker.
-- `renv.lock` is checked against OSV.dev. `Podfile.lock` and `cpanfile.snapshot` are read, but OSV has no advisories for them, so they are listed as not checked.
+- `renv.lock` is checked against OSV.dev. `cpanfile.snapshot` is checked against the CPAN Security Advisory database when the `cpan-advisories` service is on, or when `VORWATCH_CPANSA_FILE` names your own copy. `Podfile.lock` is read, but no free advisory source covers CocoaPods, so pods are listed as not checked.
 - `vorwatch triage import-vex` also reads OpenVEX.
 - `vorwatch userflow RECORDS.json FOLDER` adds your sources, sinks and sanitisers for Python, JavaScript/TypeScript, Go, Ruby and PHP. `vorwatch userflow check RECORDS.json` checks the file.

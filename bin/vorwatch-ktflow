@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""vorwatch-ktflow: follows request input through Kotlin code (Spring, Ktor, servlets, Android), with vorwatch-flowcore.
+
+Only input that can be traced is reported. The one-line Kotlin rules stay as they were; this adds to them.
+Not read: types, extension functions on the value, scope functions (let, also, run, apply) and "it", lambdas passed on,
+destructuring, and values kept in properties of another object.
+"""
+import importlib.machinery
+import importlib.util
+import os
+import re
+import sys
+
+sys.dont_write_bytecode = True
+_l = importlib.machinery.SourceFileLoader("flowcore", os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-flowcore"))
+fc = importlib.util.module_from_spec(importlib.util.spec_from_loader("flowcore", _l))
+_l.exec_module(fc)
+
+COVERS = frozenset()     # replaces none of the line rules
+INFO = fc.INFO
+ALL = fc.RULES
+ANNOTATED = re.compile(r"@(?:RequestParam|PathVariable|RequestBody|RequestHeader|CookieValue|MatrixVariable|RequestPart|ModelAttribute|"
+                       r"QueryParam|PathParam|FormParam|HeaderParam)\b")
+SAFE_TYPES = re.compile(r":\s*(?:Int|Long|Short|Byte|Boolean|Double|Float|UUID|LocalDate|LocalDateTime)\??\s*(?:=|$)")
+
+
+def _r(*names):
+    return frozenset(names)
+
+
+class Kotlin(fc.Lang):
+    name = "kotlin"
+    source = re.compile(r"(?<![\w.])(?:call\.(?:parameters\b|receive(?:Text|Parameters|Nullable)?\b(?:<[^<>()\n]*>)?|"
+                        r"request\.(?:queryParameters|headers|cookies|uri|queryString\(|header\())|"
+                        r"(?:request|req|httpRequest|servletRequest)\??\.(?:getParameter(?:Values|Map)?\(|getHeaders?\(|getQueryString\(|"
+                        r"getRequestURI\(|getPathInfo\(|getCookies\(|getInputStream\(|getReader\(|queryString\b|cookies\b|inputStream\b|reader\b)|"
+                        r"intent\??\.(?:get\w*Extra\(|data\b|dataString\b|extras\b)|\w*[Uu]ri\??\.getQueryParameter\()")
+    variable = re.compile(r"(?<![\w.@:])[a-z_]\w*(?![\w(]|\s*=(?!=))")
+    extensions = (".kt", ".kts")
+    defines = re.compile(r"\bfun\s+(?:<[^<>\n]*>\s*)?(\w+)\s*\(")
+    keywords = frozenset("""as break class continue do else false for fun if in interface is null object package return super this
+throw true try typealias typeof val var when while catch finally private public protected internal override suspend
+abstract const lateinit""".split())
+    concat = re.compile(r"\+|\$\{?\w|\bformat\(|\.plus\(|\.joinToString\b")
+    continues = re.compile(r"(?:\.|\+|,|&&|\|\||\?:|(?<![=<>!])=)$")
+    leads = re.compile(r"\?*[.:]\s*\w|\+")
+    cleaners = (
+        (re.compile(r"\.(?:toInt|toLong|toShort|toDouble|toFloat|toBoolean|toBigInteger|toBigDecimal)(?:OrNull|Strict|StrictOrNull)?\(|"
+                    r"\b(?:Integer\.parseInt|Integer\.valueOf|Long\.parseLong|UUID\.fromString)\(|\.(?:length|size|count\(\))(?!\w)"), ALL),
+        (re.compile(r"\b(?:HtmlUtils\.htmlEscape|StringEscapeUtils\.escapeHtml4?|Encode\.forHtml\w*)\("), _r("xss")),
+        (re.compile(r"\bFilenameUtils\.getName\("), _r("file")),
+        (re.compile(r"\bURLEncoder\.encode\("), _r("xss", "redirect", "ssrf", "file")),
+    )
+    guards = (
+        (re.compile(r"(?<![\w.])(?<!for \()(?<!for\()(?P<x>[a-z_]\w*)\s+!?in\s+(?=[A-Za-z_])"), ALL),
+        (re.compile(r"(?<![\w.])(?:[A-Z][A-Z0-9_]+|allow\w*|valid\w*|safe\w*)\.contains\(\s*(?P<x>[a-z_]\w*)\s*\)"), ALL),
+        (re.compile(r"(?<![\w.])(?P<x>[a-z_]\w*)\.matches\(\s*(?:Regex\(\s*)?\"\^?(?:\[(?:a-z|A-Z|0-9|\\\\d|\\\\w|_|-)+\]|\\\\\\\\[dw])(?:[+*]|\{[\d,]+\})\$?\"(?:\.toRegex\(\))?\s*\)"), ALL),
+    )
+
+    def container(self, masked):
+        m = re.match(r"\s*(?:(?:private|public|internal|open|abstract|final|data|sealed|inner|enum)\s+)*(?:class|object|interface)\s+(\w+)", masked)
+        return m.group(1) if m else None
+
+    def parameters(self, reader, code, masked):
+        m = re.match(r"\s*(?:@[\w.]+(?:\([^()\n]*\))?\s*)*(?:(?:private|public|internal|protected|override|open|final|abstract|suspend|inline|"
+                     r"operator|infix|tailrec)\s+)*fun\s+(?:<[^<>\n]*>\s*)?(?:[\w.?<>]+\.)?(\w+)\s*\(", masked)
+        if not m:
+            return None
+        end = fc.closing(masked, m.end() - 1)
+        names = []
+        for text, part in fc.split_args(code[m.end():end], masked[m.end():end]):
+            w = re.search(r"(?<![\w@.])(\w+)\s*:", re.sub(r"@[\w.:]+(?:\([^()]*\))?", " ", part))
+            if w:
+                given = ANNOTATED.search(part)
+                safe = SAFE_TYPES.search(part)
+                names.append((w.group(1), fc.FIXED_VALUE if safe else fc.USER if given else fc.UNKNOWN))
+        return m.group(1), names
+
+    def assignment(self, code, masked):
+        m = re.match(r"\s*(?:(?:private|internal|public|const|lateinit)\s+)*(?:(?:val|var)\s+)?([a-z_A-Z]\w*)(\[[^\]\n]*\])?"
+                     r"(?:\s*:\s*[\w.<>?, ]+?)?\s*(\+=|(?<![=!<>+\-*/])=(?!=))\s*", masked)
+        if not m or m.group(1) in self.keywords:
+            return None
+        return [m.group(1)], (code[m.end():], masked[m.end():]), m.group(3) == "+=" or bool(m.group(2))
+
+    def extra(self, reader, unit, line, indent, code, masked):
+        # fun name(x) = value
+        m = re.match(r"[^{=]*\bfun\b[^(]*\(", masked)
+        if m and unit.name:
+            end = fc.closing(masked, m.end() - 1) + 1
+            body = re.match(r"\s*(?::\s*[\w.<>?, ]+?)?\s*=\s*", masked[end:])
+            if body:
+                at = end + body.end()
+                unit.returns = unit.returns | reader.value(unit, code[at:], masked[at:])
+        m = re.search(r"\bfor\s*\(\s*(\w+)\s+in\s+", masked)
+        if m:
+            unit.env[m.group(1)] = reader.value(unit, code[m.end():], masked[m.end():])
+
+
+LANG = Kotlin()
+
+
+def _program(reader, unit, code, masked, m):
+    parts = fc._args(code, masked, m)
+    if parts and re.match(r"(?:listOf|arrayOf|mutableListOf)\(", parts[0][1]):
+        text, tmask = parts[0]
+        at = tmask.index("(") + 1
+        parts = fc.split_args(text[at:-1], tmask[at:-1]) + parts[1:]
+    if parts and re.match(r"\"(?:/(?:usr/)?bin/)?(?:ba|z)?sh\"|\"cmd(?:\.exe)?\"|\"powershell", parts[0][0]):
+        return parts[1:]
+    return parts[:1]
+
+
+def _html(reader, unit, code, masked, m):
+    parts = fc._args(code, masked, m)
+    return parts[:1] if any("Text.Html" in p[1] for p in parts[1:]) else []
+
+
+Kotlin.sinks = (
+    ("command", re.compile(r"\bRuntime\.getRuntime\(\)\.exec\("), _program, "user"),
+    ("command", re.compile(r"\bProcessBuilder\("), _program, "user"),
+    ("sql", re.compile(r"\.\s*(?:executeQuery|executeUpdate|execute|executeLargeUpdate|addBatch|prepareStatement|prepareCall|createQuery|"
+                       r"createNativeQuery|rawQuery|execSQL|queryForList|queryForObject|queryForMap|batchUpdate|query|update)\??\("),
+     fc.arg(0), "user"),
+    ("file", re.compile(r"(?<![\w.])(?:java\.io\.)?(?:File|FileInputStream|FileOutputStream|FileReader|FileWriter|RandomAccessFile)\("), fc.every, "user"),
+    ("file", re.compile(r"\b(?:Paths\.get|Path\.of)\("), fc.every, "user"),
+    ("redirect", re.compile(r"\b(?:sendRedirect|respondRedirect|RedirectView)\("), fc.arg(0), "user"),
+    ("ssrf", re.compile(r"(?<![\w.])(?:java\.net\.)?(?:URL|URI)\("), fc.arg(0), "user"),
+    ("ssrf", re.compile(r"\bURI\.create\("), fc.arg(0), "user"),
+    ("ssrf", re.compile(r"\b(?:client|httpClient)\.(?:get|post|put|delete|head)\??\("), fc.arg(0), "user"),
+    ("xss", re.compile(r"\b(?:writer|getWriter\(\))\??\.(?:write|print|println|append)\("), fc.arg(0), "user"),
+    ("xss", re.compile(r"\brespondText\("), _html, "user"),
+    ("code", re.compile(r"\b(?:engine|scriptEngine)\??\.eval\("), fc.arg(0), "user"),
+    ("unsafe-load", re.compile(r"\bObjectInputStream\("), fc.arg(0), "user"),
+)
+
+
+class Flow(fc.Flow):
+    def __init__(self, project):
+        fc.Flow.__init__(self, project, LANG)
+
+    def scan_file(self, path, text):
+        return {x for x in fc.Flow.scan_file(self, path, text) if not x[0].endswith("-maybe")}
+
+
+Project = fc.Project
+
+
+def scan_text(text):
+    return [x for x in fc.scan_text(text, LANG) if not x[0].endswith("-maybe")]
+
+
+_H = "fun h(request: HttpServletRequest) {\n    val a = request.getParameter(\"a\")\n"
+SAMPLES = (
+    ("sql", _H + "    val q = \"select $a\"\n    st.executeQuery(q)\n}", _H + "    st.executeQuery(\"select ?\", a)\n}", "sql"),
+    ("command", _H + "    Runtime.getRuntime().exec(\"ping \" + a)\n}", _H + "    ProcessBuilder(\"ping\", a).start()\n}", "command"),
+    ("call", _H + "    load(a)\n}\nfun load(p: String) {\n    File(p).readText()\n}",
+     _H + "    load(a.toInt())\n}\nfun load(p: Int) {\n    File(\"/srv/$p\").readText()\n}", "file"),
+)
+
+
+def self_test():
+    return fc.check(LANG, SAMPLES)
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(fc.main(sys.modules[__name__], ".kt"))

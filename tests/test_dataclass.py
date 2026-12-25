@@ -145,3 +145,81 @@ code, out = run(quiet)
 assert code == 0, out
 assert dc.iban("GB82WEST12345698765432") and dc.safe_name(IDS["Italian"][1][0] + "-x.csv").startswith("[number]")
 print("dataclass identifiers: ok")
+
+
+# more data types, each built from random digits and its own check rule
+def pick(alphabet):
+    return R.choice(alphabet)
+
+
+def made(make, ok, count=6):
+    return built(make, ok, count)
+
+
+def closed(body, alphabet, ok):
+    for tail in alphabet:
+        if ok(body + tail):
+            return body + tail
+    return ""
+
+
+def mrz_line():
+    def check(part):
+        return str(sum((0 if c == "<" else int(c, 36)) * (7, 3, 1)[i % 3] for i, c in enumerate(part)) % 10)
+    number, born, expires = letters(2) + digits(7), "800214", "310930"
+    return number + check(number) + "UTO" + born + check(born) + "F" + expires + check(expires) + "<" * 16
+
+
+D = "0123456789"
+MORE = {
+    "Finnish": ("id", lambda: closed("140280-" + digits(3), D + "ABCDEFHJKLMNPRSTUVWXY", dc.hetu)),
+    "Chinese": ("id", lambda: closed("11010119800214" + digits(3), D + "X", dc.china_id)),
+    "Mexican": ("id", lambda: closed(letters(4) + "800214" + "H" + letters(5) + "0", D, dc.curp)),
+    "passport": ("mrz", mrz_line),
+    "French": ("nir", lambda: (lambda b: b + "%02d" % (97 - int(b) % 97))("18002" + digits(8))),
+    "Swedish": ("personnummer", lambda: closed("800214-" + digits(3), D, dc.personnummer)),
+    "German": ("steuer_id", lambda: closed("12" + digits(8), D, dc.steuer_id)),
+    "Belgian": ("rijksregister", lambda: (lambda b: b + "%02d" % (97 - int(b) % 97))("800214" + digits(3))),
+    "Norwegian": ("fnr", lambda: closed(closed("140280" + digits(3), D, lambda v: (11 - dc._weighted(v, (3, 7, 6, 1, 8, 9, 4, 5, 2)) % 11) % 11 == int(v[9])) or "0", D,
+                                        lambda v: len(v) == 11 and dc.norwegian(v))),
+    "Singapore": ("nric", lambda: closed("S" + digits(7), "ABCDEFGHIJKLMNOPQRSTUVWXYZ", dc.nric)),
+    "Turkish": ("tckn", lambda: closed(closed("1" + digits(8), D, lambda v: (sum(map(int, v[0:9:2])) * 7 - sum(map(int, v[1:8:2]))) % 10 == int(v[9])), D, dc.turkish)),
+    "Medicare": ("medicare", lambda: (lambda b: b + str(dc._weighted(b, (1, 3, 7, 9, 1, 3, 7, 9)) % 10) + "1")("2" + digits(7))),
+    "Chilean": ("rut", lambda: closed("12." + digits(3) + "." + digits(3) + "-", D + "K", dc.rut)),
+    "ITIN": ("itin", lambda: "9%s-70-%s" % (digits(2), digits(4))),
+}
+more, wrong = tempfile.mkdtemp(prefix="vw-more-"), tempfile.mkdtemp(prefix="vw-wrong-")
+values = {}
+for kind, (head, make) in MORE.items():
+    values[kind] = built(make, bool)
+    open(os.path.join(more, kind + ".csv"), "w").write(head + "\n" + "\n".join(values[kind]) + "\n")
+    if kind != "ITIN":   # no check digit: the word is all there is
+        # one digit changed in the last check position: must stay quiet
+        bad = []
+        for v in values[kind]:
+            at = {"passport": 9, "Medicare": 8, "Chilean": len(v) - 1}.get(kind, len(v) - 1)
+            if kind == "passport":
+                bad.append(v[:at] + str((int(v[at]) + 1) % 10) + v[at + 1:])
+            else:
+                bad.append(v[:at] + next(c for c in (D if v[at] in D else "ABCDEFGHIJKLMNOPQRSTUVWXYZ") if c != v[at]) + v[at + 1:])
+        open(os.path.join(wrong, kind + ".csv"), "w").write(head + "\n" + "\n".join(bad) + "\n")
+code, out = run(more)
+rows = [r.split("\t") for r in out.splitlines() if r.startswith("FIND")]
+for kind in MORE:
+    assert any(os.path.basename(r[3]) == kind + ".csv" and kind in r[4] for r in rows), (kind, out.count("FIND"), kind)
+    assert not any(v in out for v in values[kind]), kind
+code, out = run(wrong)
+assert code == 0, out
+
+# card numbers: repeated, and followed by another number on the same line
+again = tempfile.mkdtemp(prefix="vw-again-")
+one = luhn_number("4539", 16)
+grouped = " ".join(one[i:i + 4] for i in range(0, 16, 4))
+CARDS = {"repeat": (one + "\n") * 40, "status": one + " 200\n", "expiry": grouped + " 12 27\n",
+         "line": " ".join([grouped] * 3) + "\n"}
+for name, text in CARDS.items():
+    open(os.path.join(again, name + ".log"), "w").write(text)
+code, out = run(again)
+rows = [r for r in out.splitlines() if r.startswith("FIND") and "payment card" in r]
+assert len(rows) == len(CARDS) and one not in out and grouped not in out, out
+print("dataclass more types: ok")

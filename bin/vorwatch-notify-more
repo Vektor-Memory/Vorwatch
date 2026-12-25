@@ -2,6 +2,8 @@
 """vorwatch-notify-more: alerts (standard input, one per line) to a signed webhook, Google Chat, Jira and GitHub Issues.
 
   vorwatch-notify-more [--test]
+  vorwatch-libscan | vorwatch-notify-more --from-libscan [FOLDER]    (CI) one alert per library finding at
+      VORWATCH_LIB_MIN_SEVERITY (HIGH) or above; only findings in files under FOLDER (default: here), with paths from there
   vorwatch cloud on signed-webhook|google-chat|jira|github-issues      each is off until you do this
 
   VORWATCH_SIGNED_WEBHOOK_URL, VORWATCH_SIGNED_WEBHOOK_SECRET (16 characters or more)
@@ -43,9 +45,68 @@ def env(name):
     return os.environ.get(name, "").strip()
 
 
-def clean(line):
-    line = vwc.redact(re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", " ", line))[:500]
+def is_home(folder):
+    folder = folder.replace("\\", "/").rstrip("/")
+    return folder == "/root" or folder.rsplit("/", 2)[-2:-1] in (["home"], ["Users"])
+
+
+def short_path(where, root=None):
+    """where a finding is, without the folders above the project: they can name users, customers or hosts"""
+    path, parts = where.replace("\\", "/"), None
+    if root:
+        top = os.path.abspath(root).replace("\\", "/").rstrip("/") + "/"
+        if path.startswith(top):
+            parts = path[len(top):].split("/")
+    if parts is None and os.path.isabs(where):
+        folder = os.path.dirname(where)
+        while os.path.dirname(folder) != folder:
+            if os.path.exists(os.path.join(folder, ".git")):   # inside a repository: from its top
+                parts = os.path.relpath(where, folder).replace("\\", "/").split("/")
+                if not is_home(folder):
+                    parts.insert(0, os.path.basename(folder))
+                break
+            folder = os.path.dirname(folder)
+    if parts is None:   # no repository to measure from: the folder and the file at most
+        parts = [p for p in path.split("/") if p][-2:]
+        if path.startswith("/") and is_home(os.path.dirname(path)):
+            parts = parts[-1:]
+    return "/".join(p if re.fullmatch(r"[\w.@+\-() ]+", p) and p not in (".", "..") and vwc.redact(p) == p
+                    else "[redacted]" for p in parts)[-200:]
+
+
+def clean(line, root=None):
+    line = re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", " ", line)
+    m = re.match(r"(.*LIB-VULN-WATCH: .*) - found in (.+?)( \(found by trivy\))?$", line)
+    if m:   # the path is shortened on its own; the general redaction would remove all of it
+        tail = " - found in " + short_path(m.group(2), root) + (m.group(3) or "")
+        line = vwc.redact(m.group(1))[:500 - len(tail)] + tail
+    else:
+        line = vwc.redact(line)[:500]
     return line.replace("](", "] (")
+
+
+def from_libscan(text, root):
+    """raw vorwatch-libscan output to ready alerts, and why the scan was not complete (or None)"""
+    rank = {"LOW": 1, "MEDIUM": 2, "MODERATE": 2, "HIGH": 3, "CRITICAL": 4}
+    least = rank.get(env("VORWATCH_LIB_MIN_SEVERITY").upper() or "HIGH", 3)
+    rows = [l.rstrip("\r").split("\t") for l in text.split("\n") if l]
+    top = os.path.abspath(root).replace("\\", "/").rstrip("/") + "/"
+    alerts = []
+    for r in rows:
+        # only files of this project: packages installed on the build machine are not the project's
+        if r[0] == "FIND" and len(r) >= 8 and rank.get(r[5], least) >= least and r[7].replace("\\", "/").startswith(top):
+            cves = " [%s]" % r[8] if len(r) > 8 and r[8] else ""
+            line = clean("LIB-VULN-WATCH: %s %s %s has %s (%s), fixed in %s%s - found in %s"
+                         % (r[1], r[2], r[3], r[4], r[5], r[6], cves, r[7]), root)
+            alerts.append((line, line))   # the label comes from the short path, so it is the same on every runner
+    why = None
+    if any(r[0] == "ERR" for r in rows):
+        why = "the scan reported an error"
+    elif ["OK", "complete"] not in rows:
+        why = "the scan did not finish"
+    elif any(r[0] == "GAP" for r in rows):
+        print("note: the scan left something unchecked (GAP)")
+    return alerts, why
 
 
 def signed_webhook(name, alerts):
@@ -221,22 +282,29 @@ def lock():
 
 
 def main(argv):
-    if argv not in ([], ["--test"]):
+    scan = argv[:1] == ["--from-libscan"] and len(argv) <= 2
+    if not scan and argv not in ([], ["--test"]):
         sys.stderr.write(__doc__)
         return 2
-    test = bool(argv)
-    if test:
-        os.environ["VORWATCH_RETRY_WAITS"] = ""
-        lines = ["CRITICAL: test message from Vorwatch"]
+    test, incomplete = argv == ["--test"], None
+    if scan:
+        alerts, incomplete = from_libscan(sys.stdin.buffer.read().decode("utf-8", "replace"),
+                                          argv[1] if len(argv) == 2 else os.getcwd())
+        if incomplete:
+            sys.stderr.write("vorwatch-notify-more: %s; tickets may be missing\n" % incomplete)
     else:
-        lines = [l for l in sys.stdin.buffer.read().decode("utf-8", "replace").split("\n") if l.strip()]
-        if env("VORWATCH_NOTIFY_LEVEL") != "all":
-            lines = [l for l in lines if URGENT.search(l)]
-    alerts = [(l, clean(l)) for l in lines]   # raw text only names the ticket label; it is never sent
+        if test:
+            os.environ["VORWATCH_RETRY_WAITS"] = ""
+            lines = ["CRITICAL: test message from Vorwatch"]
+        else:
+            lines = [l for l in sys.stdin.buffer.read().decode("utf-8", "replace").split("\n") if l.strip()]
+            if env("VORWATCH_NOTIFY_LEVEL") != "all":
+                lines = [l for l in lines if URGENT.search(l)]
+        alerts = [(l, clean(l)) for l in lines]   # raw text only names the ticket label; it is never sent
     if not alerts:
-        return 0
+        return 1 if incomplete else 0
     name = re.sub(r"[^\w .-]", "", env("VORWATCH_NOTIFY_NAME") or socket.gethostname())[:60] or "server"
-    failed, held = 0, None
+    failed, held = 1 if incomplete else 0, None
     for service, send in CHANNELS:
         ok, why = vwc.allowed(service)
         if not ok:

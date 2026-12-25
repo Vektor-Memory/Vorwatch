@@ -29,6 +29,7 @@ import urllib.parse
 import importlib.util
 import importlib.machinery
 import json
+import math
 import os
 import re
 import shutil
@@ -1259,6 +1260,27 @@ ECOSYSTEMS = ("npm", "PyPI", "Go", "crates.io", "Packagist", "RubyGems", "Maven"
 NO_ADVISORIES = ("ConanCenter",) + _more.NO_ADVISORIES    # asking would read as "nothing found"
 
 
+def cvss3_level(vector):
+    """level of a CVSS 3.x vector by the published base score formula; None if it is not one"""
+    try:
+        m = dict(x.split(":", 1) for x in vector.split("/"))
+        if not m["CVSS"].startswith("3."):
+            return None
+        changed = m["S"] == "C"
+        imp = {"H": 0.56, "L": 0.22, "N": 0.0}
+        left = (1 - imp[m["C"]]) * (1 - imp[m["I"]]) * (1 - imp[m["A"]])
+        iss = 1 - left
+        impact = 7.52 * (iss - 0.029) - 3.25 * (iss - 0.02) ** 15 if changed else 6.42 * iss
+        pr = {"N": 0.85, "L": 0.68 if changed else 0.62, "H": 0.5 if changed else 0.27}[m["PR"]]
+        easy = (8.22 * {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.2}[m["AV"]] * {"L": 0.77, "H": 0.44}[m["AC"]]
+                * pr * {"N": 0.85, "R": 0.62}[m["UI"]])
+        score = 0.0 if impact <= 0 else min((1.08 if changed else 1) * (impact + easy), 10)
+    except (KeyError, ValueError):
+        return None
+    score = math.ceil(round(score * 100000) / 10000) / 10
+    return "CRITICAL" if score >= 9 else "HIGH" if score >= 7 else "MODERATE" if score >= 4 else "LOW"
+
+
 def sev_of(detail):
     if str(detail.get("id", "")).startswith("MAL-"):   # known malware usually carries no rating
         return "CRITICAL"
@@ -1268,7 +1290,7 @@ def sev_of(detail):
     for e in detail.get("severity") or []:
         sc = str(e.get("score", ""))
         if sc.startswith("CVSS:"):
-            return "RATED-CVSS"
+            return cvss3_level(sc) or "RATED-CVSS"
     for a in detail.get("affected") or []:
         s = (a.get("ecosystem_specific") or {}).get("severity") or (a.get("database_specific") or {}).get("severity")
         if s:
@@ -1491,6 +1513,8 @@ def purl_package(purl):
         name = name.replace("/", ":")
     elif eco == "PyPI":
         name = re.sub(r"[-_.]+", "-", name).lower()
+    elif eco == "CPAN":
+        name = name.split("/")[-1].replace("::", "-")    # pkg:cpan/AUTHOR/Dist-Name
     return eco, name, version
 
 
@@ -1579,12 +1603,14 @@ def main():
             print("ERR\tthe SBOM lists no package that can be looked up, so nothing was checked")
         return
 
-    items = [(eco, name, ver, src) for (eco, name, ver), src in pk.items() if eco not in NO_ADVISORIES]
+    items = [(eco, name, ver, src) for (eco, name, ver), src in pk.items() if eco not in NO_ADVISORIES + ("CPAN",)]
+    perl = [(eco, name, ver, src) for (eco, name, ver), src in pk.items() if eco == "CPAN"]   # OSV refuses this name
     for eco in NO_ADVISORIES:
         if by_eco.get(eco):
             print("GAP\t%s: %d package(s) listed but not checked (OSV publishes no advisories for them)" % (eco, len(by_eco[eco])))
     hits = []  # (eco,name,ver,src,[ids])
     records = {}
+    perl_hits, perl_records = cpan_scan(perl)
     if local:
         hits, records, checked = offline_hits(local, items)
         if items and not checked:
@@ -1640,7 +1666,8 @@ def main():
         pass
 
     seen, bare = set(), set()
-    for eco, name, ver, src, ids in sorted(hits):
+    cache = dict(cache, **perl_records)
+    for eco, name, ver, src, ids in sorted(hits + perl_hits):
         for vid in ids:
             d = cache.get(vid)
             seen.update((name, ver, i) for i in [vid] + ((d or {}).get("aliases") or []))
@@ -1659,6 +1686,57 @@ def main():
         print("GAP\tdetail of %d advisories was not fetched (limit of %d new lookups a run, or a failed request), so their "
               "severity, fixed version and CVE are missing; a later run fetches more (VORWATCH_LIB_MAX_DETAIL)" % (len(bare), MAX_DETAIL))
     print("OK\tcomplete")
+
+
+CPANSA_URL = _more.CPANSA_URL
+
+
+def cpansa_bytes():
+    """the CPAN advisory database: your own copy, or the public one when that service is on (kept a day)"""
+    named = os.environ.get("VORWATCH_CPANSA_FILE", "")
+    if named:
+        with open(named, "rb") as f:
+            return f.read(MAX_INPUT), os.path.getmtime(named)
+    saved = os.path.join(os.path.dirname(os.path.abspath(CACHE)), "vorwatch-cpansa.json")
+    cloud = _cloud()
+    ok, why = cloud.allowed("cpan-advisories")
+    if not ok:
+        raise PermissionError(why)
+    if os.path.isfile(saved) and not os.path.islink(saved) and time.time() - os.path.getmtime(saved) < 86400:
+        with open(saved, "rb") as f:
+            return f.read(MAX_INPUT), os.path.getmtime(saved)
+    data = cloud.call("cpan-advisories", CPANSA_URL, "nothing: the advisory list is downloaded", raw=True, timeout=60)
+    try:
+        temp = "%s.%d" % (saved, os.getpid())
+        with io.open(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+            f.write(data)
+        os.replace(temp, saved)
+    except OSError:
+        pass
+    return data, time.time()
+
+
+def cpan_scan(items):
+    """(hits, records) for CPAN distributions. Whatever was not checked is said."""
+    if not items:
+        return [], {}
+    try:
+        data, at = cpansa_bytes()
+        hits, records, unsure = _more.cpan_hits(data, items)
+    except PermissionError as e:
+        print("GAP\tCPAN: %d package(s) listed but not checked (%s; or set VORWATCH_CPANSA_FILE to your own copy)" % (
+            len(items), field(e)[:100]))
+        return [], {}
+    except Exception as e:
+        print("ERR\t%d CPAN package(s) NOT checked: the advisory database could not be used (%s: %s)" % (
+            len(items), type(e).__name__, field(e)[:80]))
+        return [], {}
+    if time.time() - at > 30 * 86400:
+        print("ERR\tyour CPAN advisory database is over 30 days old, so newer advisories may be missing")
+    if unsure:
+        print("ERR\t%d CPAN package(s) not fully checked, version or range could not be compared (%s)" % (
+            len(unsure), field(", ".join(unsure[:5]))))
+    return hits, records
 
 
 def offline_db():
