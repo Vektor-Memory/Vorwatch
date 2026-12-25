@@ -17,6 +17,7 @@ _usage_of() {   # <command>: its lines of the usage list, else the whole help
   if [ -n "$got" ]; then printf 'Usage:\n%s\n' "$got"; else _help_text; fi
 }
 # not when only the functions are loaded (the tests do that)
+_cmd=""   # stays empty when only the functions are loaded
 if [ -n "${BASH_SOURCE[0]:-}" ]; then
 _cmd="${1:-help}"
 case "$_cmd" in
@@ -183,6 +184,7 @@ KEV_CACHE_TTL_HOURS="${VORWATCH_KEV_CACHE_TTL_HOURS:-24}"
 # how often `vorwatch check` itself runs.
 ROOTKIT_SCAN="${VORWATCH_ROOTKIT_SCAN:-true}"
 ROOTKIT_STATE="$DIR/rootkit-last-scan.txt"
+ROOTKIT_ERRSTATE="$DIR/rootkit-error-state.txt"
 ROOTKIT_SCAN_HOURS="${VORWATCH_ROOTKIT_SCAN_HOURS:-24}"
 
 # --- CIS-style hardening spot-checks (optional, on by default) ---
@@ -561,11 +563,16 @@ hash_critical_files() {
   done
 }
 
+_ports_recorded() { ! grep -qx '##_ports_not_recorded' "$BASELINE" 2>/dev/null; }
+
 cmd_baseline() {
+  local ports ports_ok=true
+  ports=$(sudo ss -tlnp 2>/dev/null) || ports_ok=false
   {
     echo "# captured $DATE"
     echo "## listening_ports"
-    sudo ss -tlnp 2>/dev/null | awk 'NR>1{print $4}' | sort -u
+    if [ "$ports_ok" = true ]; then awk 'NR>1{print $4}' <<< "$ports" | sort -u
+    else echo "##_ports_not_recorded"; fi
     echo "## docker_containers"
     docker ps --format '{{.Names}}' 2>/dev/null | sort -u
     echo "## known_process_names"
@@ -577,7 +584,8 @@ cmd_baseline() {
   sudo cat /etc/shadow > "$SHADOW_SNAPSHOT" 2>/dev/null && chmod 600 "$SHADOW_SNAPSHOT"
   # an empty copy would later look like every account had changed
   [ -s "$SHADOW_SNAPSHOT" ] || { rm -f "$SHADOW_SNAPSHOT"; warn "/etc/shadow could not be read, so account changes are not watched. Run: sudo vorwatch baseline"; }
-  ok "Baseline captured -> $BASELINE"
+  if [ "$ports_ok" = true ]; then ok "Baseline captured -> $BASELINE"
+  else warn "Baseline captured WITHOUT listening ports: ss is missing or failed (package iproute2). Install it, then run: vorwatch baseline -> $BASELINE"; fi
 }
 
 classify_passwd_diff() {
@@ -692,7 +700,7 @@ check_history_tampering() {
 }
 
 check_listening_ports() {
-  [ -f "$BASELINE" ] || return
+  [ -f "$BASELINE" ] && _ports_recorded && command -v ss >/dev/null 2>&1 || return 0
   local known current new filtered=""
   known=$(sed -n '/## listening_ports/,/## docker_containers/p' "$BASELINE" | grep -v '##')
   current=$(sudo ss -tlnp 2>/dev/null)
@@ -883,17 +891,32 @@ check_rootkit() {
     age_h=$(( (now - last_run) / 3600 ))
     [ "$age_h" -lt "$ROOTKIT_SCAN_HOURS" ] && return
   fi
-  echo "$now" > "$ROOTKIT_STATE"
-
+  # the time is recorded only after a scan that finished, so a failed one is tried again at the next check
+  local tool="" out hits="" rc=0 why=""
   if command -v chkrootkit >/dev/null 2>&1; then
-    local hits
-    hits=$(sudo timeout 300 chkrootkit 2>/dev/null | grep "INFECTED" || true)
-    [ -n "$hits" ] && alert "Rootkit scan (chkrootkit) found possible infection(s): $(echo "$hits" | tr '\n' ' | ')"
+    tool=chkrootkit
+    out=$(sudo timeout 300 chkrootkit 2>/dev/null) || rc=$?
+    hits=$(grep "INFECTED" <<< "$out" || true)
+    { [ "$rc" -ne 0 ] || [ -z "$out" ]; } && why="exit code $rc"
   elif command -v rkhunter >/dev/null 2>&1; then
-    local hits
-    hits=$(sudo timeout 300 rkhunter --check --skip-keypress --report-warnings-only 2>/dev/null || true)
-    [ -n "$hits" ] && alert "Rootkit scan (rkhunter) reported warning(s): $(echo "$hits" | tr '\n' ' | ')"
+    tool=rkhunter
+    out=$(sudo timeout 300 rkhunter --check --skip-keypress --report-warnings-only 2>/dev/null) || rc=$?
+    hits="$out"
+    # rkhunter also exits 1 when it has warnings to report: that is a finished scan
+    if [ "$rc" -ne 0 ] && { [ "$rc" -ne 1 ] || ! grep -q '^Warning' <<< "$out"; }; then why="exit code $rc"; fi
+  else
+    rm -f "$ROOTKIT_ERRSTATE"; return
   fi
+  [ -n "$hits" ] && alert "Rootkit scan ($tool) reported: $(echo "$hits" | tr '\n' ' | ')"
+  if [ -n "$why" ]; then
+    [ "$rc" -eq 124 ] && why="stopped after 300 seconds"
+    why="$tool did not finish ($why), so rootkits were NOT checked"
+    [ "$why" = "$(cat "$ROOTKIT_ERRSTATE" 2>/dev/null)" ] || alert "ROOTKIT-SCAN-ERROR: $why"
+    echo "$why" > "$ROOTKIT_ERRSTATE"
+    return
+  fi
+  rm -f "$ROOTKIT_ERRSTATE"
+  echo "$now" > "$ROOTKIT_STATE"
 }
 
 check_dropper_files() {
@@ -3164,17 +3187,40 @@ report_rootkit_text() {
   [ "$ROOTKIT_SCAN" = "true" ] || return
   command -v chkrootkit >/dev/null 2>&1 || command -v rkhunter >/dev/null 2>&1 || return
   echo "${C_CYAN}-- Rootkit Scan --${C_RESET}"
-  if [ -f "$ROOTKIT_STATE" ]; then
+  [ -s "$ROOTKIT_ERRSTATE" ] && sed 's/^/  NOT CHECKED - /' "$ROOTKIT_ERRSTATE"
+  if [ -s "$ROOTKIT_STATE" ]; then
     local last_run age_h
     last_run=$(tail -1 "$ROOTKIT_STATE" 2>/dev/null)
     if [ -n "$last_run" ]; then
       age_h=$(( ($(date +%s) - last_run) / 3600 ))
       echo "  Last scan: ${age_h}h ago (runs at most every ${ROOTKIT_SCAN_HOURS}h)"
     fi
-  else
+  elif [ ! -s "$ROOTKIT_ERRSTATE" ]; then
     echo "  Not yet run -- next 'vorwatch check' will trigger the first scan"
   fi
   echo
+}
+
+# why a zero in the report would mean "not looked", one short name each
+_blind() {
+  command -v ss >/dev/null 2>&1 || echo "outbound connections and listening ports"
+  if command -v ss >/dev/null 2>&1 && ! _ports_recorded; then echo "new listening ports"; fi
+  if ! _kev_looked; then echo "exploited CVEs (KEV)"; fi
+  if [ "$ROOTKIT_SCAN" = "true" ] && [ -s "$ROOTKIT_ERRSTATE" ]; then echo "rootkit scan"; fi
+}
+_kev_looked() {
+  kev_fresh || return 1
+  local f
+  for f in "$DIR/vuln-error-state.txt" "$LIB_ERRSTATE" "$SYSADV_ERRSTATE"; do
+    [ -f "$f" ] && grep -q . "$f" && return 1
+  done
+  if [ "$VULN_SCAN" = "true" ]; then
+    if _dpkg_scanned; then [ -f "$VULN_CACHE" ] || return 1; else [ -f "$SYSADV" ] || return 1; fi
+  fi
+  return 0
+}
+_count_or_not() {   # <count> <0 when the check could look>
+  if [ "$1" -eq 0 ] && [ "$2" -ne 0 ]; then echo "not checked"; else echo "$1"; fi
 }
 
 _gaps() {   # one line for each lookup that failed or has not run
@@ -3182,6 +3228,8 @@ _gaps() {   # one line for each lookup that failed or has not run
   local bin; bin=$(_helper_bin vorwatch-gcommon)
   [ -n "$bin" ] || { echo "the vorwatch-gcommon helper is missing"; return; }
   _with_conf python3 -I "$bin" gaps "$DIR" 2>/dev/null || echo "the list of checks that did not run could not be made"
+  _ports_recorded || echo "the baseline holds no listening ports, so new ports are not checked (run 'vorwatch baseline' once ss works)"
+  if [ "$ROOTKIT_SCAN" = "true" ] && [ -s "$ROOTKIT_ERRSTATE" ]; then sed 's/^/rootkit scan: /' "$ROOTKIT_ERRSTATE"; fi
   command -v ss >/dev/null 2>&1 || echo "ss is not installed (package iproute2), so listening ports and outbound connections are not checked"
   command -v ps >/dev/null 2>&1 || echo "ps is not installed (package procps), so running programs are not checked"
   command -v curl >/dev/null 2>&1 || echo "curl is not installed, so the blocklist, the exploited-CVE list and email are not available"
@@ -3306,8 +3354,12 @@ cmd_report() {
     local hits
     hits=$(echo "$filtered" | grep -E "threat blocklist|KNOWN-BAD IP|Critical file hash|Rootkit scan|Known Exploited Vulnerabilities catalog")
     echo "${C_CYAN}-- High Priority (blocklist matches + integrity/rootkit/KEV hits) --${C_RESET}"
+    local blind; blind=$(_blind | paste -sd ';' -)
     if [ -n "$hits" ]; then
       echo "$hits" | sed "s/^/  ${C_RED}/;s/\$/${C_RESET}/"
+      [ -n "$blind" ] && echo "  also NOT checked: ${blind//;/; }"
+    elif [ -n "$blind" ]; then
+      echo "  none found, but NOT checked: ${blind//;/; }"
     else
       echo "  none"
     fi
@@ -3315,18 +3367,25 @@ cmd_report() {
 
     report_open_text
     echo "${C_CYAN}-- Alerts Logged ($range): messages sent in this range, not what is open --${C_RESET}"
+    local no_ss=0 no_ports=0 no_kev=0 no_root=0 gaps gap_n=0
+    command -v ss >/dev/null 2>&1 || no_ss=1
+    { [ "$no_ss" -eq 0 ] && _ports_recorded; } || no_ports=1
+    _kev_looked || no_kev=1
+    [ "$ROOTKIT_SCAN" = "true" ] && [ -s "$ROOTKIT_ERRSTATE" ] && no_root=1
+    gaps=$(_gaps)
+    [ -n "$gaps" ] && gap_n=$(grep -c . <<< "$gaps")
     echo "  Total alerts logged:    $total"
-    echo "  New listening ports:    ${n[1]}"
+    echo "  New listening ports:    $(_count_or_not "${n[1]}" $no_ports)"
     echo "  Critical file changed:  ${n[15]}"
-    echo "  First-seen outbound IP: ${n[2]}"
-    echo "  Blocklisted outbound:   ${n[3]}"
+    echo "  First-seen outbound IP: $(_count_or_not "${n[2]}" $no_ss)"
+    echo "  Blocklisted outbound:   $(_count_or_not "${n[3]}" $no_ss)"
     echo "  Suspicious proc tree:   ${n[4]}"
     echo "  Blocklisted SSH source: ${n[5]}"
     echo "  CIS hardening findings: ${n[16]}"
-    echo "  Rootkit findings:       ${n[17]}"
+    echo "  Rootkit findings:       $(_count_or_not "${n[17]}" $no_root)"
     echo "  First-seen DNS queries: ${n[18]}"
     echo "  Vulnerable packages:    ${n[19]}"
-    echo "  KEV (actively exploited): ${n[6]}"
+    echo "  KEV (actively exploited): $(_count_or_not "${n[6]}" $no_kev)"
     echo "  Hardening changes:      ${n[7]}"
     echo "  Odd running programs:   ${n[8]}"
     echo "  Server health:          ${n[9]}"
@@ -3338,9 +3397,8 @@ cmd_report() {
     echo "  Software / Docker watch: ${n[21]}"
     echo "  Application findings:   ${n[13]}"
     echo "  Posture findings:       ${n[22]}"
-    echo "  Checks that could not run: ${n[23]}"
+    echo "  Checks that could not run: $gap_n"
     echo
-    local gaps; gaps=$(_gaps)
     if [ -n "$gaps" ]; then
       echo "${C_CYAN}-- Not Checked (a zero above does not cover these) --${C_RESET}"
       printf '%s\n' "$gaps" | sed 's/^/  /'
@@ -3494,7 +3552,9 @@ cmd_status() {
   echo
   [ -f "$BASELINE" ] && ok "Baseline captured ($(head -1 "$BASELINE" | sed 's/# captured //'))" || warn "No baseline yet — run: vorwatch baseline"
   if grep -q '## file_hashes' "$BASELINE" 2>/dev/null; then
-    ok "File-integrity baseline present ($(sed -n '/## file_hashes/,$p' "$BASELINE" | grep -c . ) files watched)"
+    local watched; watched=$(sed -n '/## file_hashes/,$p' "$BASELINE" | grep -vc '^##')
+    if [ "$watched" -gt 0 ]; then ok "File-integrity baseline present ($watched files watched)"
+    else warn "File integrity watches nothing: none of the critical files is here (set VORWATCH_CRITICAL_FILES, then run: vorwatch baseline)"; fi
   else
     warn "No file-integrity baseline — run: vorwatch baseline (to add it)"
   fi
@@ -3516,8 +3576,13 @@ cmd_status() {
     warn "No log rotation — run install.sh again, or add /etc/logrotate.d/vorwatch manually"
   fi
   if [ "${VORWATCH_OFFLINE:-}" = "true" ] || _cloud is-offline >/dev/null 2>&1; then warn "Offline mode is on: no vulnerability, end-of-life or KEV lookups are made"; fi
-  local gap
-  while IFS= read -r gap; do [ -n "$gap" ] && warn "Not checked - $gap"; done < <(_gaps)
+  local gap gap_n=0 gap_max="${VORWATCH_STATUS_GAPS:-10}"
+  while IFS= read -r gap; do
+    [ -n "$gap" ] || continue
+    gap_n=$((gap_n + 1))
+    [ "$gap_n" -le "$gap_max" ] && warn "Not checked - $gap"
+  done < <(_gaps)
+  [ "$gap_n" -gt "$gap_max" ] && warn "$((gap_n - gap_max)) more not checked ($gap_n in all); the full list: vorwatch report"
   if [ "$VULN_SCAN" = "true" ]; then
     if command -v python3 >/dev/null 2>&1; then
       ok "Package vulnerability scanning enabled (OSV.dev, cached ${VULN_CACHE_TTL_HOURS}h)"

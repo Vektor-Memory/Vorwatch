@@ -4,6 +4,9 @@ All notable changes to Vörwatch are documented here.
 
 ## [0.17.0]
 
+- A check that did not run no longer reads as clean: `vorwatch ci` exits 3 when something was not read (`--allow-incomplete` passes it), and the report says "not checked" in place of zero.
+- Fixed: deleted secret files are found in git history, a request value sent straight back is reported, a failed rootkit scan is said and retried, and watching no critical files is a warning.
+
 - Also: `vorwatch ticket-close`, `vorwatch userflow` (your own data-flow records), OpenVEX import and `renv.lock`, `Podfile.lock` and `cpanfile.snapshot` readers.
 - Opt-in commands: `vorwatch deep-secrets` (git history and image layers), `vorwatch reach` (which vulnerable packages your code imports) and `vorwatch gobin` (module versions inside Go programs).
 - A library scan that could not fetch the detail of some advisories now says how many.
