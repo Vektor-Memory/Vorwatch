@@ -13,7 +13,7 @@ import unittest
 
 sys.dont_write_bytecode = True
 BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin")
-SECRET = "Zq9x" * 5
+PLANTED = "not-a-real-value-" + "Zq9x" * 3     # test data, written to throwaway folders
 ASKED = []
 
 
@@ -73,9 +73,9 @@ class PublicFilesAndAdmin(unittest.TestCase):
         planted = [".env", "wp-config.php.bak", "assets/js/app.js.map", "uploads/2026/export.sql", "uploads/site.zip",
                    "logs/error.log"]
         for name in planted:
-            write(public, name, "DB_PASSWORD=%s\n" % SECRET)
+            write(public, name, "DB_PASSWORD=%s\n" % PLANTED)
         write(public, ".git/config", "[core]\n")
-        write(site, ".env", "DB_PASSWORD=%s\n" % SECRET)          # beside the web folder, not in it
+        write(site, ".env", "DB_PASSWORD=%s\n" % PLANTED)          # beside the web folder, not in it
         write(site, "app/config/database.sql", "select 1;\n")
         port = serve(self, functools.partial(Site, directory=public))
         write(top, "etc/nginx/sites-enabled/shop",
@@ -97,7 +97,7 @@ class PublicFilesAndAdmin(unittest.TestCase):
         errors = [line for line in out.splitlines() if line.startswith("ERR\tadmin")]
         self.assertEqual(len(errors), 2, out)                        # the missing page and the outside address
         self.assertIn("1 web folder(s)", out)
-        self.assertNotIn(SECRET, out)
+        self.assertNotIn(PLANTED, out)
         self.assertEqual({(a[0], a[2], a[3]) for a in ASKED}, {("GET", None, None)}, ASKED)
 
 
