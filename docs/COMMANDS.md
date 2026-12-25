@@ -206,3 +206,10 @@ None of these run in the scheduled check.
 - `vorwatch deep-secrets history REPO` or `image TAR` (`--all`, `--json`; `VORWATCH_DEEP_SECONDS`, `VORWATCH_DEEP_MB`). Exit 0 nothing found, 1 found, 2 error, 3 incomplete. Binary files and files over 1 MB are skipped, merge commits are compared with their first parent, commit messages are not searched.
 - `vorwatch reach` runs the library scan and adds `imported`, `not seen` or `unknown` to each finding; none is removed. Direct imports only; Java is mostly unknown.
 - `vorwatch gobin [PATH...]` checks module versions built into Go programs against OSV.dev; `--list` prints them and asks nothing.
+
+## Tickets, lock files, your own flow records
+
+- `vorwatch ticket-close [--dry-run] [--comment-only]` closes Jira or GitHub library tickets whose finding a complete scan no longer reports. Library tickets only, first 100 open, 20 a run. Not tried against a live tracker.
+- `renv.lock` is checked against OSV.dev. `Podfile.lock` and `cpanfile.snapshot` are read, but OSV has no advisories for them, so they are listed as not checked.
+- `vorwatch triage import-vex` also reads OpenVEX.
+- `vorwatch userflow RECORDS.json FOLDER` adds your sources, sinks and sanitisers for Python, JavaScript/TypeScript, Go, Ruby and PHP. `vorwatch userflow check RECORDS.json` checks the file.

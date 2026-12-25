@@ -1,159 +1,169 @@
-# Vörwatch v0.17.0
+# Vörwatch
 
-Security monitoring for a Linux server, run from cron. It looks for early signs of a break-in and for weak or out-of-date software, writes what it finds to a log, and can tell you about it.
+Security monitoring for a Linux server. It looks for early signs of a break-in, weak settings, vulnerable or out-of-date software and risky code in your apps, then writes down what it found and can tell you about it.
 
-0.17.0 is not yet released.
+**0.17.0 is not yet released.** This page describes the `release-0.17.0` branch.
 
-It is alert only. It never blocks, bans, fixes or deletes anything.
+## Why and who for
 
-No daemon and no database: a bash script, with Python helpers for the larger checks. Free and open source (Apache-2.0).
+Small servers are often set up once and then left alone. Packages age, a config file gets opened up, a secret ends up in a web folder, and nobody notices.
 
-## Install
+Vörwatch is for people who look after one server or a handful: developers, small teams, self-hosters. It runs from cron as a bash script with Python helpers. No daemon, no database, no account to create. Free and open source (Apache-2.0).
 
-```bash
-git clone https://github.com/Vektor-Memory/Vorwatch.git
-cd Vorwatch
-sudo bash install.sh              # asks a few questions
-sudo bash install.sh --defaults   # or: no questions, edit the config afterwards
-```
+It is alert only. It never blocks, bans, fixes or deletes anything it watches.
 
-With npm: `sudo npm install -g @vektormemory/vorwatch && sudo vorwatch-install`.
-
-Then set `VORWATCH_DIR="/var/lib/vorwatch"` in `/etc/vorwatch/vorwatch.conf`, so your runs and cron use the same data folder, and:
+## Quick start
 
 ```bash
-sudo chown root:root /etc/vorwatch/vorwatch.conf
-sudo vorwatch baseline   # record what is normal now
-sudo vorwatch check      # run all checks once
-sudo vorwatch install    # run the checks every 15 minutes
-sudo vorwatch status     # is it set up
-sudo vorwatch report     # what it found
+git clone -b release-0.17.0 https://github.com/Vektor-Memory/Vorwatch.git && cd Vorwatch
+sudo bash install.sh                            # asks a few questions, offers to start
+sudo vorwatch check && sudo vorwatch report     # run once, read the result
 ```
 
-**Run it as root.** Without root, Vörwatch cannot read `/etc/shadow` or see other users' programs. It never stops to ask for a sudo password: it carries on with what your account can read, and `baseline` says that account changes are not watched.
+Say yes at the end of `install.sh` to record a baseline and add the cron job. The baseline treats whatever is already on the server as normal, so read the sections of your first report and not only the alert counts.
 
-**Root's cron needs root's files.** If `vorwatch install` is run as root, the config and data folder must belong to root, or the scheduled run skips them:
+Run it as root. Without root it cannot read `/etc/shadow` or see other users' programs. If you use `install.sh --defaults` and then run it as root from cron, give root the config and data folder (`sudo chown -R root:root`), or the scheduled run skips them.
 
-```bash
-sudo chown root:root /etc/vorwatch/vorwatch.conf
-sudo chown -R root:root /path/to/your/data/folder
-```
+After fixing something, run `sudo vorwatch check --now`: a plain check repeats the daily scans only once a day.
 
-`install.sh --defaults` gives the config to the user who ran `sudo`, so run the command above. The questions version of `install.sh` ends by offering to run `baseline` and `install` as root and gives root the config; its data folder is `/var/lib/vorwatch` unless you type another.
-
-**After fixing something**, run `sudo vorwatch check --now`, then `sudo vorwatch report`. A plain `check` repeats the application, library, software, posture and file scans only once a day, so the report can still show what you have just fixed.
-
-**The first run** lists what is wrong now under "Host Checks" and the sections below it. For the host checks, only later changes are logged as alerts, so read the sections, not only the alert counts.
-
-## Upgrade
-
-```bash
-cd Vorwatch && git pull
-sudo bash install.sh     # answer N to keep your config
-```
-
-Your config, `app-allow.conf`, baseline and history are kept.
-
-`install.sh` records what it installed, so the file watch does not report Vörwatch's own new files. A later change to any of them still alerts. The first posture check after an upgrade raises one summary line, not an alert per finding.
-
-To go back, run `sudo bash install.sh` from the older version's folder. Data written by 0.17.0 works with 0.16.0.
+Needs Linux with bash, coreutils, `ss`, `ps`, `curl`, and `python3` for most checks. Optional, used if present: Docker, journald, fail2ban, `chkrootkit` or `rkhunter`, gitleaks, trivy, semgrep. More setup detail is in [docs/README.md](docs/README.md).
 
 ## What it checks
 
-| Area | Examples |
+| Group | What it looks at |
 |---|---|
-| Server | changed files, new listening ports, new cron jobs, services and SSH keys, new setuid programs, account changes, rootkit signs, hardening, disk and health |
-| Network | first connection to a new address, addresses on a threat blocklist, certificate expiry |
-| Web logs | scanning and request floods in nginx logs, log rules for SSH and sudo |
+| Server changes | changed files, new listening ports, cron jobs, services, SSH keys, setuid programs, account changes, rootkit signs |
+| Server health and hardening | hardening settings, users and sudo rules, running programs, disk and health |
+| Network and logs | first connection to a new address, threat blocklist, certificate expiry, scans and floods in nginx logs, SSH and sudo log rules |
 | Software | vulnerable system packages and libraries, known-exploited CVEs, end-of-life tools and Docker images |
-| Your apps | exposed secrets and files, open admin pages, risky request handling in code |
-| Posture | server and container config, CI and git, risky dependencies, users and sudo rules |
+| Supply chain | risky dependencies, install scripts, look-alike names, suspicious behaviour in installed JavaScript and Python packages |
+| Your apps | exposed secrets and files, open admin pages, unsafe handling of request input, personal data in files |
+| Config and infrastructure | Docker, compose, nginx, systemd, PM2, Kubernetes, Terraform, CloudFormation, ARM, Bicep, Helm |
+| CI and git | workflow and repository settings |
+| Images and artifacts | packages in saved or pulled container images, checksums and signatures |
+| Cloud accounts (opt-in) | AWS, Azure and Google Cloud posture; Hetzner and DigitalOcean; Cloudflare, DNS and certificate records |
 
-## Outside calls
+Findings can be ranked into one list (`vorwatch triage`), set aside with a reason and an end date, and tracked with CVE history. It also writes SBOMs (CycloneDX, SPDX), VEX, SARIF, JSON, syslog, HTML and an evidence report.
+
+You can add your own checks as data files ([docs/CHECKS.md](docs/CHECKS.md)) and your own code rules ([docs/RULES.md](docs/RULES.md)). Commands are listed in [docs/COMMANDS.md](docs/COMMANDS.md), and `vorwatch doctor` shows what your machine supports.
+
+Opt-in commands, run when you ask:
+
+| Command | What it does | Limits |
+|---|---|---|
+| `vorwatch deep-secrets history` or `image` | secrets in git history and container image layers | binary and large files are skipped and said so; zstd layers untried |
+| `vorwatch reach` | says which vulnerable packages your code imports | reads imports only; no time limit of its own |
+| `vorwatch gobin` | module versions inside Go programs, checked against OSV.dev | |
+| `vorwatch userflow` | your own data-flow sources, sinks and sanitisers (Python, JavaScript/TypeScript, Go, Ruby, PHP) | not part of `ci` or `app` |
+| `vorwatch ticket-close` | closes library tickets whose finding is gone | mocks only, not tried on a live tracker |
+
+## Languages
+
+There are two kinds of code check.
+
+| Kind | Languages | What it means |
+|---|---|---|
+| Data flow | Python, Java, C#, C/C++ | follows outside input towards a risky call, across files in places |
+| Data flow, basic | JavaScript, TypeScript, Go, PHP, Ruby | same idea, thinner coverage. Expect missed problems |
+| Pattern rules | PowerShell, Windows batch, Perl, Lua, R, Julia, Tcl, Groovy, Visual Basic .NET, VBScript and VBA, classic ASP, Objective-C, Elixir, Erlang, Clojure, SQL dialects, F#, OCaml, Haskell, Nim, Crystal, Apex, Solidity, ColdFusion, Pascal, GDScript, Zig | one line at a time. Does not show that outside input reaches it |
+
+Most pattern languages have only a handful of rules, and for most of them false alarms have not been measured on real code.
+
+Results come in two tiers. The default shows the higher-precision ones. `--extra-tier` shows more, with more false alarms in some categories.
+
+## Alerts
+
+Everything goes to a local log. You can also send alerts to:
+
+- email (through Resend) and webhooks, including a signed webhook
+- Slack, Telegram, Discord, Microsoft Teams, Google Chat, ntfy, PagerDuty
+- Jira and GitHub Issues tickets
+- remote syslog
+
+Each needs your own key or address, and most need switching on. `vorwatch schedule` sends the full report daily, weekly, monthly, quarterly or on a cron line. `vorwatch notify --test` tests the extra channels.
+
+## Dashboard and AI clients
+
+A local web dashboard shows findings, CVEs, projects, attack paths, coverage, history, reports, servers and team work. It listens on loopback only, so reach it over an SSH tunnel. It has optional team sign-in with three roles, a second factor, and sign-in through a reverse proxy.
+
+`install.sh` does not install it. Build it from the `ui` folder with Rust: see [docs/GUI.md](docs/GUI.md).
+
+`vorwatch-mcp` lets an AI client read your results without changing anything. With a hosted model, what it reads leaves your server: see [docs/MCP.md](docs/MCP.md).
+
+## CI and editors
+
+- `vorwatch ci` scans a repository and writes SARIF and GitLab reports
+- templates in `templates/ci/` for GitHub Actions, GitLab, Bitbucket, Azure Pipelines, Jenkins and CircleCI
+- a merge gate file for severity limits, known-exploited findings, new findings and licences
+- a GitHub workflow for line notes on pull requests
+- a small VS Code extension in `vscode/`
+
+The templates have not been run on real hosted runners, and the extension has not been run inside VS Code. See [docs/CI.md](docs/CI.md).
+
+## Privacy and outside calls
 
 There is no telemetry and no Vörwatch server. Nothing is sent to its authors.
 
-**On by default** (made with no setup):
+Some checks do call other services. These are **on by default**:
 
 | What | Goes to | Sends |
 |---|---|---|
 | Package and library vulnerabilities | api.osv.dev | names and versions |
 | Known-exploited list | www.cisa.gov | nothing, a download |
-| End-of-life dates, Node releases | endoflife.date, nodejs.org | product names; nothing |
+| End-of-life dates | endoflife.date | product and Docker image names |
+| Node releases | nodejs.org | nothing, a download |
 | Threat blocklist | raw.githubusercontent.com | nothing, a download |
 
-**On, but idle until you give a key or address:** CrowdSec, trusted address ranges, Cloudflare edge and token checks, AbuseIPDB, email through Resend, your webhook, and forwarding from the dashboard.
-
-**Off until you turn them on** (all new outside services): Hetzner and DigitalOcean firewalls, AWS, Azure and GCP posture, Cloudflare settings, certificate records (crt.sh), mail DNS records, EPSS, Kubernetes, registry pull, signature checks, Maven Central, Fedora and Amazon Linux image advisories, pull request comments from CI, Slack, Telegram, Discord, Teams, ntfy, PagerDuty, a second webhook, a signed webhook, Google Chat, Jira, GitHub Issues, remote syslog, the live key check, and anything that uses a model (explanations and `ai-scan`).
+Email, webhooks, CrowdSec, AbuseIPDB, trusted address ranges, Cloudflare edge and token checks and dashboard forwarding are on but do nothing until you give a key or address. Other outside services are off until you turn them on, including cloud accounts, registry pulls, the live key check and anything that uses a model.
 
 ```bash
 vorwatch cloud list             # every service, its switch, what it sends
-sudo vorwatch cloud on NAME     # or off NAME
-sudo vorwatch cloud offline on  # block all outside calls
+sudo vorwatch cloud offline on  # block them all
 sudo vorwatch cloud ledger      # what was called
 ```
 
-## Commands
+Scanners you installed yourself are separate programs, and Vörwatch cannot block their network use. The data folder holds copies of `/etc/passwd` and `/etc/shadow` for change detection, so treat it as sensitive. Full list: [docs/CLOUD-AND-PRIVACY.md](docs/CLOUD-AND-PRIVACY.md).
 
-| Command | What it does |
-|---|---|
-| `baseline`, `check`, `report`, `status` | daily use |
-| `install` | add the cron jobs |
-| `uninstall [--purge]` | remove cron jobs and installed files; `--purge` also deletes settings and data |
-| `app`, `libs`, `software`, `posture` | run one group of checks now |
-| `quantum` | quantum-safe readiness of SSH and your https sites (information only) |
-| `triage` | one ranked list of findings; `triage ignore` sets one aside |
-| `rules test`, `rules run` | your own code rules; `VORWATCH_CUSTOM_RULES` adds them to the app scan |
-| `tracee` | alerts from an Aqua Tracee log you run yourself (off by default) |
-| `iam`, `k8s`, `runtime`, `image`, `verify` | users and sudo, clusters, running programs, container images, checksums |
-| `taint`, `data` | request input followed across files; personal data in files |
-| `sbom`, `sarif`, `export`, `html` | reports for other tools |
-| `schedule`, `pr-comment`, `ai-scan`, `keycheck` | timed reports, comment text, model review (opt-in), live key check (opt-in) |
-| `engines` | other scanners you installed (Trivy, Hadolint, Checkov, Gitleaks, Semgrep, Opengrep); `engines install` downloads them (not Semgrep, plus gosec) if you ask |
-| `rules`, `probe`, `inventory`, `fleet`, `ci`, `onboard`, `notify` | log rules, your own sites, several servers, CI, first setup, test alert channels |
-| `confirm`, `opinion`, `evidence`, `import-strix` | look again at findings (below) |
-| `cloud` | outside services |
+## Limits
 
-`vorwatch help` lists them.
+It finds common signs and known problems. It will miss things. It is not a penetration test, an audit or a certification. An attacker with root can edit Vörwatch and its records, and activity between runs can be missed. Severity, confidence and ranking are judgements, not measured rates.
 
-## Looking again at findings
+**Where it has run:** installed on one aarch64 server, plus new-user runs in Ubuntu 24.04 and Debian 12 containers on x86_64.
 
-- `vorwatch confirm` lists the requests it would make; `--yes` makes them. HEAD (GET if refused), one a second, at most 20, only loopback sites in `VORWATCH_PROBE_URLS`, no query strings. An answer means reachable, not exploitable.
-- `vorwatch opinion FILE --number N` asks your model (`vorwatch cloud on ai`) and writes a suggestion to a new file. No patch is applied.
-- `vorwatch evidence [--format text|md|html] [--out F]` writes a report: plain-language summary, top actions, findings, what was not checked, fixes and accepted risks. The HTML document prints to PDF and opens in Word.
-- The email digest (`vorwatch report --email`) carries the same report as HTML with a text part and the full Markdown attached. It uses the `email` switch, offline mode and the record of outside calls.
-- `vorwatch schedule add NAME --every weekly --day mon --time 08:00 --tz Australia/Sydney --to you@example.com:full:html` sends the report when you choose (`vorwatch schedule --help` lists the options). `vorwatch check` sends what is due, so no extra cron entry is needed. Urgent alerts and the existing digest are unchanged.
-- `vorwatch projects` shows grade and merge gate per project folder; `vorwatch schedule add NAME --project FOLDER` reports on one of them.
-- `vorwatch import-strix RUN_FOLDER` reads Strix results into `triage`. Its scripts and requests are left out.
-- `skills/vorwatch-findings/SKILL.md` tells a coding agent how to read findings safely.
+**Tested only against mocks or stand-ins:**
 
-The idea of checking a finding again and filing evidence comes from [Strix](https://github.com/usestrix/strix) (Apache-2.0). No Strix code is included.
+- the 106 extra cloud posture checks
+- Jira and GitHub Issues tickets, and closing them
+- registry sign-in
 
-## Settings
+**Not tried live, or only partly:**
 
-`/etc/vorwatch/vorwatch.conf`; every option is described in [`vorwatch.conf.example`](./vorwatch.conf.example). It is run as shell code, so it must belong to root or to you and not be writable by everyone.
+- Slack and Telegram
+- AWS has connected, but several services were refused and are untested. Azure ran on an empty subscription only. The Google Cloud API connects, results unchecked. Hetzner and DigitalOcean not tried
+- Kubernetes: a local test cluster only
+- certificate, DNS and model endpoint checks
+- reverse-proxy sign-in, CI templates, VS Code, a running Tracee
 
-- Data folder: `VORWATCH_DIR` (default `~/.vorwatch`). It holds copies of `/etc/passwd` and `/etc/shadow` for change detection, so treat it as sensitive.
-- Monitoring: `vorwatch-check` and `vorwatch-exporter` find the same folder (`--dir`, `VORWATCH_DIR`, the config file, then `~/.vorwatch`). A separate monitoring user needs `--dir` and read access.
-- Silence a known alert: add `YYYY-MM-DD text` to `allow.txt` in the data folder. It lasts until that date.
-- App check false positives: `/etc/vorwatch/app-allow.conf`, one `<check> <path or URL> <text>` per line, wildcards allowed.
-- Email and webhooks: see the example config.
-
-## Dashboard and AI clients
-
-A local dashboard (built from the `ui` folder) shows findings and reports, with optional team sign-in. `vorwatch-mcp` lets an AI client read your results; it changes nothing. With a hosted model, what it reads leaves your server.
-
-## Code checks and languages
-
-Code results have two precision tiers. The default shows the higher-precision ones. The extra tier is always counted and is shown with `--extra-tier`; it finds more, with more false alarms in some categories.
-
-Coverage for JavaScript, TypeScript, Go, PHP and Ruby is **basic**: expect missed problems. None of the benchmarks measures these languages.
-
-Pattern rules also cover PowerShell, Windows batch, Perl, Lua, R, Julia, Tcl, Groovy, Visual Basic .NET, VBScript and VBA, classic ASP, Objective-C, Elixir, Erlang, Clojure, SQL dialects, F#, OCaml, Haskell, Nim, Crystal, Apex, Solidity, ColdFusion, Pascal, GDScript and Zig. They look at one line at a time and do not prove that outside input reaches it. Most have a handful of rules, and their false alarms have not been measured on real code for most of these languages. `vorwatch doctor` lists which languages are read by data-flow and which by pattern rules.
+The package behaviour checks read text signs. They are not proof, and hidden variants are missed.
 
 ## Benchmarks
 
-Held-out halves, 2026-12-25, score = true positive rate minus false positive rate.
+**The high scores below do not carry over to real code.** Vörwatch's rules were tuned on these five suites. On real vulnerabilities it had not been tuned on, the default tier finds very little.
+
+Independent tests, with our own line-matching scorers, on earlier 0.17.0 code (2026-12-23 and 2026-12-25):
+
+| Real-world or third-party test | Default | With `--extra-tier` |
+|---|--:|--:|
+| OpenSSF CVE Benchmark, JavaScript and TypeScript: flagged on the exact line, of 218 CVEs | 0.9% | 17.0% |
+| CrossVul PHP fix pairs: found, by file (177 injection-type) | 2.3% | 9.0% |
+| CrossVul Ruby (55) | 7.3% | 12.7% |
+| CrossVul JavaScript and TypeScript (66) | 3.0% | 19.7% |
+| CrossVul Go (6, too few to measure) | 0% | 0% |
+| CASTLE C250, hand-written C programs: recall | 18.0% | 22.7% |
+
+For secrets: `vorwatch ci` now runs the second pass and lists its confident results (LOW in test folders). On the half of Samsung CredData not used for development, `vorwatch ci` found 36.8% of the labelled secrets at 92.0% precision (all of CredData: 35.3% at 95.4%). Much of the gain is in test folders. Our own scoring; that half had been scored before, so it is not an independent test. The default build-failing level (`--fail-on HIGH`) is unchanged.
+
+Tuned suites, held-out halves, rerun on this branch by its `benchmarks` workflow on 2026-12-25. Score is true positive rate minus false positive rate, averaged over categories.
 
 | Held-out half | Default | With `--extra-tier` |
 |---|--:|--:|
@@ -163,14 +173,26 @@ Held-out halves, 2026-12-25, score = true positive rate minus false positive rat
 | NIST Juliet C/C++ | 62.9 | 80.8 |
 | NIST Juliet C# | 76.4 | 91.3 |
 
-**Vorwatch's rules were tuned on all five of these benchmarks.** The held-out half shares code templates with the development half, so these are not independent results or detection rates for your code. Losses include unsafe deserialisation at 0 on BenchmarkPython, null dereference at 0 on Juliet Java, path traversal at 48 and memory release at 59 on Juliet C/C++, and cleartext at 47 on Juliet C# (all cases).
+- The held-out half shares code templates with the development half, so these are not independent results.
+- None of the tuned suites measures JavaScript, TypeScript, Go, PHP or Ruby.
+- Some categories score badly. Unsafe deserialisation is 0 on BenchmarkPython, and path traversal is 48 on Juliet C/C++.
 
-## Needs
+The kit is in [`benchmarks/`](benchmarks). Method and how to rerun: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-Linux with bash, coreutils, `ss`, `ps` and `curl`. `python3` for the vulnerability, application and posture checks. Optional: Docker, journald, fail2ban, `chkrootkit` or `rkhunter`, gitleaks, trivy, semgrep.
+## Upgrade and uninstall
 
-## Limits
+```bash
+git pull && sudo bash install.sh     # answer N to keep your config
+sudo vorwatch uninstall              # keeps settings and data
+sudo vorwatch uninstall --purge      # deletes them too
+```
 
-- It finds common signs and known problems. It is not a penetration test and will miss things.
-- Installed on one server (aarch64) only; new-user runs were also made in Ubuntu 24.04 and Debian 12 containers (x86_64). The AWS API check has connected (identity, IAM summary and users, bucket list) on a new account where an organisation policy refused the S3 account block, security group, RDS and CloudTrail reads, so those are untested. The Azure API check has run without errors on an empty subscription, so its rules are untested on real resources. Cluster and chat services have not been tried against the real providers. Registry pull was tried on one public image only. The dashboard has been built as a static aarch64 binary and installed on one server.
-- Severity and confidence are judgements, not measured rates.
+After fixing something, run `sudo vorwatch check --now`, because a plain check repeats the daily scans only once a day.
+
+The npm package `@vektormemory/vorwatch` gives an earlier version until 0.17.0 is released.
+
+## More
+
+[Docs index](docs/README.md) · [Commands](docs/COMMANDS.md) · [Configuration](docs/CONFIG.md) · [Security](docs/SECURITY.md) · [Threat model](docs/THREAT-MODEL.md) · [Tracee](docs/TRACEE.md) · [Changelog](CHANGELOG.md) · [Licence](LICENSE)
+
+The idea of checking a finding again and filing evidence comes from [Strix](https://github.com/usestrix/strix) (Apache-2.0). No Strix code is included.

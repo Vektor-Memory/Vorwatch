@@ -122,7 +122,7 @@ try:
     # ---- context, proof, tried, fixed: a small server with one site
     class Site(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
-            f = sysr + "/var/www/site" + self.path
+            f = sysr + "/var/www/site/leak.sql"       # the only file served; the request never builds a path
             ok = self.path == "/leak.sql" and os.path.isfile(f)
             data = open(f, "rb").read() if ok else b""
             self.send_response(200 if ok else 403)

@@ -11,7 +11,7 @@ import unittest
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 BIN = os.path.join(HERE, "..", "bin")
-SECRET = "sk-" + "FAKEfake0123456789abcdefFAKEfake0123456789"
+PLANTED = "sk-" + "FAKEfake0123456789abcdefFAKEfake0123456789"
 
 
 def write(base, rel, text, age=0):
@@ -57,7 +57,7 @@ def server(root):
           "server {\n listen 80;\n server_name a.example;\n location /admin/ {\n  proxy_pass http://127.0.0.1:3000;\n }\n}\n")
     write(root, "srv/app/package.json", '{"name":"app","version":"1.0.0"}')
     write(root, "srv/app/Dockerfile", "FROM node\nRUN curl -k https://example.invalid/x | sh\nCOPY .env /app/\n")
-    write(root, "srv/app/server.js", "const k = '" + SECRET + "';\n")
+    write(root, "srv/app/server.js", "const k = '" + PLANTED + "';\n")
     write(root, "srv/app/deploy.yaml",
           "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n  namespace: default\nspec:\n  template:\n    spec:\n"
           "      containers:\n        - name: w\n          image: nginx:latest\n          command: ['a']\n          args:\n"
@@ -95,12 +95,12 @@ class Gaps(unittest.TestCase):
         sarif = {"runs": [{"tool": {"driver": {"name": "Trivy"}}, "results": [
             {"ruleId": "CVE-2020-1111", "level": "error", "message": {"text": "Package: lodash\nInstalled Version: 4.17.15"},
              "locations": at("package-lock.json", 9)},
-            {"ruleId": "secret-x", "level": "error", "message": {"text": "secret token=" + SECRET}, "locations": at("app/a.js", 3)}]}]}
+            {"ruleId": "secret-x", "level": "error", "message": {"text": "secret token=" + PLANTED}, "locations": at("app/a.js", 3)}]}]}
         b = write(self.t, "b.sarif", json.dumps(sarif))
         ig = os.path.join(self.t, "ig")
         got = json.loads(run("vorwatch-triage", a, b, "--json", "--decisions", ig).stdout)["findings"]
         self.assertEqual(sorted(e["seen"] for e in got), [2, 2])
-        self.assertNotIn(SECRET, json.dumps(got))
+        self.assertNotIn(PLANTED, json.dumps(got))
         self.assertTrue(all(e["ranked"] and 0 < e["confidence"] <= 1 for e in got))
         ident = got[0]["id"]
         add = ("vorwatch-triage", "ignore", ident, "--days", "30", "--decisions", ig)
@@ -192,9 +192,9 @@ class Gaps(unittest.TestCase):
                   "gl-dependency-scanning-report.json", "vorwatch-triage.json"):
             with open(os.path.join(out, n), encoding="utf-8") as f:
                 raw = f.read()
-            self.assertNotIn(SECRET, raw)
+            self.assertNotIn(PLANTED, raw)
             data[n] = json.loads(raw)
-        self.assertNotIn(SECRET, r.stdout)
+        self.assertNotIn(PLANTED, r.stdout)
         self.assertEqual(data["vorwatch.sarif"]["version"], "2.1.0")
         self.assertTrue(data["gl-sast-report.json"]["vulnerabilities"])
         self.assertTrue(data["gl-secret-detection-report.json"]["vulnerabilities"], r.stdout)
@@ -219,7 +219,7 @@ class Gaps(unittest.TestCase):
             conf = f.read()
         self.assertIn("/srv/app", conf)
         self.assertIn("# VORWATCH_ADMIN_URLS=", conf)
-        self.assertNotIn(SECRET, r.stdout)
+        self.assertNotIn(PLANTED, r.stdout)
 
 
 if __name__ == "__main__":

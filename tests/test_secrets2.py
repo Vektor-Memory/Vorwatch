@@ -56,7 +56,7 @@ for name, path, text in (
         ("public key token", "a.config", "<a publicKeyToken=\"%s\"/>\n" % V), ("documentation URL", "a.md", "postgres://user:password@db.internal/x\n"),
         ("expected test value", "a.cs", "string expectedPassword = \"%s\";\n" % V)):
     check("no: " + name, path, text, False)
-rx = dict(s2._load("vorwatch-appscan").SECRET_PATTERNS)["password in a URL"]
+rx = dict(s2._load("vorwatch-appscan").KEY_SHAPES)["password in a URL"]
 report("URL password is found", bool(rx.search("postgres://svc:%s@db.internal/x" % V)))
 report("URL written to show the shape is not", not any(rx.search(u) for u in (
     "postgres://user:password@dbhost/x", "http://u:%s@proxy.example.com" % V, "mongodb://USER:DB_PASSWORD@cluster0/x", "https://u:%s@hostname/x" % V)))
@@ -85,6 +85,12 @@ report("scoring adds a pair", s2.find("a.yml", "cookie: \"%s\"\n" % V) == [(1, s
 report("scoring drops a weak guess", not s2.find("a.js", "client_secret=\"Abc123xy\"\n"))
 report("scoring skips text files", not s2.find("a.txt", "cookie: \"%s\"\n" % V))
 report("a scored value is extra tier", s2.SCORED not in s2.SURE)
+firm = set()
+s2.find("a.py", "h = {'Authorization': 'Bearer %s'}\n" % (V * 2), firm)
+report("a header value is listed as usual", firm == {1})
+firm = set()
+s2.find("a.env", "STRIPE=%s\n" % ("sk_" + "test_" + V * 2), firm)
+report("a test payment key stays extra tier", not firm)
 check("setting a variable in code is still a rule", "a.py", "os.environ.setdefault(\"API_TOKEN\", \"%s\")\n" % V)
 
 # schedules, units and logs that every account can read

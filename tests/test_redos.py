@@ -51,7 +51,7 @@ import importlib.util
 loader = importlib.machinery.SourceFileLoader("appscan", os.path.join(BIN, "vorwatch-appscan"))
 appscan = importlib.util.module_from_spec(importlib.util.spec_from_loader("appscan", loader))
 loader.exec_module(appscan)
-key = dict(appscan.SECRET_PATTERNS)["private key"]
+key = dict(appscan.KEY_SHAPES)["private key"]
 for text in (BEGIN + "\tVersion:" + "\tCharset:" * N, BEGIN + "\nVersion:" + "\t" * N):
     start = time.perf_counter()
     key.search(text)
@@ -77,15 +77,23 @@ quick("vorwatch-tplrules", TPL, "{{.Values..|default\t" + "!|default\x00" * N, "
 for text in ("{{ .Values.a | default 1 | quote }}", "{{- .Values.a.b|default \"x\" -}}", "{{ .Values.a | default .Chart.Name }}"):
     finds("vorwatch-tplrules", TPL, text)
 
-# reported by CodeQL, unambiguous because each repeat ends at white space: timed so that it stays so
-quick("vorwatch-artifactscan", r"FROM\s+(?:--\S+\s+)*", "from\t--" + "!\x00--" * N)
-quick("vorwatch-confscan", r"FROM\s+(?:--\S+\s+)*", "from\t--" + "!\x00--" * N)
-quick("vorwatch-iacrules", r"gpg\s+(?:--\S+\s+)*", "gpg --" + "!\x00--" * N)
-quick("vorwatch-iacrules", r"\bchmod\s+(?:-\S+\s+)*", "chmod -" + "!\x00-" * N)
-quick("vorwatch-iacrules", r"(?:dist-|full-)?upgrade", "apt -" + "!\x00-" * N)
-for marker, text in ((r"(?:--\S+\s+)*--(?:security", "--" + "!\x00--" * N), (r"(?:--\S+\s+)*cd\s", "--" + "!\x00--" * N)):
-    for pattern in patterns("vorwatch-iacrules", marker):   # used with re.match
-        start = time.perf_counter()
-        re.match(pattern, text)
-        check("vorwatch-iacrules %s: quick" % marker, time.perf_counter() - start < 2)
+# flags are now read word by word: time the callers on the inputs CodeQL named
+def helper(name):
+    load = importlib.machinery.SourceFileLoader(name.replace("-", "_"), os.path.join(BIN, name))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(load.name, load))
+    load.exec_module(module)
+    return module
+
+
+sys.path.insert(0, BIN)
+iac = helper("vorwatch-iacrules")
+runs = [("iacrules RUN", lambda t: list(iac.unsafe_step("RUN", t)), p + "!\x00--" * N)
+        for p in ("gpg --", "chmod -", "apt -", "--", "cd --")]
+for name in ("vorwatch-artifactscan", "vorwatch-confscan"):
+    mod = helper(name)
+    runs.append((name + " FROM", lambda t, m=mod: list(m.from_images(t)), "from\t--" + "!\x00--" * N))
+for label, call, text in runs:
+    start = time.perf_counter()
+    call(text)
+    check("%s: quick on %d characters" % (label, len(text)), time.perf_counter() - start < 2)
 sys.exit(1 if failed else 0)

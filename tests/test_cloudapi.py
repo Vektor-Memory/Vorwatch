@@ -82,7 +82,7 @@ def gcp_answer(req):
     if "/firewalls" in url:
         return {"items": [{"name": "fw", "direction": "INGRESS", "sourceRanges": ["0.0.0.0/0"],
                            "allowed": [{"IPProtocol": "tcp", "ports": ["5432"]}]}]}
-    if "storage.googleapis.com" in url:
+    if urllib.parse.urlsplit(url).hostname == "storage.googleapis.com":
         return {"items": [{"name": "bk", "iamConfiguration": {"publicAccessPrevention": "inherited"}}]}
     return {"items": [{"name": "pg", "settings": {"ipConfiguration": {"authorizedNetworks": [{"value": "0.0.0.0/0"}]}}}]}
 

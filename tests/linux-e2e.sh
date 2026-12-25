@@ -176,7 +176,8 @@ run software "0 1 2" vw new "$C" software
 run posture "0" vw new "$C" posture
 run triage "0 1 2" vw new "$C" triage
 run sbom "0" vw new "$C" sbom --out "$S/out/sbom.json"
-run iam "0 1" vw new "$C" iam
+# without root, shadow and sudoers cannot be read and "not all checked" (2) is the only right answer
+run iam "$([ "$(id -u)" = 0 ] && echo "0 1" || echo 2)" vw new "$C" iam
 run runtime "0 1 2" vw new "$C" runtime
 run taint "0 1" vw new "$C" taint "$S/site/apps"
 run data "0 1" vw new "$C" data "$S/site/apps"
