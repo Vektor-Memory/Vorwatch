@@ -237,6 +237,7 @@ impl App {
             .filter_map(|c| c.trim().split_once('='))
             .filter(|(n, _)| *n == self.cookie)
             .find_map(|(_, v)| t.team.session(v, now()).map(|(name, role)| (User { name: name.into(), role, csrf: csrf(v) }, v.to_string())))
+            .or_else(|| crate::proxy::member(&r.headers, &t.team))
     }
 
     fn team_login(&self, r: &Req, state: &mut TeamState) -> Reply {

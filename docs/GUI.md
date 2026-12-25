@@ -61,3 +61,11 @@ New CRITICAL and HIGH findings can be sent to a webhook, Slack or Telegram while
 Editor and CI integration, managing users from the web, undoing a set-aside early. Operating system packages are listed on the CVEs page, not on Findings.
 
 The dashboard runs on Linux: a static aarch64 build is installed on one server. The CVE, Projects and Attack paths pages have not been confirmed there.
+
+## Sign-in through a reverse proxy
+
+Off unless `VORWATCH_UI_PROXY_HEADER` and `VORWATCH_UI_PROXY_SECRET` (24 or more letters and digits) are set. Your proxy must overwrite that header and `X-Vorwatch-Proxy-Secret` on every request and pass an allowed Host (`--allow-host`). The user must already be an active team member (names are a-z 0-9 . - _). Sign out happens at the proxy. The dashboard listens on loopback only. Not tried with a real proxy.
+
+## VS Code: Scan workspace
+
+Set `vorwatch.ciPath` in your user settings to the full path of `vorwatch-ci`. It runs only in a trusted workspace. Not yet run inside VS Code.

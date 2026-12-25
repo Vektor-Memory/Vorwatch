@@ -106,3 +106,21 @@ A = no critical, high or medium. Low and set-aside findings do not count. The jo
 every check ran, including when library advisories were not looked up.
 
 Findings carry CWE and OWASP Top 10 (2021) tags where the rule names the weakness clearly; others have none.
+
+## Pull request line notes (GitHub, untried)
+
+Copy `integrations/github-action/pr-review/vorwatch-pr-review.yml` to `.github/workflows/` in your repository and call it on `pull_request` only, never `pull_request_target`. Pin both values to a full commit SHA. Forks get a job summary and no line notes.
+
+```yaml
+on: pull_request
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  vorwatch:
+    uses: ./.github/workflows/vorwatch-pr-review.yml
+    with:
+      vorwatch-repository: Vektor-Memory/Vorwatch
+      vorwatch-ref: FULL_SHA
+      bin-path: bin
+```

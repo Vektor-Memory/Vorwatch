@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""vorwatch-cloudrules: more read-only AWS, Azure and Google Cloud checks, listed in vorwatch-cloudrules.json.
+
+  vorwatch-cloudrules aws|azure|gcp    run the checks (same switches as vorwatch-cloudposture)
+  vorwatch-cloudrules commands|list    the commands that can be run, or the checks
+
+A check whose data could not be read (refused, unsupported, out of time) is reported as not checked.
+"""
+import datetime
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import sys
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.realpath(__file__))
+_l = importlib.machinery.SourceFileLoader("nx", os.path.join(HERE, "vorwatch-nxcommon"))
+nx = importlib.util.module_from_spec(importlib.util.spec_from_loader("nx", _l))
+_l.exec_module(nx)
+vwp, cloud = nx.vwp, nx.cloud
+posture = nx.load("vorwatch-cloudposture")   # its Cli does the calling, the ledger and the error redaction
+
+LIMIT = 200
+# a value from one answer passed to the next call: never an option or shell syntax (az and gcloud are .cmd on Windows)
+SAFE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.:/@+=\-]{0,511}$")
+
+
+def load_data():
+    with open(os.path.join(HERE, "vorwatch-cloudrules.json"), encoding="utf-8") as f:
+        return json.load(f)
+
+
+def get(value, path):
+    for part in path.split(".") if path else []:   # an empty path is the value itself
+        value = value.get(part) if isinstance(value, dict) else None
+    return value
+
+
+def age_days(value):
+    try:
+        then = datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if then.tzinfo is None:
+        then = then.replace(tzinfo=datetime.timezone.utc)
+    return (datetime.datetime.now(datetime.timezone.utc) - then).days
+
+
+def match(cond, item):
+    op = cond[0]
+    if op == "all":
+        return all(match(c, item) for c in cond[1:])
+    if op == "any":
+        return any(match(c, item) for c in cond[1:])
+    if op == "not":
+        return not match(cond[1], item)
+    v = get(item, cond[1])
+    if op == "some":
+        return any(match(cond[2], x) for x in v or [])
+    if op == "falsy":
+        return not v
+    if op == "truthy":
+        return bool(v)
+    if op == "missing":
+        return v is None
+    if op == "eq":
+        return v == cond[2]
+    if op == "ne":
+        return v != cond[2]
+    if op == "in":
+        return v in cond[2]
+    if op == "has":
+        return isinstance(v, (list, str)) and cond[2] in v
+    if op == "lt":
+        return isinstance(v, (int, float)) and v < cond[2]
+    if op == "older":
+        days = age_days(v) if v else None
+        return days is not None and days > cond[2]
+    raise ValueError("unknown condition: " + str(op))
+
+
+def rows(answer, key):
+    """the list in an answer, or None when the answer does not have the expected shape"""
+    if isinstance(answer, list):
+        return answer
+    if answer == {}:
+        return []
+    found = get(answer, key) if key else None
+    return found if isinstance(found, list) else None
+
+
+class Scan:
+    def __init__(self, cli, run, data):
+        self.cli, self.run, self.data = cli, run, data
+        self.done, self.skipped, self.base, self.regions = {}, set(), [], [""]
+        self.project = os.environ.get("VORWATCH_GCP_PROJECT", "")
+        sub = os.environ.get("VORWATCH_AZURE_SUBSCRIPTION", "")
+        if cli.provider == "azure" and sub:
+            if not re.match(r"^\w[\w\-. ]{1,80}$", sub):
+                raise ValueError("VORWATCH_AZURE_SUBSCRIPTION is not valid")
+            self.base = ["--subscription", sub]
+        if cli.provider == "gcp":
+            if not re.match(r"^[a-z][a-z0-9\-]{4,61}[a-z0-9]$", self.project):
+                raise ValueError("set VORWATCH_GCP_PROJECT to your project id")
+            self.base = ["--project", self.project]
+        if cli.provider == "aws":
+            named = os.environ.get("VORWATCH_AWS_REGIONS", "").replace(",", " ").split()
+            good = [r for r in named if re.match(r"^[a-z]{2}(-[a-z]+)+-\d$", r)]
+            if len(good) != len(named):
+                run.err("cloud", "a region name in VORWATCH_AWS_REGIONS is not valid")
+            self.regions = good if named else [""]
+
+    def calls(self, name, src):
+        """(extra arguments, label, region arguments) for every call this source needs"""
+        if "each" in src:
+            parents = self.source(src["each"])
+            if src["each"] in self.skipped or len(parents) > LIMIT:
+                self.skipped.add(name)
+            if len(parents) > LIMIT:
+                self.run.err("cloud", "only the first %d of %s were looked at" % (LIMIT, src["each"]))
+            for item, label, at in parents[:LIMIT]:
+                if "only" in src and not match(src["only"], item):
+                    continue
+                extra = []
+                for a in src.get("args", []):
+                    m = re.match(r"^([^{}]*)\{([\w.]+)\}$", a)
+                    if m:
+                        value = str(item if m.group(2) == "self" else get(item, m.group(2)))
+                        if not SAFE.match(value):
+                            self.skipped.add(name)
+                            self.run.err("cloud", "%s: one name could not be passed on safely" % src["label"])
+                            break
+                        a = m.group(1) + value
+                    extra.append(a)
+                else:
+                    yield extra + at, label, at
+        elif src.get("regional"):
+            if not self.regions:
+                self.skipped.add(name)
+            for region in self.regions:
+                at = ["--region", region] if region else []
+                yield src.get("args", []) + at, region or "default region", at
+        else:
+            yield src.get("args", []), "", []
+
+    def source(self, name):
+        if name in self.done:
+            return self.done[name]
+        src, out = self.data["sources"][name], []
+        self.done[name] = out
+        for extra, label, at in self.calls(name, src):
+            extra = [self.project] + extra if src.get("project_arg") else extra + self.base
+            what = (src["label"] + " " + label).strip()
+            answer = self.cli.get(src["cmd"], extra, what, absent=tuple(src.get("absent", ())))
+            if answer is None:
+                self.skipped.add(name)
+                continue
+            if "items" in src:
+                found = rows(answer, src["items"])
+            else:   # one object; the CLI prints nothing when a setting was never made
+                found = [answer or {}] if isinstance(answer, dict) or answer == [] else None
+            if found is None:
+                self.skipped.add(name)
+                self.run.err("cloud", "%s answered in a shape that was not expected" % what)
+                continue
+            for item in found:
+                named = get(item, src["name"]) if src.get("name") else None
+                if not isinstance(item, dict):
+                    named = str(item).rsplit("/", 1)[-1]
+                here = label if "each" in src else ("%s (%s)" % (named, label) if named and label else str(named or label))
+                out.append((item, here, at))
+        return out
+
+    def scan(self):
+        rules = [r for r in self.data["rules"] if self.data["sources"][r["source"]]["provider"] == self.cli.provider]
+        unread = []
+        for r in rules:
+            src = self.data["sources"][r["source"]]
+            for item, label, _ in self.source(r["source"]):
+                if match(r["when"], item):
+                    self.run.find("cloud", r["severity"], ("%s %s" % (src["label"], label)).strip(), r["title"], r["why"], r["fix"])
+            if r["source"] in self.skipped:
+                unread.append(r["id"])
+        if unread:
+            self.run.err("cloud", "not checked, or only partly: " + ", ".join(unread))
+        self.run.stats.append("%s rules: %d of %d fully checked" % (self.cli.provider, len(rules) - len(unread), len(rules)))
+
+
+def commands(data):
+    out = {"aws": [], "azure": [], "gcp": []}
+    for s in data["sources"].values():
+        if s["cmd"] not in out[s["provider"]]:
+            out[s["provider"]].append(s["cmd"])
+    return out
+
+
+def self_test(data):
+    for c in sum(commands(data).values(), []):
+        if c.split()[-1].split("-")[0] not in ("get", "list", "describe", "show"):
+            return "a command on the list could change something: " + c
+    ids = [r["id"] for r in data["rules"]]
+    if len(ids) != len(set(ids)):
+        return "two checks share one id"
+
+
+def main(argv):
+    os.environ.setdefault("VORWATCH_PAR_TIMEOUT", "600")
+    data = load_data()
+    posture.COMMANDS.update(commands(data))
+    if argv[:1] == ["commands"]:
+        for p, names in commands(data).items():
+            for c in names:
+                print(posture.CLIS[p][0], c)
+    elif argv[:1] == ["list"]:
+        for r in data["rules"]:
+            print(r["id"], r["severity"], r["title"])
+    elif len(argv) == 1 and argv[0] in posture.CHECKS:
+        provider = argv[0]
+
+        def scan(run):
+            ok, why = cloud.allowed(provider + "-posture")
+            if not ok:
+                run.stats.append("not run: " + why)
+                return
+            cli = posture.Cli(provider, run)
+            if not cli.path:
+                run.err("cloud", "the %s command is not installed, so nothing was checked" % posture.CLIS[provider][0])
+                return
+            try:
+                s = Scan(cli, run, data)
+            except ValueError as e:
+                run.err("cloud", str(e))
+                return
+            s.scan()
+        vwp.main("cloud", lambda: self_test(data), scan)
+    else:
+        sys.stderr.write(__doc__)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

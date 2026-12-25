@@ -43,3 +43,19 @@ A pattern is code. Spacing, line breaks inside brackets and comments do not matt
 Matching is by words and symbols, not by meaning. It does not follow values, know types or resolve imports
 (`from yaml import load` is not `yaml.load`). JavaScript regular expression literals can confuse it.
 A file that costs too much to match is reported as not checked.
+
+## Added syntax
+
+| Key | Meaning |
+|---|---|
+| `inside` | Match must be within one of these: its block, brackets or indented body |
+| `not-inside` | Matches within one of these are dropped |
+| `has` | Patterns a metavariable must contain, e.g. `{"$SQL": "request.args"}` |
+| `for` | Per language `pattern`, `patterns`, `not`, `inside`, `not-inside`; replaces the general one |
+
+| Write | It stands for |
+|---|---|
+| `$...NAME` | Any number of arguments; same name twice must be same code |
+| a line with only `...` | Other statements in between, within the same block |
+
+Write a header without brace or body (`while (...)`). With `...` lines the finding is on the first line. `not` can use `...` lines too. Order is by text position; `if` branches are not told apart.

@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""vorwatch-patterns: more pattern syntax for your own rules, on top of the token patterns in vorwatch-coderules.
+
+Adds: statements in order (a line holding only ...), $...NAME (several arguments), "inside" and "not-inside",
+"has" (what a metavariable must contain) and "for" (different patterns per language).
+build(core) returns a Rule class; core is the namespace of vorwatch-coderules. A rule that uses none of the
+additions finds exactly what it found before.
+"""
+import re
+
+BY_LANG = ("pattern", "patterns", "not", "inside", "not-inside")
+NEW_KEYS = {"inside", "not-inside", "has", "for"}
+MANY = "$_MANY_"                 # how $...NAME is held: a metavariable name a rule cannot clash with by accident
+INDENTED = ("py", "ruby")        # blocks are told by indentation, elsewhere by braces
+
+
+def listed(value, what):
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list) and all(isinstance(v, str) for v in value):
+        return value
+    raise ValueError("%s must be a pattern or a list of patterns" % what)
+
+
+def plain_name(name):
+    return "$..." + name[len(MANY):] if name.startswith(MANY) else name
+
+
+class Source:
+    """one file, read once for all the patterns of a rule"""
+
+    def __init__(self, core, text, lang):
+        self.lang = lang
+        self.code = core["tokens"](text, lang)
+        self.pairs = core["closers"](self.code)
+        rows = text.split("\n")
+        self.indent = [len(r) - len(r.lstrip(" \t")) for r in rows]
+        self.opener, stack = [], []           # for each token, the bracket it sits in
+        for i, (kind, t, _) in enumerate(self.code):
+            if kind == "op" and t in core["CLOSE"] and stack:
+                stack.pop()
+            self.opener.append(stack[-1] if stack else None)
+            if kind == "op" and t in core["OPEN"]:
+                stack.append(i)
+
+    def depth_of(self, i):
+        return self.indent[self.code[i][2] - 1]
+
+    def block_end(self, at):
+        """the first token after the block that token "at" is in"""
+        outer = self.opener[at]
+        end = self.pairs.get(outer, len(self.code)) if outer is not None else len(self.code)
+        if self.lang in INDENTED:
+            width, line = self.depth_of(at), self.code[at][2]
+            for i in range(at + 1, end):
+                if self.code[i][2] != line and self.opener[i] == outer and self.depth_of(i) < width:
+                    return i
+        return end
+
+    def body_end(self, at, end):
+        """the first token after the body that belongs to a header matched from "at" to "end" """
+        code = self.code
+        if self.lang in INDENTED:
+            if end >= len(code):
+                return end
+            width, last = self.depth_of(at), code[max(at, end - 1)][2]
+            for i in range(end, len(code)):
+                if code[i][2] > last and self.opener[i] == self.opener[at] and self.depth_of(i) <= width:
+                    return i
+            return len(code)
+        # the next { at this level, before the statement ends
+        i = end - 1 if end > at and code[end - 1][1] == "{" else end
+        while i < len(code):
+            t = code[i][1]
+            if t == "{":
+                return self.pairs.get(i, len(code) - 1) + 1
+            if t in (";", "}", ")", "]"):
+                break
+            i = self.pairs.get(i, i) + 1
+        return end
+
+
+def build(core):
+    """the Rule class, built on the Pattern, Rule and Spent of vorwatch-coderules"""
+    Base, Old, Spent = core["Pattern"], core["Rule"], core["Spent"]
+    METAVAR, OPEN, CLOSE = core["METAVAR"], core["OPEN"], core["CLOSE"]
+
+    class Segment(Base):
+        def __init__(self, source, lang):
+            toks, raw, i = [], core["tokens"](source, lang), 0
+            while i < len(raw):
+                if raw[i][1] == "$" and i + 2 < len(raw) and raw[i + 1][1] == "..." and re.match(r"[A-Z_][A-Z0-9_]*$", raw[i + 2][1]):
+                    toks.append(("name", MANY + raw[i + 2][1], raw[i][2]))
+                    i += 3
+                else:
+                    toks.append(raw[i])
+                    i += 1
+            if not toks or all(t == "..." or METAVAR.match(t) for _, t, _ in toks):
+                raise ValueError("a pattern needs some fixed text: %r" % source)
+            stack, self.depth = [], []
+            for _, t, _ in toks:
+                if t in CLOSE and (not stack or stack.pop() != OPEN[CLOSE.index(t)]):
+                    raise ValueError("brackets do not balance: %r" % source)
+                self.depth.append(len(stack))
+                if t in OPEN:
+                    stack.append(t)
+            if stack:
+                raise ValueError("brackets do not balance: %r" % source)
+            self.toks = toks
+
+        def _from(self, p, code, pairs, i, binds, budget):
+            # ", $...X" before a closing bracket may stand for no arguments at all
+            pat = self.toks
+            if (p + 1 < len(pat) and pat[p][1] == "," and pat[p + 1][1].startswith(MANY)
+                    and i < len(code) and code[i][1] in CLOSE and binds.get(pat[p + 1][1], ()) == ()):
+                return Base._from(self, p + 2, code, pairs, i, dict(binds, **{pat[p + 1][1]: ()}), budget)
+            return Base._from(self, p, code, pairs, i, binds, budget)
+
+        def _capture(self, p, code, pairs, i, binds, budget):
+            name = self.toks[p][1]
+            if not name.startswith(MANY):
+                return Base._capture(self, p, code, pairs, i, binds, budget)
+            j = i
+            while True:
+                taken = tuple(c for _, c, _ in code[i:j])
+                if binds.get(name, taken) == taken:
+                    found = self._from(p + 1, code, pairs, j, dict(binds, **{name: taken}), budget)
+                    if found:
+                        return found
+                budget[0] -= 1
+                if budget[0] < 0:
+                    raise Spent()
+                if j >= len(code) or j - i >= core["MAX_CAPTURE"] or code[j][1] in CLOSE or code[j][1] == ";":
+                    return None
+                if not self.depth[p] and j > i and code[j][2] != code[j - 1][2]:
+                    return None
+                if code[j][1] in OPEN:
+                    if j not in pairs:
+                        return None
+                    j = pairs[j] + 1
+                else:
+                    j += 1
+
+    class Sequence:
+        """one or more segments; a line holding only ... lets other statements come between them"""
+
+        def __init__(self, source, lang):
+            parts, part, depth = [], [], 0
+            for row in str(source).split("\n"):
+                if row.strip() == "..." and not depth:
+                    parts.append("\n".join(part))
+                    part = []
+                    continue
+                part.append(row)
+                for _, t, _ in core["tokens"](row, lang):
+                    depth += (t in OPEN) - (t in CLOSE)
+            parts.append("\n".join(part))
+            self.parts = [Segment(x, lang) for x in parts if x.strip()]
+            if not self.parts:
+                raise ValueError("a pattern needs some fixed text: %r" % source)
+            self.names = {t for x in self.parts for _, t, _ in x.toks if METAVAR.match(t)}
+
+        def starts(self, src, i, part=0):
+            """cheap test before matching"""
+            kind, first, _ = self.parts[part].toks[0]
+            # "eval(" is not "x.eval(": write $X.eval( for a method
+            if kind == "name" and i and src.code[i - 1][1] in (".", "?."):
+                return False
+            return bool(METAVAR.match(first)) or first == "..." or kind == "str" or src.code[i][1] == first
+
+        def match(self, src, at, binds, budget, part=0):
+            """(end, bindings) of a match starting at token "at", or None"""
+            if not self.starts(src, at, part):
+                return None
+            got = self.parts[part].match(src.code, src.pairs, at, binds, budget)
+            if not got or part + 1 == len(self.parts):
+                return got
+            end, found = got
+            for i in range(end, src.block_end(at)):
+                budget[0] -= 1
+                if budget[0] < 0:
+                    raise Spent()
+                prev = src.code[i - 1]
+                if prev[2] == src.code[i][2] and prev[1] not in (";", "{", "}", ":"):
+                    continue                      # a statement starts here, or nothing does
+                later = self.match(src, i, found, budget, part + 1)
+                if later:
+                    return later
+            return None
+
+    class Rule(Old):
+        def __init__(self, data):
+            if not isinstance(data, dict):
+                raise ValueError("a rule must be an object")
+            used = {k: data[k] for k in data if k in core["RULE_KEYS"] and k not in ("pattern", "patterns", "not", "where")}
+            Old.__init__(self, dict(used, pattern="x"))           # the old checks on everything else
+            unknown = set(data) - core["RULE_KEYS"] - NEW_KEYS
+            if unknown:
+                raise ValueError("rule %s: unknown key %s" % (self.id, ", ".join(sorted(unknown))))
+            per = data.get("for") or {}
+            try:
+                if set(per) - set(self.languages) or any(set(v) - set(BY_LANG) for v in per.values()):
+                    raise ValueError("\"for\" takes the rule's languages, each with %s" % ", ".join(BY_LANG))
+                self.compiled, named = {}, set()
+                for lang in self.languages:
+                    own = dict({k: data[k] for k in BY_LANG if k in data}, **per.get(lang, {}))
+                    if lang in per and ("pattern" in per[lang] or "patterns" in per[lang]):
+                        for k in ("pattern", "patterns"):         # a language's own patterns replace the general ones
+                            if k not in per[lang]:
+                                own.pop(k, None)
+                    sources = listed(own.get("pattern"), "pattern") + listed(own.get("patterns"), "patterns")
+                    if not sources:
+                        raise ValueError("needs pattern or patterns for %s" % lang)
+                    groups = [[Sequence(x, lang) for x in xs] for xs in
+                              (sources, listed(own.get("not"), "not"), listed(own.get("inside"), "inside"),
+                               listed(own.get("not-inside"), "not-inside"))]
+                    self.compiled[lang] = tuple(groups)
+                    named.update(*[x.names for x in groups[0] + groups[2]])
+                named = {plain_name(n) for n in named}
+                self.where, self.has = {}, {}
+                for key, value in (data.get("where") or {}).items():
+                    self.where[key] = re.compile(value)
+                for key, value in (data.get("has") or {}).items():
+                    self.has[key] = {l: [Sequence(x, l) for x in listed(value, "has")] for l in self.languages}
+                if (set(self.where) | set(self.has)) - named:
+                    raise ValueError("where or has names a metavariable that no pattern has")
+            except (re.error, TypeError, AttributeError, ValueError) as e:
+                raise ValueError("rule %s: %s" % (self.id, e))
+
+        def _spans(self, patterns, src, budget):
+            """[(start, end of body, bindings)] for "inside" patterns"""
+            out = []
+            for pattern in patterns:
+                for i in range(len(src.code)):
+                    got = pattern.match(src, i, {}, budget)
+                    if got:
+                        out.append((i, src.body_end(i, got[0]), got[1]))
+            return out
+
+        def _allowed(self, src, binds, budget):
+            values = {plain_name(n): v for n, v in binds.items()}
+            if any(n in values and not rx.search(" ".join(values[n])) for n, rx in self.where.items()):
+                return False
+            for name, by_lang in self.has.items():
+                if name not in values:
+                    continue
+                # the captured tokens, matched as a small file of their own
+                small = Source(core, " ".join(values[name]), src.lang)
+                if not any(p.match(small, i, binds, budget) for p in by_lang[src.lang] for i in range(len(small.code))):
+                    return False
+            return True
+
+        def lines(self, text, lang):
+            """the lines where this rule matches; raises Spent when the file costs too much"""
+            src, found, budget = Source(core, text, lang), set(), [core["MATCH_BUDGET"]]
+            positive, negative, inside, outside = self.compiled[lang]
+            within, without = self._spans(inside, src, budget), self._spans(outside, src, budget)
+            for pattern in positive:
+                for i in range(len(src.code)):
+                    if inside:
+                        tries = [b for a, z, b in within if a <= i < z]
+                    else:
+                        tries = [{}]
+                    for start in tries:
+                        got = pattern.match(src, i, start, budget)
+                        if not got or not self._allowed(src, got[1], budget):
+                            continue
+                        if any(n.match(src, i, got[1], budget) for n in negative):
+                            continue
+                        if any(a <= i < z and all(got[1].get(k, v) == v for k, v in b.items()) for a, z, b in without):
+                            continue
+                        found.add(src.code[i][2])
+                        break
+            return sorted(found)
+
+    return Rule
