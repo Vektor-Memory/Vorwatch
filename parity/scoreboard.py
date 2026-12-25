@@ -108,13 +108,18 @@ def library_scan(b):
 
 def licence_online(b):
     lock = {"name": "d", "lockfileVersion": 3, "packages": {"": {"name": "d"}, "node_modules/lodash": {"version": "4.17.21"}}}
-    b.put("app/package-lock.json", json.dumps(lock))
+    b.put("img/app/package-lock.json", json.dumps(lock))
+    b.put("img/Dockerfile", "FROM scratch\nCOPY app /app\n")   # an image that holds only this, so the runner's own packages stay out
+    sh(["docker", "build", "-q", "-t", "vw-score-licence", b.path("img")], ok=(0,))
+    tar, out = b.path("img.tar"), b.path("bom.json")
+    sh(["docker", "save", "vw-score-licence", "-o", tar], ok=(0,))
     b.on("licences")
-    out = b.path("bom.json")
-    b.vw("sbom", "--online", "--out", out, ok=(0, 1, 2), env={"VORWATCH_LIB_ROOTS": b.path("app")})
+    said = b.vw("sbom", "--image", tar, "--online", "--out", out, ok=(0, 1, 2))[1]
     with open(out) as f:
         parts = [c for c in json.load(f).get("components", []) if c.get("name") == "lodash"]
-    need(parts and "MIT" in json.dumps(parts[0].get("licenses", [])), "the real licence service gave no licence")
+    if not (parts and "MIT" in json.dumps(parts[0].get("licenses", []))):
+        print(said[-3000:])
+        raise Failed("the real licence service gave no licence")
     return "real licence service answered"
 
 
