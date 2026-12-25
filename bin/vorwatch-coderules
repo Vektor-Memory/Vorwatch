@@ -256,6 +256,7 @@ SHELLS = {"sh", "bash", "zsh", "cmd", "cmd.exe", "powershell", "powershell.exe",
 SECURITYISH = re.compile(r"(?i)session|token|passw|secret|cookie|remember|otp\b|nonce|csrf|reset|api_?key|salt")
 NOT_SECURITY = re.compile(r"(?i)cache|etag|checksum|fingerprint|dedup|content_?hash")
 HELPERS = {}          # parsed project files, by path
+TEXT_HTML = re.compile(r"(?i)html|xml|svg")   # a response type a browser may run script in
 BUDGET = 60000        # most statements followed in one file, so that no file can stall a scan
 FIXED_PATH = True     # request.path is not input on a route with no variable part
 JS_LEVEL = 3          # 1 direct request use only, 2 plus assigned variables, 3 plus typed and destructured ones
@@ -824,6 +825,9 @@ class Flow:
         if last in ("reverse", "reverse_lazy") and name != "reversed" and "django" in self.imports and (args or kw) and not (
                 isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id in env):
             return Val(prefix="/_")                             # an address built from the site's own routes
+        if last in ("Response", "make_response", "HttpResponse", "StreamingResponse", "PlainTextResponse") and not TEXT_HTML.search(
+                str(next((v.const for k, v in kw.items() if k in ("mimetype", "content_type", "media_type") and isinstance(v.const, str)), "html"))):
+            return Val(weak=any(v.weak for v in every))         # a JSON or plain-text body is not read as a page
         self.line = node.lineno
         followed = self.follow(name, last, receiver, args, kw)
         if followed is not None:
@@ -1051,8 +1055,85 @@ def js_flows(text):
             yield "hash", m.group(1), line_of(text, m.start())
 
 
+# ---------------------------------------------------------------- weak checks on a file path (any language)
+# A folder check made by comparing text prefixes lets a sibling folder through ("/srv/app-old" starts with "/srv/app");
+# a single replace of "../" leaves "....//" behind as "../". Neither needs input to be traced, so both are "-maybe".
+
+PREFIX_CALL = {
+    "py": r"\.startswith\(\s*(?P<a>[A-Za-z_][\w.]*(?:\(\))?)\s*\)",
+    "js": r"\.startsWith\(\s*(?P<a>[A-Za-z_$][\w$.]*(?:\(\))?)\s*\)",
+    "ruby": r"\.start_with\?\(?\s*(?P<a>@?[A-Za-z_][\w.]*)\s*\)?",
+    "go": r"\bstrings\.HasPrefix\(\s*[^,()]+(?:\([^()]*\))?\s*,\s*(?P<a>[A-Za-z_][\w.]*(?:\(\))?)\s*\)",
+    "java": r"\.startsWith\(\s*(?P<a>[A-Za-z_][\w.]*(?:\(\))?)\s*\)",
+    "php": r"\b(?:str_starts_with\(\s*[^,()]+\s*,\s*(?P<a>\$[\w>-]+)\s*\)|strpos\(\s*[^,()]+\s*,\s*(?P<b>\$[\w>-]+)\s*\)\s*(?:===|!==|==|!=)\s*0\b)",
+}
+# the compared text came from resolving a path, so the prefix test is a containment check
+RESOLVED = {
+    "py": r"\b(?:os\.path\.(?:realpath|abspath|normpath)|\.resolve)\(",
+    "js": r"\bpath\.(?:resolve|normalize|join)\(|\brealpath(?:Sync)?\(",
+    "ruby": r"\bFile\.(?:expand_path|absolute_path|realpath|join)\b|\bPathname\b",
+    "go": r"\bfilepath\.(?:Abs|Clean|Join|EvalSymlinks)\(",
+    "java": r"\.getCanonicalPath\(\)|\.getAbsolutePath\(\)",
+    "php": r"\brealpath\(",
+}
+FOLDERISH = re.compile(r"(?i)dir|root|base|folder|path|home|dest|target|upload|storage|parent|cwd|prefix|allowed|safe|work")
+SEPARATOR = re.compile(r"""os\.sep\b|path\.sep\b|File::SEPARATOR|File\.separator|filepath\.Separator|DIRECTORY_SEPARATOR|['"`][^'"`\n]*[/\\]['"`]|\bseparator\b|\bSEP\b""")
+FILTER_CALL = {
+    "py": r"\.replace\(\s*['\"]\.\.[/\\]{1,2}['\"]\s*,\s*['\"]{2}\s*\)",
+    "js": r"\.replace(?:All)?\(\s*(?:['\"`]\.\.[/\\]{1,2}['\"`]|/\\\.\\\.(?:\\/|\[\\\\/\]|\\\\)/[a-z]*)\s*,\s*['\"`]{2}\s*\)",
+    "ruby": r"\.(?:gsub|sub|delete)\(\s*(?:['\"]\.\.[/\\]{1,2}['\"]|%r\{\\\.\\\./\}|/\\\.\\\.\\?/[a-z]*)\s*(?:,\s*['\"]{2}\s*)?\)",
+    "go": r"\bstrings\.(?:Replace|ReplaceAll)\(\s*[^,()]+\s*,\s*\"\.\.[/\\]{1,2}\"\s*,\s*\"\"",
+    "java": r"\.replace(?:All)?\(\s*\"(?:\.\.[/\\]{1,2}|\\\\\.\\\\\.[/\\]{1,4})\"\s*,\s*\"\"\s*\)",
+    "php": r"\bstr_i?replace\(\s*(?:['\"]\.\.[/\\]{1,2}['\"]|\[\s*['\"]\.\.[/\\]{1,2}['\"][^\]]*\])\s*,\s*(?:''|\"\")",
+}
+
+
+def weak_path_checks(text, lang):
+    """[(rule, line)]: "path-prefix" and "path-filter". text has comments removed."""
+    out = []
+    lines = text.split("\n")
+    rx, resolved = PREFIX_CALL.get(lang), RESOLVED.get(lang)
+    for m in re.finditer(rx, text) if rx else ():
+        arg = m.group("a") or (m.groupdict().get("b") or "")
+        if not arg or not FOLDERISH.search(arg):
+            continue
+        line = line_of(text, m.start())
+        here = lines[line - 1]
+        before = "\n".join(lines[max(0, line - 25):line - 1])
+        if SEPARATOR.search(here[here.find(arg) + len(arg):][:60]) or SEPARATOR.search(here[max(0, here.find(arg) - 40):here.find(arg)]):
+            continue
+        name = re.escape(arg.split("(")[0])
+        # the folder already ends in a separator where it was made
+        if re.search(r"(?i)sep(?:arator)?\b|_sep|slash|trailing", arg):
+            continue                    # the name says the folder already ends in a separator
+        made = re.findall(r"(?m)^\s*(?:(?:const|let|var|final|String|val|my)\s+)?%s\s*(?::=|=|\|\|=)(?![=>])\s*([^\n]*)" % name, text)
+        if any(SEPARATOR.search(v) or re.search(r"""os\.path\.join\([^()]*,\s*['"]{2}\s*\)""", v) for v in made):
+            continue
+        if not re.search(resolved, before + "\n" + here):
+            continue
+        if lang == "java" and re.search(r"\b(?:Path|toPath\(\)|normalize\(\))", here):
+            continue                    # java.nio Path.startsWith compares whole names
+        if lang == "js" and re.search(r"\.relative\(", before + here):
+            continue
+        out.append(("path-prefix", line))
+    rx = FILTER_CALL.get(lang)
+    for m in re.finditer(rx, text) if rx else ():
+        here = lines[line_of(text, m.start()) - 1]
+        if re.search(r"\bwhile\b|\bdo\b|\bloop\b|\bfor\b|\brecursive", here):
+            continue                    # repeated until nothing changes
+        out.append(("path-filter", line_of(text, m.start())))
+    if lang == "py" and re.search(r"\btarfile\b|\bTarFile\b", text):
+        # tarfile writes "../" and absolute member names as they are unless a filter is given (default only from 3.14)
+        for m in re.finditer(r"\.extract(?:all)?\(", text):
+            args = call_text(text, m.end() - 1)
+            if re.search(r"\bfilter\s*=|\bmembers\s*=\s*(?!\w+\.getmembers\(\))", args) or re.search(r"\b(?:zipfile|ZipFile|zf|zip)\b", text[max(0, m.start() - 40):m.start()]):
+                continue
+            out.append(("path-archive", line_of(text, m.start())))
+    return out
+
+
 # a file without any of these words cannot match a rule, so it is not parsed
-WORDS = re.compile(r"env|exec|eval|system|popen|subprocess|Function|admin|hook|use\(|before_request|request|query|\$where|redirect|fetch|axios|needle|"
+WORDS = re.compile(r"tarfile|startsWith|startswith|\.\./|env|exec|eval|system|popen|subprocess|Function|admin|hook|use\(|before_request|request|query|\$where|redirect|fetch|axios|needle|"
                    r"sendFile|download|fs\.|noent|autoescape|bypassSecurity|createHash|hashlib|set_cookie|random|verify|jwt|debug|AutoAddPolicy|"
                    r"mktemp|unverified|rejectUnauthorized|REJECT_UNAUTHORIZED|algorithm")
 
@@ -1076,6 +1157,8 @@ def check_file(path, text, app_guarded=False):
     yield from flows or []
     if not py:
         yield from js_flows(text)
+    for rule, line in weak_path_checks(text, "py" if py else "js"):
+        yield rule, rule, line
     for kind, route, line in open_routes(text, py, app_guarded):
         yield kind, route, line
 
