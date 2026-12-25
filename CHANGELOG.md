@@ -4,6 +4,9 @@ All notable changes to Vörwatch are documented here.
 
 ## [0.17.0]
 
+- New: `vorwatch reach` notes whether listed affected functions are used (Python, JavaScript). None of 486 real npm and PyPI records checked listed any, so it rarely helps yet.
+- New, optional: an offline advisory database (`vorwatch-osvdb sync`, then set `VORWATCH_OSV_DB`). Compared with online lookups on a small sample; the full OSV download is not yet tried.
+- Fixed: `uninstall --purge` keeps source checkouts, linked folders and other cron lines that only mention Vorwatch.
 - A check that did not run no longer reads as clean: `vorwatch ci` exits 3 when something was not read (`--allow-incomplete` passes it), and the report says "not checked" in place of zero.
 - Fixed: deleted secret files are found in git history, a request value sent straight back is reported, a failed rootkit scan is said and retried, and watching no critical files is a warning.
 - Fixed: masking of common secret names and token shapes now runs on every alert channel, including Slack, Telegram, webhooks, email and syslog. It works by pattern and can miss secrets. A failed send is tried again, shown by `vorwatch status`, and no longer mutes the urgent email.

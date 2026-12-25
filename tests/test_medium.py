@@ -51,6 +51,8 @@ def write(p, data):
 
 
 # ---------------------------------------------------------------- cloud
+if os.name == "nt":  # Windows runs the fake .py CLI only when PATHEXT lists it
+    os.environ["PATHEXT"] = os.environ.get("PATHEXT", ".EXE") + ";.PY"
 fake = os.path.join(HERE, "fake_cli.py")
 CLOUD = dict(VORWATCH_AWS_CLI=fake, VORWATCH_AZURE_CLI=fake, VORWATCH_GCP_CLI=fake, VORWATCH_GCP_PROJECT="my-project-1")
 out = run("vorwatch-cloudposture", "aws", **CLOUD)[1]

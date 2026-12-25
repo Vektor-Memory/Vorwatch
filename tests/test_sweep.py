@@ -120,7 +120,7 @@ reach = load("vorwatch-reach")
 for eco, text in (("npm", "\n" * 200000), ("Go", "\n" * 200000), ("Go", "import (\n" * 30000), ("Go", "/*" * 100000),
                   ("RubyGems", "\n" * 200000), ("Maven", "\n" * 200000)):
     code = reach.Code.__new__(reach.Code)
-    code.names, code.files, code.why, code.go = set(), 0, "", []
+    code.names, code.files, code.why, code.go, code.texts = set(), 0, "", [], []
     quick("imports, %s, %d lines" % (eco, text.count("\n")), lambda: code.add(eco, text))
 tpl = load("vorwatch-tplrules")
 quick("blank lines in a template", lambda: tpl.yaml_load("a: 1\n" + "\n" * 100000))

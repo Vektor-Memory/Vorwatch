@@ -12,6 +12,7 @@ With --system: security updates for the system packages of an RPM host (Fedora, 
 the host's own dnf, yum or zypper from their local cache only. It makes no outside call.
 
 Environment:
+  VORWATCH_OSV_DB      folder made by vorwatch-osvdb; when set, libraries are looked up there, not online
   VORWATCH_LIB_ROOTS   folders to search for lockfiles (default: /home /opt /srv /var/www)
   VORWATCH_LIB_DEPTH   max folder depth (default 7)
   VORWATCH_LIB_CACHE   advisory detail cache file (JSON)
@@ -1534,14 +1535,18 @@ def main():
             info = {}
         print("\n".join(system_scan(info)))
         return
+    local = os.environ.get("VORWATCH_OSV_DB", "")
+    if local:
+        os.environ["VORWATCH_OFFLINE"] = "true"    # nothing below may ask an outside service
     # self-test: a known-vulnerable canary must come back with advisories, or the scan cannot be trusted
-    try:
+    else:
+      try:
         r = post("/query", {"package": {"name": "lodash", "ecosystem": "npm"}, "version": "4.17.15"})
         if not r.get("vulns"):
             print("ERR\tself-test failed: OSV.dev returned no advisories for the lodash 4.17.15 canary")
             return
         print("OK\tself-test")
-    except Exception as e:
+      except Exception as e:
         print("ERR\tOSV.dev could not be reached (%s)" % str(e)[:80])
         return
 
@@ -1561,7 +1566,7 @@ def main():
         pk.update(pip_installed())
         pk.update(dist_infos())
 
-    theirs = [] if sbom else trivy_added(pk)
+    theirs = [] if sbom or local else trivy_added(pk)    # trivy may fetch its own data
     by_eco = {}
     for (eco, name, ver), src in pk.items():
         by_eco.setdefault(eco, []).append((name, ver, src))
@@ -1579,6 +1584,12 @@ def main():
         if by_eco.get(eco):
             print("GAP\t%s: %d package(s) listed but not checked (OSV publishes no advisories for them)" % (eco, len(by_eco[eco])))
     hits = []  # (eco,name,ver,src,[ids])
+    records = {}
+    if local:
+        hits, records, checked = offline_hits(local, items)
+        if items and not checked:
+            return
+        items = []
     for i in range(0, len(items), 500):
         chunk = items[i:i + 500]
         try:
@@ -1611,12 +1622,17 @@ def main():
                 hits.append((it[0], it[1], it[2], it[3], ids))
 
     try:
-        cache = json.load(open(CACHE))
+        cache = {} if local else json.load(open(CACHE))
     except Exception:
         cache = {}
-    fetch_details(cache, hits)
+    if local:
+        cache = records
+    else:
+        fetch_details(cache, hits)
     try:
-        slim = {k: {kk: v.get(kk) for kk in ("id", "aliases", "withdrawn", "database_specific", "severity", "affected", "_at")}
+        if local:
+            raise OSError("the online cache is left as it is")
+        slim = {k: {kk: v.get(kk) for kk in ("id", "aliases", "withdrawn", "database_specific", "severity", "affected", "references", "_at")}
                 for k, v in cache.items()}
         with open(CACHE, "w") as f:
             json.dump(slim, f)
@@ -1643,6 +1659,45 @@ def main():
         print("GAP\tdetail of %d advisories was not fetched (limit of %d new lookups a run, or a failed request), so their "
               "severity, fixed version and CVE are missing; a later run fetches more (VORWATCH_LIB_MAX_DETAIL)" % (len(bare), MAX_DETAIL))
     print("OK\tcomplete")
+
+
+def offline_hits(folder, items):
+    """(hits, records by id, packages checked) from the offline database. What it cannot answer is an ERR."""
+    loader = importlib.machinery.SourceFileLoader("vwdb", os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-osvdb"))
+    db = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwdb", loader))
+    loader.exec_module(db)
+    by_eco, hits, records, checked = {}, [], {}, 0
+    for it in items:
+        by_eco.setdefault(it[0], []).append(it)
+    for eco, group in sorted(by_eco.items()):
+        try:
+            con, man = db.open_db(folder, eco)
+            try:
+                unsure, found = [], []
+                for _, name, ver, src in group:
+                    rows, unknown = db.lookup(con, eco, name, ver)
+                    if rows:
+                        found.append((eco, name, ver, src, [r["id"] for r in rows]))
+                        records.update((r["id"], r) for r in rows)
+                    if unknown:
+                        unsure.append("%s %s" % (name, ver))
+            finally:
+                con.close()
+        except Exception as e:
+            why = str(e) if isinstance(e, db.Unusable) else type(e).__name__
+            print("ERR\t%d %s package(s) NOT checked: offline database %s" % (len(group), eco, field(why)))
+            continue
+        hits += found
+        checked += len(group)
+        old = db.stale(man)
+        if old:
+            print("ERR\tthe offline %s database %s (run: vorwatch-osvdb sync)" % (eco, old))
+        if unsure:
+            print("ERR\t%d %s package(s) not fully checked, version could not be compared (%s)" % (
+                len(unsure), eco, field(", ".join(unsure[:5]))))
+    if checked:
+        print("OK\tself-test")
+    return hits, records, checked
 
 
 def fetch_details(cache, hits):
