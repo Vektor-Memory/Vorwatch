@@ -222,12 +222,18 @@ if [ "$MODE" != "--defaults" ] && [ "$MODE" != "skip-conf" ]; then
     # root runs the checks, so root owns the config (root's cron skips one owned by someone else)
     chown root:root /etc/vorwatch/vorwatch.conf
     /usr/local/bin/vorwatch baseline
-    /usr/local/bin/vorwatch install
+    if ! /usr/local/bin/vorwatch install; then
+      echo "[FAIL] Setup is not complete: no checks are scheduled (see above). Fix that, then run: sudo vorwatch install" >&2
+      exit 1
+    fi
     echo
     echo "[OK] Setup complete. Next: sudo vorwatch check, then sudo vorwatch report"
     exit 0
   fi
 fi
+
+command -v ss >/dev/null 2>&1 || echo "[WARN] ss is missing, so ports and connections are not checked. Install the iproute2 package."
+command -v crontab >/dev/null 2>&1 || echo "[WARN] crontab is missing, so checks cannot be scheduled. Install cron (cronie on Fedora and Alpine-like systems)."
 
 echo
 echo "Next steps, as root so your runs and cron share one data folder:"

@@ -26,7 +26,7 @@ Run it as root. Without root it cannot read `/etc/shadow` or see other users' pr
 
 After fixing something, run `sudo vorwatch check --now`: a plain check repeats the daily scans only once a day.
 
-Needs Linux with bash, coreutils, `ss`, `ps`, `curl`, and `python3` for most checks. Optional, used if present: Docker, journald, fail2ban, `chkrootkit` or `rkhunter`, gitleaks, trivy, semgrep. More setup detail is in [docs/README.md](docs/README.md).
+Needs Linux with bash, coreutils, `ss` (package iproute2), `ps` (procps), `curl`, cron (`crontab`) for scheduled checks, and `python3` for most checks. Optional, used if present: Docker, journald, fail2ban, `chkrootkit` or `rkhunter`, gitleaks, trivy, semgrep. More setup detail is in [docs/README.md](docs/README.md).
 
 ## What it checks
 
