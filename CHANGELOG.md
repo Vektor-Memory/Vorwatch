@@ -6,7 +6,7 @@ All notable changes to Vörwatch are documented here.
 
 - A check that did not run no longer reads as clean: `vorwatch ci` exits 3 when something was not read (`--allow-incomplete` passes it), and the report says "not checked" in place of zero.
 - Fixed: deleted secret files are found in git history, a request value sent straight back is reported, a failed rootkit scan is said and retried, and watching no critical files is a warning.
-- Fixed: secrets with a known name or shape are now masked on every alert channel, including Slack, Telegram, webhooks, email and syslog. A failed send is tried again, shown by `vorwatch status`, and no longer mutes the urgent email.
+- Fixed: masking of common secret names and token shapes now runs on every alert channel, including Slack, Telegram, webhooks, email and syslog. It works by pattern and can miss secrets. A failed send is tried again, shown by `vorwatch status`, and no longer mutes the urgent email.
 - Fixed: VS Code and the SARIF file no longer show an incomplete scan as clean; an upgrade keeps your baseline and does not alert on Vorwatch's own files.
 - Dashboard: long finding lists are paged and filtered; the report lists the top 50; sign-in refuses an unknown origin; a table cell cannot carry live HTML.
 - Fewer false alarms in the Go, PHP and Ruby "maybe" rules. A private key or written password in docs, example or test files is now LOW, so it no longer fails a HIGH gate; vendor key formats stay HIGH.
@@ -21,6 +21,9 @@ All notable changes to Vörwatch are documented here.
 - New, off by default: `vorwatch sbom --online` looks up missing licences at api.deps.dev, and the certificate log check also asks api.certspotter.com. The installer places the dashboard when a built one sits next to it.
 - Fixed: a tiny hostile tar or zip file can no longer stall or bloat the secrets scan; long blank runs in cabal and stack files are quick; a full disk keeps every state file.
 - Server checks: one new account is one alert; ports open to every address are reported on servers without ufw.
+- Fixed: `DB_PASS`/`PGPASS`-style values and Hugging Face and npm tokens are masked; a sample-looking user name no longer hides a real password in a URL; a large file that is only partly checked says so; code under `api`, `routes`, `pages` and `controllers` folders stays in the default tier.
+- Fixed: SARIF, reports, the evidence bundle, fleet exports and webhook messages no longer carry many forms of secrets in clear; remaining gaps are listed in the README.
+- `SPEC-ATTRIBUTION.txt` credits the CrossVul data (CC BY 4.0) behind the JavaScript call list, and is installed with it.
 - Server and cloud checks: a full disk is said, not read as a change; an empty cloud answer is not clean; `VORWATCH_DIR` wins over the config file; setuid programs under /home are walked once a day; sshd `Include` patterns are read under the right folder. `vorwatch ci` runs its helpers side by side.
 
 - Also: `vorwatch ticket-close`, `vorwatch userflow` (your own data-flow records), OpenVEX import and `renv.lock`, `Podfile.lock` and `cpanfile.snapshot` readers.
@@ -105,7 +108,7 @@ One release after 0.16.0. It holds the work that was numbered 0.17.0 to 0.19.0 a
   - Request history now gives the date of the last successful download. No client addresses.
 - Fewer false alerts: a plain user name (or one with an empty password) in a git URL is not a credential; missing values in code that nothing runs or serves are in the extra tier; the "more findings not listed" line stays in the tier it counts.
 
-- Secrets: the second pass now scores name and value pairs locally (weights fitted on half of Samsung CredData). `vorwatch ci` now runs the second pass and lists its confident results (LOW in test folders). On the half of Samsung CredData not used for development, `vorwatch ci` found 36.8% of the labelled secrets at 92.0% precision (all of CredData: 35.3% at 95.4%). Much of the gain is in test folders. Our own scoring; that half had been scored before, so it is not an independent test. The default build-failing level (`--fail-on HIGH`) is unchanged.
+- Secrets: the second pass now scores name and value pairs locally (weights fitted on half of Samsung CredData). `vorwatch ci` now runs the second pass and lists its confident results (LOW in test folders). Measured figures are in the README.
 - `vorwatch posture` and the daily check also run a second secret pass (`vorwatch-secrets2`) and image, download and release integrity checks (`vorwatch-artifactscan`). Fixed token formats are reported as usual; name-and-value guesses, weaker formats and test folders are in the extra tier. Neither was measured for precision on real projects.
 - `vorwatch cloud api aws|azure|gcp|hetzner|digitalocean`: the account checks over the provider's API, no vendor tool. Off until switched on. AWS and Azure have connected live, with most rules untested on real resources; Google Cloud connects; Hetzner and DigitalOcean are not tried.
 - `vorwatch image` also reads OCI layout tars. Tried on test files only.
@@ -135,7 +138,7 @@ One release after 0.16.0. It holds the work that was numbered 0.17.0 to 0.19.0 a
 
 ### Measured
 
-Held-out halves, default / with `--extra-tier`: OWASP BenchmarkPython 78.8 / 85.9; OWASP BenchmarkJava 87.5 / 87.5; NIST Juliet Java 79.7 / 89.0; NIST Juliet C/C++ 63.0 / 81.0; NIST Juliet C# 76.4 / 91.3. **Vorwatch's rules were tuned on all five of these benchmarks.** The held-out half shares code templates with the development half, so these are not independent results or detection rates for your code. Details and losses: `docs/BENCHMARKS.md`.
+Held-out halves, default / with `--extra-tier`: OWASP BenchmarkPython 78.8 / 85.9; OWASP BenchmarkJava 87.5 / 87.5; NIST Juliet Java 79.7 / 89.0; NIST Juliet C/C++ 62.9 / 80.8; NIST Juliet C# 76.4 / 91.3. **Vorwatch's rules were tuned on all five of these benchmarks.** The held-out half shares code templates with the development half, so these are not independent results or detection rates for your code. Details and losses: `docs/BENCHMARKS.md`.
 
 ### Tested (2026-12-23)
 
@@ -273,9 +276,7 @@ All new checks report only. The first run records what is there; later changes a
   (e.g. your own) doesn't crowd out real signal in the report.
 
 ### Fixed
-- README example output used a sample IP sharing the real site owner's
-  `/24` subnet, differing only in the last octet — replaced with a fully
-  unrelated fictional address.
+- README example output now uses a fictional IP address.
 
 ## [0.10.2] - 2026-09-13
 
@@ -345,8 +346,8 @@ All new checks report only. The first run records what is there; later changes a
 - **Shell history tampering detection** — flags `.bash_history`/
   `.zsh_history` symlinked to `/dev/null` or truncated to 0 bytes.
 - **fail2ban bridge** — SSRF, high-value-secret, and adaptive-scan hits
-  now write to `/var/log/vorwatch-actionable.log`, picked up by a
-  dedicated `vorwatch-actionable` jail for automatic banning.
+  now write to `/var/log/vorwatch-actionable.log`, which your own fail2ban
+  jail can read. Vorwatch does not ban anything.
 - **CrowdSec blocklist integration** (optional, off by default) — merges
   a CrowdSec Service API blocklist into the same IP-reputation check as
   the existing firehol list via `VORWATCH_CROWDSEC_API_KEY` /
@@ -362,8 +363,7 @@ All new checks report only. The first run records what is there; later changes a
   — still pure coreutils/awk/grep, consistent with the project's
   dependency-free design goal.
 - Design informed by Anthropic's September 2026 Threat Intelligence
-  Report (GTG-50014, GTG-50020, GTG-50021, GTG-20006, GTG-10007) and
-  live findings on this project's own production VPS.
+  Report (GTG-50014, GTG-50020, GTG-50021, GTG-20006, GTG-10007).
 
 ## [0.9.1] and earlier
 - See git history — no changelog was kept prior to 0.10.0.

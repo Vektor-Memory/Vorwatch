@@ -1,10 +1,10 @@
 # Benchmarks
 
-Measured 2026-12-25 on the 0.17.0 code in this repository, on a Windows desktop with Python 3.13.3. The kit is in [`benchmarks/`](../benchmarks); `benchmarks/results/` holds these runs, with the SHA-256 of every file measured.
+Measured 2026-12-25 on earlier 0.17.0 code, on a Windows desktop with Python 3.13.3. Some scanning files have changed since, and not all runs used the same version. The kit is in [`benchmarks/`](../benchmarks); `benchmarks/results/` holds these runs, with the SHA-256 of every file measured.
 
 ## Read this first
 
-**Vorwatch's rules were tuned on all five of these benchmarks.** The held-out half shares code templates with the development half, so these are not independent results or detection rates for your code. We have no independent accuracy benchmark yet.
+**Vorwatch's rules were tuned on all five of these benchmarks.** The held-out half shares code templates with the development half, so these are not independent results or detection rates for your code. On real vulnerabilities the rules were not tuned on, the default tier finds very little: 0.9% of 218 JavaScript and TypeScript CVEs on the exact line, and 2.3% to 7.3% of CrossVul PHP, Ruby and JavaScript pairs. See the README.
 
 Code results have two precision tiers. The default shows the higher-precision ones. The extra tier is always counted and is shown with `--extra-tier`; it finds more, with more false alarms in some categories.
 
@@ -71,4 +71,4 @@ Whether a finding in reachable code is ranked above one in dormant code, on smal
 
 ## Not measured
 
-Real-world accuracy, other scanners, library advisory accuracy, timing on a small server, cloud checks against real accounts. No other tool's scores are published here.
+Accuracy on your own code, other scanners, library advisory accuracy, timing on a small server, cloud checks against real accounts. No other tool's scores are published here.

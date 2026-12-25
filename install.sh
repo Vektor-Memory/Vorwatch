@@ -46,6 +46,7 @@ for f in $FILES; do
 done
 # library calls the JavaScript follower reads (data, not a program)
 install -m 644 "$SCRIPT_DIR/bin/vorwatch-jsspecs.json" /usr/local/bin/vorwatch-jsspecs.json || { echo "[FAIL] could not install the JavaScript call list" >&2; exit 1; }
+install -D -m 644 "$SCRIPT_DIR/SPEC-ATTRIBUTION.txt" /usr/local/share/vorwatch/SPEC-ATTRIBUTION.txt || { echo "[FAIL] could not install the credit for that list" >&2; exit 1; }
 
 # the CI job templates, for: vorwatch ci --setup github|gitlab
 mkdir -p /usr/local/share/vorwatch/ci-templates

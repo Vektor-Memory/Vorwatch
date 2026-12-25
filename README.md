@@ -82,7 +82,7 @@ Everything goes to a local log. You can also send alerts to:
 
 Each needs your own key or address, and most need switching on. `vorwatch schedule` sends the full report daily, weekly, monthly, quarterly or on a cron line. `vorwatch notify --test` tests the extra channels.
 
-Known secret names and token shapes are masked before an alert is sent. A secret with no name and no known prefix is not recognised and goes through. A channel that fails is tried again and `vorwatch status` says so; several dead channels delay the urgent email.
+Common secret names and token shapes are masked before an alert is sent, and in reports and exports. Masking works on patterns and can miss secrets, so do not treat an alert channel as safe for them. Known gaps in masking: a bare 40-character AWS secret key with no label; the tail of a quoted value that holds an escaped quote; `alerts.log` and the state files stay unmasked on the server; `vorwatch report` needs python3 to mask and prints unmasked, with a warning, without it.
 
 ## Dashboard and AI clients
 
@@ -163,9 +163,11 @@ Independent tests, with our own line-matching scorers, on earlier 0.17.0 code (2
 | CrossVul Go (6, too few to measure) | 0% | 0% |
 | CASTLE C250, hand-written C programs: recall | 18.0% | 22.7% |
 
-For secrets: `vorwatch ci` now runs the second pass and lists its confident results (LOW in test folders). On the half of Samsung CredData not used for development, `vorwatch ci` found 36.8% of the labelled secrets at 92.0% precision (all of CredData: 35.3% at 95.4%). Much of the gain is in test folders. Our own scoring; that half had been scored before, so it is not an independent test. The default build-failing level (`--fail-on HIGH`) is unchanged.
+False alarms are common too. On CASTLE, 17 of 100 clean programs were flagged (22 with `--extra-tier`). Of the patched CrossVul files, 6.8% to 20.3% still had a finding (31.4% to 37.7% with `--extra-tier`); these were not checked by hand.
 
-Tuned suites, held-out halves, rerun on this branch by its `benchmarks` workflow on 2026-12-25. Score is true positive rate minus false positive rate, averaged over categories.
+For secrets: `vorwatch ci` also runs the second pass. On Samsung CredData (commit 0d706cd), one run of this code on 2026-12-25 listed by default 7.5% of the labelled secrets at 94.4% precision (the half not used for development: 12.9% at 91.5%). With `--extra-tier`: 45.6% at 84.0% (that half: 45.7% at 88.3%). Findings in test, example and sample folders are mostly in the extra tier. Our own line-matching scorer; the data had been scored before, so this is not an independent test. The default build-failing level (`--fail-on HIGH`) is unchanged.
+
+Tuned suites, held-out halves, measured on 2026-12-25 on earlier 0.17.0 code (Windows, Python 3.13). Score is true positive rate minus false positive rate, averaged over categories.
 
 | Held-out half | Default | With `--extra-tier` |
 |---|--:|--:|

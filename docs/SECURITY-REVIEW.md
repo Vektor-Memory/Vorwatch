@@ -23,8 +23,7 @@ Tests: `tests/test_security.py`. All Python tests and the VS Code test pass in W
 
 ## Open
 
-- `vorwatch-javaflow` (being edited elsewhere, not changed): a named pipe called `*.java` hangs it. `read_text` should read plain files only, and its file list should skip the rest. C/C++ uses the same reader, but its file list is now filtered.
-- CI: a pull request can edit `vorwatch-decisions.json`, the baseline and the committed helpers in `.vorwatch/bin`, so it can hide its own findings. On same-repository pull requests the helpers also run with any comment token you add. Require review for those paths.
+- CI: a pull request can edit the CI file itself. Require review for it.
 - Dashboard: a local user can lock out sign-in (30 wrong tries in 5 minutes) or hold all 64 connections.
 - A user who swaps a file for a link between the check and the read is not covered outside the library parsers.
 
