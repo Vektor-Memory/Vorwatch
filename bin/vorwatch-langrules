@@ -1,0 +1,382 @@
+#!/usr/bin/env python3
+"""vorwatch-langrules: pattern rules for more languages.
+
+PATTERN RULES ONLY. Each rule looks at one line, with comments removed. Nothing is followed from input to use,
+so a result says "this line looks risky", not "a visitor can reach it". (Data-flow reading is done elsewhere,
+for Python, JavaScript, Java, C#, C/C++, Go, PHP and Ruby.) Nothing is run or imported.
+
+One table drives it: LANGS says what a language's comments and strings look like, RULES lists
+(rule, pattern, needs, vulnerable sample, safe sample). Every rule is tested with both samples.
+
+  vorwatch-langrules coverage    say which languages have which kind of reading
+"""
+import os
+import re
+import sys
+
+LONG = 2000            # longer lines are data or minified code and are not judged
+
+INFO = {
+    "command": ("HIGH", "a system command is put together from a value", "if the value can be set from outside, other programs can be run", "pass fixed arguments as a list; never build a command line"),
+    "code": ("HIGH", "a value is run as code", "if the value can be set from outside, it takes over the program", "remove the eval; map allowed names to functions"),
+    "sql": ("MEDIUM", "a database query is built by joining text and values", "if a value can be set from outside, the database can be read or changed", "use placeholders and pass the values separately"),
+    "weak-crypto": ("MEDIUM", "an outdated cipher or hash is used for something secret", "it can be broken or guessed", "use SHA-256 or better; for passwords bcrypt, scrypt or Argon2; for encryption AES-GCM"),
+    "tls": ("MEDIUM", "certificate checking is turned off", "traffic can be read and changed on the way", "leave certificate checking on"),
+    "hardcoded-secret": ("MEDIUM", "a password or key is written into the code", "anyone who can read the code has it", "read it from the environment or a secret store, and replace the old one"),
+    "unsafe-load": ("MEDIUM", "data is turned back into objects with a reader that can build any type", "crafted data can run code", "use a plain data format such as JSON, or a safe loader"),
+}
+
+C_COM = (("//",), (("/*", "*/"),))
+HASH_COM = (("#",), ())
+
+# id: (name, extensions, line comments, block comments, quote characters)
+LANGS = {
+    "powershell": ("PowerShell", (".ps1", ".psm1", ".psd1"), ("#",), (("<#", "#>"),), "\"'"),
+    "batch": ("Windows batch", (".bat", ".cmd"), ("::", "rem ", "REM ", "@rem "), (), "\""),
+    "perl": ("Perl", (".pl", ".pm", ".cgi"), ("#",), (("\n=", "\n=cut"),), "\"'`"),
+    "lua": ("Lua", (".lua",), ("--",), (("--[[", "]]"),), "\"'"),
+    "r": ("R", (".r",), ("#",), (), "\"'"),
+    "julia": ("Julia", (".jl",), ("#",), (("#=", "=#"),), "\""),
+    "tcl": ("Tcl", (".tcl",), ("#",), (), "\""),
+    "groovy": ("Groovy", (".groovy", ".gradle", ".gvy"), *C_COM, "\"'"),
+    "vbnet": ("Visual Basic .NET", (".vb",), ("'",), (), "\""),
+    "vbscript": ("VBScript and VBA", (".vbs", ".bas", ".vba"), ("'",), (), "\""),
+    "asp": ("Classic ASP", (".asp",), ("'",), (("<!--", "-->"),), "\""),
+    "objc": ("Objective-C", (".m", ".mm"), *C_COM, "\"'"),
+    "elixir": ("Elixir", (".ex", ".exs"), *HASH_COM, "\""),
+    "erlang": ("Erlang", (".erl", ".hrl"), ("%",), (), "\""),
+    "clojure": ("Clojure", (".clj", ".cljs", ".cljc"), (";",), (), "\""),
+    "sql": ("SQL (T-SQL, PL/SQL, MySQL, PostgreSQL)", (".sql", ".pls", ".pkb", ".tsql", ".psql"), ("--",), (("/*", "*/"),), "'"),
+    "fsharp": ("F#", (".fs", ".fsx"), ("//",), (("(*", "*)"),), "\""),
+    "ocaml": ("OCaml", (".ml",), (), (("(*", "*)"),), "\""),
+    "haskell": ("Haskell", (".hs",), ("--",), (("{-", "-}"),), "\""),
+    "nim": ("Nim", (".nim",), ("#",), (("#[", "]#"),), "\""),
+    "crystal": ("Crystal", (".cr",), *HASH_COM, "\""),
+    "apex": ("Salesforce Apex", (".cls", ".trigger"), *C_COM, "'"),
+    "solidity": ("Solidity", (".sol",), *C_COM, "\"'"),
+    "cfml": ("ColdFusion", (".cfm", ".cfc"), ("//",), (("<!---", "--->"), ("/*", "*/")), "\"'"),
+    "pascal": ("Pascal and Delphi", (".pas", ".dpr"), ("//",), (("{", "}"), ("(*", "*)")), "'"),
+    "gdscript": ("GDScript", (".gd",), *HASH_COM, "\"'"),
+    "zig": ("Zig", (".zig",), ("//",), (), "\""),
+}
+EXT = {e: lang for lang, spec in LANGS.items() for e in spec[1]}
+
+
+def R(rule, pattern, bad, good, dyn=False, secret=False, flags=0):
+    return (rule, re.compile(pattern, flags), dyn, secret, bad, good)
+
+
+I = re.IGNORECASE
+# words that make an MD5 or SHA-1 call about something secret rather than a checksum
+SECRETISH = re.compile(r"(?i)passw|pwd|passphrase|secret|token|signature|hmac|salt|session|credential|api_?key|auth(?!or)")
+
+
+def weak(pattern, bad, good, flags=0):
+    return R("weak-crypto", pattern, bad, good, secret=True, flags=flags)
+
+
+def sql_rule(concat, bad, good, flags=I, quotes="\"'`"):
+    """a query text that goes on into a value: by joining, or by interpolation inside the quotes"""
+    head = "[%s]" % quotes + r"(?:\s*)(?:SELECT\s[^\"'`]{0,300}?\bFROM\b|INSERT\s+INTO\b|UPDATE\s+[\w.\[\]]+\s+SET\b|DELETE\s+FROM\b)"
+    return R("sql", head + concat, bad, good, flags=flags)
+
+
+def plus(op):
+    # ... WHERE id = '" + name      (closing quote, the joining operator, then a name that is not a constant)
+    return r"[^\"\n]{0,300}\"\s*%s\s*(?![\"'\s])(?!(?-i:[A-Z][A-Z0-9_]+\b))[A-Za-z_$@]" % op
+
+
+def inside(marker):
+    return r"[^\"\n]{0,300}" + marker
+
+
+RULES = {
+    "powershell": [
+        R("code", r"(?<![\w\-])(?:Invoke-Expression|iex)\b(?=[^\n#]*\$)", "Invoke-Expression $cmd", "Invoke-Expression 'Get-Date'", flags=I),
+        R("command", r"(?<![\w\-])cmd(?:\.exe)?\s+/c\b[^\n]*\$(?:args\b|Request\b|input|user|param|host)", "cmd /c \"ping $hostName\"", "cmd /c \"dotnet publish -o $Work\"", flags=I),
+        R("tls", r"ServerCertificateValidationCallback\s*=\s*\{\s*\$true\s*\}|-SkipCertificateCheck\b", "Invoke-RestMethod $u -SkipCertificateCheck", "Invoke-RestMethod $u", flags=I),
+        R("unsafe-load", r"\bBinaryFormatter\b|\bImport-Clixml\b(?=[^\n]*\$(?:input|args|Request))", "$f = New-Object System.Runtime.Serialization.Formatters.Binary.BinaryFormatter", "$o = Get-Content $p | ConvertFrom-Json", flags=I),
+        R("sql", r"(?:CommandText\s*=|-Query)\s*\"(?:SELECT|INSERT|UPDATE|DELETE)\b[^\"\n]*(?:\$\w|\"\s*\+)", "Invoke-Sqlcmd -Query \"SELECT * FROM t WHERE n='$name'\"", "Invoke-Sqlcmd -Query \"SELECT * FROM t WHERE n=$(n)\"", flags=I),
+        weak(r"\[(?:System\.)?Security\.Cryptography\.(?:MD5|SHA1)\]|Get-FileHash[^\n]*-Algorithm\s+(?:MD5|SHA1)", "$h = [System.Security.Cryptography.MD5]::Create().ComputeHash($passwordBytes)", "$h = [System.Security.Cryptography.SHA256]::Create().ComputeHash($passwordBytes)", flags=I),
+    ],
+    "batch": [
+        R("tls", r"\bcurl(?:\.exe)?\b[^\n]*?\s(?:-k|--insecure)(?![\w\-])", "curl -k https://example.com/x -o x", "curl https://example.com/x -o x"),
+        R("command", r"\b(?:cmd(?:\.exe)?\s+/c|call)\s+\"?%~?[1-9*]", "cmd /c %1", "cmd /c build.cmd"),
+    ],
+    "perl": [
+        R("command", r"(?<![\w$@%>.])(?:system|exec)\s*\(?\s*\"[^\"\n]*(?<!\\)\$\w|(?:=|\(|^)\s*`[^`\n]*(?<!\\)\$\w[^`\n]*`", "system(\"ping $host\");", "system('ping', $host);"),
+        R("command", r"(?<![\w$@%>.])open\s*\(?\s*(?:my\s+)?\$?\w+\s*,\s*(?:\"[^\"\n]*\$\w[^\"\n]*\|\"|\"\|[^\"\n]*\$\w)", "open(my $fh, \"cat $name |\");", "open(my $fh, '<', $name);"),
+        R("code", r"(?<![\w$@%>.])eval\s*\(?\s*[^;\n]*(?:\$ARGV\b|@ARGV\b|\$ENV\{|<STDIN>|\bparam\s*\()", "eval \"$ARGV[0]\";", "eval \"require $class\";"),
+        sql_rule(inside(r"(?<!\\)\$\w"), "$dbh->do(\"DELETE FROM users WHERE id = $id\");", "$dbh->do('DELETE FROM users WHERE id = ?', undef, $id);", quotes='"`'),
+        R("tls", r"\bSSL_VERIFY_NONE\b|verify_hostname\s*=>\s*0\b|PERL_LWP_SSL_VERIFY_HOSTNAME\}\s*=\s*0\b", "my $ua = LWP::UserAgent->new(ssl_opts => { verify_hostname => 0 });", "my $ua = LWP::UserAgent->new(ssl_opts => { verify_hostname => 1 });"),
+        R("unsafe-load", r"\bStorable::thaw\s*\(|(?<![\w:])thaw\s*\(\s*\$", "my $o = thaw($blob);", "my $o = decode_json($blob);"),
+        weak(r"\b(?:md5_hex|md5_base64|sha1_hex|sha1_base64)\s*\(", "my $h = md5_hex($password);", "my $h = sha256_hex($password);"),
+    ],
+    "lua": [
+        R("command", r"\b(?:os\.execute|io\.popen)\s*\([^\n]*\.\.", "os.execute('ping ' .. host)", "os.execute('uptime')"),
+        R("code", r"(?<![\w.:])(?:loadstring|load)\s*\(\s*(?:[\"'][^\n]*\.\.|(?:ngx|req|request|args|input)\b)", "load('return ' .. expr)()", "load(chunk, 'x', 't', {})"),
+        sql_rule(plus(r"\.\."), "db:execute(\"SELECT * FROM t WHERE id = \" .. id)", "db:execute(\"SELECT * FROM t WHERE id = ?\", id)"),
+        R("tls", r"\bverify\s*=\s*[\"']none[\"']|ssl_verify\s*=\s*false\b", "local p = { verify = \"none\" }", "local p = { verify = \"peer\" }"),
+        weak(r"\b(?:md5|sha1)\s*[.(]|ngx\.(?:md5|sha1_bin)\b", "local h = ngx.md5(password)", "local h = sha256(password)"),
+    ],
+    "r": [
+        R("code", r"\beval\s*\(\s*(?:str2lang\s*\(|parse\s*\(\s*text\s*=(?!\s*[\"'][^\"']*[\"']\s*\)))", "eval(parse(text = input$expr))", "eval(parse(text = \"1+1\"))"),
+        R("command", r"(?<![\w.])(?:system|shell)\s*\(\s*(?:paste0?|sprintf|glue)\s*\(", "system(paste0(\"ping \", host))", "system2(\"ping\", args = host)"),
+        R("sql", r"\bdb(?:GetQuery|Execute|SendQuery|SendStatement)\s*\([^\n]*?\b(?:paste0?|sprintf|glue)\s*\(", "dbGetQuery(con, paste0(\"SELECT * FROM t WHERE id = \", id))", "dbGetQuery(con, \"SELECT * FROM t WHERE id = ?\", params = list(id))"),
+        R("tls", r"\bssl_verifypeer\s*=\s*(?:FALSE|0L?)\b|\bssl\.verifypeer\s*=\s*FALSE\b", "httr::config(ssl_verifypeer = FALSE)", "httr::config(ssl_verifypeer = TRUE)"),
+        R("unsafe-load", r"(?<![\w.])(?:unserialize|readRDS|load)\s*\(\s*(?:url\s*\(|input\$)", "x <- readRDS(url(address))", "x <- readRDS(\"model.rds\")"),
+        weak(r"\bdigest\s*\([^\n]*algo\s*=\s*[\"'](?:md5|sha1)[\"']", "h <- digest(password, algo = \"md5\")", "h <- digest(password, algo = \"sha256\")"),
+    ],
+    "julia": [
+        R("code", r"(?<![\w.])eval\s*\(\s*Meta\.parse\s*\(", "eval(Meta.parse(expr))", "Meta.parse(\"1+1\")"),
+        R("command", r"\brun\s*\(\s*`(?:sh|bash|cmd)\s+[-/]c\s", "run(`sh -c $line`)", "run(`ping $host`)"),
+        sql_rule(inside(r"(?<!\\)\$[\w(]"), "DBInterface.execute(db, \"SELECT * FROM t WHERE id = $id\")", "DBInterface.execute(db, \"SELECT * FROM t WHERE id = ?\", [id])", quotes='"`'),
+        R("tls", r"\brequire_ssl_verification\s*=\s*false\b", "HTTP.get(url; require_ssl_verification = false)", "HTTP.get(url)"),
+    ],
+    "tcl": [
+        R("command", r"(?:^|[;\[]\s*)exec\s+(?:sh|bash|cmd(?:\.exe)?)\s+[-/]c\s[^\n]*\$", "exec sh -c \"ping $host\"", "exec ping $host"),
+    ],
+    "groovy": [
+        R("command", r"\"[^\"\n]*(?<!\\)\$[\w{][^\"\n]*\"\s*\.execute\s*\(\)|\[\s*[\"'](?:sh|bash|cmd(?:\.exe)?)[\"']\s*,\s*[\"'][-/]c[\"']\s*,\s*(?![\"'][^\"']*[\"']\s*\])[^\]\n]+\]\s*\.execute", "\"ping ${host}\".execute()", "['ping', host].execute()"),
+        R("code", r"\b(?:GroovyShell\s*\([^)]*\)|shell|Eval)\s*\.\s*(?:evaluate|me|x|xy)\s*\(\s*(?![\"'][^\"'$]*[\"']\s*\))", "new GroovyShell().evaluate(script)", "Eval.me('1+1')"),
+        sql_rule(plus(r"\+"), "sql.execute(\"SELECT * FROM t WHERE id = \" + id)", "sql.execute(\"SELECT * FROM t WHERE id = ${id}\")"),
+        R("tls", r"\bignoreSSLIssues\s*\(\s*\)|\bignoreSslErrors\s*:\s*true\b|NoopHostnameVerifier|TrustAllStrategy", "httpRequest ignoreSslErrors: true, url: u", "httpRequest url: u"),
+        R("unsafe-load", r"\bnew\s+ObjectInputStream\s*\(|\.fromXML\s*\(", "def o = new ObjectInputStream(input).readObject()", "def o = new JsonSlurper().parse(input)"),
+        weak(r"MessageDigest\.getInstance\(\s*[\"'](?:MD5|SHA-?1)[\"']|\.(?:md5|sha1)\s*\(\)", "def h = password.md5()", "def h = password.sha256()"),
+    ],
+    "vbnet": [
+        R("command", r"\b(?:Process\.Start|Shell)\s*\([^\n]*\"\s*&\s*\w|\bProcess\.Start\s*\(\s*\"(?:cmd(?:\.exe)?|powershell(?:\.exe)?)\"\s*,\s*(?!\"[^\"]*\"\s*\))", "Process.Start(\"cmd.exe\", args)", "Process.Start(\"notepad.exe\", path)", flags=I),
+        sql_rule(plus(r"[&+]"), "cmd.CommandText = \"SELECT * FROM t WHERE n='\" & name & \"'\"", "cmd.CommandText = \"SELECT * FROM t WHERE n=@n\""),
+        R("tls", r"ServerCertificate(?:Custom)?ValidationCallback\s*=\s*Function\s*\([^)]*\)\s*True\b", "ServicePointManager.ServerCertificateValidationCallback = Function(s, c, ch, e) True", "ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12", flags=I),
+        R("unsafe-load", r"\bNew\s+BinaryFormatter\b|\bAs\s+New\s+BinaryFormatter\b", "Dim f As New BinaryFormatter()", "Dim f As New XmlSerializer(GetType(Item))", flags=I),
+        weak(r"\b(?:MD5|SHA1|DES|TripleDES|RC2)(?:CryptoServiceProvider|Managed)?\.Create\b|\bNew\s+(?:MD5|SHA1|DES|TripleDES)CryptoServiceProvider\b", "Dim h = MD5.Create().ComputeHash(passwordBytes)", "Dim h = SHA256.Create().ComputeHash(passwordBytes)", flags=I),
+    ],
+    "vbscript": [
+        R("command", r"(?:\.(?:Run|Exec)\s*\(?|\bShell\s*\(?)\s*\"[^\"\n]*\"\s*&\s*\w", "sh.Run \"cmd /c ping \" & host", "sh.Run \"notepad.exe\"", flags=I),
+        R("code", r"(?<![\w.])(?:Execute|ExecuteGlobal|Eval)(?:\s+|\s*\(\s*)(?!\")[A-Za-z]\w*\s*(?:\(|&|$)", "ExecuteGlobal code", "Debug.Print Evaluated", flags=I),
+        sql_rule(plus("&"), "rs.Open \"SELECT * FROM t WHERE id=\" & id, conn", "rs.Open \"SELECT * FROM t WHERE id=?\", conn"),
+        R("tls", r"\.Option\s*\(\s*4\s*\)\s*=\s*13056|\.setOption\s*\(?\s*2\s*,\s*13056", "http.Option(4) = 13056", "http.Option(4) = 0", flags=I),
+    ],
+    "asp": [
+        R("command", r"\.(?:Run|Exec)\s*\(\s*(?:\"[^\"\n]*\"\s*&\s*)?Request\b", "sh.Run(\"ping \" & Request(\"h\"))", "sh.Run(\"ipconfig\")", flags=I),
+        R("code", r"(?<![\w.])(?:Execute|ExecuteGlobal|Eval)\s*\(?\s*Request\b", "Eval(Request(\"x\"))", "x = Request(\"x\")", flags=I),
+        sql_rule(plus("&"), "conn.Execute(\"SELECT * FROM t WHERE id=\" & Request(\"id\"))", "conn.Execute(\"SELECT * FROM t WHERE id=?\")"),
+    ],
+    "objc": [
+        R("command", r"(?<![\w.>])(?:system|popen)\s*\(\s*(?!\"[^\"\n]*\"\s*[,)])(?=[\[\w])", "system([command UTF8String]);", "system(\"sync\");"),
+        sql_rule(inside(r"%[@s]"), "NSString *q = [NSString stringWithFormat:@\"SELECT * FROM t WHERE n='%@'\", n];", "NSString *q = @\"SELECT * FROM t WHERE n=?\";", quotes='"`'),
+        R("tls", r"\ballowInvalidCertificates\s*=\s*YES\b|\bsetAllowsAnyHTTPSCertificate\s*:\s*YES\b|\bvalidatesDomainName\s*=\s*NO\b|kCFStreamSSLValidatesCertificateChain\s*:\s*@(?:NO|\(NO\))", "policy.allowInvalidCertificates = YES;", "policy.allowInvalidCertificates = NO;"),
+        R("unsafe-load", r"\bNSKeyedUnarchiver\s+unarchiveObjectWith(?:Data|File)\b", "id o = [NSKeyedUnarchiver unarchiveObjectWithData:data];", "id o = [NSKeyedUnarchiver unarchivedObjectOfClass:[Item class] fromData:data error:&e];"),
+        weak(r"\bCC_(?:MD5|SHA1)\s*\(|\bkCCAlgorithm(?:DES|RC4|RC2)\b", "CC_MD5(password, len, out);", "CC_SHA256(password, len, out);"),
+    ],
+    "elixir": [
+        R("command", r"(?::os\.cmd|System\.shell)\s*\([^\n]*(?:#\{|<>)", "System.shell(\"ping #{host}\")", "System.cmd(\"ping\", [host])"),
+        R("code", r"\bCode\.eval_(?:string|quoted)\s*\(\s*(?!\"[^\"#]*\"\s*[,)])", "Code.eval_string(params[\"x\"])", "Code.eval_string(\"1 + 1\")"),
+        sql_rule(inside(r"#\{"), "Repo.query(\"SELECT * FROM t WHERE id = #{id}\")", "Repo.query(\"SELECT * FROM t WHERE id = $1\", [id])", quotes='"`'),
+        R("tls", r"\bverify\s*:\s*:verify_none\b|\bverify\s*:\s*false\b(?=[^\n]*ssl)", "opts = [ssl: [verify: :verify_none]]", "opts = [ssl: [verify: :verify_peer]]"),
+        R("unsafe-load", r":erlang\.binary_to_term\s*\((?![^\n]*:safe)", "data = :erlang.binary_to_term(body)", "data = :erlang.binary_to_term(body, [:safe])"),
+        weak(r":crypto\.hash\s*\(\s*:(?:md5|sha)\s*,", "h = :crypto.hash(:md5, password)", "h = :crypto.hash(:sha256, password)"),
+    ],
+    "erlang": [
+        R("command", r"\bos:cmd\s*\(\s*(?:\"[^\"\n]*\"\s*\+\+|io_lib:format)", "os:cmd(\"ping \" ++ Host).", "os:cmd(\"uptime\")."),
+        R("tls", r"\{\s*verify\s*,\s*verify_none\s*\}", "Opts = [{verify, verify_none}].", "Opts = [{verify, verify_peer}]."),
+        R("unsafe-load", r"(?<![\w:])(?:erlang:)?binary_to_term\s*\(\s*\w+\s*\)", "T = binary_to_term(Body),", "T = binary_to_term(Body, [safe]),"),
+        weak(r"\bcrypto:hash\s*\(\s*(?:md5|sha)\s*,", "H = crypto:hash(md5, Password),", "H = crypto:hash(sha256, Password),"),
+    ],
+    "clojure": [
+        R("code", r"\(\s*(?:load-string\s+(?!\")|eval\s+\(\s*read-string\b)", "(eval (read-string input))", "(load-string \"(+ 1 1)\")"),
+        R("command", r"\(\s*(?:clojure\.java\.shell/|shell/)?sh\s+\"(?:sh|bash)\"\s+\"-c\"\s+\(\s*str\b", "(sh \"sh\" \"-c\" (str \"ping \" host))", "(sh \"ping\" host)"),
+        R("sql", r"\(\s*str\s+\"(?:SELECT|INSERT|UPDATE|DELETE)\s[^\"\n]*\"\s+(?![\"A-Z)])", "(jdbc/query db [(str \"SELECT * FROM t WHERE id = \" id)])", "(jdbc/query db [\"SELECT * FROM t WHERE id = ?\" id])"),
+        R("tls", r":insecure\?\s+true\b", "(http/get url {:insecure? true})", "(http/get url)"),
+        weak(r"MessageDigest/getInstance\s+\"(?:MD5|SHA-?1)\"", "(def password-md (MessageDigest/getInstance \"MD5\"))", "(def password-md (MessageDigest/getInstance \"SHA-256\"))"),
+    ],
+    "sql": [
+        R("sql", r"\b(?:EXEC(?:UTE)?\s*\(\s*(?:N?'[^'\n]*(?:''[^'\n]*)*'\s*\+|@\w+\s*\+)|EXECUTE\s+IMMEDIATE\s+(?:'[^\n]*'\s*\|\||[^;\n]*\|\|)|SET\s+@\w*(?:sql|query|stmt)\w*\s*=\s*(?:CONCAT\s*\(|N?'(?:SELECT|INSERT|UPDATE|DELETE)\b[^\n]*'\s*\+\s*@))", "EXECUTE IMMEDIATE 'DELETE FROM t WHERE n = ''' || p_name || '''';", "EXEC sp_executesql N'DELETE FROM t WHERE n = @n', N'@n nvarchar(50)', @n = @name;", flags=I),
+        R("command", r"\bxp_cmdshell\s+(?:@|N?'[^'\n]*'\s*\+)", "EXEC master..xp_cmdshell @cmd;", "EXEC sp_who;", flags=I),
+        R("hardcoded-secret", r"\b(?:IDENTIFIED\s+BY|WITH\s+PASSWORD\s*=|(?:CREATE|ALTER)\s+(?:USER|ROLE)\s+\S+[^;\n]*\bPASSWORD)\s*N?'(?!(?i:password|changeme|secret|xxx|\*|<|\$|\{|:))[^'\n]{6,}'", "CREATE USER app IDENTIFIED BY 'Zq8vLm2pTr';", "CREATE USER app IDENTIFIED BY '<password>';", flags=I),
+        weak(r"\b(?:HASHBYTES\s*\(\s*'(?:MD2|MD4|MD5|SHA|SHA1)'|(?:MD5|SHA1)\s*\()", "SELECT HASHBYTES('MD5', @password);", "SELECT HASHBYTES('SHA2_256', @password);", flags=I),
+    ],
+    "fsharp": [
+        sql_rule(r"(?:[^\"\n]{0,300}\"\s*\+\s*[a-z_]\w*|[^\"\n]{0,300}%s)", "let q = sprintf \"SELECT * FROM t WHERE n='%s'\" name", "let q = \"SELECT * FROM t WHERE n=@n\""),
+        R("tls", r"ServerCertificate(?:Custom)?ValidationCallback\s*(?:<-|=)[^\n]*->\s*true\b", "h.ServerCertificateCustomValidationCallback <- fun _ _ _ _ -> true", "h.CheckCertificateRevocationList <- true"),
+        R("unsafe-load", r"\bBinaryFormatter\s*\(\s*\)", "let f = BinaryFormatter()", "let f = JsonSerializer()"),
+        weak(r"\b(?:MD5|SHA1|DES|TripleDES)\.Create\s*\(", "let passwordHash = MD5.Create()", "let passwordHash = SHA256.Create()"),
+    ],
+    "ocaml": [
+        R("command", r"\b(?:Sys\.command|Unix\.(?:system|open_process(?:_in|_out)?))\s*\(?\s*(?:\"[^\"\n]*\"\s*\^|Printf\.sprintf)", "Sys.command (\"ping \" ^ host)", "Sys.command \"uptime\""),
+        sql_rule(plus(r"\^"), "let q = \"SELECT * FROM t WHERE id = \" ^ id", "let q = \"SELECT * FROM t WHERE id = ?\""),
+    ],
+    "haskell": [
+        R("command", r"\b(?:system|callCommand|readCreateProcess\s*\(\s*shell|shell)\s*\(?\s*(?:\$\s*)?\(?\s*\"[^\"\n]*\"\s*\+\+", "callCommand (\"ping \" ++ host)", "callProcess \"ping\" [host]"),
+        sql_rule(plus(r"\+\+"), "query_ conn (\"SELECT * FROM t WHERE id = \" ++ i)", "query conn \"SELECT * FROM t WHERE id = ?\" [i]"),
+        R("tls", r"settingDisableCertificateValidation\s*=\s*True\b", "TLSSettingsSimple { settingDisableCertificateValidation = True }", "TLSSettingsSimple { settingDisableCertificateValidation = False }"),
+    ],
+    "nim": [
+        R("command", r"\b(?:execShellCmd|execCmd|execCmdEx)\s*\(\s*(?:\"[^\"\n]*\"\s*&|fmt\")", "discard execShellCmd(\"ping \" & host)", "discard execShellCmd(\"uptime\")"),
+        sql_rule(plus("&"), "db.exec(sql(\"DELETE FROM t WHERE id = \" & id))", "db.exec(sql\"DELETE FROM t WHERE id = ?\", id)"),
+        R("tls", r"\bverifyMode\s*=\s*CVerifyNone\b", "let c = newContext(verifyMode = CVerifyNone)", "let c = newContext(verifyMode = CVerifyPeer)"),
+    ],
+    "crystal": [
+        R("command", r"(?:(?<![\w.])system\s*\(?\s*\"|`)[^\"`\n]*#\{", "system(\"ping #{host}\")", "Process.run(\"ping\", [host])"),
+        sql_rule(inside(r"#\{"), "db.exec(\"DELETE FROM t WHERE id = #{id}\")", "db.exec(\"DELETE FROM t WHERE id = ?\", id)", quotes='"`'),
+        R("tls", r"\bOpenSSL::SSL::VerifyMode::NONE\b", "ctx.verify_mode = OpenSSL::SSL::VerifyMode::NONE", "ctx.verify_mode = OpenSSL::SSL::VerifyMode::PEER"),
+    ],
+    "apex": [
+        R("sql", r"\bDatabase\.(?:query|countQuery|getQueryLocator)\s*\(\s*'[^\n]*'\s*\+\s*(?!String\.escapeSingleQuotes)[a-z_]\w*", "Database.query('SELECT Id FROM Account WHERE Name = \\'' + name + '\\'');", "Database.query('SELECT Id FROM Account WHERE Name = :name');"),
+        weak(r"Crypto\.generate(?:Digest|Mac)\s*\(\s*'(?:MD5|SHA1|HmacMD5|HmacSHA1)'", "Blob h = Crypto.generateDigest('MD5', Blob.valueOf(password));", "Blob h = Crypto.generateDigest('SHA-256', Blob.valueOf(password));"),
+    ],
+    "solidity": [
+        R("code", r"\.delegatecall\s*\(\s*(?:msg\.data|_?data\b)", "target.delegatecall(msg.data);", "target.delegatecall(abi.encodeWithSignature(\"ping()\"));"),
+        R("command", r"\btx\.origin\s*(?:==|!=)\s*(?!msg\.sender)|(?<!msg\.sender )(?<=[=!]= )tx\.origin\b", "require(tx.origin == owner);", "require(msg.sender == owner);"),
+    ],
+    "cfml": [
+        R("code", r"(?<![\w.])(?:evaluate|iif)\s*\([^\n]*\b(?:url|form|cgi|cookie)\.", "<cfset x = evaluate(url.expr)>", "<cfset x = url.id>", flags=I),
+        R("sql", r"\bqueryExecute\s*\(\s*[\"'][^\n]*#(?:url|form|arguments)\.", "queryExecute(\"SELECT * FROM t WHERE id = #url.id#\")", "queryExecute(\"SELECT * FROM t WHERE id = :id\", {id: url.id})", flags=I),
+        R("command", r"<cfexecute\b[^>\n]*(?:name|arguments)\s*=\s*\"[^\"\n]*#(?:url|form)\.", "<cfexecute name=\"ping\" arguments=\"#url.host#\">", "<cfexecute name=\"uptime\">", flags=I),
+    ],
+    "pascal": [
+        R("sql", r"(?:SQL\.(?:Text\s*:=|Add\s*\()|CommandText\s*:=)\s*'(?:SELECT|INSERT|UPDATE|DELETE)\b[^\n]*'\s*\+\s*[A-Za-z_]", "Q.SQL.Text := 'SELECT * FROM t WHERE n = ' + Edit1.Text;", "Q.SQL.Text := 'SELECT * FROM t WHERE n = :n';", flags=I),
+        R("command", r"\b(?:ShellExecute|WinExec)\s*\([^\n]*(?:cmd(?:\.exe)?|/c )[^\n]*'\s*\+\s*[A-Za-z_]", "WinExec(PAnsiChar('cmd /c ping ' + Host), 0);", "WinExec('notepad.exe', 1);", flags=I),
+    ],
+    "gdscript": [
+        R("command", r"\bOS\.(?:execute|create_process)\s*\(\s*[\"'](?:sh|bash|cmd(?:\.exe)?|CMD\.exe)[\"']\s*,\s*\[\s*[\"'][-/][cC][\"']\s*,\s*[^\]\n]*[+%]", "OS.execute(\"sh\", [\"-c\", \"ping \" + host])", "OS.execute(\"ping\", [host])"),
+        R("tls", r"\bTLSOptions\.client_unsafe\s*\(", "var o = TLSOptions.client_unsafe()", "var o = TLSOptions.client()"),
+        R("unsafe-load", r"\b(?:bytes_to_var_with_objects|get_var\s*\(\s*true\s*\))", "var v = bytes_to_var_with_objects(packet)", "var v = bytes_to_var(packet)"),
+    ],
+    "zig": [
+        R("command", r"\[_\]\[\]const u8\s*\{\s*\"(?:/bin/)?(?:sh|bash|cmd(?:\.exe)?)\"\s*,\s*\"[-/]c\"\s*,\s*[a-z_]\w*", "const argv = [_][]const u8{ \"sh\", \"-c\", line };", "const argv = [_][]const u8{ \"ping\", host };"),
+        weak(r"std\.crypto\.hash\.(?:Md5|Sha1)\b", "const passwordHash = std.crypto.hash.Md5;", "const passwordHash = std.crypto.hash.sha2.Sha256;"),
+    ],
+}
+
+# a password, key or token given a literal value; the value needs a letter and a digit, so names and words pass
+SECRET = re.compile(r"(?i)(?<![A-Za-z])[$@]?\w*?(?:passwd|password|pwd|secret|api_?key|access_?token|auth_?token|client_secret)(?:_?key)?\b[\"']?"
+                    r"(?:\s*:\s*\w+)?\s*(?::=|<-|=>|=|:)\s*@?(?P<q>[\"'])(?!(?:your|example|change|xxx|test|dummy|placeholder|<|\$|\{|#|%|@|/))"
+                    r"(?=[^\"'\s]*\d)(?=[^\"'\s]*[A-Za-z])[^\"'\s$#{}()]{8,200}(?P=q)")
+SECRET_BAD = "db_password = " + "\"Zq8vLm2pTr\""
+SECRET_GOOD = "db_password = " + "\"changeme-please\""
+
+
+def lang_of(path):
+    """the language of a file read by these rules, or None"""
+    return EXT.get(os.path.splitext(path)[1].lower())
+
+
+def right_language(text, lang):
+    """two endings belong to more than one language"""
+    if lang == "objc":                  # .m is also MATLAB
+        return bool(re.search(r"(?m)^\s*(?:#import\b|@(?:interface|implementation|import)\b)", text))
+    if lang == "apex":                  # .cls is also VBA and LaTeX
+        return bool(re.search(r"(?im)^\s*(?:@\w+\s+)?(?:public|global|private|trigger)\b", text))
+    if lang == "perl":                  # .pl is also Prolog
+        return not re.search(r"(?m)^\s*:-\s*\w", text)
+    return True
+
+
+def strip(text, lang):
+    """(code, mask): comments blanked in both; in mask the inside of every string is blanked too. Lines are kept."""
+    _, _, line_marks, blocks, quotes = LANGS[lang]
+    starts = [re.escape(o) for o, _ in blocks]
+    starts.sort(key=len, reverse=True)
+    for m in line_marks:
+        if m[0].isalpha() or m[0] == "@":                        # batch "rem": only at the start of a line
+            starts.append(r"(?m:^)[ \t]*" + re.escape(m))
+        elif m == "'":
+            starts.append("'")
+        elif m in ("#", "%"):                                    # not $#array, ${x#y} or \#
+            starts.append(r"(?<![$\\{])" + re.escape(m))
+        else:
+            starts.append(re.escape(m))
+    triple = r'"""[\s\S]*?"""|' if '"' in quotes else ""
+    strings = [r"%s(?:\\.|[^%s\\\n])*%s" % (q, q, q) for q in quotes]
+    if lang in ("vbnet", "vbscript", "asp", "sql", "pascal", "powershell", "batch"):
+        strings = [r"%s[^%s\n]*%s" % (q, q, q) for q in quotes]  # no backslash escapes here
+    tok = re.compile("(?P<s>%s%s)|(?P<c>%s)" % (triple, "|".join(strings), "|".join(starts) or r"(?!x)x"))
+    code, mask, at = [], [], 0
+    blank = lambda s: re.sub(r"[^\n]", " ", s)
+    while at < len(text):
+        m = tok.search(text, at)
+        if not m:
+            break
+        code.append(text[at:m.start()])
+        mask.append(text[at:m.start()])
+        s = m.group()
+        if m.group("s"):
+            code.append(s)
+            mask.append(s[0] + re.sub(r"[^\n]", "_", s[1:-1]) + s[-1])
+            at = m.end()
+            continue
+        close = next((c for o, c in blocks if s == o), None)
+        if close is None:
+            end = text.find("\n", m.end())
+        else:
+            end = text.find(close, m.end())
+            end = end + len(close) if end >= 0 else -1
+        end = len(text) if end < 0 else end
+        code.append(blank(text[m.start():end]))
+        mask.append(code[-1])
+        at = end
+    code.append(text[at:])
+    mask.append(text[at:])
+    return "".join(code), "".join(mask)
+
+
+def scan(text, lang, skipped=None):
+    """set of (rule, line)"""
+    if not right_language(text, lang):
+        return set()
+    code, mask = strip(text, lang)
+    out = set()
+    lines = code.split("\n")
+    masks = mask.split("\n")
+    for n, (line, masked) in enumerate(zip(lines, masks), 1):
+        if len(line) > LONG:
+            if skipped is not None:
+                skipped.append(n)
+            continue
+        for rule, pattern, _, secret, _, _ in RULES[lang]:
+            for m in pattern.finditer(line):
+                # a match that begins inside a longer string is text, not code
+                if masked[m.start()] != line[m.start()]:
+                    continue
+                if secret and not SECRETISH.search(line):
+                    continue
+                out.add((rule, n))
+        for m in SECRET.finditer(line):
+            if lang != "sql" and masked[m.start()] == line[m.start()]:
+                out.add(("hardcoded-secret", n))
+    return out
+
+
+def self_test():
+    """each language finds its first planted problem and stays quiet on the safe one"""
+    for lang in LANGS:
+        rule, _, _, _, bad, good = RULES[lang][0]
+        head = "#import <F/F.h>\n" if lang == "objc" else "public class A {\n" if lang == "apex" else ""
+        if rule not in {r for r, _ in scan(head + bad, lang)} or rule in {r for r, _ in scan(head + good, lang)}:
+            return "the %s rules did not behave as planted" % lang
+
+
+# read by following values from where they come in to where they are used
+DATA_FLOW = ("Python", "JavaScript", "TypeScript", "Java", "C#", "C", "C++", "Go", "PHP", "Ruby")
+# pattern rules of the older kind (vorwatch-coderules-more), some with simple following inside one function
+PATTERN_OLD = ("Kotlin", "Scala", "Swift", "Rust", "shell", "Dart")
+
+
+def coverage():
+    names = list(PATTERN_OLD) + [spec[0] for spec in LANGS.values()]
+    total = len(DATA_FLOW) + len(names)
+    return ("Code languages: %d\n  data-flow (%d; follows input to where it is used): %s\n"
+            "  pattern rules (%d; looks at risky lines, does not prove input reaches them): %s"
+            % (total, len(DATA_FLOW), ", ".join(DATA_FLOW), len(names), ", ".join(names)))
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    if sys.argv[1:] == ["coverage"]:
+        print(coverage())
+        sys.exit(0)
+    print(__doc__, file=sys.stderr)
+    sys.exit(2)

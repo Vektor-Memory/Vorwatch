@@ -1,0 +1,562 @@
+#!/usr/bin/env python3
+"""vorwatch checks: add-on checks you write yourself, as data only. Nothing in a check file is ever run.
+
+  vorwatch checks list [--json]
+  vorwatch checks add FILE...      validate, run the file's own test cases, then install it
+  vorwatch checks test [ID|FILE]   run the test cases of installed checks, one check, or a file
+  vorwatch checks enable ID        disable ID
+  vorwatch checks run              run the enabled checks now
+
+Checks live in /etc/vorwatch/checks.d/*.json (one check per file). Types: file_line, file_permission,
+port, package. See docs/CHECKS.md. Exit 0 ran and nothing found, 1 findings, 2 something was not checked.
+"""
+import fnmatch
+import json
+import os
+import re
+import signal
+import stat
+import subprocess
+import sys
+
+CHECKS_DIR = os.environ.get("VORWATCH_CHECKS_DIR") or "/etc/vorwatch/checks.d"
+DATA_DIR = os.environ.get("VORWATCH_DIR") or os.path.join(os.path.expanduser("~"), ".vorwatch")
+SYS_ROOT = os.environ.get("VORWATCH_SYS_ROOT", "")   # tests only
+MAX_CHECK_FILE, MAX_CHECKS, MAX_TARGET, MAX_FILES = 64 * 1024, 200, 1024 * 1024, 200
+MAX_PATTERN, MAX_LINE, SECONDS = 200, 4096, 2
+ID = re.compile(r"^[a-z0-9][a-z0-9-]{1,63}$")
+COMMON = {"id", "title", "type", "severity", "fix", "distros", "test"}
+TYPES = {   # type: (required, optional)
+    "file_line": ({"paths"}, {"match", "require", "ignore_case"}),
+    "file_permission": ({"paths"}, {"max_mode", "owner"}),
+    "port": ({"port"}, {"any_address"}),
+    "package": ({"package", "state"}, set()),
+}
+
+
+class Bad(Exception):
+    pass
+
+
+class Skip(Exception):
+    """not checked, with the reason"""
+
+
+def need(ok, why):
+    if not ok:
+        raise Bad(why)
+
+
+def text(value, name, limit=300):
+    need(isinstance(value, str) and 0 < len(value) <= limit and value.isprintable(), "%s: 1 to %d printable characters" % (name, limit))
+
+
+def pattern(value):
+    text(value, "pattern", MAX_PATTERN)
+    # a repeated group that itself repeats can run for ever; the time limit is the backstop
+    need(not re.search(r"\([^()]*[*+}][^()]*\)\s*[*+{]", value), "pattern: a repeated group may not contain a repeat")
+    try:
+        re.compile(value)
+    except (re.error, RecursionError, OverflowError) as e:
+        raise Bad("pattern: %s" % e)
+
+
+def target_path(value):
+    text(value, "path", 255)
+    need(value.startswith("/") and ".." not in value.split("/") and "//" not in value, "path: absolute, without .. or //")
+    parts = value.split("/")[1:]
+    need(all(parts) and not any(c in p for p in parts[:-1] for c in "*?["), "path: wildcards only in the file name")
+    need(parts[0] not in ("proc", "sys", "dev"), "path: /proc, /sys and /dev cannot be read by checks")
+
+
+def validate(c):
+    need(isinstance(c, dict), "the file must hold one JSON object")
+    kind = c.get("type")
+    need(isinstance(kind, str) and kind in TYPES, "type: one of %s" % ", ".join(sorted(TYPES)))
+    required, optional = TYPES[kind]
+    unknown = set(c) - COMMON - required - optional
+    need(not unknown, "unknown key(s): %s" % ", ".join(sorted(unknown))[:200])
+    missing = ({"id", "title", "severity", "fix", "test"} | required) - set(c)
+    need(not missing, "missing: %s" % ", ".join(sorted(missing)))
+    need(isinstance(c["id"], str) and ID.match(c["id"]), "id: lower case letters, digits and dashes, 2 to 64")
+    text(c["title"], "title")
+    text(c["fix"], "fix")
+    need(c["severity"] in ("high", "medium", "low"), "severity: high, medium or low")
+    distros = c.get("distros", [])
+    need(isinstance(distros, list) and len(distros) <= 20 and all(isinstance(d, str) and re.match(r"^[a-z0-9._-]{1,32}$", d) for d in distros),
+         "distros: a list of os-release ID names")
+    if "paths" in c:
+        need(isinstance(c["paths"], list) and 0 < len(c["paths"]) <= 20, "paths: a list of 1 to 20")
+        for p in c["paths"]:
+            target_path(p)
+    if kind == "file_line":
+        need(("match" in c) != ("require" in c), "file_line needs match (bad if found) or require (bad if absent), not both")
+        pattern(c.get("match", c.get("require")))
+        need(isinstance(c.get("ignore_case", False), bool), "ignore_case: true or false")
+    if kind == "file_permission":
+        need("max_mode" in c or "owner" in c, "file_permission needs max_mode or owner")
+        if "max_mode" in c:
+            need(isinstance(c["max_mode"], str) and re.match(r"^[0-7]{3,4}$", c["max_mode"]), 'max_mode: octal text such as "0644"')
+        if "owner" in c:
+            need(isinstance(c["owner"], str) and re.match(r"^[a-z_][a-z0-9_-]{0,31}$", c["owner"]), "owner: a user name")
+    if kind == "port":
+        need(type(c["port"]) is int and 0 < c["port"] < 65536, "port: 1 to 65535")
+        need(isinstance(c.get("any_address", True), bool), "any_address: true or false")
+    if kind == "package":
+        need(isinstance(c["package"], str) and re.match(r"^[A-Za-z0-9][A-Za-z0-9.+_-]{0,127}$", c["package"]), "package: a package name")
+        need(c["state"] in ("installed", "absent"), "state: installed or absent (the state that is a problem)")
+    t = c["test"]
+    need(isinstance(t, dict) and set(t) == {"bad", "good"}, "test: needs bad and good")
+    for side in ("bad", "good"):
+        v = t[side]
+        if kind == "file_permission":
+            need(isinstance(v, dict) and set(v) <= {"mode", "owner"} and re.match(r"^[0-7]{3,4}$", str(v.get("mode", "0644"))), "test.%s: {mode, owner}" % side)
+        elif kind == "port":
+            need(isinstance(v, list) and len(v) <= 50 and all(isinstance(x, list) and len(x) == 2 and isinstance(x[0], str) and type(x[1]) is int for x in v),
+                 'test.%s: a list such as [["0.0.0.0", 23]]' % side)
+        else:
+            need(isinstance(v, list) and len(v) <= 50 and all(isinstance(x, str) and len(x) <= MAX_LINE for x in v), "test.%s: a list of text lines" % side)
+    return c
+
+
+# ---- what a check looks at ----
+
+def bad_lines(c, lines):
+    """line numbers that match; for require, [0] when nothing matches"""
+    flags = re.I if c.get("ignore_case") else 0
+    rx = re.compile(c.get("match", c.get("require")), flags)
+    hits = [n for n, line in enumerate(lines, 1) if rx.search(line[:MAX_LINE])]
+    if "require" in c:
+        return [] if hits else [0]
+    return hits[:5]
+
+
+def bad_mode(c, mode, owner):
+    why = []
+    if "max_mode" in c and mode & ~int(c["max_mode"], 8) & 0o7777:
+        why.append("mode %04o, allowed %s" % (mode, c["max_mode"]))
+    if "owner" in c and owner != c["owner"]:
+        why.append("owner %s, expected %s" % (owner, c["owner"]))
+    return ", ".join(why)
+
+
+def is_loopback(address):
+    return address.startswith("127.") or address == "::1" or address.startswith("::ffff:127.")
+
+
+def bad_port(c, listeners):
+    return any(p == c["port"] and (not c.get("any_address", True) or not is_loopback(a)) for a, p in listeners)
+
+
+def open_under_root(path):
+    """a descriptor for path, refusing any symbolic link on the way; None when it does not exist"""
+    parts = [p for p in path.split("/") if p]
+    if not hasattr(os, "O_NOFOLLOW") or os.open not in os.supports_dir_fd:   # Windows: tests only
+        real = SYS_ROOT + path
+        if os.path.islink(real):
+            raise Skip("%s is a symbolic link" % path)
+        try:
+            return os.open(real, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        except FileNotFoundError:
+            return None
+    fd = os.open(SYS_ROOT or "/", os.O_RDONLY)
+    try:
+        for i, name in enumerate(parts):
+            last = i == len(parts) - 1
+            try:
+                if stat.S_ISLNK(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+                    raise Skip("/%s is a symbolic link (name the real path)" % "/".join(parts[:i + 1]))
+                new = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | (0 if last else os.O_DIRECTORY), dir_fd=fd)
+            except (FileNotFoundError, NotADirectoryError):
+                return None
+            os.close(fd)
+            fd = new
+        out, fd = fd, -1
+        return out
+    except PermissionError:
+        raise Skip("%s: no permission" % path)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def expand(path):
+    if not any(c in path.rsplit("/", 1)[1] for c in "*?["):
+        return [path]
+    folder, name = path.rsplit("/", 1)
+    real = SYS_ROOT + (folder or "/")
+    if os.path.realpath(real) != os.path.abspath(real) and hasattr(os, "O_NOFOLLOW"):
+        raise Skip("%s goes through a symbolic link" % folder)
+    try:
+        names = sorted(n for n in os.listdir(real) if fnmatch.fnmatchcase(n, name) and n.isprintable())
+    except FileNotFoundError:
+        return []
+    except OSError:
+        raise Skip("%s cannot be listed" % folder)
+    if len(names) > MAX_FILES:
+        raise Skip("%s: more than %d files match" % (path, MAX_FILES))
+    return ["%s/%s" % (folder, n) for n in names]
+
+
+def user_name(uid):
+    try:
+        import pwd
+        return pwd.getpwuid(uid).pw_name
+    except (ImportError, KeyError):
+        return str(uid)
+
+
+def listeners():
+    out = []
+    seen = False
+    for name in ("tcp", "tcp6"):
+        try:
+            with open(SYS_ROOT + "/proc/net/" + name) as f:
+                rows = f.read().splitlines()[1:]
+        except OSError:
+            continue
+        seen = True
+        for row in rows:
+            cols = row.split()
+            if len(cols) < 4 or cols[3] != "0A":
+                continue
+            raw, port = cols[1].split(":")
+            # the kernel writes each 32-bit word in the machine's byte order
+            b = b"".join(bytes.fromhex(raw[i:i + 8])[::-1] for i in range(0, len(raw), 8))
+            if len(b) == 4:
+                address = ".".join(map(str, b))
+            elif b[:12] == b"\0" * 10 + b"\xff\xff":
+                address = "::ffff:" + ".".join(map(str, b[12:]))
+            else:
+                address = "::1" if b == b"\0" * 15 + b"\x01" else "::"
+            out.append((address, int(port, 16)))
+    if not seen:
+        raise Skip("the list of listening ports cannot be read")
+    return out
+
+
+def installed(name):
+    for argv in (["dpkg-query", "-W", "-f=${db:Status-Abbrev}", name], ["apk", "info", "-e", name], ["rpm", "-q", name]):
+        try:
+            p = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+        except FileNotFoundError:
+            continue
+        except (OSError, subprocess.TimeoutExpired):
+            break
+        if argv[0] == "dpkg-query":
+            return p.returncode == 0 and p.stdout.startswith("ii")
+        return p.returncode == 0
+    raise Skip("no package manager (dpkg, apk or rpm) answered")
+
+
+def evaluate(c):
+    """(findings as short places, reasons something was not checked)"""
+    found, skipped = [], []
+    if c["type"] == "port":
+        if bad_port(c, listeners()):
+            found.append("TCP port %d is listening" % c["port"])
+    elif c["type"] == "package":
+        if installed(c["package"]) == (c["state"] == "installed"):
+            found.append("package %s is %s" % (c["package"], "installed" if c["state"] == "installed" else "not installed"))
+    else:
+        for wanted in c["paths"]:
+            try:
+                paths = expand(wanted)
+            except Skip as e:
+                skipped.append(str(e))
+                continue
+            for path in paths:
+                fd = None
+                try:
+                    fd = open_under_root(path)
+                    if fd is None:
+                        continue
+                    s = os.fstat(fd)
+                    if c["type"] == "file_permission":
+                        why = bad_mode(c, stat.S_IMODE(s.st_mode), user_name(s.st_uid))
+                        if why:
+                            found.append("%s (%s)" % (path, why))
+                        continue
+                    if not stat.S_ISREG(s.st_mode):
+                        raise Skip("%s is not an ordinary file" % path)
+                    data = b""
+                    while len(data) <= MAX_TARGET:
+                        piece = os.read(fd, 65536)
+                        if not piece:
+                            break
+                        data += piece
+                    if len(data) > MAX_TARGET:
+                        raise Skip("%s is over %d KB" % (path, MAX_TARGET // 1024))
+                    # line numbers only: what the line says is never printed
+                    for n in bad_lines(c, data.decode("utf-8", "replace").splitlines()):
+                        found.append("%s:%d" % (path, n) if n else "%s (required line is missing)" % path)
+                except Skip as e:
+                    skipped.append(str(e))
+                except OSError as e:
+                    skipped.append("%s: %s" % (path, e.strerror))
+                finally:
+                    if fd is not None:
+                        os.close(fd)
+    return found[:20], skipped[:5]
+
+
+class TooLong(BaseException):
+    pass
+
+
+def limited(fn, *args):
+    if not hasattr(signal, "setitimer"):
+        return fn(*args)
+
+    def stop(*_):
+        raise TooLong()
+    old = signal.signal(signal.SIGALRM, stop)
+    signal.setitimer(signal.ITIMER_REAL, SECONDS if fn is run_tests else 40)
+    try:
+        return fn(*args)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+
+
+def run_tests(c):
+    """the list of what is wrong with a check's own test cases"""
+    wrong = []
+    for side, want in (("bad", True), ("good", False)):
+        v = c["test"][side]
+        if c["type"] == "file_line":
+            got = bool(bad_lines(c, v))
+        elif c["type"] == "file_permission":
+            got = bool(bad_mode(c, int(v.get("mode", "0644"), 8), v.get("owner", c.get("owner", "root"))))
+        elif c["type"] == "port":
+            got = bad_port(c, v)
+        else:
+            got = (c["package"] in v) == (c["state"] == "installed")
+        if got != want:
+            wrong.append("the %s case was %s" % (side, "not reported" if want else "reported"))
+    return wrong
+
+
+def tests_of(c):
+    try:
+        return limited(run_tests, c)
+    except TooLong:
+        return ["the pattern took over %d seconds" % SECONDS]
+
+
+# ---- check files ----
+
+def trusted(s):
+    """written only by root or by the person running this"""
+    if os.name != "posix":
+        return True
+    return s.st_uid in (0, os.getuid()) and not s.st_mode & 0o022
+
+
+def read_check(path):
+    s = os.lstat(path)
+    need(stat.S_ISREG(s.st_mode), "not an ordinary file (links are not followed)")
+    need(s.st_size <= MAX_CHECK_FILE, "over %d KB" % (MAX_CHECK_FILE // 1024))
+    with open(path, "rb") as f:
+        data = f.read(MAX_CHECK_FILE + 1)
+    need(len(data) <= MAX_CHECK_FILE, "too large")
+    try:
+        return validate(json.loads(data.decode("utf-8")))
+    except (ValueError, RecursionError) as e:
+        raise Bad("not valid JSON: %s" % str(e)[:200])
+
+
+def load():
+    """(checks by id, [(file, problem)])"""
+    checks, problems = {}, []
+    try:
+        s = os.lstat(CHECKS_DIR)
+    except OSError:
+        return checks, problems
+    if not stat.S_ISDIR(s.st_mode) or not trusted(s):
+        return checks, [(CHECKS_DIR, "not used: it must be a folder owned by root or you and not writable by others")]
+    try:
+        names = sorted(n for n in os.listdir(CHECKS_DIR) if n.endswith(".json"))
+    except OSError as e:
+        return checks, [(CHECKS_DIR, e.strerror)]
+    for n in names[:MAX_CHECKS]:
+        path = os.path.join(CHECKS_DIR, n)
+        try:
+            need(trusted(os.lstat(path)), "not used: it must belong to root or you and not be writable by others")
+            c = read_check(path)
+            need(n == c["id"] + ".json", "the file name must be %s.json" % c["id"])
+            checks[c["id"]] = c
+        except (Bad, OSError) as e:
+            problems.append((n if n.isprintable() else "?", str(e)))
+    if len(names) > MAX_CHECKS:
+        problems.append((CHECKS_DIR, "only the first %d files are used" % MAX_CHECKS))
+    return checks, problems
+
+
+def off_path():
+    return os.path.join(DATA_DIR, "checks-disabled.txt")
+
+
+def disabled():
+    try:
+        s = os.lstat(off_path())
+        if not stat.S_ISREG(s.st_mode) or not trusted(s) or s.st_size > MAX_CHECK_FILE:
+            return set()   # anything doubtful leaves every check on
+        with open(off_path(), encoding="utf-8", errors="replace") as f:
+            return {line.strip() for line in f if ID.match(line.strip())}
+    except OSError:
+        return set()
+
+
+def set_disabled(ids):
+    os.makedirs(DATA_DIR, mode=0o750, exist_ok=True)
+    tmp = "%s.%d" % (off_path(), os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640)
+    with os.fdopen(fd, "w") as f:
+        f.write("".join(i + "\n" for i in sorted(ids)))
+    os.replace(tmp, off_path())
+
+
+def os_ids():
+    ids = set()
+    for p in ("/etc/os-release", "/usr/lib/os-release"):
+        try:
+            with open(SYS_ROOT + p, encoding="utf-8", errors="replace") as f:
+                for line in f.read(8192).splitlines():
+                    k, _, v = line.partition("=")
+                    if k in ("ID", "ID_LIKE"):
+                        ids.update(v.strip().strip("\"'").split())
+            break
+        except OSError:
+            continue
+    return ids
+
+
+def applies(c, ids):
+    return not c.get("distros") or bool(ids & set(c["distros"]))
+
+
+# ---- commands ----
+
+def cmd_list(as_json):
+    checks, problems = load()
+    off, ids = disabled(), os_ids()
+    rows = [{"id": i, "title": c["title"], "type": c["type"], "severity": c["severity"], "fix": c["fix"],
+             "distros": c.get("distros", []), "enabled": i not in off, "applies": applies(c, ids)} for i, c in sorted(checks.items())]
+    if as_json:
+        print(json.dumps({"checks": rows, "problems": [{"file": f, "why": w} for f, w in problems]}))
+    else:
+        for r in rows:
+            state = "disabled" if not r["enabled"] else "enabled" if r["applies"] else "skipped (not this distribution)"
+            print("%-32s %-6s %-8s %s" % (r["id"], r["severity"], state, r["title"]))
+        for f, w in problems:
+            print("NOT USED  %s: %s" % (f, w))
+        if not rows and not problems:
+            print("No add-on checks installed. Add one with: vorwatch checks add FILE (see docs/CHECKS.md)")
+    return 2 if problems else 0
+
+
+def cmd_run():
+    checks, problems = load()
+    off, ids = disabled(), os_ids()
+    found = not_checked = 0
+    for f, w in problems:
+        print("ERR\t%s\t%s" % (f, w))
+        not_checked += 1
+    for i, c in sorted(checks.items()):
+        if i in off or not applies(c, ids):
+            continue
+        try:
+            places, skipped = limited(evaluate, c)
+        except TooLong:
+            places, skipped = [], ["took too long"]
+        except (Skip, OSError) as e:
+            places, skipped = [], [str(e)]
+        for p in places:
+            print("FIND\t%s\t%s\t%s\t%s\t%s" % (c["severity"].upper(), i, c["title"], p, c["fix"]))
+            found += 1
+        for why in skipped:
+            print("ERR\t%s\t%s" % (i, why))
+            not_checked += 1
+    return 2 if not_checked else 1 if found else 0
+
+
+def cmd_add(files):
+    need(files, "give the file(s) to add")
+    ready = []
+    for f in files:
+        c = read_check(f)
+        wrong = tests_of(c)
+        need(not wrong, "%s: its own test failed: %s. Nothing was added." % (c["id"], "; ".join(wrong)))
+        ready.append(c)
+    os.makedirs(CHECKS_DIR, mode=0o755, exist_ok=True)
+    os.chmod(CHECKS_DIR, 0o755)
+    need(trusted(os.lstat(CHECKS_DIR)), "%s is not owned by root or you" % CHECKS_DIR)
+    need(len(load()[0]) + len(ready) <= MAX_CHECKS, "more than %d checks" % MAX_CHECKS)
+    for c in ready:
+        path = os.path.join(CHECKS_DIR, c["id"] + ".json")
+        need(not os.path.lexists(path), "%s exists already (remove the file to replace it)" % path)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(c, f, indent=2)
+            f.write("\n")
+        os.chmod(path, 0o644)
+        print("Added %s (%s)" % (c["id"], path))
+    return 0
+
+
+def cmd_test(which):
+    if which and (os.sep in which or "/" in which or which.endswith(".json")):
+        items, problems = {which: read_check(which)}, []
+    else:
+        items, problems = load()
+        if which:
+            need(which in items, "no installed check is called %s" % which)
+            items = {which: items[which]}
+    bad = len(problems)
+    for f, w in problems:
+        print("FAIL  %s: %s" % (f, w))
+    for _, c in sorted(items.items()):
+        wrong = tests_of(c)
+        bad += bool(wrong)
+        print("%s  %s%s" % ("FAIL" if wrong else "ok  ", c["id"], ": " + "; ".join(wrong) if wrong else ""))
+    if not items and not problems:
+        print("No add-on checks installed.")
+    return 2 if bad else 0
+
+
+def cmd_switch(check_id, on):
+    checks = load()[0]
+    off = disabled()
+    need(check_id in checks or (on and check_id in off), "no installed check is called %s" % check_id[:80])
+    off = off - {check_id} if on else off | {check_id}
+    set_disabled(off)
+    print("%s %s" % (check_id, "enabled" if on else "disabled"))
+    return 0
+
+
+def main(argv):
+    cmd, rest = (argv[0], argv[1:]) if argv else ("list", [])
+    try:
+        if cmd == "list" and rest in ([], ["--json"]):
+            return cmd_list(bool(rest))
+        if cmd == "run" and not rest:
+            return cmd_run()
+        if cmd == "add":
+            return cmd_add(rest)
+        if cmd == "test" and len(rest) <= 1:
+            return cmd_test(rest[0] if rest else "")
+        if cmd in ("enable", "disable") and len(rest) == 1:
+            return cmd_switch(rest[0], cmd == "enable")
+        print(__doc__, file=sys.stderr)
+        return 2
+    except (Bad, OSError) as e:
+        print("vorwatch checks: %s" % e, file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # file text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

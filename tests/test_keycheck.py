@@ -81,5 +81,21 @@ os.environ["VORWATCH_OFFLINE"] = "true"
 sent.clear()
 run()
 report("offline blocks it", not sent)
+os.environ["VORWATCH_OFFLINE"] = "false"
+# one made-up key of every newer shape: found, and sent only to its own provider with its own header
+x, h = "Ab3d", "0a1f"
+more = {"GitLab": "glpat-" + x * 5, "Stripe": "sk_" + "live_" + x * 6, "OpenAI": "sk-proj-" + x * 12,
+        "Anthropic": "sk-ant-" + "api03-" + x * 22, "OpenRouter": "sk-or-v1-" + h * 16, "Groq": "gsk_" + x * 13,
+        "Replicate": "r8_" + x * 9 + "q", "Linear": "lin_api_" + x * 10, "Notion": "ntn_" + x * 11 + "qq",
+        "Figma": "figd_" + x * 10, "Postman": "PMAK-" + h * 6 + "-" + h * 8 + "ab",
+        "Brevo": "xkeysib-" + h * 16 + "-" + x * 4, "Pulumi": "pul-" + h * 10}
+for name, key in more.items():
+    got = kc.keys_in("k = %s\n" % key)
+    report("%s: one provider for its shape" % name, [g[1] for g in got] == [name])
+    sent.clear()
+    host = got[0][3].split("/")[2] if got else ""
+    answers[host] = 401
+    report("%s: 401 is rejected" % name, bool(got) and kc.ask(name, got[0][2], got[0][3], key) == "rejected")
+    report("%s: key only in a header" % name, len(sent) == 1 and key not in sent[0][1] and sent[0][1] == got[0][3])
 shutil.rmtree(tmp)
 sys.exit(1 if failed else 0)

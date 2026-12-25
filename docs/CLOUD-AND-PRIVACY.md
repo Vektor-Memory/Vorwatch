@@ -43,13 +43,15 @@ Several of these do nothing until you give a key or address.
 | `signature-verify` | the image registry and Sigstore, through your cosign | Image name or signature data |
 | `discord`, `teams`, `ntfy` | your own webhook or server | Redacted alert text and the name you chose |
 | `pagerduty` | events.pagerduty.com | Redacted urgent alert text and the name you chose |
+| `signed-webhook`, `google-chat` | your own address | Redacted alert text and the name you chose |
+| `jira`, `github-issues` | your Jira site; api.github.com | Redacted alert text as tickets, and your token |
 | `key-check` | the provider that issued each key | A key found in your files, to its own provider only (see below) |
 | `rpm-advisories` | dl.fedoraproject.org or cdn.amazonlinux.com | Nothing about your packages, an advisory list is downloaded when you scan such an image |
 | `pr-comment` | your code host (GitHub or GitLab) | Your token and a summary with problem titles and file paths, only with `ci --comment` or `ci --annotate` |
 | `hetzner-fw` | api.hetzner.cloud | Your token, read only |
 | `do-fw` | api.digitalocean.com | Your token, read only |
 | `hetzner-account`, `do-account` | api.hetzner.cloud, api.digitalocean.com | Your token; servers, droplets and databases are read (`vorwatch-cloudapi`, not tried live) |
-| `aws-api`, `azure-api`, `gcp-api` | amazonaws.com, management.azure.com, googleapis.com | Your read-only key or token; resources are listed and read, no vendor CLI (`vorwatch-cloudapi`; AWS and Azure not tried live, the Google Cloud API connects) |
+| `aws-api`, `azure-api`, `gcp-api` | amazonaws.com, management.azure.com, googleapis.com | Your read-only key or token; resources are listed and read, no vendor CLI (`vorwatch-cloudapi`; AWS and Azure have connected live, with most rules untested on real resources; the Google Cloud API connects) |
 | `syslog` | a collector on another machine | Alert and finding text, server name |
 | `slack` | hooks.slack.com | Alert text, server name |
 | `telegram` | api.telegram.org | Alert text, server name |
@@ -82,6 +84,14 @@ Comments, recognised secrets, email addresses and IP addresses are removed by pa
 
 The data folder holds baselines, alerts and findings, including file paths and addresses. It also holds copies of `/etc/passwd` and `/etc/shadow` taken by `baseline` for change detection (mode 600). Treat the folder as sensitive.
 
+## Signed webhook and tickets (off by default)
+
+Set up in `vorwatch.conf`, then `vorwatch cloud on signed-webhook|google-chat|jira|github-issues`.
+
+- **Signed webhook:** check `X-Vorwatch-Signature` (`sha256=` HMAC of `X-Vorwatch-Timestamp`, a dot, and the body) and refuse old timestamps.
+- **Tickets:** urgent alerts (all with `VORWATCH_NOTIFY_LEVEL=all`), one per alert, at most 5 new ones a run. Filed ones are kept in `tickets.json` and searched for by label first. A closed ticket is not reopened or raised again.
+- **GitHub Issues:** a public repository is refused. Jira and GitHub were tested against a local mock only.
+
 ## Live key check (off by default)
 
-`vorwatch cloud on key-check`, then `vorwatch keycheck` (`--dry-run` sends nothing). It sends each found GitHub, Slack, Hugging Face, DigitalOcean, npm or SendGrid key to that provider's read-only identity or scopes request, and records the call without the key. The provider may log the request. Do not turn it on where keys belong to self-hosted copies of these services.
+`vorwatch cloud on key-check`, then `vorwatch keycheck` (`--dry-run` sends nothing). It sends each found GitHub, Slack, Hugging Face, DigitalOcean, npm, SendGrid, GitLab, Stripe, OpenAI, Anthropic, OpenRouter, Groq, Replicate, Linear, Notion, Figma, Postman, Brevo or Pulumi key to that provider's read-only identity or scopes request, and records the call without the key. The provider may log the request. Do not turn it on where keys belong to self-hosted copies of these services.

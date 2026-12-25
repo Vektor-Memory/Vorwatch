@@ -19,6 +19,9 @@ Environment:
   VORWATCH_MAVEN_REPOS  Maven/Gradle cache folders for parent and BOM files (default: ~/.m2 and ~/.gradle)
   VORWATCH_MAVEN_URL   Maven mirror, used only when the maven-central service is on
 """
+import ast
+import concurrent.futures
+import configparser
 import io
 import stat
 import urllib.parse
@@ -32,11 +35,13 @@ import subprocess
 import sys
 import time
 import urllib.request
+import zipfile
 from xml.etree import ElementTree
 
 sys.dont_write_bytecode = True   # no cache folder beside the installed scripts
 
-ROOTS = os.environ.get("VORWATCH_LIB_ROOTS", "/home /opt /srv /var/www").split()
+_named = os.environ.get("VORWATCH_LIB_ROOTS", "/home /opt /srv /var/www")
+ROOTS = [_named] if os.path.isdir(_named) else _named.split()
 DEPTH = int(os.environ.get("VORWATCH_LIB_DEPTH", "7"))
 CACHE = os.environ.get("VORWATCH_LIB_CACHE", os.path.expanduser("~/.vorwatch-osv-detail.json"))
 MAX_DETAIL = int(os.environ.get("VORWATCH_LIB_MAX_DETAIL", "200"))
@@ -133,21 +138,30 @@ def parse_file(path):
         return {}
 
 
-def walk_lockfiles():
-    out = []
+def walk_lockfiles(notes=None):
+    """manifest and lock files under the roots; what was passed over is added to notes"""
+    out, deep, named, unread = [], [], [], []
     for root in ROOTS:
         if not os.path.isdir(root):
             continue
         base_depth = root.rstrip("/").count("/")
-        for d, dirs, files in os.walk(root):
+        for d, dirs, files in os.walk(root, onerror=lambda e: unread.append(str(e.filename))):
             if d.count("/") - base_depth >= DEPTH:
+                deep += [os.path.join(d, x) for x in dirs if x not in SKIP_DIRS]
                 dirs[:] = []
+            named += [os.path.join(d, x) for x in dirs if any(s in x for s in SKIP_SUBSTR)]
             dirs[:] = [x for x in dirs if x not in SKIP_DIRS and not any(s in x for s in SKIP_SUBSTR)]
             if any(s in d for s in SKIP_SUBSTR):
                 continue
             for f in files:
-                if f in LOCKNAMES or f.endswith(PROJECT_FILES):
+                if is_manifest(d, f):
                     out.append(os.path.join(d, f))
+    if notes is not None:
+        for found, why in ((unread, "folder(s) could not be read"),
+                           (deep, "folder(s) more than %d levels down were not searched (raise VORWATCH_LIB_DEPTH)" % DEPTH),
+                           (named, "folder(s) that look like backups were not searched")):
+            if found:
+                notes.append("%d %s, first: %s" % (len(found), why, field(sorted(found)[0])))
     return out
 
 
@@ -178,15 +192,36 @@ def npm_from_lock(path):
     return pk
 
 
+PIN = re.compile(r"^\s*([A-Za-z0-9_.\-]+)\s*(?:\[[^\]]*\])?\s*===?\s*([0-9][\w.\-+!]*)\s*(?:;.*)?$")
+
+
+def requirement(line, path, pk, missed):
+    """one Python requirement: an exact pin is a package; anything else is listed with its range, never a made-up version"""
+    m = PIN.match(line)
+    if m:
+        pk[("PyPI", m.group(1), m.group(2))] = path
+        return
+    m = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9_.\-]*)\s*(?:\[[^\]]*\])?\s*([^;]*)", line)
+    rest = m.group(2).strip() if m else ""
+    if not m or rest and rest[0] not in "<>=!~@(":
+        missed.append("an entry that is a path or URL")     # never printed: a URL can hold a password
+    elif rest.startswith("@"):
+        missed.append("%s (from a URL)" % m.group(1))
+    else:
+        missed.append("%s %s" % (m.group(1), rest or "(any version)"))
+
+
 def pypi_from_requirements(path):
-    pk = {}
+    pk, missed = {}, []
     try:
-        for line in open(path, encoding="utf-8", errors="replace"):
-            m = re.match(r"^\s*([A-Za-z0-9_.\-]+)\s*(?:\[[^\]]*\])?\s*==\s*([A-Za-z0-9_.\-+!]+)\s*(?:;.*|#.*|--hash.*|\\)?\s*$", line)
-            if m:
-                pk[("PyPI", m.group(1), m.group(2))] = path
+        text = _text(path)
+        for line in re.sub(r"\\\r?\n", " ", text).splitlines():
+            line = re.sub(r"(^|\s)#.*$", "", line).split(" --")[0].strip()
+            if line and not line.startswith("-"):
+                requirement(line, path, pk, missed)
     except Exception as e:
         print("ERR\tcould not read %s: %s" % (field(path), field(e)[:60]))
+    gap(path, missed, "requirements not checked, no exact version written")
     return pk
 
 
@@ -217,8 +252,12 @@ def pip_installed():
             if r.returncode == 0 and r.stdout.strip():
                 for p in json.loads(r.stdout):
                     pk[("PyPI", p["name"], p["version"])] = "pip (installed)"
-        except Exception:
+            elif r.returncode != 0 and "No module named pip" not in r.stderr:
+                print("GAP\tpip list failed (exit code %d), so packages installed with pip may be missing" % r.returncode)
+        except FileNotFoundError:
             pass
+        except Exception as e:
+            print("GAP\tpip list did not finish (%s), so packages installed with pip may be missing" % type(e).__name__)
     return pk
 
 
@@ -803,11 +842,8 @@ def pyproject(path):
         lines += group
     missed = ["(dependencies are dynamic)"] if "dependencies" in (project.get("dynamic") or []) and not poetry else []
     for line in lines:
-        m = re.match(r"^\s*([A-Za-z0-9_.\-]+)\s*(?:\[[^\]]*\])?\s*===?\s*([0-9][\w.\-+!]*)\s*(?:;.*)?$", line) if isinstance(line, str) else None
-        if m:
-            pk[("PyPI", m.group(1), m.group(2))] = path
-        elif isinstance(line, str):
-            missed.append(re.split(r"[\s\[<>=!~;@(]", line.strip(), maxsplit=1)[0])
+        if isinstance(line, str):
+            requirement(line, path, pk, missed)
     groups = [poetry.get("dependencies"), poetry.get("dev-dependencies")] + [g.get("dependencies") for g in (poetry.get("group") or {}).values()]
     for group in groups:
         for name, spec in (group or {}).items():
@@ -816,7 +852,7 @@ def pyproject(path):
             if m and name != "python":
                 pk[("PyPI", name, m.group(1))] = path
             elif name != "python":
-                missed.append(name)
+                missed.append("%s %s" % (name, v if isinstance(v, str) else "(no version written)"))
     gap(path, missed, "dependencies not checked, not pinned to one version and no lock file")
     return pk
 
@@ -947,10 +983,243 @@ def julia_manifest(path):
     return pk
 
 
+# ---------------------------------------------------------------- manifests with no lock file beside them
+# Read as text only: setup.py, Gradle and project code are never run. A version is reported only when the file
+# writes it; everything else is listed as a GAP with what is written (a range, or a name alone).
+REQUIREMENTS = re.compile(r"^(?:requirements(?:[-_.][\w.\-]+)?|[\w.\-]+[-_.]requirements)\.txt$", re.I)
+NPM_LOCKS = ("package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb")
+PY_LOCKS = ("poetry.lock", "uv.lock", "Pipfile.lock", "pdm.lock")
+GRADLE = (".gradle", ".gradle.kts")
+
+
+def is_manifest(folder, name):
+    if name in LOCKNAMES or name.endswith(PROJECT_FILES) or name.endswith(GRADLE + (".versions.toml", ".egg")):
+        return True
+    if REQUIREMENTS.match(name) or name.endswith(".txt") and os.path.basename(folder) == "requirements":
+        return True
+    if name == "PKG-INFO":     # an installed package; a source tree's own egg-info is the project itself
+        return folder.endswith((".egg-info", "EGG-INFO")) and ("site-packages" in folder or "dist-packages" in folder)
+    return name in ("package.json", "setup.py", "setup.cfg")
+
+
+def _locked(folder, names):
+    """a lock file here or above, up to the top of the checkout, says what is really installed"""
+    for _ in range(12):
+        if any(os.path.isfile(os.path.join(folder, n)) for n in names):
+            return True
+        up = os.path.dirname(folder)
+        if up == folder or os.path.exists(os.path.join(folder, ".git")):
+            return False
+        folder = up
+    return False
+
+
+def package_json(path):
+    pk, missed = {}, []
+    if _locked(os.path.dirname(os.path.abspath(path)), NPM_LOCKS):
+        return pk
+    d = json.loads(_text(path))
+    for section in ("dependencies", "devDependencies", "optionalDependencies"):
+        for name, spec in (d.get(section) or {}).items():
+            spec = str(spec).strip()
+            alias = re.match(r"^npm:(@?[^@]+)@(.*)$", spec)
+            name, spec = (alias.group(1), alias.group(2)) if alias else (name, spec)
+            exact = re.match(r"^=?\s*v?(\d+\.\d+\.\d+(?:-[\w.\-]+)?(?:\+[\w.\-]+)?)$", spec)
+            if exact:
+                pk[("npm", name, exact.group(1))] = path
+            elif not spec.startswith(("file:", "link:", "workspace:", "portal:", ".")):
+                missed.append("%s %s" % (name, "(from a URL)" if ":" in spec or "/" in spec else spec or "(any version)"))
+    gap(path, missed, "dependencies not checked, a range and no lock file")
+    return pk
+
+
+def setup_py(path):
+    pk, missed = {}, []
+    if _locked(os.path.dirname(os.path.abspath(path)), PY_LOCKS):
+        return pk
+    text = _text(path)
+    if "_requires" not in text and "extras_require" not in text:
+        return pk
+    try:
+        if len(text) > 1000000:
+            raise ValueError("too large")
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        gap(path, ["setup.py"], "file not understood, so its dependencies are not checked")
+        return pk
+    named = {t.id: n.value for n in tree.body if isinstance(n, ast.Assign) for t in n.targets if isinstance(t, ast.Name)}
+
+    def take(node, what):
+        if isinstance(node, ast.Name):
+            node = named.get(node.id, node)
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            for item in node.elts:
+                take(item, what)
+        elif isinstance(node, ast.Dict):
+            for item in node.values:
+                take(item, what)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            for line in node.value.splitlines():
+                if line.strip():
+                    requirement(line.strip(), path, pk, missed)
+        else:
+            missed.append("%s (built by code)" % what)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and getattr(node.func, "id", getattr(node.func, "attr", "")) == "setup":
+            for kw in node.keywords:
+                if kw.arg in ("install_requires", "extras_require", "setup_requires", "tests_require"):
+                    take(kw.value, kw.arg)
+    gap(path, missed, "dependencies not checked, no exact version written")
+    return pk
+
+
+def setup_cfg(path):
+    pk, missed = {}, []
+    if _locked(os.path.dirname(os.path.abspath(path)), PY_LOCKS):
+        return pk
+    cfg = configparser.ConfigParser(interpolation=None, strict=False)
+    cfg.read_string(_text(path))
+    values = [(k, cfg.get("options", k, fallback="")) for k in ("install_requires", "setup_requires", "tests_require")]
+    values += list(cfg.items("options.extras_require")) if cfg.has_section("options.extras_require") else []
+    for key, value in values:
+        for line in value.splitlines():
+            line = re.sub(r"(^|\s)#.*$", "", line).strip()
+            if line.startswith(("file:", "attr:")):
+                missed.append("%s (taken from another file)" % key)
+            elif line:
+                requirement(line, path, pk, missed)
+    gap(path, missed, "dependencies not checked, no exact version written")
+    return pk
+
+
+def _maven_entry(pk, missed, path, group, artifact, version):
+    """a Maven package only if all three parts are written out and the version is one version"""
+    known = lambda x: bool(x) and re.match(r"^[\w.\-]+$", x)
+    if known(group) and known(artifact) and version and re.match(r"^\d[\w.\-+]*(?<!\+)$", version):
+        pk[("Maven", group + ":" + artifact, version)] = path
+    else:
+        missed.append("%s:%s" % (group, artifact))
+
+
+def gradle_build(path):
+    """coordinates a Gradle script writes out, with $names filled from the same file and gradle.properties"""
+    pk, missed = {}, []
+    folder = os.path.dirname(os.path.abspath(path))
+    if _locked(folder, ("gradle.lockfile",)):
+        return pk
+    text = re.sub(r'''("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|//[^\n]*|/\*.*?\*/''', lambda m: m.group(1) or " ",
+                  _text(path), flags=re.S)
+    values = {}
+
+    def put(name, value):     # two different values (an if and its else) means: not known
+        values[name] = value if values.get(name, value) == value else None
+
+    for m in re.finditer(r'''(?m)^\s*(?:(?:def|val|var|String)\s+|(?:project\.|rootProject\.)?ext\.)?([A-Za-z_]\w*)\s*=\s*(['"])([^'"\n$]*)\2\s*;?\s*$''', text):
+        put(m.group(1), m.group(3))
+    for m in re.finditer(r'''(?ms)^\s*(?:ext\.)?(\w+)\s*\+?=\s*\[[ \t]*$(.*?)^\s*\]''', text):
+        for e in re.finditer(r'''(?m)^\s*(\w+)\s*:\s*(['"])([^'"\n$]*)\2\s*,?\s*$''', m.group(2)):
+            put(m.group(1) + "." + e.group(1), e.group(3))
+    for m in re.finditer(r'''(?m)^\s*(\w+)\[\s*['"](\w+)['"]\s*\]\s*=\s*(.+?)\s*$''', text):
+        literal = re.match(r'''^(['"])([^'"$]*)\1$''', m.group(3))
+        put(m.group(1) + "." + m.group(2), literal.group(2) if literal else None)
+    at = folder
+    for _ in range(12):
+        props = os.path.join(at, "gradle.properties")
+        if os.path.isfile(props):
+            for m in re.finditer(r"(?m)^\s*([\w.]+)\s*[=:]\s*(\S+)\s*$", _text(props)):
+                values.setdefault(m.group(1), m.group(2))
+        if os.path.exists(os.path.join(at, ".git")) or os.path.dirname(at) == at:
+            break
+        at = os.path.dirname(at)
+
+    def fill(s):
+        def one(m):
+            name = re.sub(r"^(?:rootProject\.|project\.)?(?:ext\.)?", "", m.group(1) or m.group(2))
+            return values.get(name) or m.group(0)
+        return re.sub(r"\$\{([\w.]+)\}|\$([A-Za-z_]\w*(?:\.\w+)*)", one, s)
+
+    for m in re.finditer(r'''(['"])([A-Za-z][\w.\-]*):([^:\s'"/\\]+):((?:\d|\$)[^:\s'"@]*)(?::[\w.\-]+)?(?:@\w+)?\1''', text):
+        quote, group, artifact, version = m.groups()
+        if quote == '"':
+            artifact, version = fill(artifact), fill(version)
+        _maven_entry(pk, missed, path, group, artifact, version)
+    for m in re.finditer(r'''\bgroup\s*[:=]\s*['"]([^'"\n]+)['"]\s*,\s*name\s*[:=]\s*['"]([^'"\n]+)['"]\s*,\s*version\s*[:=]\s*(['"]?)([^'",\s)]+)''', text):
+        group, artifact, quote, version = m.groups()
+        _maven_entry(pk, missed, path, group, artifact, fill(version) if quote else values.get(version))
+    # a name with no version: it comes from a platform or BOM that is not read here
+    for m in re.finditer(r'''(?m)^\s*(?:api|implementation|compileOnly|runtimeOnly|annotationProcessor|classpath|test\w*)\s*\(?\s*(['"])([A-Za-z][\w.\-]*:[\w.\-]+)\1''', text):
+        missed.append(m.group(2))
+    gap(path, missed, "Gradle dependencies not checked, no exact version written here (a gradle.lockfile gives them all)")
+    gap(path, re.findall(r'''(?m)^\s*id\s*\(?\s*['"]([\w.\-]+)['"]\s*\)?\s*version\b''', text), "Gradle build plugins not checked")
+    return pk
+
+
+def version_catalog(path):
+    """gradle/libs.versions.toml, line by line (Python before 3.11 has no TOML reader)"""
+    pk, missed, versions, libraries, table = {}, [], {}, [], ""
+    if _locked(os.path.dirname(os.path.abspath(path)), ("gradle.lockfile",)):
+        return pk
+    for line in _text(path).splitlines():
+        line = re.sub(r'''("[^"]*"|'[^']*')|#.*''', lambda m: m.group(1) or "", line).strip()
+        if line.startswith("["):
+            table = line.strip("[] ")
+            if table.startswith("libraries."):
+                missed.append(table[10:])
+            continue
+        m = re.match(r'''^["']?([\w.\-]+)["']?\s*=\s*(.+)$''', line)
+        if not m:
+            continue
+        if table == "versions":
+            versions[m.group(1)] = m.group(2).strip("\"'") if m.group(2)[0] in "\"'" else None
+        elif table == "libraries":
+            libraries.append(m.groups())
+    for alias, value in libraries:
+        keys = {k: v for k, _q, v in re.findall(r'''([\w.]+)\s*=\s*(["'])([^"']*)\2''', value)}
+        if value[0] in "\"'":
+            parts = value.strip("\"'").split(":")
+        else:
+            parts = keys.get("module", "%s:%s" % (keys.get("group", ""), keys.get("name", ""))).split(":")
+            ref = keys.get("version.ref") or (re.search(r'''\bref\s*=\s*["']([^"']+)''', value) or [None, None])[1]
+            parts.append(versions.get(ref) if ref else keys.get("version"))
+        if len(parts) >= 2 and parts[0] and parts[1]:
+            _maven_entry(pk, missed, path, parts[0], parts[1], parts[2] if len(parts) > 2 else None)
+        else:
+            missed.append(alias)
+    gap(path, missed, "catalog libraries not checked, no exact version written")
+    return pk
+
+
+def egg(path):
+    """a zipped Python egg names itself in EGG-INFO/PKG-INFO"""
+    with open(path, "rb") as f, zipfile.ZipFile(f) as z:
+        with z.open("EGG-INFO/PKG-INFO") as info:
+            return _pkg_info(info.read(1000000).decode("utf-8", "replace"), path)
+
+
+def pkg_info(path):
+    return _pkg_info(_text(path), path)
+
+
+def _pkg_info(text, path):
+    head = re.split(r"\r?\n\r?\n", text)[0]
+    name, version = (re.search(r"(?m)^%s:[ \t]*(\S+)" % k, head) for k in ("Name", "Version"))
+    return {("PyPI", name.group(1), version.group(1)): path} if name and version else {}
+
+
+OTHER_MANIFESTS = {"package.json": package_json, "setup.py": setup_py, "setup.cfg": setup_cfg, "PKG-INFO": pkg_info}
+OTHER_ENDINGS = ((PROJECT_FILES, project_file), (GRADLE, gradle_build), ((".versions.toml",), version_catalog),
+                 ((".egg",), egg), ((".txt",), pypi_from_requirements))
+
+
 class _Parsers(dict):
     def __missing__(self, name):
-        if name.endswith(PROJECT_FILES):
-            return project_file
+        """names not listed below: an image scan asks `name in PARSERS` and keeps its own readers for these"""
+        if name in OTHER_MANIFESTS:
+            return OTHER_MANIFESTS[name]
+        for endings, parser in OTHER_ENDINGS:
+            if name.endswith(endings):
+                return parser
         raise KeyError(name)
 
 
@@ -1118,6 +1387,14 @@ def cache_age_days(folders=RPM_CACHES):
     return int((time.time() - newest) / 86400) if newest else None
 
 
+def image_scanner():
+    """vorwatch-imagescan reads Alpine and RPM package lists and compares their versions; it is used for this server too"""
+    loader = importlib.machinery.SourceFileLoader("vwimage", os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-imagescan"))
+    image = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwimage", loader))
+    loader.exec_module(image)
+    return image
+
+
 def system_scan(info, run=run_tool, which=shutil.which, age=cache_age_days):
     """lines like the library scan's. Anything that cannot be checked is an ERR, never silence."""
     ident = info.get("ID", "")
@@ -1135,6 +1412,8 @@ def system_scan(info, run=run_tool, which=shutil.which, age=cache_age_days):
             if not which(tool):
                 raise ValueError("zypper was not found (on an immutable system patches are applied by another tool)")
             finds, known = zypper_system(run)
+        elif ident in ("alpine", "rocky", "almalinux", "rhel"):
+            return image_scanner().host_scan(info, run)
         else:
             return ["ERR\tsystem packages of %s were NOT checked: this system is not supported" % label]
     except (OSError, ValueError, subprocess.SubprocessError) as e:
@@ -1196,7 +1475,10 @@ def main():
         return
 
     pk = {}
-    locks = walk_lockfiles()
+    notes = []
+    locks = walk_lockfiles(notes)
+    for note in notes:
+        print("GAP\t%s" % note)
     for p in locks:
         pk.update(parse_file(p))
     pk.update(npm_global())
@@ -1254,18 +1536,9 @@ def main():
         cache = json.load(open(CACHE))
     except Exception:
         cache = {}
-    new_lookups = 0
-    for eco, name, ver, src, ids in hits:
-        for vid in ids:
-            if vid in cache or new_lookups >= MAX_DETAIL:
-                continue
-            try:
-                cache[vid] = get("/vulns/" + vid)
-                new_lookups += 1
-            except Exception:
-                pass
+    fetch_details(cache, hits)
     try:
-        slim = {k: {kk: v.get(kk) for kk in ("id", "aliases", "withdrawn", "database_specific", "severity", "affected")}
+        slim = {k: {kk: v.get(kk) for kk in ("id", "aliases", "withdrawn", "database_specific", "severity", "affected", "_at")}
                 for k, v in cache.items()}
         with open(CACHE, "w") as f:
             json.dump(slim, f)
@@ -1287,6 +1560,32 @@ def main():
             print("FIND\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s" % tuple(map(field, (
                 eco, name, ver, vid, sev_of(d), fixed_of(d, eco, name), src, cves))))
     only_trivy(theirs, seen)
+    print("OK\tcomplete")
+
+
+def fetch_details(cache, hits):
+    """put each new advisory in the cache, eight at a time (one at a time was most of a first run), at most MAX_DETAIL"""
+    old = time.time() - 3 * 86400
+    wanted = list(dict.fromkeys(vid for hit in hits for vid in hit[4]))
+    missing = [vid for vid in wanted if vid not in cache]   # new ones first: there is a limit per run
+    missing += [vid for vid in wanted if vid in cache and (cache[vid].get("_at") or 0) < old]
+
+    def one(vid):
+        try:
+            return vid, get("/vulns/" + vid)
+        except Exception:
+            return vid, None
+
+    done = 0
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        while missing and done < MAX_DETAIL:
+            step = min(8, MAX_DETAIL - done)
+            batch, missing = missing[:step], missing[step:]
+            for vid, detail in pool.map(one, batch):
+                if detail is not None:
+                    detail["_at"] = int(time.time())
+                    cache[vid] = detail
+                    done += 1
 
 
 def only_trivy(vulns, seen):

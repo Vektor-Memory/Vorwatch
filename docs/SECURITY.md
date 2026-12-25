@@ -13,7 +13,7 @@ Early signs of trouble and exposed mistakes on a Linux server you run. It alerts
 | Another user planting links in the data folder | As root it refuses a data folder owned by another user |
 | Other users reading results | Files are created with a restrictive umask. `baseline` copies passwd and shadow with mode 600 |
 | Data leaving the server | Switches, offline mode and a call record. See [CLOUD-AND-PRIVACY.md](CLOUD-AND-PRIVACY.md) |
-| Dashboard access | Loopback only, random token or team passwords, optional TOTP, Host header check, HttpOnly and SameSite=Strict cookie. A signed-in operator can only write set-aside decisions and team work notes |
+| Dashboard access | Loopback only, random token or team passwords, optional TOTP, Host header check, HttpOnly and SameSite=Strict cookie. A signed-in operator can only write set-aside decisions and team work notes; a team admin can also enable or disable add-on checks |
 
 It is not designed to survive an attacker who already has root. Such an attacker can edit Vorwatch, its baseline or its alerts.
 
@@ -24,6 +24,7 @@ It is not designed to survive an attacker who already has root. Such an attacker
 - Run as a normal user and it cannot see other users' processes.
 - Code rules are narrow and miss things. Python newer than the server's Python gets only the simpler rules.
 - `vorwatch app` also has pattern rules for PHP, Go, Ruby, Java, Kotlin, Scala, C#, Swift, Rust, C, C++, shell and Dart. They follow input only inside one function of one file.
+- Pattern rules also cover PowerShell, Windows batch, Perl, Lua, R, Julia, Tcl, Groovy, Visual Basic .NET, VBScript and VBA, classic ASP, Objective-C, Elixir, Erlang, Clojure, SQL dialects, F#, OCaml, Haskell, Nim, Crystal, Apex, Solidity, ColdFusion, Pascal, GDScript and Zig. They look at one line at a time and do not prove that outside input reaches it. Most have a handful of rules, and their false alarms have not been measured on real code for most of these languages. `vorwatch doctor` lists which languages are read by data-flow and which by pattern rules.
 - Exposure ranking can be wrong: unusual start paths, code baked into container images or uncommon tunnels can make live code look unused.
 - "Served" proof covers files the web server hands out, not application routes.
 - Attack paths are likely chains, not proven ones.
@@ -35,10 +36,10 @@ It is not designed to survive an attacker who already has root. Such an attacker
 
 ## Not verified for 0.17.0
 
-- Installed on one server (aarch64), where it runs from cron. Upgrade from 0.16.0 and rollback were run in a sandbox there and in WSL. No other server or distribution has been tried.
+- Installed on one server (aarch64), where it runs from cron. Upgrade from 0.16.0 and rollback were run in a sandbox there and in WSL. New-user runs were also made in Ubuntu 24.04 and Debian 12 containers (x86_64).
 - The dashboard runs on Linux: a static aarch64 build is installed on one server.
 - Tried live: Kubernetes checks on a local kind cluster, the Cloudflare posture check on a real zone, a connection to the Google Cloud API (results not checked), and pull request line notes posted from a PC to a private test repository (not from inside GitHub Actions).
-- Not tried: AWS, Azure, Hetzner, DigitalOcean, Slack, Telegram, EPSS, OSV, real GitHub or GitLab runners, an editor, a running Tracee, the Trivy database merge and the Checkov install. Registry pull was tried on one public image only.
+- Tried live in part: the AWS API check (identity, IAM summary and users, bucket list) and the Azure API check (empty subscription, no errors). Their other rules are untested on real resources. Not tried: Hetzner, DigitalOcean, Slack, Telegram, EPSS, OSV, real GitHub or GitLab runners, an editor, a running Tracee, the Trivy database merge and the Checkov install. Registry pull was tried on one public image only.
 - TLS and local-socket syslog are untested.
 
 ## Reporting a problem

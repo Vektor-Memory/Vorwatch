@@ -183,6 +183,23 @@ class Setup(Base):
                     seen.add(m.group(1))
         self.assertEqual(seen, set(known))
 
+    @unittest.skipUnless(hasattr(os, "geteuid") and os.geteuid() == 0 and shutil.which("sudo"), "needs root and sudo")
+    def test_sudo_on_an_install_in_the_callers_folder_runs_as_the_caller(self):
+        os.chmod(self.tmp, 0o755)
+        shutil.copytree(BIN, os.path.join(self.tmp, "bin"))
+        data = os.path.join(self.tmp, "data")
+        os.mkdir(data)
+        conf = self.put("vorwatch.conf", 'VORWATCH_DIR="%s"\nid -u > "%s/ran-as"\n' % (data, data))
+        os.chmod(conf, 0o640)
+        for path in (conf, data):
+            os.chown(path, 65534, 65534)
+        env = dict(os.environ, SUDO_UID="65534", HOME=self.tmp, VORWATCH_CONFIG=conf)
+        r = subprocess.run(["bash", os.path.join(self.tmp, "bin", "vorwatch"), "status"], env=env,
+                           capture_output=True, text=True, timeout=60)
+        self.assertIn("data dir: " + data, r.stdout, r.stderr)
+        with open(os.path.join(data, "ran-as")) as f:   # root never ran that file
+            self.assertEqual(f.read().strip(), "65534")
+
     @unittest.skipIf(os.name == "nt", "needs file modes")
     def test_install_defaults_writes_a_private_config(self):
         block = re.search(r'(?s)if \[ "\$MODE" = "--defaults" \]; then\n(.*?)\nelif ', self.read("install.sh")).group(1)
@@ -192,9 +209,10 @@ class Setup(Base):
         src = os.path.join(self.tmp, "src")
         os.makedirs(src)
         shutil.copy(os.path.join(self.tmp, "vorwatch.conf.example"), src)
-        script = 'umask 022\nSCRIPT_DIR="%s"\nSUDO_USER="$(id -un)"\n%s\n' % (src, block)
+        own = re.search(r'(?ms)^own_config\(\) \{.*?^\}', self.read("install.sh")).group(0).replace("/etc/vorwatch/", self.tmp + "/")
+        script = 'umask 022\nSCRIPT_DIR="%s"\nSUDO_USER="$(id -un)"\n%s\n%s\n' % (src, own, block)
         subprocess.run(["bash", "-c", script], check=True, capture_output=True)
-        self.assertEqual(os.stat(os.path.join(self.tmp, "vorwatch.conf")).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(os.path.join(self.tmp, "vorwatch.conf")).st_mode & 0o007, 0)   # no one else reads the keys
 
 
 if __name__ == "__main__":

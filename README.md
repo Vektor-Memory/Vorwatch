@@ -39,7 +39,11 @@ sudo chown root:root /etc/vorwatch/vorwatch.conf
 sudo chown -R root:root /path/to/your/data/folder
 ```
 
-`install.sh` gives the config to the user who ran `sudo`, so run the command above if root's cron does the checks. The questions version of `install.sh` ends by offering to run `baseline` and `install` as that user: answer `n` and use the commands above.
+`install.sh --defaults` gives the config to the user who ran `sudo`, so run the command above. The questions version of `install.sh` ends by offering to run `baseline` and `install` as root and gives root the config; its data folder is `/var/lib/vorwatch` unless you type another.
+
+**After fixing something**, run `sudo vorwatch check --now`, then `sudo vorwatch report`. A plain `check` repeats the application, library, software, posture and file scans only once a day, so the report can still show what you have just fixed.
+
+**The first run** lists what is wrong now under "Host Checks" and the sections below it. For the host checks, only later changes are logged as alerts, so read the sections, not only the alert counts.
 
 ## Upgrade
 
@@ -80,7 +84,7 @@ There is no telemetry and no Vörwatch server. Nothing is sent to its authors.
 
 **On, but idle until you give a key or address:** CrowdSec, trusted address ranges, Cloudflare edge and token checks, AbuseIPDB, email through Resend, your webhook, and forwarding from the dashboard.
 
-**Off until you turn them on** (all new outside services): Hetzner and DigitalOcean firewalls, AWS, Azure and GCP posture, Cloudflare settings, certificate records (crt.sh), mail DNS records, EPSS, Kubernetes, registry pull, signature checks, Maven Central, Fedora and Amazon Linux image advisories, pull request comments from CI, Slack, Telegram, Discord, Teams, ntfy, PagerDuty, a second webhook, remote syslog, the live key check, and anything that uses a model (explanations and `ai-scan`).
+**Off until you turn them on** (all new outside services): Hetzner and DigitalOcean firewalls, AWS, Azure and GCP posture, Cloudflare settings, certificate records (crt.sh), mail DNS records, EPSS, Kubernetes, registry pull, signature checks, Maven Central, Fedora and Amazon Linux image advisories, pull request comments from CI, Slack, Telegram, Discord, Teams, ntfy, PagerDuty, a second webhook, a signed webhook, Google Chat, Jira, GitHub Issues, remote syslog, the live key check, and anything that uses a model (explanations and `ai-scan`).
 
 ```bash
 vorwatch cloud list             # every service, its switch, what it sends
@@ -145,6 +149,8 @@ Code results have two precision tiers. The default shows the higher-precision on
 
 Coverage for JavaScript, TypeScript, Go, PHP and Ruby is **basic**: expect missed problems. None of the benchmarks measures these languages.
 
+Pattern rules also cover PowerShell, Windows batch, Perl, Lua, R, Julia, Tcl, Groovy, Visual Basic .NET, VBScript and VBA, classic ASP, Objective-C, Elixir, Erlang, Clojure, SQL dialects, F#, OCaml, Haskell, Nim, Crystal, Apex, Solidity, ColdFusion, Pascal, GDScript and Zig. They look at one line at a time and do not prove that outside input reaches it. Most have a handful of rules, and their false alarms have not been measured on real code for most of these languages. `vorwatch doctor` lists which languages are read by data-flow and which by pattern rules.
+
 ## Benchmarks
 
 Held-out halves, 2026-12-25, score = true positive rate minus false positive rate.
@@ -166,5 +172,5 @@ Linux with bash, coreutils, `ss`, `ps` and `curl`. `python3` for the vulnerabili
 ## Limits
 
 - It finds common signs and known problems. It is not a penetration test and will miss things.
-- Installed on one server (aarch64) only. Cloud, cluster and chat services have not been tried against the real providers. Registry pull was tried on one public image only. The dashboard has been built as a static aarch64 binary and installed on one server.
+- Installed on one server (aarch64) only; new-user runs were also made in Ubuntu 24.04 and Debian 12 containers (x86_64). The AWS API check has connected (identity, IAM summary and users, bucket list) on a new account where an organisation policy refused the S3 account block, security group, RDS and CloudTrail reads, so those are untested. The Azure API check has run without errors on an empty subscription, so its rules are untested on real resources. Cluster and chat services have not been tried against the real providers. Registry pull was tried on one public image only. The dashboard has been built as a static aarch64 binary and installed on one server.
 - Severity and confidence are judgements, not measured rates.

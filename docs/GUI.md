@@ -1,6 +1,12 @@
 # Dashboard (vorwatch-ui)
 
-A small web page for reading Vorwatch results. It changes nothing Vorwatch watches. It writes two files for a signed-in operator or admin: `decisions.json` (a finding set aside) and `ui-work.json` (status, assignee and comment on the Team work page). `install.sh` does not install it; build it from the `ui` folder.
+A small web page for reading Vorwatch results. It changes nothing Vorwatch watches. It can save a finding set aside (`decisions.json`), team work notes (`ui-work.json`) and, for a team admin, which add-on checks are on. `install.sh` does not install it; build it from the `ui` folder.
+
+## Pages
+
+Overview, Findings, CVEs, Projects, Attack paths, Coverage, Checks, History, Reports, Alerts, Servers, Team work. The Checks page needs `vorwatch-checks` installed.
+
+`vorwatch-ui --help` lists all options and user commands. Set `VORWATCH_UI_TOKEN` (24 or more letters and digits) to keep the same token across restarts.
 
 ## Run
 
@@ -10,9 +16,11 @@ cargo build --release -j 4
 sudo ./target/release/vorwatch-ui --data /root/.vorwatch  # your data folder
 ```
 
-Use the folder set in `VORWATCH_DIR`. The installer's suggested folder is `vorwatch` in your home folder, not `.vorwatch`.
+Use the folder set in `VORWATCH_DIR`. The setup questions suggest `/var/lib/vorwatch`.
 
 It prints an address with a new access token. The default port is 7878 (`--port N`).
+
+The only ready-built binary is for aarch64 (ARM), and `install.sh` and the npm package do not include it. On an x86_64 server, build it with the commands above; this needs Rust 1.85 or newer, `cargo` and a C linker on that machine (on Ubuntu 24.04: `sudo apt install cargo-1.91 rustc-1.91 gcc libc6-dev`, then `RUSTC=rustc-1.91 cargo-1.91 build --release -j 4`; the plain `cargo` package is too old), or build on another x86_64 Linux machine and copy `target/release/vorwatch-ui` across.
 
 ## From another computer: SSH tunnel
 
@@ -38,7 +46,7 @@ Add the printed key to an authenticator app. It is shown once. Signing in then n
 sudo ./target/release/vorwatch-ui user add ada --role admin --data /root/.vorwatch
 ```
 
-The password (12 or more characters) is read from the terminal. Once a team exists the shared token no longer opens pages. `viewer` reads pages. `operator` can also set findings aside (with a reason, 1 to 365 days), update team work and download reports. `admin` is the same on the web; users are managed with `vorwatch-ui user` on the server. A second factor for one member: `--totp-enable --user ada`.
+The password (12 or more characters) is read from the terminal. Once a team exists the shared token no longer opens pages. `viewer` reads pages. `operator` can also set findings aside (with a reason, 1 to 365 days), update team work and download reports. `admin` can also switch add-on checks on and off; users are managed with `vorwatch-ui user` on the server. A second factor for one member: `--totp-enable --user ada`.
 
 ## Reports and servers
 
@@ -50,6 +58,6 @@ New CRITICAL and HIGH findings can be sent to a webhook, Slack or Telegram while
 
 ## Not there yet
 
-Editor and CI integration, managing users from the web, undoing a set-aside early. Operating system package findings appear only as alerts.
+Editor and CI integration, managing users from the web, undoing a set-aside early. Operating system packages are listed on the CVEs page, not on Findings.
 
 The dashboard runs on Linux: a static aarch64 build is installed on one server. The CVE, Projects and Attack paths pages have not been confirmed there.
