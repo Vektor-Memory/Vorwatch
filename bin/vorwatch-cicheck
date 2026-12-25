@@ -56,15 +56,61 @@ def run_blocks(text):
         yield i + 1, "\n".join(body)
 
 
-def workflow(text):
+def yaml_reader(cache=[]):
+    """the YAML reader of vorwatch-k8s, loaded on first use"""
+    if not cache:
+        path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-k8s")
+        loader = importlib.machinery.SourceFileLoader("vwk8syaml", path)
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwk8syaml", loader))
+        loader.exec_module(module)
+        cache.append(module)
+    return cache[0]
+
+
+def parsed(text):
+    """(uses, run blocks, permissions, self-hosted) from the YAML, or None when it cannot be read"""
+    reader = yaml_reader()
+    try:
+        docs = reader.yaml_docs(text)
+    except (ValueError, RecursionError):
+        return None
+    uses, runs, permissions, hosted = [], [], [], False
+    for node in (n for doc in docs for n in reader.walk(doc) if isinstance(n, dict)):
+        for k, v in node.items():
+            line = node.line.get(k, 1)
+            if k == "uses" and isinstance(v, str) and v.split():
+                uses.append((v.split()[0], line))
+            elif k in ("run", "script") and isinstance(v, str):
+                runs.append((line, v))
+            elif k == "permissions":
+                permissions.append(v)
+            elif k == "runs-on":
+                hosted = hosted or "self-hosted" in str(v)[:2000]
+    return sorted(uses, key=lambda u: u[1]), sorted(runs), permissions, hosted
+
+
+def by_lines(text):
+    """the same four things from a line search, for a workflow that is not readable YAML"""
+    uses = [(m.group(1), vwp.line_of(text, m.start(1)))
+            for m in re.finditer(r"(?m)^[ \t]*(?:-\s+)?uses:\s*[\"']?([^\s\"'#]+)", text)]
+    permissions = ["write-all"] * bool(re.search(r"(?m)^[ \t]*permissions:\s*write-all", text))
+    if not permissions and re.search(r"(?m)^[ \t]*permissions:", text):
+        permissions = [None]
+    return uses, list(run_blocks(text)), permissions, bool(re.search(r"(?m)^[ \t]*runs-on:.*self-hosted", text))
+
+
+def workflow(text, unread=None):
     text = re.sub(r"(?m)^[ \t]*#.*$", "", text)
-    for m in re.finditer(r"(?m)^[ \t]*(?:-\s+)?uses:\s*[\"']?([^\s\"'#]+)", text):
-        ref = m.group(1)
+    tree = parsed(text)
+    if tree is None and unread is not None:
+        unread.append(True)
+    uses, runs, permissions, hosted = tree or by_lines(text)
+    for ref, line in uses:
         if ref.startswith("./") or "@" not in ref:
             continue
         name, _, at = ref.rpartition("@")
         if not (re.match(r"[0-9a-f]{40}$", at) or at.startswith("sha256:")):
-            yield "pin-1p" if name.startswith(("actions/", "github/")) else "pin-3p", vwp.line_of(text, m.start(1))
+            yield "pin-1p" if name.startswith(("actions/", "github/")) else "pin-3p", line
     for m in HIJACKED.finditer(text):
         yield "trivy-tag", vwp.line_of(text, m.start())
     bad = list(BAD_IMAGE.finditer(text))
@@ -76,16 +122,16 @@ def workflow(text):
     if prt:
         head = re.search(r"(?m)^[ \t]*ref:.*(?:pull_request\.head|head_ref|refs/pull/)", text)
         yield ("prt-head", vwp.line_of(text, head.start())) if head else ("prt", vwp.line_of(text, prt.start()))
-    if re.search(r"(?m)^[ \t]*permissions:\s*write-all", text):
+    if "write-all" in [p for p in permissions if isinstance(p, str)]:
         yield "writeall", 1
-    elif not re.search(r"(?m)^[ \t]*permissions:", text):
+    elif not permissions:
         yield "noperm", 1
-    for line, body in run_blocks(text):
+    for line, body in runs:
         if TAINT.search(body):
             yield "inject", line
         if re.search(r"\b(?:curl|wget)\b[^\n|;&]*\|\s*(?:sudo\s+)?(?:ba)?sh\b", body):
             yield "pipe", line
-    if re.search(r"(?m)^[ \t]*runs-on:.*self-hosted", text) and re.search(r"\bpull_request(?:_target)?\b", text):
+    if hosted and re.search(r"\bpull_request(?:_target)?\b", text):
         yield "selfhost", 1
 
 
@@ -152,8 +198,11 @@ def scan(run):
                 if text is None:
                     continue
                 flows += 1
-                said = set()
-                for key, line in workflow(text):
+                said, unread = set(), []
+                found = list(workflow(text, unread))
+                if unread:
+                    run.err("ci", "%s was not fully checked: it could not be read as YAML" % os.path.join(folder, f))
+                for key, line in found:
                     if key == "pin-1p":   # one line per file is enough for tagged first-party actions
                         if key in said:
                             continue

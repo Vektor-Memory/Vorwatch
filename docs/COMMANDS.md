@@ -43,6 +43,7 @@ Entries that are gone are left out.
 |---|---|
 | `vorwatch app [--new] [--extra-tier]` | What in your apps can be reached here, and how to fix it. `--new` shows changes only |
 | `vorwatch libs` | Check lockfiles and installed libraries against OSV.dev |
+| `vorwatch fix-plan` | Print the lowest safe version and the command for each vulnerable library; runs nothing |
 | `vorwatch software` | Check installed tools and Docker images against end-of-life dates |
 | `vorwatch posture` | Server and container config, CI and git, risky dependencies, your sites, attack paths, a second secret pass, image and download integrity, and any cloud checks you switched on. Name-and-value secret guesses are in the extra tier (`vorwatch report --extra-tier`) |
 | `vorwatch quantum` | Post-quantum readiness of SSH and your https sites. Information only |

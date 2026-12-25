@@ -4,6 +4,9 @@ All notable changes to Vörwatch are documented here.
 
 ## [0.17.0]
 
+- New: `vorwatch fix-plan` prints a suggested upgrade per library. It runs nothing; the commands have not been run against real package managers.
+- Changed: Kubernetes and workflow checks read YAML properly; files they cannot read are said to be not fully checked.
+- Changed: `vorwatch ci` lists confident secrets in test, document and example files as LOW.
 - New: `vorwatch reach` notes whether listed affected functions are used (Python, JavaScript). None of 486 real npm and PyPI records checked listed any, so it rarely helps yet.
 - New, optional: an offline advisory database (`vorwatch-osvdb sync`, then set `VORWATCH_OSV_DB`). Compared with online lookups on a small sample; the full OSV download is not yet tried.
 - Fixed: `uninstall --purge` keeps source checkouts, linked folders and other cron lines that only mention Vorwatch.
