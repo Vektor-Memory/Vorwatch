@@ -127,6 +127,7 @@ if openssl:
                     "-keyout", key, "-out", crt], capture_output=True, text=True)
     check("probe https: throwaway certificate made", made.returncode == 0, made.stderr)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.load_cert_chain(crt, key)
     tls = serve(ctx)
     rc, out = run("vorwatch-webprobe", VORWATCH_PROBE_URLS="https://127.0.0.1:%d/" % tls.server_port)
