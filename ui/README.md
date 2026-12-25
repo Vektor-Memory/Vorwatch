@@ -64,6 +64,11 @@ opens pages.
 Setting aside writes an `accepted` decision that `vorwatch triage` and alerts also follow. It ends on its date.
 A damaged team file lets nobody in. To go back to the token, delete `ui-team.json`.
 
+## Sign-in through a proxy
+
+With proxy sign-in the proxy is the only check of who a person is. The dashboard asks for no password and no
+authenticator code, even for a user who has one here. Turn on multi-factor sign-in in the proxy.
+
 ## Forwarding (off by default)
 
 New CRITICAL and HIGH findings, and new critical alerts, can be sent on. Set environment variables, or put the same

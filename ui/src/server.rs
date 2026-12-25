@@ -133,7 +133,7 @@ fn reply(status: u16, kind: &str, body: impl Into<String>) -> Reply {
 }
 
 /// one form field, URL decoded
-fn field(body: &str, name: &str) -> String {
+pub(crate) fn field(body: &str, name: &str) -> String {
     let raw = body.split('&').find_map(|p| p.split_once('=').filter(|x| x.0 == name).map(|x| x.1)).unwrap_or("").as_bytes();
     let hex = |i: usize| raw.get(i).and_then(|c| (*c as char).to_digit(16));
     let (mut out, mut i) = (Vec::with_capacity(raw.len()), 0);
@@ -366,7 +366,9 @@ impl App {
     }
 
     fn login(&self, r: &Req) -> Reply {
-        if !self.own_form(r) {
+        // "null" alone could be any page: take it only when the browser also says the form was ours
+        let unknown = r.all("Origin").contains(&"null") && r.all("Sec-Fetch-Site").is_empty();
+        if unknown || !self.own_form(r) {
             return reply(403, "text/plain", "Sign in from the dashboard's own page.\n");
         }
         let mut team = self.team();
@@ -449,7 +451,7 @@ impl App {
                 let c = render::Ctx { s: &s, now: if demo { s.scanned_at } else { now() }, demo, host: &self.hostname, channels: &self.channels, user: user.as_ref() };
                 let html = match path {
                     "/" => render::overview(&c),
-                    "/findings" => render::findings(&c),
+                    "/findings" => render::findings(&c, r.url),
                     "/coverage" => render::coverage(&c),
                     "/checks" => crate::checks::page(&c, self.dir.as_deref()),
                     "/projects" => crate::projects::page(&c),
@@ -526,9 +528,11 @@ mod tests {
         for h in [("Origin", "http://evil.test"), ("Sec-Fetch-Site", "cross-site"), ("Sec-Fetch-Site", "same-site")] {
             assert_eq!(call("POST", "/login", &[HOST, h], &body).status, 403, "{h:?}");
         }
-        for h in [("Origin", "null"), ("Origin", "http://127.0.0.1:7878"), ("Sec-Fetch-Site", "same-origin")] {
+        for h in [("Origin", "http://127.0.0.1:7878"), ("Sec-Fetch-Site", "same-origin")] {
             assert_eq!(call("POST", "/login", &[HOST, h], &body).status, 303, "{h:?}");
         }
+        assert_eq!(call("POST", "/login", &[HOST, ("Origin", "null")], &body).status, 403);
+        assert_eq!(call("POST", "/login", &[HOST, ("Origin", "null"), ("Sec-Fetch-Site", "same-origin")], &body).status, 303);
     }
 
     #[test]
@@ -648,6 +652,7 @@ mod team_tests {
             assert_eq!(send(&app, "GET", url, &vic, "").status, 200, "{url}");
         }
         assert!(!send(&app, "GET", "/findings", &vic, "").body.contains("action=\"/triage\""));
+        assert!(!send(&app, "GET", "/", &vic, "").body.contains("href=\"/report"), "no link a viewer cannot open");
         assert!(send(&app, "GET", "/findings", &oli, "").body.contains("action=\"/triage\""));
 
         let id = app.snapshot().findings[0].id.clone();

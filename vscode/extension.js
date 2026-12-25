@@ -12,6 +12,7 @@ const MAX_BYTES = 8 * 1024 * 1024;
 const MAX_RESULTS = 5000;
 
 const local = new Map();   // workspace folder -> SARIF text of the last local run
+const partial = new Set(); // workspace folders whose last local run ended with an error
 let shown = new Map();     // file -> diagnostics, for the inline notes
 let inline;
 
@@ -38,7 +39,8 @@ function parse(text, root) {
     }
   }
   const incomplete = (data.runs || []).some(x => x && (x.invocations || []).some(i => i.executionSuccessful === false));
-  return { findings: out, dropped, incomplete };
+  const ran = (data.runs || []).some(x => x && x.tool && x.tool.driver && x.tool.driver.name === 'Vorwatch');
+  return { findings: out, dropped, incomplete, ran };
 }
 
 function decorate() {
@@ -75,7 +77,8 @@ function run(folder) {
         try {
           const file = path.join(out, 'vorwatch.sarif');
           if (fs.statSync(file).size > MAX_BYTES) throw new Error('the result file is too large');
-          resolve(fs.readFileSync(file, 'utf8'));   // exit code 2 still writes it, marked incomplete
+          // with --fail-on NONE an error (exit 2 or 3) means something was not checked
+          resolve({ text: fs.readFileSync(file, 'utf8'), failed: !!error });
         } catch (e) {
           reject(error || e);
         } finally {
@@ -95,9 +98,12 @@ async function scan(collection, status) {
   let failed;
   for (const folder of vscode.workspace.workspaceFolders || []) {
     try {
-      local.set(folder.uri.fsPath, await run(folder.uri.fsPath));
+      const got = await run(folder.uri.fsPath);
+      local.set(folder.uri.fsPath, got.text);
+      partial[got.failed ? 'add' : 'delete'](folder.uri.fsPath);
     } catch (e) {
       local.delete(folder.uri.fsPath);
+      partial.delete(folder.uri.fsPath);
       failed = e;
     }
   }
@@ -113,7 +119,7 @@ async function load(collection, status) {
   const glob = vscode.workspace.getConfiguration('vorwatch').get('sarifGlob', '**/*.sarif');
   const byFile = new Map();
   const seen = new Set();
-  let problems = 0, incomplete = false;
+  let problems = 0, incomplete = partial.size > 0, ran = false;
   for (const uri of await vscode.workspace.findFiles(glob, '**/{node_modules,.git}/**', 50)) {
     const folder = vscode.workspace.getWorkspaceFolder(uri);
     if (!folder) continue;
@@ -123,6 +129,7 @@ async function load(collection, status) {
       const text = Buffer.from(await vscode.workspace.fs.readFile(uri)).toString('utf8');
       const got = parse(text.replace(/^\uFEFF/, ''), folder.uri.fsPath);
       incomplete = incomplete || got.incomplete;
+      ran = ran || got.ran;
       add(got.findings);
     } catch (e) {
       problems++;
@@ -132,6 +139,7 @@ async function load(collection, status) {
     try {
       const got = parse(text, root);
       incomplete = incomplete || got.incomplete;
+      ran = ran || got.ran;
       add(got.findings);
     } catch (e) {
       problems++;
@@ -156,9 +164,10 @@ async function load(collection, status) {
   collection.clear();
   for (const [file, list] of byFile) collection.set(vscode.Uri.file(file), list);
   // an unreadable or partial scan must not look like a clean one
-  status.text = `Vorwatch: ${seen.size}${problems || incomplete ? ' (incomplete)' : ''}`;
+  const clean = ran && !seen.size && !problems && !incomplete;
+  status.text = `Vorwatch: ${seen.size}${problems || incomplete ? ' (incomplete)' : clean ? ' (scan clean)' : ''}`;
   status.tooltip = problems ? `${problems} SARIF file(s) could not be read` : incomplete ? 'The scan reported parts it could not check' : 'Findings from SARIF files';
-  if (seen.size || problems || incomplete) status.show(); else status.hide();
+  if (ran || seen.size || problems || incomplete) status.show(); else status.hide();
 }
 
 function activate(context) {
@@ -177,7 +186,7 @@ function activate(context) {
     vscode.workspace.onDidChangeConfiguration(e => { if (e.affectsConfiguration('vorwatch')) reload(); }),
     vscode.commands.registerCommand('vorwatch.reload', () => load(collection, status)),
     vscode.commands.registerCommand('vorwatch.scan', () => scan(collection, status)),
-    vscode.commands.registerCommand('vorwatch.clear', () => { local.clear(); shown = new Map(); decorate(); collection.clear(); status.hide(); }),
+    vscode.commands.registerCommand('vorwatch.clear', () => { local.clear(); partial.clear(); shown = new Map(); decorate(); collection.clear(); status.hide(); }),
     ...extra,
     { dispose: () => clearTimeout(timer) });
   return load(collection, status);

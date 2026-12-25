@@ -386,7 +386,19 @@ fn panel(c: &Ctx, i: usize, f: &Finding) -> String {
     )
 }
 
-pub fn findings(c: &Ctx) -> String {
+/// rows on one page; above this the filters run on the server
+const PAGE: usize = 200;
+
+fn search_text(f: &Finding) -> String {
+    format!("{} {} {} {} {}", f.title, f.place, f.why, area(f).1, f.check).to_lowercase()
+}
+
+/// percent encoding for one value in a link
+fn query_value(v: &str) -> String {
+    v.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+pub fn findings(c: &Ctx, url: &str) -> String {
     let s = c.s;
     let mut o = String::new();
     let mut panels = String::new();
@@ -395,6 +407,51 @@ pub fn findings(c: &Ctx) -> String {
         o.push_str(&empty("No open findings", if s.sources.is_empty() { "There is no data yet, so this says nothing about the server." } else { "Nothing is open in the data that was read. See Coverage for what was not checked." }));
     } else {
         let unknown = s.findings.iter().filter(|f| exposure(&f.exposure).0 == "NOT ASSESSED").count();
+        let paged = s.findings.len() > PAGE;
+        let query = url.split_once('?').map_or("", |x| x.1.split('#').next().unwrap_or(""));
+        let ask = |name: &str| if paged { crate::server::field(query, name) } else { String::new() };
+        let (q, want_area, want_sev, show) = (ask("q").to_lowercase(), ask("area"), ask("sev"), ask("show"));
+        let found: Vec<&Finding> = s.findings.iter().filter(|f| {
+            let reach = matches!(f.exposure.as_str(), "served" | "public");
+            (q.is_empty() || search_text(f).contains(&q))
+                && (want_area.is_empty() || area(f).0 == want_area)
+                && (want_sev.is_empty() || f.sev.label() == want_sev)
+                && match show.as_str() {
+                    "now" => reach,
+                    "running" => reach || f.exposure == "local",
+                    "tried" => reach && was_tried(f) == Some(true),
+                    "dormant" => f.exposure == "dormant",
+                    _ => true,
+                }
+        }).collect();
+        let pages = found.len().div_ceil(PAGE).max(1);
+        let page = ask("page").parse::<usize>().unwrap_or(1).clamp(1, pages);
+        if paged {
+            let option = |value: &str, name: &str, chosen: &str| format!("<option value=\"{value}\"{}>{name}</option>", if value == chosen { " selected" } else { "" });
+            let _ = write!(o, "<form class=\"filters\" id=\"paged\" method=\"get\" action=\"/findings\"><input type=\"search\" name=\"q\" value=\"{}\" placeholder=\"Search all findings\" aria-label=\"Search findings\" autocomplete=\"off\">", esc(&ask("q")));
+            o.push_str("<select name=\"show\" aria-label=\"Show\">");
+            for (v, n) in [("", "All"), ("now", "Exploitable now"), ("running", "Running or served"), ("tried", "Reachable and tried"), ("dormant", "Dormant only")] {
+                o.push_str(&option(v, n, &show));
+            }
+            o.push_str("</select><select name=\"area\" aria-label=\"Area\"><option value=\"\">All areas</option>");
+            for (key, name) in &AREAS[..AREAS.len() - 1] {
+                o.push_str(&option(key, name, &want_area));
+            }
+            o.push_str("</select><select name=\"sev\" aria-label=\"Severity\"><option value=\"\">All severities</option>");
+            for sev in Sev::ALL {
+                o.push_str(&option(sev.label(), &sev.label().to_ascii_lowercase(), &want_sev));
+            }
+            let _ = write!(o, "</select><button type=\"submit\">Filter</button></form><p class=\"sub\">{} of {} findings, page {page} of {pages}", found.len(), s.findings.len());
+            let link = |n: usize, name: &str| format!(" <a class=\"button\" href=\"/findings?q={}&amp;area={}&amp;sev={}&amp;show={}&amp;page={n}\">{name}</a>",
+                query_value(&q), query_value(&want_area), query_value(&want_sev), query_value(&show));
+            if page > 1 {
+                o.push_str(&link(page - 1, "Previous"));
+            }
+            if page < pages {
+                o.push_str(&link(page + 1, "Next"));
+            }
+            o.push_str("</p>");
+        } else {
         o.push_str("<div class=\"filters\" data-filters><input type=\"search\" id=\"q\" placeholder=\"Search findings  ( / )\" aria-label=\"Search findings\" autocomplete=\"off\">\
 <div class=\"switch\" role=\"group\" aria-label=\"Show\"><button type=\"button\" data-show=\"now\" aria-pressed=\"false\">Exploitable now</button><button type=\"button\" data-show=\"all\" aria-pressed=\"true\">All</button></div>\
 <select id=\"area\" aria-label=\"Area\"><option value=\"\">All areas</option>");
@@ -410,10 +467,11 @@ pub fn findings(c: &Ctx) -> String {
         if unknown > 0 {
             let _ = write!(o, "<p class=\"sub hint\" hidden>\"Exploitable now\" hides {unknown} findings whose reachability was not assessed.</p>");
         }
+        }
         o.push_str("<div class=\"card table\" id=\"list\"><table><thead><tr><th>Type</th><th>Finding</th><th>Severity</th><th>Location</th><th>Tried?</th><th>Age</th></tr></thead><tbody>");
-        for (i, f) in s.findings.iter().enumerate() {
+        for (i, f) in found.iter().copied().skip((page - 1) * PAGE).take(PAGE).enumerate() {
             let (key, name) = area(f);
-            let search = format!("{} {} {} {} {}", f.title, f.place, f.why, name, f.check).to_lowercase();
+            let search = search_text(f);
             let exp = match f.exposure.as_str() {
                 e @ ("served" | "public" | "local" | "blocked" | "dormant") => e,
                 _ => "unknown",
@@ -820,7 +878,7 @@ mod tests {
 
     fn pages(s: &Snapshot) -> Vec<String> {
         let c = Ctx { s, now: 1_798_016_400, demo: true, host: "h<i>", channels: &[], user: None };
-        vec![overview(&c), findings(&c), coverage(&c), history(&c), alerts(&c), reports(&c)]
+        vec![overview(&c), findings(&c, "/findings"), coverage(&c), history(&c), alerts(&c), reports(&c)]
     }
 
     #[test]
@@ -904,6 +962,21 @@ mod tests {
         let few = demo();
         let c = Ctx { s: &few, ..c };
         assert!(!alerts(&c).contains("are listed") && !servers(&c, None).contains("are listed"));
+    }
+
+    #[test]
+    fn a_long_list_is_paged_and_filtered_on_the_server() {
+        let mut s = demo();
+        let one = s.findings[0].clone();
+        s.findings = (0..450).map(|i| { let mut f = one.clone(); f.title = format!("item-{i:03}"); f }).collect();
+        let c = Ctx { s: &s, now: 1_798_016_400, demo: true, host: "h", channels: &[], user: None };
+        let first = findings(&c, "/findings");
+        assert!(first.contains("item-199") && !first.contains("item-200") && first.contains("page 1 of 3"));
+        let last = findings(&c, "/findings?page=3");
+        assert!(last.contains("item-449") && !last.contains("item-399"));
+        let one_hit = findings(&c, "/findings?q=ITEM-321&page=9");
+        assert!(one_hit.contains("1 of 450 findings, page 1 of 1") && !one_hit.contains("item-320"));
+        assert!(!findings(&c, "/findings?q=%22%3E%3Cscript%3E").contains("\"><script>"));
     }
 
     #[test]

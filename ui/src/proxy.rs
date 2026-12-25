@@ -44,7 +44,13 @@ impl Proxy {
         let name = one(&self.header)?;
         let (name, role, _) = team.list().find(|m| m.0 == name && !m.2)?;
         let key = hmac::Key::new(hmac::HMAC_SHA256, self.secret.as_bytes());
-        let csrf = hmac::sign(&key, format!("csrf:{name}").as_bytes()).as_ref().iter().map(|x| format!("{x:02x}")).collect();
+        // new at each start of the program, so a copied value does not work for ever
+        static START: std::sync::OnceLock<Option<[u8; 16]>> = std::sync::OnceLock::new();
+        let start = (*START.get_or_init(|| {
+            let mut b = [0u8; 16];
+            getrandom::getrandom(&mut b).ok().map(|_| b)
+        }))?;
+        let csrf = hmac::sign(&key, &[b"csrf:", &start[..], name.as_bytes()].concat()).as_ref().iter().map(|x| format!("{x:02x}")).collect();
         Some((User { name: name.into(), role, csrf }, String::new()))
     }
 }
@@ -123,6 +129,12 @@ mod tests {
         ] {
             assert_eq!(send("GET", "/", &bad, "").status, 401, "{bad:?}");
         }
+        // the CSRF value is not one that the name and secret alone give
+        let key = hmac::Key::new(hmac::HMAC_SHA256, SECRET.as_bytes());
+        let old: String = hmac::sign(&key, b"csrf:ada").as_ref().iter().map(|x| format!("{x:02x}")).collect();
+        let ada_headers = [("X-Remote-User".to_string(), "ada".to_string()), (SECRET_HEADER.to_string(), SECRET.to_string())];
+        let (a, b) = (member(&ada_headers, &team).unwrap().0.csrf, member(&ada_headers, &team).unwrap().0.csrf);
+        assert!(a == b && a != old);
         // writes still need the page's CSRF value
         let ada = [("X-Remote-User", "ada"), (SECRET_HEADER, SECRET)];
         assert_eq!(send("POST", "/logout", &ada, "csrf=no").status, 403);
