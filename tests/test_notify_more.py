@@ -65,7 +65,7 @@ base = "http://127.0.0.1:%d" % server.server_port
 tmp = tempfile.mkdtemp(prefix="vwnm-")
 SECRET, TOKEN = "signing-secret-0123456789", "tokentokentoken123"
 env = {k: v for k, v in os.environ.items() if not k.startswith("VORWATCH_")}
-env.update(VORWATCH_CLOUD_CONF=os.path.join(tmp, "cloud.conf"), VORWATCH_DIR=tmp, VORWATCH_CONFIG=os.path.join(tmp, "none"),
+env.update(VORWATCH_RETRY_WAITS="", VORWATCH_CLOUD_CONF=os.path.join(tmp, "cloud.conf"), VORWATCH_DIR=tmp, VORWATCH_CONFIG=os.path.join(tmp, "none"),
            VORWATCH_NOTIFY_NAME="web1", VORWATCH_SIGNED_WEBHOOK_URL=base + "/signed", VORWATCH_SIGNED_WEBHOOK_SECRET=SECRET,
            VORWATCH_GOOGLE_CHAT_WEBHOOK_URL=base + "/chat", VORWATCH_JIRA_URL=base, VORWATCH_JIRA_PROJECT="OPS",
            VORWATCH_JIRA_TOKEN=TOKEN, VORWATCH_JIRA_EMAIL="a@example.com", VORWATCH_GITHUB_ISSUES_REPO="me/ops",

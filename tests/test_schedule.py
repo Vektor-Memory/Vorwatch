@@ -48,7 +48,7 @@ class Schedules(unittest.TestCase):
         Api.got, Api.status = [], 200
         url = "http://127.0.0.1:%d" % server.server_port
         env = {"VORWATCH_DIR": self.dir.name, "VORWATCH_CLOUD_CONF": os.path.join(self.dir.name, "cloud.conf"),
-               "VORWATCH_RESEND_API_KEY": "k", "VORWATCH_EMAIL_API_URL": url + "/emails",
+               "VORWATCH_RESEND_API_KEY": "k", "VORWATCH_EMAIL_API_URL": url + "/emails", "VORWATCH_RETRY_WAITS": "",
                "VORWATCH_SLACK_WEBHOOK_URL": url + "/slack", "VORWATCH_OFFLINE": ""}
         old = dict(os.environ)
         os.environ.update(env)

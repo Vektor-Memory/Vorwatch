@@ -281,6 +281,8 @@ pub fn clean(s: &str) -> String {
         }
         let l = w.to_ascii_lowercase();
         hide_next = matches!(l.as_str(), "bearer" | "--password" | "--token" | "--secret" | "password:" | "passwd:" | "token:" | "secret:" | "api_key:" | "apikey:")
+            // name = value, written with spaces
+            || ((l == "=" || l == ":") && out.len() > 1 && secretish_name(&out[out.len() - 2]))
             || (l == "basic" && out.len() > 1 && out[out.len() - 2].eq_ignore_ascii_case("authorization:"));
     }
     out.join(" ")
