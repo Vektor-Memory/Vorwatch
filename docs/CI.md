@@ -99,7 +99,8 @@ loosen the gate is ignored and printed. In a pull request it is read from the ba
 still set single findings aside, as before; the job prints how many are ignored.
 
 Exit codes: `0` the gate passed, `1` the gate failed, `2` the result is not complete (a scanner, a policy
-file, the KEV list or the licence check did not run).
+file, the KEV list or the licence check did not run), `3` incomplete: something was not read (a large or
+unreadable file or folder, a broken lockfile). `--allow-incomplete` passes the job when `3` would be the answer.
 
 Grade: E = any critical or known exploited finding; D = any high; C = more than 5 medium; B = 1 to 5 medium;
 A = no critical, high or medium. Low and set-aside findings do not count. The job says "not graded" when not

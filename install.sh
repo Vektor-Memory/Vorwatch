@@ -165,6 +165,12 @@ fi
 # Logrotate path must match whatever VORWATCH_DIR ended up in the conf
 # file (default, wizard-chosen, or an existing conf we left untouched) --
 # never assume any specific user's home directory.
+# A config with no VORWATCH_DIR on a new install would leave root's data in /root/.vorwatch while the steps
+# below say /var/lib/vorwatch: choose once, here, so rotation and runs agree. Existing data is never moved.
+if [ -f /etc/vorwatch/vorwatch.conf ] && ! grep -q '^VORWATCH_DIR=' /etc/vorwatch/vorwatch.conf \
+   && [ "$(stat -c %u "$RUN_HOME" 2>/dev/null)" = 0 ] && [ ! -e "$RUN_HOME/.vorwatch" ]; then
+  echo 'VORWATCH_DIR="/var/lib/vorwatch"' >> /etc/vorwatch/vorwatch.conf
+fi
 LOGROTATE_DIR="${VORWATCH_DIR:-}"
 if [ -z "$LOGROTATE_DIR" ] && [ -f /etc/vorwatch/vorwatch.conf ]; then
   LOGROTATE_DIR=$(grep '^VORWATCH_DIR=' /etc/vorwatch/vorwatch.conf | sed -E 's/^VORWATCH_DIR="?([^"]*)"?$/\1/')

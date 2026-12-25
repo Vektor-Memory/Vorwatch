@@ -227,7 +227,8 @@ try:
     if BASH:
         data = tmp + "/data"
         env = dict(os.environ, **base)
-        env.update(VORWATCH_DIR=data, VORWATCH_CONFIG=tmp + "/none.conf", VORWATCH_APP_HOURS="0")
+        env.update(VORWATCH_DIR=data, VORWATCH_CONFIG=tmp + "/none.conf", VORWATCH_APP_HOURS="0",
+                   VORWATCH_OFFLINE="true", VORWATCH_CLOUD_CONF=tmp + "/cloud.conf")   # no test may call out
         sh = 'eval "$(sed \'/^case "${1:-help}" in$/,$d\' "$0")"; '
 
         def bash(cmd):

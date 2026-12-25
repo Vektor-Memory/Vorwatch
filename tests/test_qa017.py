@@ -19,7 +19,8 @@ class Qa(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.data = os.path.join(self.tmp, "data")
         self.env = dict(os.environ, HOME=self.tmp, VORWATCH_DIR=self.data, VORWATCH_CONFIG=self.tmp + "/none.conf",
-                        VORWATCH_CLOUD_CONF=self.tmp + "/cloud.conf", PYTHONDONTWRITEBYTECODE="1")
+                        VORWATCH_CLOUD_CONF=self.tmp + "/cloud.conf", PYTHONDONTWRITEBYTECODE="1",
+                        VORWATCH_OFFLINE="true")   # no test may call out
         for k in ("GITHUB_BASE_REF", "CI_COMMIT_BRANCH", "CI_MERGE_REQUEST_DIFF_BASE_SHA"):
             self.env.pop(k, None)
 
