@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""vorwatch-fixplan: a fix plan per lockfile or project, from the library scan and OSV.dev.
+"""vorwatch-fixplan: a fix plan per lockfile or project, from the library scan and OSV.dev
+(or the offline database when VORWATCH_OSV_DB is set).
 
 Usage: vorwatch-libscan | vorwatch-fixplan
 
@@ -106,14 +107,43 @@ class NotChecked(Exception):
     pass
 
 
-def resolve(eco, name, current, ids, cache):
+class Offline:
+    """the offline OSV database (VORWATCH_OSV_DB), asked in place of OSV.dev"""
+
+    def __init__(self, folder):
+        self.folder, self.db, self.records = folder, libscan.offline_db(), {}
+
+    def versions(self, eco, name, versions):
+        """{version: advisory ids, or None when it cannot be told}. Their records are kept in self.records."""
+        out = {}
+        try:
+            con, _ = self.db.open_db(self.folder, eco)
+            try:
+                for v in versions:
+                    rows, unsure = self.db.lookup(con, eco, name, v)
+                    self.records.update((r["id"], r) for r in rows)
+                    out[v] = None if unsure else {r["id"] for r in rows}
+            finally:
+                con.close()
+        except Exception as e:
+            why = str(e) if isinstance(e, self.db.Unusable) else type(e).__name__
+            raise NotChecked("offline database %s" % why)
+        return out
+
+
+def resolve(eco, name, current, ids, cache, local=None):
     """-> (safe version or None, ids it leaves open, ids with no fixed version). Raises NotChecked."""
     known, fixes, asked = {}, {}, {}
+    if local:
+        local.versions(eco, name, [current])
+        cache = local.records
 
     def detail(vid):
         if vid not in known:
             d = cache.get(vid)
             if not d:
+                if local:
+                    raise NotChecked("advisory not in the offline database")
                 if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:\-]*", vid):
                     raise NotChecked("odd advisory id")
                 try:
@@ -132,6 +162,13 @@ def resolve(eco, name, current, ids, cache):
         if not want:
             break
         prefix = "v" if eco == "Go" else ""
+        if local:
+            found = local.versions(eco, name, [prefix + v for v in want])
+            asked.update((v, found[prefix + v]) for v in want)
+            for v in want:
+                for vid in asked[v] or ():
+                    detail(vid)
+            continue
         try:
             res = libscan.post("/querybatch", {"queries": [
                 {"package": {"name": name, "ecosystem": eco}, "version": prefix + v} for v in want]}, timeout=60)
@@ -152,6 +189,8 @@ def resolve(eco, name, current, ids, cache):
         for v in sorted(asked, key=order):
             if asked[v] is not None and asked[v] <= allowed:
                 return v, asked[v], nofix
+    if local and None in asked.values():
+        raise NotChecked("offline database could not compare every version")
     return None, set(ids), nofix
 
 
@@ -353,10 +392,12 @@ def main(stream=None):
     if not complete:
         print("NOT CHECKED: the library scan did not finish, so this plan is incomplete")
 
-    where, cache, plans = all_sources(findings), load_cache(), {}
+    folder = os.environ.get("VORWATCH_OSV_DB", "")
+    local = Offline(folder) if folder else None    # nothing is then asked of any service
+    where, cache, plans = all_sources(findings), {} if local else load_cache(), {}
     for (eco, name, ver), v in sorted(findings.items()):
         try:
-            result = resolve(eco, name, ver, list(dict.fromkeys(v["ids"])), cache)
+            result = resolve(eco, name, ver, list(dict.fromkeys(v["ids"])), cache, local)
         except NotChecked as e:
             result, bad = str(e), True
         for src in where[(eco, name, ver)]:
