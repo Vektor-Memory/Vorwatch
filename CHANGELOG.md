@@ -4,6 +4,10 @@ All notable changes to Vörwatch are documented here.
 
 ## [0.17.0]
 
+- Opt-in commands: `vorwatch deep-secrets` (git history and image layers), `vorwatch reach` (which vulnerable packages your code imports) and `vorwatch gobin` (module versions inside Go programs).
+- A library scan that could not fetch the detail of some advisories now says how many.
+- Fixed: alert text could keep passwords written as `NAME=value`, and a token cut at the length limit could be sent. Crafted files could hide findings or stall a scan. Alerts over the ticket limit are no longer lost.
+- Fixed: four search expressions could take minutes on a crafted file. TLS connections now state TLS 1.2 as the lowest version.
 - Your own code rules can also say what a match must or must not be inside, what a metavariable must contain, and match statements with others in between (docs/RULES.md).
 - 106 more read-only cloud posture checks for AWS, Azure and Google Cloud. Tested against mock answers only, not tried on live accounts.
 - Package behaviour checks: installed JavaScript and Python package files are read, never run, for signs such as secrets sent to a collector address.
@@ -81,7 +85,7 @@ One release after 0.16.0. It holds the work that was numbered 0.17.0 to 0.19.0 a
   - Request history now gives the date of the last successful download. No client addresses.
 - Fewer false alerts: a plain user name (or one with an empty password) in a git URL is not a credential; missing values in code that nothing runs or serves are in the extra tier; the "more findings not listed" line stays in the tier it counts.
 
-- Secrets: the second pass now scores name and value pairs locally (weights fitted on half of Samsung CredData). On the other half precision went from 80.1% to 89.0% and recall from 37.7% to 44.8%. On five clean projects it lists 273 findings against 328 before. That other half was scored three times, with tuning in between, so it is not a clean hold-out.
+- Secrets: the second pass now scores name and value pairs locally (weights fitted on half of Samsung CredData). On all of CredData, `vorwatch ci` found 11.5% of the labelled secrets at 91.6% precision; our own scoring, and not an independent test. `ci` does not run the second pass (`posture` and the daily check do, on server folders). On five clean projects that pass lists 273 findings against 328 before.
 - `vorwatch posture` and the daily check also run a second secret pass (`vorwatch-secrets2`) and image, download and release integrity checks (`vorwatch-artifactscan`). Fixed token formats are reported as usual; name-and-value guesses, weaker formats and test folders are in the extra tier. Neither was measured for precision on real projects.
 - `vorwatch cloud api aws|azure|gcp|hetzner|digitalocean`: the account checks over the provider's API, no vendor tool. Off until switched on. AWS and Azure have connected live, with most rules untested on real resources; Google Cloud connects; Hetzner and DigitalOcean are not tried.
 - `vorwatch image` also reads OCI layout tars. Tried on test files only.

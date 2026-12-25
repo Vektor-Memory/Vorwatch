@@ -198,3 +198,11 @@ vorwatch verify watch LIST.json
 - `vorwatch explain [RULE]`: a code rule with a bad and a fixed example.
 - `vorwatch posture` also reports known malware in editor extensions, GitHub Actions and requirements files.
 - Code rules skip vendored and generated files (and `VORWATCH_EXCLUDE`); the results name them.
+
+## Deep secrets, reachability, Go programs (opt-in)
+
+None of these run in the scheduled check.
+
+- `vorwatch deep-secrets history REPO` or `image TAR` (`--all`, `--json`; `VORWATCH_DEEP_SECONDS`, `VORWATCH_DEEP_MB`). Exit 0 nothing found, 1 found, 2 error, 3 incomplete. Binary files and files over 1 MB are skipped, merge commits are compared with their first parent, commit messages are not searched.
+- `vorwatch reach` runs the library scan and adds `imported`, `not seen` or `unknown` to each finding; none is removed. Direct imports only; Java is mostly unknown.
+- `vorwatch gobin [PATH...]` checks module versions built into Go programs against OSV.dev; `--list` prints them and asks nothing.

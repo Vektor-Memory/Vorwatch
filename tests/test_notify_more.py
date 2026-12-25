@@ -110,6 +110,9 @@ report("no second ticket when the record is lost", len(issues) == 1 and not post
 r = run(text="".join("CRITICAL: item %s\n" % c for c in "abcdefg"))
 report("at most 5 new tickets a run", len(posts("/rest/api/2/issue")) == 5 and "2 left" in r.stdout, r.stdout)
 seen.clear()
+r = run(text="CRITICAL: later one\n")
+report("the ones over the limit are filed next run", len(posts("/rest/api/2/issue")) == 3, r.stdout)
+seen.clear()
 private[0] = False
 r = run(text="CRITICAL: another\n")
 report("a public repository gets nothing", not posts("/repos/me/ops/issues") and "not private" in r.stdout, r.stdout)
