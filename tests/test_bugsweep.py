@@ -61,14 +61,14 @@ class Shell(Base):
 
     def test_changed_critical_file_is_seen_without_diff(self):
         self.put("baseline.txt", "## file_hashes\naaa  /etc/x\n")
-        r = self.sh(["_alert_once", "check_file_integrity"], 'BASELINE="$DIR/baseline.txt"\ndiff() { return 127; }\n'
+        r = self.sh(["_save_state", "_alert_once", "check_file_integrity"], 'BASELINE="$DIR/baseline.txt"\ndiff() { return 127; }\n'
                     'hash_critical_files() { echo "bbb  /etc/x"; }\ncheck_file_integrity')
         self.assertIn("> /etc/x bbb", r.stdout, r.stderr)
 
     def test_start_up_files_are_listed_once_when_a_folder_is_missing(self):
         for name, path in (("check_persistence", "PERSIST"), ("check_suid", "SUID")):
             r = self.sh([name], 'sudo() { shift; "$@"; }\nfind() { echo "h  /etc/a"; return 1; }\n'
-                        'compare_state() { echo "$2"; }\n%s_STATE=x\n%s' % (path, name))
+                        'compare_state() { echo "$2"; }\n%s_STATE=x\nSUID_ROOTS=/x SUID_FULL_HOURS=24\n%s' % (path, name))
             self.assertEqual(r.stdout.count("/etc/a"), 1, r.stdout)
 
     def test_a_full_disk_alerts_once_until_it_has_room_again(self):

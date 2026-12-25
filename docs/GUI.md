@@ -11,6 +11,7 @@ Overview, Findings, CVEs, Projects, Attack paths, Coverage, Checks, History, Rep
 ## Run
 
 ```bash
+cd ui
 cargo build --release -j 4
 ./target/release/vorwatch-ui --demo                       # sample data
 sudo ./target/release/vorwatch-ui --data /root/.vorwatch  # your data folder
