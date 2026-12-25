@@ -60,7 +60,8 @@ Several of these do nothing until you give a key or address.
 | `epss` | api.first.org | CVE ids found on this server |
 | `k8s-live` | your cluster, through `kubectl` | Read requests with your sign-in |
 | `cf-posture` | api.cloudflare.com | Your token and zone id |
-| `ct` | crt.sh | Your domain names |
+| `ct` | crt.sh, api.certspotter.com | Your domain names |
+| `licences` | api.deps.dev | Names and versions of packages with no known licence (`sbom --online`) |
 | `dns-mail` | your DNS resolver | Your domain names |
 | `ai` | a model on this machine | One finding, redacted |
 | `ai-remote` | a model on another machine | One finding, redacted (needs `ai` on too) |

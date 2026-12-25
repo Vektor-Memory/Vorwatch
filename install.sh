@@ -58,6 +58,13 @@ for f in $FILES; do echo "/usr/local/bin/$f"; done > /usr/local/share/vorwatch/i
 echo /usr/local/bin/vorwatch-jsspecs.json >> /usr/local/share/vorwatch/installed-files
 chmod 644 /usr/local/share/vorwatch/installed-files
 
+# the dashboard, only when a built program sits next to this installer (none is shipped yet: see ui/README.md)
+if [ -f "$SCRIPT_DIR/vorwatch-ui" ]; then
+  install -m 755 "$SCRIPT_DIR/vorwatch-ui" /usr/local/bin/vorwatch-ui || { echo "[FAIL] could not install the dashboard" >&2; exit 1; }
+  echo /usr/local/bin/vorwatch-ui >> /usr/local/share/vorwatch/installed-files
+  echo "[OK] Installed /usr/local/bin/vorwatch-ui (start it yourself; it listens on this machine only)"
+fi
+
 mkdir -p /etc/vorwatch
 # the switch file holds no secrets; an earlier version could leave it unreadable to the user who runs the checks
 if [ -f /etc/vorwatch/cloud.conf ]; then chmod 755 /etc/vorwatch; chmod 644 /etc/vorwatch/cloud.conf; fi
