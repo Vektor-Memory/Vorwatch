@@ -44,7 +44,9 @@ sudo vorwatch status          # confirm it is set up
 
 Look at what the first run records: the baseline treats what is already there as normal.
 
-`sudo bash install.sh` without `--defaults` asks questions instead. Its last question offers to run `baseline` and `install` as the user who ran `sudo`, not as root. Answer `n` and use the `sudo` commands above.
+`sudo bash install.sh` without `--defaults` asks questions instead. Its last question offers to run `baseline` and `install` as root; answering yes also gives root the config.
+
+After fixing something, run `sudo vorwatch check --now` and then `sudo vorwatch report`. A plain `check` repeats the daily scans only once a day.
 
 Releases are published at https://github.com/Vektor-Memory/Vorwatch and as the npm package `@vektormemory/vorwatch` (then `sudo vorwatch-install`). Until 0.17.0 is released, those give an earlier version.
 
@@ -70,8 +72,8 @@ Full list: [CLOUD-AND-PRIVACY.md](CLOUD-AND-PRIVACY.md).
 
 ## Not tried live
 
-- Installed on one server (aarch64), where it runs from cron. `install.sh` and cron were also run in WSL. No other server or distribution has been tried.
-- AWS, Azure, Hetzner and DigitalOcean accounts have not been tried. The Google Cloud API connects; its results have not been checked. The Cloudflare posture check has run against a real zone. crt.sh, DNS and model endpoint checks through `vorwatch cloud` have not been tried.
+- Installed on one server (aarch64), where it runs from cron. `install.sh` and cron were also run in WSL. New-user runs were also made in Ubuntu 24.04 and Debian 12 containers (x86_64).
+- The AWS API check has connected (identity, IAM summary and users, bucket list) on a new account where an organisation policy refused the S3 account block, security group, RDS and CloudTrail reads, so those are untested. The Azure API check has run without errors on an empty subscription, so its rules are untested on real resources. Hetzner and DigitalOcean accounts have not been tried. The Google Cloud API connects; its results have not been checked. The Cloudflare posture check has run against a real zone. crt.sh, DNS and model endpoint checks through `vorwatch cloud` have not been tried.
 - Kubernetes checks have run live on a local kind cluster only.
 - Slack, Telegram, EPSS and OSV calls, VS Code, TLS and local-socket syslog have not been tried.
 - The CI templates have not been run on real GitHub or GitLab runners.
@@ -100,4 +102,4 @@ sudo vorwatch uninstall --purge   # also deletes settings and data
 
 ## More
 
-[Commands](COMMANDS.md), [Configuration](CONFIG.md), [Cloud and privacy](CLOUD-AND-PRIVACY.md), [Dashboard](GUI.md), [MCP server](MCP.md), [Security](SECURITY.md), [Benchmarks](BENCHMARKS.md)
+[Commands](COMMANDS.md), [Configuration](CONFIG.md), [Cloud and privacy](CLOUD-AND-PRIVACY.md), [Dashboard](GUI.md), [MCP server](MCP.md), [Security](SECURITY.md), [Benchmarks](BENCHMARKS.md), [Add-on checks](CHECKS.md), [CI](CI.md), [Your own code rules](RULES.md), [Tracee](TRACEE.md)

@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""vorwatch-notify-more: alerts (standard input, one per line) to a signed webhook, Google Chat, Jira and GitHub Issues.
+
+  vorwatch-notify-more [--test]
+  vorwatch cloud on signed-webhook|google-chat|jira|github-issues      each is off until you do this
+
+  VORWATCH_SIGNED_WEBHOOK_URL, VORWATCH_SIGNED_WEBHOOK_SECRET (16 characters or more)
+      header X-Vorwatch-Signature: sha256=HMAC(secret, X-Vorwatch-Timestamp + "." + body)
+  VORWATCH_GOOGLE_CHAT_WEBHOOK_URL
+  VORWATCH_JIRA_URL, VORWATCH_JIRA_PROJECT, VORWATCH_JIRA_TOKEN
+      VORWATCH_JIRA_EMAIL for Jira Cloud (leave unset for a Data Center token); VORWATCH_JIRA_ISSUE_TYPE (default Task)
+  VORWATCH_GITHUB_ISSUES_REPO (owner/name, private only), VORWATCH_GITHUB_ISSUES_TOKEN
+
+VORWATCH_NOTIFY_LEVEL: urgent (default) or all. Alert text is redacted before it leaves and every call is recorded first.
+Tickets: one for each alert, at most 5 new ones a run. Vorwatch never updates, closes or reopens a ticket.
+--test sends a test message; for Jira and GitHub it only looks up a ticket and creates nothing.
+"""
+import base64
+import hashlib
+import hmac
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import socket
+import sys
+import time
+import urllib.error
+import urllib.parse
+
+sys.dont_write_bytecode = True
+_l = importlib.machinery.SourceFileLoader("vwc", os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-cloud"))
+vwc = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwc", _l))
+_l.exec_module(vwc)
+
+URGENT = re.compile(r"CRITICAL|threat blocklist|KNOWN-BAD IP|Critical file hash|Rootkit scan|Known Exploited")
+JSON = {"Content-Type": "application/json", "User-Agent": "vorwatch", "Accept": "application/json"}
+MAX_TICKETS = 5
+
+
+def env(name):
+    return os.environ.get(name, "").strip()
+
+
+def clean(line):
+    line = vwc.redact(re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", " ", line)[:500])
+    return line.replace("](", "] (")
+
+
+def signed_webhook(name, alerts):
+    url, secret = env("VORWATCH_SIGNED_WEBHOOK_URL"), env("VORWATCH_SIGNED_WEBHOOK_SECRET")
+    if not url and not secret:
+        return None
+    if not url or len(secret) < 16:
+        raise ValueError
+    body = {"source": "vorwatch", "name": name, "alerts": [a for _, a in alerts[:50]], "total": len(alerts)}
+    stamp = str(int(time.time()))
+    # vwc.call sends json.dumps(body).encode(), so these are the signed bytes
+    mac = hmac.new(secret.encode(), (stamp + "." + json.dumps(body)).encode(), hashlib.sha256).hexdigest()
+    vwc.call("signed-webhook", url, "%d redacted alert(s)" % len(alerts),
+             dict(JSON, **{"X-Vorwatch-Timestamp": stamp, "X-Vorwatch-Signature": "sha256=" + mac}), body, raw=True)
+    return "sent"
+
+
+def google_chat(name, alerts):
+    url = env("VORWATCH_GOOGLE_CHAT_WEBHOOK_URL")
+    if not url:
+        return None
+    text = "Vorwatch on %s\n%s" % (name, "\n".join(a for _, a in alerts))
+    # Google Chat reads <...> as links and mentions
+    vwc.call("google-chat", url, "%d redacted alert(s)" % len(alerts), JSON,
+             {"text": text.replace("<", "(").replace(">", ")")[:3500]}, raw=True)
+    return "sent"
+
+
+# ---------------------------------------------------------------- tickets
+
+def state_path():
+    return os.path.join(os.path.dirname(os.path.abspath(vwc.ledger_path())), "tickets.json")
+
+
+def filed():
+    try:
+        with open(state_path(), encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (FileNotFoundError, ValueError):
+        return {}   # the tracker is asked as well, so a lost file does not make duplicates
+
+
+def remember(key, ref):
+    data = filed()
+    data[key] = ref
+    path = state_path()
+    fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    os.replace(path + ".tmp", path)
+
+
+def fingerprint(name, raw):
+    """the same alert, whenever it is raised, gives the same label"""
+    text = re.sub(r"\b\d{4}-\d\d-\d\d(?:[ T]\d\d:\d\d(?::\d\d)?Z?)?", "", raw)
+    return "vorwatch-" + hashlib.sha256((name + "\0" + " ".join(text.split())).encode("utf-8", "replace")).hexdigest()[:20]
+
+
+def tickets(service, name, alerts, find, create, test):
+    if test:
+        find("vorwatch-test")
+        return "reached; no ticket is created by --test"
+    state, made, seen = filed(), 0, 0
+    for raw, text in alerts:
+        label = fingerprint(name, raw)
+        key = service + ":" + label
+        if key in state:
+            seen += 1
+            continue
+        ref = find(label)
+        if ref is None:
+            if made >= MAX_TICKETS:
+                continue
+            ref = create(label, ("Vorwatch on %s: %s" % (name, text))[:200],
+                         "%s\n\nServer: %s\nRaised by Vorwatch, which only alerts and has changed nothing." % (text, name))
+            made += 1
+        else:
+            seen += 1
+        state[key] = ref
+        remember(key, ref)
+    left = len(alerts) - made - seen
+    return "%d new ticket(s), %d already filed%s" % (made, seen, ", %d left for a later run" % left if left > 0 else "")
+
+
+def jira(name, alerts, test=False):
+    base, project, token = env("VORWATCH_JIRA_URL").rstrip("/"), env("VORWATCH_JIRA_PROJECT"), env("VORWATCH_JIRA_TOKEN")
+    if not base and not token:
+        return None
+    if not base or not token or not re.match(r"^[A-Z][A-Z0-9_]{1,19}$", project):
+        raise ValueError
+    email = env("VORWATCH_JIRA_EMAIL")
+    auth = "Basic " + base64.b64encode(("%s:%s" % (email, token)).encode()).decode() if email else "Bearer " + token
+    headers = dict(JSON, Authorization=auth)
+    # Cloud (with an e-mail) and Data Center search at different addresses
+    search = "/rest/api/3/search/jql" if email else "/rest/api/2/search"
+
+    def find(label):
+        query = urllib.parse.urlencode({"jql": 'project = "%s" AND labels = "%s"' % (project, label),
+                                        "maxResults": 1, "fields": "labels"})
+        answer = vwc.call("jira", base + search + "?" + query, "a label, to find an existing ticket", headers)
+        found = answer["issues"]   # an answer without the list is a failure, never "no ticket"
+        return str(found[0].get("key") or found[0]["id"]) if found else None
+
+    def create(label, title, text):
+        answer = vwc.call("jira", base + "/rest/api/2/issue", "1 redacted alert as a ticket", headers, {"fields": {
+            "project": {"key": project}, "issuetype": {"name": env("VORWATCH_JIRA_ISSUE_TYPE") or "Task"},
+            "summary": title, "description": "{noformat}%s{noformat}" % text.replace("{", "(").replace("}", ")"),
+            "labels": ["vorwatch", label]}})
+        return str(answer["key"])
+
+    return tickets("jira", name, alerts, find, create, test)
+
+
+def github_issues(name, alerts, test=False):
+    repo, token = env("VORWATCH_GITHUB_ISSUES_REPO"), env("VORWATCH_GITHUB_ISSUES_TOKEN")
+    if not repo and not token:
+        return None
+    api = env("VORWATCH_GITHUB_API_BASE") or "https://api.github.com"
+    if not token or not re.match(r"^[A-Za-z0-9\-]+/(?!\.+$)[\w.\-]+$", repo) or \
+            urllib.parse.urlsplit(api).hostname not in vwc.LOOPBACK + ("api.github.com",):
+        raise ValueError
+    headers = dict(JSON, Authorization="Bearer " + token, Accept="application/vnd.github+json")
+    url = "%s/repos/%s" % (api, repo)
+    # security alerts must never become public issues
+    if vwc.call("github-issues", url, "a check that the repository is private", headers).get("private") is not True:
+        return "not sent: the repository is not private"
+
+    def find(label):
+        found = vwc.call("github-issues", url + "/issues?state=all&per_page=1&labels=" + label,
+                         "a label, to find an existing issue", headers)
+        if not isinstance(found, list):
+            raise ValueError
+        return str(found[0]["number"]) if found else None
+
+    def create(label, title, text):
+        fence = "~~~~"
+        answer = vwc.call("github-issues", url + "/issues", "1 redacted alert as an issue", headers,
+                          {"title": title.replace("@", "(at)"), "labels": ["vorwatch", label],
+                           "body": "%s\n%s\n%s" % (fence, text.replace("~", "-"), fence)})
+        return str(answer["number"])
+
+    return tickets("github-issues", name, alerts, find, create, test)
+
+
+CHANNELS = (("signed-webhook", signed_webhook), ("google-chat", google_chat), ("jira", jira),
+            ("github-issues", github_issues))
+
+
+def lock():
+    """one run at a time may file tickets; held until this process ends"""
+    try:
+        import fcntl
+    except ImportError:   # Windows: the tracker is still asked before each new ticket
+        return True
+    os.makedirs(os.path.dirname(state_path()), exist_ok=True)
+    handle = open(state_path() + ".lock", "a")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    return handle
+
+
+def main(argv):
+    if argv not in ([], ["--test"]):
+        sys.stderr.write(__doc__)
+        return 2
+    test = bool(argv)
+    if test:
+        lines = ["CRITICAL: test message from Vorwatch"]
+    else:
+        lines = [l for l in sys.stdin.buffer.read().decode("utf-8", "replace").split("\n") if l.strip()]
+        if env("VORWATCH_NOTIFY_LEVEL") != "all":
+            lines = [l for l in lines if URGENT.search(l)]
+    alerts = [(l, clean(l)) for l in lines]   # raw text only names the ticket label; it is never sent
+    if not alerts:
+        return 0
+    name = re.sub(r"[^\w .-]", "", env("VORWATCH_NOTIFY_NAME") or socket.gethostname())[:60] or "server"
+    failed, held = 0, None
+    for service, send in CHANNELS:
+        ok, why = vwc.allowed(service)
+        if not ok:
+            if test:
+                print("%s: %s" % (service, why))
+            continue
+        try:
+            if service in ("jira", "github-issues"):
+                held = held or lock()
+                if not held:
+                    print("%s: another run is filing tickets" % service)
+                    continue
+                done = send(name, alerts, test)
+            else:
+                done = send(name, alerts)
+            if done is None:
+                if test:
+                    print("%s: not set up" % service)
+                continue
+            print("%s: %s" % (service, done))
+        except Exception as e:   # one channel failing must not stop the others
+            # only the kind of error: library messages can quote the address, which holds a secret
+            why = "HTTP %d" % e.code if isinstance(e, urllib.error.HTTPError) else type(e).__name__
+            sys.stderr.write("vorwatch-notify-more: %s failed (%s); check its settings\n" % (service, why))
+            failed = 1
+    return failed
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

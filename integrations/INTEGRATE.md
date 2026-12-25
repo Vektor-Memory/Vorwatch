@@ -22,12 +22,6 @@ Alert only. Nothing here is published, uploaded or hosted. Test: `python tests/t
 
 ## Wiring needed in shared files
 
-1. Notifications
-   - Copy `notify/vorwatch-notify-chat` to `bin/`; add it to `package.json` `files` and the `install.sh` list.
-   - In `vorwatch` `notify_more()`, pipe `$RUN_ALERTS` to it the same way as `vorwatch-notify`.
-   - In `vorwatch-cloud` `SERVICES`, add `discord`, `teams`, `ntfy`, `pagerduty` as `(False, True, ...)`. Until then `vorwatch cloud list|on` does not show them; use `vorwatch-notify-chat on NAME`.
-   - Add the settings named in the script's help to `vorwatch.conf.example` and `docs/CONFIG.md`.
-   - The existing `VORWATCH_WEBHOOK_URL` also works with Discord: do not point both at one channel.
 2. Last check time: at the end of `cmd_check`, add `touch "$DIR/last-check"`. Without it, cron installs rely on state-file times.
 3. Monitoring tools: install `vorwatch-check`, `vorwatch-exporter` and `vorwatch_state.py` in one folder (`/usr/local/bin`). They need read access to the data folder (`--dir`, else `VORWATCH_DIR`, else the config file's `VORWATCH_DIR`, else `~/.vorwatch`, else `/var/lib/vorwatch`; a monitoring user usually needs `--dir`). Exporter schedule: run it after each check with `--out`.
 4. `build-deb.sh` / `build-rpm.sh` do not include notify or monitoring until step 1 and 3 put them in `bin`.

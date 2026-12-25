@@ -4,11 +4,17 @@ All notable changes to Vörwatch are documented here.
 
 ## [0.17.0]
 
+- Your own checks, written as data (`vorwatch checks`, docs/CHECKS.md), `vorwatch doctor`, and a Checks page in the dashboard.
+- Hardening: a scanned repository cannot run programs through its git settings or send writes through links; a config file owned by another account is not run as root. `sudo vorwatch` on an install kept in your own folder now runs as you, and `install.sh` makes root the owner of the config, readable by your group.
+- The report starts with what is open now; alert counts are labelled as alerts logged. SSH password sign-in being enabled is reported. Debian and Ubuntu get an `apt-get install --only-upgrade` command to copy. The system package check now asks about every package and reads every page of answers. On Debian and Ubuntu it asks by source package, so libraries such as libssl3 are no longer missed.
+- New-user fixes: `vorwatch check --now` repeats the daily scans after a fix; the report lists world-writable files and open ports and ends with what to do next; `vorwatch fix` gives one command per package at the highest version needed, including where an advisory lists several fixed versions; the setup questions run the first baseline and cron as root; a first check fetches advisory details and end-of-life dates several at a time.
+- New, off by default: a signed webhook, Google Chat, Jira tickets and GitHub issues (`vorwatch-notify-more`); the live key check covers 13 more providers; untried CI files for Bitbucket, Azure Pipelines, Jenkins and CircleCI.
 - `vorwatch tracee`: optional alerts from the event log of Aqua Tracee, which you install and run yourself (see docs/TRACEE.md). Off by default, alert only.
 - Your own code rules: `vorwatch rules test|run`, and `VORWATCH_CUSTOM_RULES` adds them to the application scan (see docs/RULES.md).
 - More Kubernetes checks: privilege escalation, seccomp, volume types, probe hosts, Secrets in environment variables, wider RBAC, namespaces with no Pod Security Standard.
 - `vorwatch ci --ignore-unfixed`: a library problem with no fixed version is reported but does not fail the job.
 - A known malicious Trivy (0.69.4 to 0.69.6) is not used for scanning. Asking its version still runs it once.
+- Projects with no lockfile: exact versions are now read from `requirements-*.txt`, `setup.py`, `setup.cfg`, `package.json`, Gradle scripts and version catalogs, and Python eggs. Ranges and missing versions are listed as not checked. Nothing is run or looked up.
 - More lockfiles: Bun, Dart, Elixir, Swift, sbt, Julia, `pylock.toml`. Conan packages are listed and reported as not checked (no advisory source).
 - `vorwatch sbom`: SPDX 2.3 output, saved images (`--image`), system packages, dependency links, hashes, SPDX licence ids and more licence sources.
 - `vorwatch image`: Wolfi and Chainguard, and images that have only an Alpine or Debian version file.
@@ -70,7 +76,7 @@ One release after 0.16.0. It holds the work that was numbered 0.17.0 to 0.19.0 a
 - Fewer false alerts: a plain user name (or one with an empty password) in a git URL is not a credential; missing values in code that nothing runs or serves are in the extra tier; the "more findings not listed" line stays in the tier it counts.
 
 - `vorwatch posture` and the daily check also run a second secret pass (`vorwatch-secrets2`) and image, download and release integrity checks (`vorwatch-artifactscan`). Fixed token formats are reported as usual; name-and-value guesses, weaker formats and test folders are in the extra tier. Neither was measured for precision on real projects.
-- `vorwatch cloud api aws|azure|gcp|hetzner|digitalocean`: the account checks over the provider's API, no vendor tool. Off until switched on. Not tried live.
+- `vorwatch cloud api aws|azure|gcp|hetzner|digitalocean`: the account checks over the provider's API, no vendor tool. Off until switched on. AWS and Azure have connected live, with most rules untested on real resources; Google Cloud connects; Hetzner and DigitalOcean are not tried.
 - `vorwatch image` also reads OCI layout tars. Tried on test files only.
 - `vorwatch pr-comment`: comment text from a SARIF file. It prints; it posts nothing.
 
@@ -115,9 +121,9 @@ Held-out halves, default / with `--extra-tier`: OWASP BenchmarkPython 78.8 / 85.
 
 ### Not verified
 
-- Installed on one server (aarch64), where it runs from cron. A sandbox run on that server covered the checks, upgrade from 0.16.0 and rollback; `install.sh` and cron were also run in WSL (`tests/linux-e2e.sh`). No other server or distribution has been tried. `vorwatch engines install` has not been run on it.
-- No real call to any provider (Hetzner, DigitalOcean, AWS, Azure, GCP, Slack, Telegram, EPSS, OSV), cluster, GitLab or GitHub runner, or VS Code.
-- Container images: the only real one tried was one public Docker Hub image, by registry pull. OCI tars were tried on test files only, registry sign-in on mocks, signature checks on a stand-in for cosign.
+- Installed on one server (aarch64), where it runs from cron. A sandbox run on that server covered the checks, upgrade from 0.16.0 and rollback; `install.sh` and cron were also run in WSL (`tests/linux-e2e.sh`). New-user runs were also made in Ubuntu 24.04 and Debian 12 containers (x86_64). `vorwatch engines install` has not been run on it.
+- AWS and Azure have connected live, with most rules untested on real resources; Google Cloud connects; Hetzner and DigitalOcean are not tried. No real call to Slack, Telegram, EPSS or OSV was made by hand. Kubernetes ran on a local kind cluster only. No real GitLab or GitHub runner, or VS Code.
+- Container images: the only real one tried was one public Docker Hub image, by registry pull. OCI tars were tried on test files only, registry sign-in on mocks, signature checks with cosign 3.1.7 on Windows against public signed images and release files.
 - TLS and local-socket syslog.
 - Ranking scores and confidence are judgements, not measured rates.
 - The data check and the Hetzner, DigitalOcean and DKIM checks run only when you call them.
@@ -144,7 +150,7 @@ Held-out halves, default / with `--extra-tier`: OWASP BenchmarkPython 78.8 / 85.
 
 ### Line notes and active site checks
 
-- `vorwatch ci --annotate` adds notes on added lines of a pull or merge request, beside the summary. Off unless given. Tried against a mock host only.
+- `vorwatch ci --annotate` adds notes on added lines of a pull or merge request, beside the summary. Off unless given. Posted from a PC to a private test repository; not tried inside GitHub Actions or on GitLab.
 - `VORWATCH_PROBE_ACTIVE=true` adds GET-only open redirect, CORS, echo and debug-page checks for your listed loopback sites. Off unless set.
 
 ## [0.15.1] - 2026-12-21

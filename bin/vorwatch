@@ -22,16 +22,20 @@ _cmd="${1:-help}"
 case "$_cmd" in
   help|--help|-h) _help_text; exit 0 ;;
   version|--version|-v) echo "vorwatch $VERSION"; exit 0 ;;
-  baseline|check|report|libs|software|app|posture|quantum|sbom|sarif|cloud|html|fleet|triage|inventory|export|notify|image|verify|iam|k8s|runtime|tracee|onboard|ci|taint|data|rules|status|install|uninstall|confirm|opinion|evidence|import-strix|schedule|probe|pr-comment|ai-scan|keycheck|engines|newthings|api-check|explain|history|fix|vex|attest|slim|projects) ;;
+  baseline|check|report|libs|software|app|posture|quantum|sbom|sarif|cloud|html|fleet|triage|inventory|export|notify|image|verify|iam|k8s|runtime|tracee|onboard|ci|taint|data|rules|status|install|uninstall|confirm|opinion|evidence|import-strix|schedule|probe|pr-comment|ai-scan|keycheck|engines|newthings|api-check|explain|history|fix|vex|attest|slim|projects|checks|doctor) ;;
   *) echo "vorwatch: unknown command '$1' (see: vorwatch help)" >&2; exit 2 ;;
 esac
 for _a in "${@:2}"; do
-  case "$_a" in --help|-h) _usage_of "$1"; exit 0 ;; esac
+  case "$_a" in --help|-h)
+    [ "$1" = schedule ] && command -v python3 >/dev/null 2>&1 && exec python3 -I "$(dirname "$(readlink -f "$0")")/vorwatch-schedule" --help
+    _usage_of "$1"; exit 0 ;; esac
 done
 case "$_cmd" in
   uninstall)
     [ $# -le 1 ] || { [ $# -eq 2 ] && [ "$2" = "--purge" ]; } || { echo "vorwatch uninstall: unknown option. Nothing was done." >&2; _usage_of uninstall >&2; exit 2; } ;;
-  baseline|check|libs|software|posture|quantum|status|install)
+  check)
+    [ $# -le 1 ] || { [ $# -eq 2 ] && [ "$2" = "--now" ]; } || { echo "vorwatch check: unknown option. Nothing was done." >&2; _usage_of check >&2; exit 2; } ;;
+  baseline|libs|software|posture|quantum|status|install)
     [ $# -le 1 ] || { echo "vorwatch $1: unknown option '$2'. Nothing was done." >&2; _usage_of "$1" >&2; exit 2; } ;;
   app)
     for _a in "${@:2}"; do case "$_a" in --new|--extra-tier) ;; *) echo "usage: vorwatch app [--new] [--extra-tier]" >&2; exit 2 ;; esac; done ;;
@@ -55,16 +59,43 @@ _trusted_file() {
   local owner mode
   owner=$(stat -c %u "$1" 2>/dev/null) && mode=$(stat -c %a "$1" 2>/dev/null) || return 1
   [ $(( 8#$mode & 2 )) -eq 0 ] || return 1
-  [ "$owner" = 0 ] || [ "$owner" = "$(id -u)" ] || [ "$owner" = "${SUDO_UID:-}" ]
+  # writable by a group: only root's group, or your own when you are not root
+  if [ $(( 8#$mode & 16 )) -ne 0 ]; then
+    local group; group=$(stat -c %g "$1" 2>/dev/null) || return 1
+    [ "$group" = 0 ] || { [ "$(id -u)" != 0 ] && [ "$group" = "$(id -g)" ]; } || return 1
+  fi
+  # not SUDO_UID: an account allowed to sudo only vorwatch must not be able to hand root its own shell code
+  [ "$owner" = 0 ] || [ "$owner" = "$(id -u)" ]
 }
+# "sudo vorwatch" on an install kept in the caller's own folder (their cron runs it): carry on as the caller, so
+# their settings and data are used and root neither runs their config file nor writes into their folder.
+# Not for the commands that must write system files.
+_writes_system() { case "$_cmd ${1:-}" in "uninstall "*|"cloud on"|"cloud off"|"cloud offline"|"checks add"|"checks remove") return 0 ;; esac; return 1; }
+if [ "$(id -u)" = 0 ] && [ "${SUDO_UID:-0}" != 0 ] && ! _writes_system "${2:-}"; then
+  _d="${VORWATCH_DIR:-}"
+  if [ -z "$_d" ] && [ -f "$CONFIG_FILE" ]; then   # read as text, never run
+    _d=$(sed -n 's/^VORWATCH_DIR="\{0,1\}\([^"#]*\)"\{0,1\}[[:space:]]*$/\1/p' "$CONFIG_FILE" | tail -n 1)
+    _d="${_d/#\$HOME/$HOME}"; _d="${_d/#\$\{HOME\}/$HOME}"
+  fi
+  _d="${_d:-$HOME/.vorwatch}"
+  if [ -d "$_d" ] && [ "$(stat -c %u "$_d" 2>/dev/null)" = "$SUDO_UID" ] && command -v sudo >/dev/null 2>&1; then
+    _keep=(); for _v in $(compgen -e VORWATCH_); do _keep+=("$_v=${!_v}"); done
+    echo "vorwatch: $_d is yours, so this runs as ${SUDO_USER:-you}, as your scheduled checks do" >&2
+    exec sudo -u "#$SUDO_UID" -H -- env "${_keep[@]}" bash "$(readlink -f "$0")" "$@"
+  fi
+fi
 if [ -f "$CONFIG_FILE" ]; then
   if _trusted_file "$CONFIG_FILE"; then
     bash -n "$CONFIG_FILE" || { echo "vorwatch: $CONFIG_FILE has a syntax error (above), so nothing was done" >&2; exit 2; }
     source "$CONFIG_FILE"
-  else echo "vorwatch: $CONFIG_FILE is not used: it must belong to root or to you and not be writable by everyone" >&2; fi
+  else echo "vorwatch: $CONFIG_FILE is not used: it must belong to root or to whoever runs vorwatch, and others must not be able to write it (with sudo: sudo chown root:root $CONFIG_FILE; sudo chmod 600 $CONFIG_FILE)" >&2; fi
 fi
 
 DIR="${VORWATCH_DIR:-$HOME/.vorwatch}"
+# root with another user's HOME (sudo keeps it): that user could plant links where root writes
+if [ "$(id -u)" = 0 ] && [ -z "${VORWATCH_DIR:-}" ] && [ -e "$HOME" ] && [ ! -O "$HOME" ]; then
+  DIR=/var/lib/vorwatch
+fi
 
 # Never wait at a password prompt (it is hidden when errors are discarded, and cron has no terminal).
 # Root runs the command directly. Others use sudo only if it needs no password, else run it as themselves.
@@ -216,10 +247,13 @@ _gate() {
 }
 
 # as root, do not write into a folder another user controls (they could plant links there)
-if [ "$(id -u)" = 0 ] && [ -e "$DIR" ]; then
+if [ "$(id -u)" = 0 ] && _writes_system "${2:-}" && [ "$_cmd" != uninstall ] && [ -e "$DIR" ] && [ ! -O "$DIR" ]; then DIR=/var/lib/vorwatch; fi
+if [ "$(id -u)" = 0 ] && [ "$_cmd" != uninstall ] && [ -e "$DIR" ]; then
   _owner=$(stat -c %u "$DIR" 2>/dev/null || echo 0)
-  if [ "$_owner" != 0 ] && [ "$_owner" != "${SUDO_UID:-}" ]; then echo "vorwatch: $DIR belongs to another user, so root will not use it" >&2; exit 2; fi
+  if [ "$_owner" != 0 ]; then echo "vorwatch: $DIR belongs to another user, so root will not use it (run vorwatch as that user, or use another VORWATCH_DIR)" >&2; exit 2; fi
 fi
+# helpers must not fall back to a folder or cache under another user's HOME
+export VORWATCH_DIR="$DIR" VORWATCH_LIB_CACHE="${VORWATCH_LIB_CACHE:-$DIR/osv-detail-cache.json}"
 _SELF_DIR="$(dirname "$(readlink -f "$0")")"   # looked up once: a report asks for helpers many times
 mkdir -p "$DIR"
 [ -O "$DIR" ] && chmod o-rwx "$DIR" 2>/dev/null
@@ -686,7 +720,10 @@ check_file_integrity() {
   local known current changed
   known=$(sed -n '/## file_hashes/,$p' "$BASELINE" | grep -v '##')
   current=$(hash_critical_files)
-  changed=$(diff <(echo "$known" | awk '{print $2, $1}' | sort) <(echo "$current" | awk '{print $2, $1}' | sort) | grep '^[<>]')
+  # comm, not diff: diff is missing on some small systems
+  known=$(echo "$known" | awk '{print $2, $1}' | sort)
+  current=$(echo "$current" | awk '{print $2, $1}' | sort)
+  changed=$( { comm -23 <(echo "$known") <(echo "$current") | sed 's/^/< /'; comm -13 <(echo "$known") <(echo "$current") | sed 's/^/> /'; } )
   [ -n "$changed" ] && alert "Critical file hash changed since baseline: $(echo "$changed" | tr '\n' ' | ')"
 }
 
@@ -1134,6 +1171,7 @@ json_escape() {
 # cache file, this just signals that a fresh scan found something.
 # --- System packages on hosts the dpkg scan does not cover (added in 0.17.0) ---
 # Fedora, Amazon Linux and SUSE: the host's own dnf/zypper, from their local cache (no outside call).
+# Alpine, Rocky, Alma and RHEL: installed package names and versions are asked of OSV.dev (by source package too).
 # Anything else (CentOS included) is said to be NOT checked: an empty answer must never look clean.
 SYSADV="$DIR/system-advisories.txt"
 SYSADV_ERRSTATE="$DIR/system-advisories-error-state.txt"
@@ -1178,6 +1216,11 @@ report_system_advisories() {
     echo "  $n security advisory finding(s) with an update waiting:"
     printf '%s\n' "$out" | awk -F'\t' '$1=="FIND"{printf "    %s %s  %s (%s) fix: %s %s\n", $3, $4, $5, $6, $7, $9}' | head -n "${VORWATCH_VULN_REPORT_MAX:-15}"
     [ "$n" -gt "${VORWATCH_VULN_REPORT_MAX:-15}" ] && echo "  ... full list: $SYSADV"
+    local cmd; cmd=$(printf '%s\n' "$out" | _system_fix)
+    if [ -n "$cmd" ]; then
+      echo "  To upgrade them (copy and run; Vorwatch never runs it):"
+      echo "    $cmd"
+    fi
     if [ "$KEV_SCAN" = "true" ]; then
       fetch_kev
       if kev_fresh; then
@@ -1185,8 +1228,17 @@ report_system_advisories() {
       else echo "  $(kev_note)"; fi
     fi
   elif grep -q '^STAT' <<< "$out" && ! grep -q '^ERR' <<< "$out"; then
-    echo "  no security updates waiting, according to the package manager"
+    echo "  no security updates waiting ($(awk -F'\t' '$1=="STAT"{print $4; exit}' <<< "$out"))"
   fi
+  printf '%s\n' "$out" | awk -F'\t' '$1=="NOTE"{print "  " $2}'
+}
+
+# stdin: system advisory lines. One copy-paste command; zypper names patches, not packages, so it has its own
+_system_fix() {
+  awk -F'\t' '$1=="FIND" && $3 ~ /^[A-Za-z0-9][A-Za-z0-9+._-]*$/ {
+      if ($8=="apk" || $8=="dnf" || $8=="yum") { tool=$8; if (!seen[$3]++) names = names " " $3 } }
+    END { if (tool=="apk") print "sudo apk update && sudo apk upgrade" names
+          else if (tool != "") print "sudo " tool " upgrade" names }'
 }
 
 check_vulnerabilities() {
@@ -1203,15 +1255,14 @@ check_vulnerabilities() {
   cache_after=$(stat -c %Y "$VULN_CACHE" 2>/dev/null || echo 0)
   if [ -s "$DIR/vuln-error-state.txt" ]; then _cve_history os --not-checked
   elif [ "$cache_after" != "$cache_before" ]; then
-    # only the first 1000 packages are asked about: past that, nothing is called gone
-    if [ "$(dpkg-query -W -f='.\n' 2>/dev/null | grep -c .)" -gt 1000 ]; then _cve_history os --partial; else _cve_history os; fi
+    _cve_history os
   fi
   [ "$cache_after" != "$cache_before" ] || return
   [ -n "$findings" ] || return
   local pkg_count cve_total
   pkg_count=$(echo "$findings" | grep -c .)
-  cve_total=$(echo "$findings" | awk -F': ' '{n=split($2,a,","); t+=n} END{print t+0}')
-  alert "$pkg_count installed package(s) have known vulnerabilities ($cve_total total CVE/USN ID(s)) - see 'vorwatch report' for the list, or https://osv.dev"
+  cve_total=$(echo "$findings" | _distinct_ids)
+  alert "$pkg_count installed package(s) have known vulnerabilities ($cve_total distinct CVE/USN ID(s)) - see 'vorwatch report' for the list, or https://osv.dev"
 
   fetch_kev
   local kev_hits kev_count
@@ -1373,14 +1424,14 @@ compare_state() {
 check_persistence() {
   local now
   # shellcheck disable=SC2086
-  now=$( { sudo -n find $PERSIST_PATHS -maxdepth 2 -type f -exec sha256sum {} + 2>/dev/null || find $PERSIST_PATHS -maxdepth 2 -type f -exec sha256sum {} + 2>/dev/null; } | sort -k2 )
+  now=$(sudo -n find $PERSIST_PATHS -maxdepth 2 -type f -exec sha256sum {} + 2>/dev/null | sort -k2)
   compare_state "$PERSIST_STATE" "$now" "PERSISTENCE-WATCH: new or changed start-up file (cron, service or SSH key) -"
 }
 
 check_suid() {
   local now
   # shellcheck disable=SC2086
-  now=$( { sudo -n find $SUID_ROOTS -xdev -type f -perm -4000 2>/dev/null || find $SUID_ROOTS -xdev -type f -perm -4000 2>/dev/null; } | sort )
+  now=$(sudo -n find $SUID_ROOTS -xdev -type f -perm -4000 2>/dev/null | sort)
   compare_state "$SUID_STATE" "$now" "SUID-WATCH: new setuid program -"
 }
 
@@ -1533,14 +1584,16 @@ check_libraries() {
       grep -qxF "$line" "$LIB_ERRSTATE" 2>/dev/null || alert "LIB-SCAN-ERROR: $line (library vulnerabilities were NOT checked)"
     done <<< "$err"
     printf '%s\n' "$err" > "$LIB_ERRSTATE"
-    _cve_history libs --not-checked
-    return 0
+    # "complete": the scan got to the end, so what it did find is kept and alerted
+    if ! grep -qx $'OK\tcomplete' <<< "$out"; then _cve_history libs --not-checked; return 0; fi
+  else
+    : > "$LIB_ERRSTATE"
   fi
-  : > "$LIB_ERRSTATE"
   printf '%s\n' "$out" | awk -F'\t' '$1=="GAP"{print "not checked: "$2}' > "$DIR/libs-gaps.txt"
   printf '%s\n' "$out" | awk -F'\t' '$1=="STAT"{print $2": "$3" packages from "$4}' > "$LIB_STATS"
   printf '%s\n' "$out" | awk -F'\t' '$1=="FIND"' > "$LIB_FINDINGS"
-  printf '%s\n' "$out" | _cve_history libs
+  if [ -n "$err" ]; then printf '%s\n' "$out" | _cve_history libs --partial
+  else printf '%s\n' "$out" | _cve_history libs; fi
   min=$(_sev_rank "$LIB_MIN_SEVERITY")
   touch "$LIB_STATE"
   while IFS=$'\t' read -r _ eco name ver id sev fix where cves; do
@@ -1580,7 +1633,7 @@ report_libraries_text() {
         lib_kev_lines < "$LIB_FINDINGS" | awk -F'\t' '{printf "  EXPLOITED IN THE WILD: %s %s %s  %s fix: %s\n", $2, $3, $4, $10, $7}'
       else echo "  $(kev_note)"; fi
     fi
-    echo "  Worst first (CRITICAL, then HIGH):"
+    grep -qE $'\t(CRITICAL|HIGH)\t' "$LIB_FINDINGS" && echo "  Worst first (CRITICAL, then HIGH):"
     awk -F'\t' '$6=="CRITICAL"{print "1\t"$0} $6=="HIGH"{print "2\t"$0}' "$LIB_FINDINGS" | sort -s -k1,1 | head -n "${VORWATCH_LIB_REPORT_MAX:-15}" \
       | awk -F'\t' '{printf "    %s %s %s  %s (%s) fix: %s\n", $3, $4, $5, $6, $7, $8}'
     echo "  Full list: vorwatch libs"
@@ -1598,7 +1651,12 @@ cmd_libs() {
   _gate library-cve || { echo "not run: library lookups are switched off or offline mode is on (see: vorwatch cloud list)"; return 2; }
   echo "Scanning libraries (npm lockfiles, global npm, Python) against OSV.dev ..."
   out=$(scan_libraries)
-  if grep -q '^ERR' <<< "$out"; then printf '%s\n' "$out" | awk -F'\t' '$1=="ERR"{print "ERROR: "$2}'; return 1; fi
+  local partial=0
+  if grep -q '^ERR' <<< "$out"; then
+    printf '%s\n' "$out" | awk -F'\t' '$1=="ERR"{print "ERROR: "$2}'
+    grep -qx $'OK\tcomplete' <<< "$out" || return 1
+    partial=1; echo "Some things were not checked (above). The rest is listed below."
+  fi
   printf '%s\n' "$out" | awk -F'\t' '$1=="STAT"{print "scanned "$2": "$3" packages from "$4} $1=="GAP"{print "NOT CHECKED: "$2}'
   printf '%s\n' "$out" | awk -F'\t' '$1=="FIND"{r=($6=="CRITICAL"?1:($6=="HIGH"?2:($6=="MODERATE"||$6=="MEDIUM"?4:($6=="LOW"?5:3)))); print r"\t"$0}' | sort -s -t$'\t' -k1,1n \
     | awk -F'\t' '{printf "%-9s %s %s %s  %s  fix: %s  (%s)\n", $7, $3, $4, $5, $6, $8, $9}'
@@ -1796,10 +1854,20 @@ check_app() {
     else more=$((more + 1)); fi
   done < <(_set_aside "$(printf '%s\n' "$out" | awk -F'\t' '$1=="FIND"')" | awk -F'\t' '$1=="FIND"')
   [ "$more" -gt 0 ] && alert "APP-WATCH: $more more finding(s) not listed - run 'vorwatch app'"
-  # a partial scan keeps what it already reported; a complete one forgets what is fixed
-  [ -n "$err" ] && cat "$APP_STATE" >> "$APP_STATE.new"
+  # what a check with a problem reported before is kept; the rest forgets what is fixed, so a return alerts again.
+  # A scan that did not finish keeps everything.
+  if [ -n "$err" ]; then
+    if ! grep -q '^STAT' <<< "$out" || grep -qE '^(app|self-test): |time limit' <<< "$err"; then cat "$APP_STATE" >> "$APP_STATE.new"
+    else _keep_checks "APP-WATCH" "$(awk -F': ' '{print $1}' <<< "$err")" < "$APP_STATE" >> "$APP_STATE.new"; fi
+  fi
   sort -u "$APP_STATE.new" > "$APP_STATE"; rm -f "$APP_STATE.new"
   return 0
+}
+
+# stdin: "TAG: check - ..." lines; prints those whose check is in the list (one name a line)
+_keep_checks() {
+  CHECKS="$2" awk -v tag="$1: " 'BEGIN{n=split(ENVIRON["CHECKS"],c,"\n"); for(i=1;i<=n;i++) bad[c[i]]=1}
+    index($0,tag)==1{r=substr($0,length(tag)+1); sub(/ - .*/,"",r); if(r in bad) print}'
 }
 
 _save_app() {   # <scan lines>: what report, triage, evidence, confirm and MCP read
@@ -1891,16 +1959,17 @@ _extra_one() {   # <group> <helper> [arguments]
   local group="$1" name="$2" bin out rc limit=(); shift 2
   bin=$(_helper_bin "$name")
   if [ -z "$bin" ] || ! command -v python3 >/dev/null 2>&1; then
-    printf '%s\terror\t%s\n' "$group" "$name or python3 is missing" >> "$EXTRA_STATS.new"; return
+    printf '%s\terror\t%s\n' "$group" "$name or python3 is missing" >> "$EXTRA_STATS.new"; echo '*' >> "$DIR/extra-failed.txt"; return
   fi
   command -v timeout >/dev/null 2>&1 && limit=(timeout "$EXTRA_TIMEOUT")
   out=$(VORWATCH_SYS_ROOT="${SYS_ROOT:-${VORWATCH_SYS_ROOT:-}}" _with_conf ${limit[@]+"${limit[@]}"} python3 -I "$bin" "$@" 2>/dev/null); rc=$?
   printf '%s\n' "$out" | awk -F'\t' -v g="$group" -v OFS='\t' '$1=="FIND"{if ($8 ~ /^extra tier/) print g,$2,$3,$4,$5,$6,$7,$8; else print g,$2,$3,$4,$5,$6,$7}' >> "$EXTRA_FINDINGS.new"
   printf '%s\n' "$out" | awk -F'\t' -v g="$group" -v OFS='\t' '$1=="STAT"{print g,($2 ~ /^not (run|checked)/ ? "off" : "ran"),$2} $1=="ERR"{print g,"error",$3}' >> "$EXTRA_STATS.new"
   printf '%s\n' "$out" | grep '^LIVE' >> "$EXTRA_RAW.new"
+  printf '%s\n' "$out" | awk -F'\t' '$1=="ERR"{print $2}' >> "$DIR/extra-failed.txt"
   # silence is not a clean result
   if [ "$rc" -ne 0 ] || ! grep -q '^OK' <<< "$out"; then
-    printf '%s\terror\t%s\n' "$group" "$name did not finish (exit code $rc)" >> "$EXTRA_STATS.new"
+    printf '%s\terror\t%s\n' "$group" "$name did not finish (exit code $rc)" >> "$EXTRA_STATS.new"; echo '*' >> "$DIR/extra-failed.txt"
   fi
 }
 
@@ -1917,7 +1986,7 @@ _verify_list() {   # your own list of files and their checksums or signatures (v
 
 scan_extra() {
   local tmp
-  : > "$EXTRA_FINDINGS.new"; : > "$EXTRA_STATS.new"; : > "$EXTRA_RAW.new"
+  : > "$EXTRA_FINDINGS.new"; : > "$EXTRA_STATS.new"; : > "$EXTRA_RAW.new"; : > "$DIR/extra-failed.txt"
   _extra_one config vorwatch-confscan
   _extra_one repo vorwatch-cicheck
   _extra_one crypto vorwatch-quantum
@@ -2035,7 +2104,9 @@ check_extra() {
   [ "$high" -gt 0 ] && alert "POSTURE-WATCH: first posture check by $VERSION recorded $high high finding(s) - run 'vorwatch posture'"
   echo "$VERSION" > "$DIR/extra-version"
   [ "$more" -gt 0 ] && alert "POSTURE-WATCH: $more more finding(s) not listed - run 'vorwatch posture'"
-  grep -q $'\terror\t' "$EXTRA_STATS" && cat "$EXTRA_STATE" >> "$EXTRA_STATE.new"
+  # keep old entries only for checks that had a problem; a helper that did not finish ('*') keeps them all
+  if grep -qxF '*' "$DIR/extra-failed.txt" 2>/dev/null; then cat "$EXTRA_STATE" >> "$EXTRA_STATE.new"
+  else _keep_checks "POSTURE-WATCH" "$(cat "$DIR/extra-failed.txt" 2>/dev/null)" < "$EXTRA_STATE" >> "$EXTRA_STATE.new"; fi
   sort -u "$EXTRA_STATE.new" > "$EXTRA_STATE"; rm -f "$EXTRA_STATE.new"
   return 0
 }
@@ -2219,7 +2290,7 @@ check_perms() {
   if [ -f "$stamp" ] && [ -z "$(find "$stamp" -mmin +$((PERMS_HOURS * 60)) 2>/dev/null)" ]; then return 0; fi
   touch "$stamp"
   for d in $PERMS_SKIP; do skip+=( -path "$d" -o ); done
-  now=$( { timeout 300 sudo -n find / -xdev \( "${skip[@]}" -false \) -prune -o ! -type l \( -type f -perm -0002 -o -type d -perm -0002 ! -perm -1000 -o -nouser -o -nogroup \) -print 2>/dev/null; } | sort )
+  now=$( { sudo -n timeout 300 find / -xdev \( "${skip[@]}" -false \) -prune -o ! -type l \( -type f -perm -0002 -o -type d -perm -0002 ! -perm -1000 -o -nouser -o -nogroup \) -print 2>/dev/null; } | sort )
   compare_state "$DIR/perms-state.txt" "$now" "PERMS-WATCH: world-writable or ownerless -"
 }
 
@@ -2266,11 +2337,15 @@ check_exposure() {
 }
 
 check_disk_space() {
-  local pct mount
+  # one alert when a disk fills up; again only after it has been back under the limit
+  local pct mount full="" state="$DIR/disk-state.txt"
   while read -r pct mount; do
     pct="${pct%\%}"
-    [[ "$pct" =~ ^[0-9]+$ ]] && [ "$pct" -ge "$DISK_WARN_PCT" ] && alert "DISK-WATCH: $mount is ${pct}% full - logs and backups may start failing"
+    [[ "$pct" =~ ^[0-9]+$ ]] && [ "$pct" -ge "$DISK_WARN_PCT" ] || continue
+    full+="$mount"$'\n'
+    grep -qxF -- "$mount" "$state" 2>/dev/null || alert "DISK-WATCH: $mount is ${pct}% full - logs and backups may start failing"
   done < <(df -P -x tmpfs -x devtmpfs -x squashfs -x overlay 2>/dev/null | awk 'NR>1{print $5, $6}')
+  printf '%s' "$full" > "$state"
   return 0
 }
 # --- end persistence watch ---
@@ -2299,9 +2374,14 @@ _ssh_findings() {
   awk '{k=tolower($1); v=tolower($2)}
     k=="permitemptypasswords" && v=="yes" {print "SSH allows empty passwords (set PermitEmptyPasswords no)"}
     k=="permitrootlogin" && v=="yes" {print "SSH allows root login with a password (set PermitRootLogin no)"}
+    k=="passwordauthentication" {pw=v} k=="kbdinteractiveauthentication" {kbd=v} k=="usepam" {pam=v}
+    k=="authenticationmethods" {for (i=2; i<=NF; i++) {m=tolower($i); if (m!="any" && m !~ /publickey/) other=1; if (m!="any") set=1}}
     k=="x11forwarding" && v=="yes" {print "SSH X11 forwarding is on (set X11Forwarding no)"}
     k=="maxauthtries" && v+0>6 {print "SSH MaxAuthTries is " v " (set 6 or less)"}
-    (k=="ciphers" || k=="macs") && v ~ /(3des|arcfour|-cbc|hmac-md5)/ {print "SSH offers weak " k " (remove 3des, arcfour, cbc and md5)"}' <<< "$conf"
+    (k=="ciphers" || k=="macs") && v ~ /(3des|arcfour|-cbc|hmac-md5)/ {print "SSH offers weak " k " (remove 3des, arcfour, cbc and md5)"}
+    END { if (set && !other) exit   # every way in needs a key as well
+      if (pw=="yes") print "SSH password sign-in is enabled (sign in with keys, then set PasswordAuthentication no)"
+      else if (kbd=="yes" && pam=="yes" && !set) print "SSH password sign-in may be enabled through keyboard-interactive (set KbdInteractiveAuthentication no)" }' <<< "$conf"
 }
 
 _sysctl_is() {   # <key path> <wanted: space separated> <message>; a missing key is skipped
@@ -2404,6 +2484,9 @@ notify_more() {
   if [ -n "$bin" ]; then printf '%s' "$RUN_ALERTS" | _with_conf python3 -I "$bin" >/dev/null 2>>"$DIR/cron.log" || true; fi
   # Discord, Teams, ntfy, PagerDuty: every channel is off until turned on
   bin=$(_helper_bin vorwatch-notify-chat)
+  if [ -n "$bin" ]; then printf '%s' "$RUN_ALERTS" | _with_conf python3 -I "$bin" >/dev/null 2>>"$DIR/cron.log" || true; fi
+  # signed webhook, Google Chat, Jira and GitHub issues: every channel is off until turned on
+  bin=$(_helper_bin vorwatch-notify-more)
   if [ -n "$bin" ]; then printf '%s' "$RUN_ALERTS" | _with_conf python3 -I "$bin" >/dev/null 2>>"$DIR/cron.log" || true; fi
   bin=$(_helper_bin vorwatch-export)
   if [ -n "${VORWATCH_SYSLOG_ADDR:-}" ] && [ -n "$bin" ]; then
@@ -2534,8 +2617,27 @@ check_health() {
   compare_state "$DIR/health-state.txt" "$now" "HEALTH-WATCH:"
 }
 
+# your own declarative checks (vorwatch checks). A new add-on reports what is already there, once.
+check_addons() {
+  local d="${VORWATCH_CHECKS_DIR:-/etc/vorwatch/checks.d}" out state="$DIR/addon-state.txt"
+  [ -d "$d" ] || return 0
+  out=$(cmd_helper vorwatch-checks run 2>/dev/null)
+  [ -f "$state" ] || : > "$state"
+  compare_state "$state" "$(awk -F'\t' '$1=="FIND" {print "[" $2 "] " $4 ": " $5 " (fix: " $6 ")"} $1=="ERR" {print "not checked: " $2 ": " $3}' <<< "$out" | LC_ALL=C sort)" "ADDON-WATCH:"
+}
+
 cmd_check() {
   RUN_ALERTS=""
+  case "${1:-}" in
+    "") ;;
+    --now) rm -f "$DIR/app-stamp" "$DIR/libs-stamp" "$DIR/software-stamp" "$DIR/extra-stamp" "$DIR/perms-stamp" \
+             "$DIR/nodewatch-stamp" "$DIR/pkgverify-stamp" ;;
+    *) echo "usage: vorwatch check [--now]" >&2; return 2 ;;
+  esac
+  # someone at a terminal is told what is happening; cron's log stays as it was
+  [ -t 1 ] && echo "Checking. A first run, or --now, can take a minute or more ..."
+  local before=0
+  [ -f "$LOG" ] && before=$(wc -l < "$LOG")
   refresh_blocklist
   refresh_crowdsec_blocklist
   refresh_trusted_cidrs
@@ -2581,6 +2683,7 @@ cmd_check() {
   check_process_files
   check_health
   check_inventory
+  check_addons
   check_rules
   check_hidden
   check_file_tree
@@ -2590,6 +2693,11 @@ cmd_check() {
   check_urgent_and_notify
   run_schedules
   touch "$DIR/last-check"   # read by vorwatch-check and vorwatch-exporter
+  if [ -t 1 ]; then
+    local after=0
+    [ -f "$LOG" ] && after=$(wc -l < "$LOG")
+    ok "Check finished: $(( after - before )) new alert(s). Read the results: sudo vorwatch report"
+  fi
   return 0
 }
 
@@ -2681,7 +2789,8 @@ scan_vulnerabilities() {
   now=$(date +%s)
   if [ -f "$VULN_CACHE" ]; then
     cache_ts=$(head -1 "$VULN_CACHE" 2>/dev/null | awk '{print $4}')
-    if [ -n "$cache_ts" ]; then
+    # an answer cached before the lookup went by source package is not reused
+    if [ -n "$cache_ts" ] && head -1 "$VULN_CACHE" | grep -q ' by-source$'; then
       age_h=$(( (now - cache_ts) / 3600 ))
       if [ "$age_h" -lt "$VULN_CACHE_TTL_HOURS" ]; then
         tail -n +2 "$VULN_CACHE" 2>/dev/null
@@ -2696,7 +2805,10 @@ scan_vulnerabilities() {
 
   local pkg_list
   if command -v dpkg-query >/dev/null 2>&1; then
-    pkg_list=$(dpkg-query -W -f='${Package}\t${Version}\n' 2>/dev/null)
+    # Debian and Ubuntu advisories are filed under the source package, so that is asked too.
+    # Removed packages that only left their settings behind are skipped.
+    pkg_list=$(dpkg-query -W -f='${db:Status-Abbrev}\t${Package}\t${Version}\t${source:Package}\t${source:Version}\n' 2>/dev/null |
+      awk -F'\t' -v OFS='\t' 'substr($1,2,1)!~/^[nc]$/{print $2,$3,$4,$5}')
   elif command -v rpm >/dev/null 2>&1; then
     pkg_list=$(rpm -qa --queryformat '%{NAME}\t%{VERSION}-%{RELEASE}\n' 2>/dev/null)
   else
@@ -2711,13 +2823,19 @@ scan_vulnerabilities() {
   findings=$(echo "$pkg_list" | python3 -I -c '
 import sys, json, urllib.request
 
-pkgs = []
+installed = {}   # (name to ask about, version) -> the installed packages built from it
 for line in sys.stdin:
-    line = line.rstrip("\n")
-    if not line or "\t" not in line:
+    cols = line.rstrip("\n").split("\t")
+    if len(cols) < 2:
         continue
-    name, version = line.split("\t", 1)
-    pkgs.append((name, version))
+    name, version = cols[0], cols[1]
+    source, asked = (cols[2], cols[3]) if len(cols) == 4 and cols[2] and cols[3] else (name, version)
+    if source.startswith("linux-signed"):   # signed kernel images are listed under the kernel source itself
+        source, asked = "linux" + source[len("linux-signed"):], version
+        if source.split("-")[-1] in ("amd64", "arm64", "i386"):
+            source = "linux"
+    installed.setdefault((source, asked), {})[(name, version)] = None
+pkgs = list(installed)
 
 osrelease = {}
 try:
@@ -2733,39 +2851,61 @@ os_id = osrelease.get("ID", "")
 os_ver = osrelease.get("VERSION_ID", "")
 eco_map = {"ubuntu": "Ubuntu:" + os_ver, "debian": "Debian:" + os_ver, "alpine": "Alpine:v" + os_ver}
 ecosystem = eco_map.get(os_id)
-if not ecosystem or not pkgs:
+if not ecosystem or not os_ver or not pkgs:   # no release number: nothing can be matched
     sys.exit(3)
 
-pkgs = pkgs[:1000]
-queries = [{"package": {"name": n, "ecosystem": ecosystem}, "version": v} for n, v in pkgs]
-
+found = {}
+todo = [(i, None) for i in range(len(pkgs))]
 try:
-    req = urllib.request.Request(
-        "https://api.osv.dev/v1/querybatch",
-        data=json.dumps({"queries": queries}).encode(),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=25) as resp:
-        data = json.loads(resp.read().decode())
+    for _ in range(10):   # OSV pages long answers
+        later = []
+        for start in range(0, len(todo), 500):
+            chunk = todo[start:start + 500]
+            queries = []
+            for i, token in chunk:
+                q = {"package": {"name": pkgs[i][0], "ecosystem": ecosystem}, "version": pkgs[i][1]}
+                if token:
+                    q["page_token"] = token
+                queries.append(q)
+            req = urllib.request.Request(
+                "https://api.osv.dev/v1/querybatch",
+                data=json.dumps({"queries": queries}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                results = json.loads(resp.read().decode()).get("results", [])
+            if len(results) != len(chunk):
+                sys.exit(4)
+            for (i, _t), result in zip(chunk, results):
+                found.setdefault(i, []).extend(v.get("id", "?") for v in (result or {}).get("vulns", []))
+                if (result or {}).get("next_page_token"):
+                    later.append((i, result["next_page_token"]))
+        todo = later
+        if not todo:
+            break
 except Exception:
     sys.exit(4)
 
-results = data.get("results", [])
-for (name, version), result in zip(pkgs, results):
-    vulns = (result or {}).get("vulns", [])
-    if vulns:
-        ids = ",".join(v.get("id", "?") for v in vulns)
-        print(name + " " + version + ": " + ids)
+lines = {}
+for i, key in enumerate(pkgs):
+    if found.get(i):
+        for binary in installed[key]:
+            lines.setdefault(binary, {}).update(dict.fromkeys(found[i]))
+for (name, version), ids in sorted(lines.items()):
+    print(name + " " + version + ": " + ",".join(ids))
+if todo:
+    sys.exit(5)
 ' 2>/dev/null)
   case $? in
     0) : > "$errfile" ;;
+    5) echo "some advisory lists were too long and are incomplete" > "$errfile" ;;
     3) echo "this system has no OSV.dev package list, so OS packages were not checked" > "$errfile"; return ;;
     *) echo "OSV.dev could not be reached, so OS packages were not checked" > "$errfile"; tail -n +2 "$VULN_CACHE" 2>/dev/null; return ;;
   esac
 
   {
-    echo "# cached at $now"
+    echo "# cached at $now by-source"
     echo "$findings"
   } > "$VULN_CACHE"
 
@@ -2899,7 +3039,7 @@ report_nginx_text() {
   echo "  Top 5 source IPs by request count (risk 1-5, 5=critical, via AbuseIPDB):"
   local exclude_filter="cat"
   if [ -n "$REPORT_EXCLUDE_IPS" ]; then
-    exclude_filter="grep -vFf <(echo \"$REPORT_EXCLUDE_IPS\" | tr ',' '\n')"
+    exclude_filter='grep -vFf <(printf "%s\n" "$REPORT_EXCLUDE_IPS" | tr "," "\n")'
   fi
   awk '{print $1}' "$NGINX_ACCESS_LOG" 2>/dev/null | eval "$exclude_filter" | sort | uniq -c | sort -rn | head -5 | \
   while read -r count ip; do
@@ -2925,6 +3065,25 @@ report_nginx_text() {
   echo
 }
 
+# stdin: "name version: ids" lines
+_distinct_ids() {
+  awk -F': ' '{n=split($2,a,","); for(i=1;i<=n;i++) if(!(a[i] in s)){s[a[i]]=1; t++}} END{print t+0}'
+}
+
+# packages of one version with the same advisories share a line: "libssl3, openssl 3.0.2: ids"
+_group_findings() {
+  awk -F': ' '{split($1,f," "); k=f[2] SUBSEP $2
+    if(k in names) names[k]=names[k] ", " f[1]; else {names[k]=f[1]; order[++n]=k}}
+    END{for(i=1;i<=n;i++){split(order[i],p,SUBSEP); print names[order[i]] " " p[1] ": " p[2]}}'
+}
+
+# stdin: "name version: ids" lines. One copy-paste command for Debian and Ubuntu; a name that is not a plain package name is left out
+_apt_fix() {
+  local names
+  names=$(awk '$1 ~ /^[a-z0-9][a-z0-9+.-]*$/ && !seen[$1]++ {printf " %s", $1}')
+  [ -n "$names" ] && echo "sudo apt-get update && sudo apt-get install --only-upgrade$names"
+}
+
 report_vulnerabilities_text() {
   [ "$VULN_SCAN" = "true" ] || return
   if ! _dpkg_scanned; then
@@ -2938,11 +3097,12 @@ report_vulnerabilities_text() {
   [ -s "$DIR/vuln-error-state.txt" ] && sed 's/^/  NOT CHECKED - /' "$DIR/vuln-error-state.txt"
   if [ -n "$findings" ]; then
     pkg_count=$(echo "$findings" | grep -c .)
-    cve_total=$(echo "$findings" | awk -F': ' '{n=split($2,a,","); t+=n} END{print t+0}')
-    echo "  $pkg_count package(s), $cve_total total CVE/USN ID(s) found (via OSV.dev, filtered to packages with an apt upgrade available)"
+    cve_total=$(echo "$findings" | _distinct_ids)
+    echo "  $pkg_count package(s), $cve_total distinct CVE/USN ID(s) found (via OSV.dev, filtered to packages with an apt upgrade available)"
     shown="${VORWATCH_VULN_REPORT_MAX:-15}"
     local ids_shown="${VORWATCH_VULN_IDS_PER_PKG:-8}"
-    echo "$findings" \
+    local grouped; grouped=$(echo "$findings" | _group_findings)
+    echo "$grouped" \
       | awk -F': ' '{n=split($2,a,","); print n"\t"$0}' \
       | sort -t$'\t' -k1,1 -rn \
       | cut -f2- \
@@ -2956,10 +3116,16 @@ report_vulnerabilities_text() {
             print line
           }' \
       | sed 's/^/  /'
-    if [ "$pkg_count" -gt "$shown" ]; then
-      echo "  ... and $(( pkg_count - shown )) more package(s) not shown (see $VULN_CACHE for the full list)"
+    local groups; groups=$(echo "$grouped" | grep -c .)
+    if [ "$groups" -gt "$shown" ]; then
+      echo "  ... and $(( groups - shown )) more line(s) not shown (see $VULN_CACHE for the full list)"
     fi
     echo "  Look up any ID at: https://osv.dev/vulnerability/<ID>"
+    local apt_cmd; apt_cmd=$(echo "$findings" | _apt_fix)
+    if [ -n "$apt_cmd" ]; then
+      echo "  To upgrade them (copy and run; Vorwatch never runs it):"
+      echo "    $apt_cmd"
+    fi
 
     fetch_kev
     local kev_hits kev_count
@@ -3011,6 +3177,9 @@ _gaps() {   # one line for each lookup that failed or has not run
   local bin; bin=$(_helper_bin vorwatch-gcommon)
   [ -n "$bin" ] || { echo "the vorwatch-gcommon helper is missing"; return; }
   _with_conf python3 -I "$bin" gaps "$DIR" 2>/dev/null || echo "the list of checks that did not run could not be made"
+  command -v ss >/dev/null 2>&1 || echo "ss is not installed (package iproute2), so listening ports and outbound connections are not checked"
+  command -v ps >/dev/null 2>&1 || echo "ps is not installed (package procps), so running programs are not checked"
+  command -v curl >/dev/null 2>&1 || echo "curl is not installed, so the blocklist, the exploited-CVE list and email are not available"
 }
 
 cmd_report() {
@@ -3073,6 +3242,10 @@ cmd_report() {
     printf '    "blocklist_entries": %d,\n' "$blocklist_entries"
     printf '    "known_outbound_ips": %d\n' "$known_ips"
     printf '  },\n'
+    _open_counts
+    printf '  "open": {"application": %s, "libraries": %s, "libraries_critical_high": %s, "system_packages": %s, "software": %s, "posture": %s, "server": %s},\n' \
+      "${OPEN_APP/#-/null}" "${OPEN_LIBS/#-/null}" "${OPEN_LIBS_HIGH/#-/null}" "${OPEN_OS/#-/null}" "${OPEN_SOFTWARE/#-/null}" "${OPEN_POSTURE/#-/null}" "${OPEN_HOST/#-/null}"
+    printf '  "summary_counts": "alerts logged in the range; open items are under open",\n'
     printf '  "summary": {\n'
     printf '    "total_alerts": %d,\n' "$total"
     printf '    "new_listening_ports": %d,\n' "$new_ports"
@@ -3135,8 +3308,9 @@ cmd_report() {
     fi
     echo
 
-    echo "${C_CYAN}-- Alert Summary ($range) --${C_RESET}"
-    echo "  Total alerts:           $total"
+    report_open_text
+    echo "${C_CYAN}-- Alerts Logged ($range): messages sent in this range, not what is open --${C_RESET}"
+    echo "  Total alerts logged:    $total"
     echo "  New listening ports:    ${n[1]}"
     echo "  Critical file changed:  ${n[15]}"
     echo "  First-seen outbound IP: ${n[2]}"
@@ -3170,11 +3344,26 @@ cmd_report() {
 
     echo "${C_CYAN}-- Host Checks (open now, as of the last check) --${C_RESET}"
     local pair f
-    for pair in "Hardening:hardening-state.txt" "Programs:proc-state.txt" "Health:health-state.txt"; do
+    for pair in "Hardening:hardening-state.txt" "Programs:proc-state.txt" "Health:health-state.txt" "Add-on checks:addon-state.txt"; do
       f="$DIR/${pair#*:}"
-      if [ ! -f "$f" ]; then echo "  ${pair%%:*}: not checked yet"
+      if [ ! -f "$f" ]; then case "$pair" in Add-on*) ;; *) echo "  ${pair%%:*}: not checked yet" ;; esac
       elif grep -qv "^Sudo rule file" "$f" && grep -q . "$f"; then echo "  ${pair%%:*}:"; grep -v "^Sudo rule file" "$f" | sed "s/^/    /"
       else echo "  ${pair%%:*}: nothing found"; fi
+    done
+    local state_line count
+    for pair in "Files:perms-state.txt" "Open ports:exposure-state.txt"; do
+      f="$DIR/${pair#*:}"
+      [ -f "$f" ] || continue
+      count=$(grep -c . "$f")
+      if [ "$count" -eq 0 ]; then echo "  ${pair%%:*}: nothing found"; continue; fi
+      echo "  ${pair%%:*}:"
+      while IFS= read -r state_line; do
+        case "$pair" in
+          Files:*) echo "    world-writable or ownerless: $state_line (chmod o-w, or chown it to a real user)" ;;
+          *) echo "    $state_line" ;;
+        esac
+      done < <(grep . "$f" | head -20)
+      [ "$count" -gt 20 ] && echo "    and $((count - 20)) more in $f"
     done
     echo
 
@@ -3215,6 +3404,7 @@ cmd_report() {
     fi
     echo
 
+    report_next_steps
     echo "${C_BOLD}============================================================${C_RESET}"
   }
 
@@ -3235,6 +3425,65 @@ cmd_report() {
   return 0
 }
 
+# What is open now, as of the last checks, without what you set aside. "-" means never checked, never zero.
+# Sets OPEN_APP OPEN_LIBS OPEN_LIBS_HIGH OPEN_OS OPEN_SOFTWARE OPEN_POSTURE OPEN_HOST
+_open_counts() {
+  local f kept
+  OPEN_APP=- OPEN_LIBS=- OPEN_LIBS_HIGH=- OPEN_OS=- OPEN_SOFTWARE=- OPEN_POSTURE=- OPEN_HOST=-
+  # four lines each
+  { [ -s "$APP_FINDINGS" ] || [ -f "$APP_STATS" ]; } && OPEN_APP=$(grep ' APP-WATCH: ' "$APP_FINDINGS" | _mark_aside | grep -vc '  \[set aside\]$')
+  if [ -f "$LIB_STATS" ] || [ -s "$LIB_FINDINGS" ]; then
+    kept=""; [ -s "$LIB_FINDINGS" ] && kept=$(_set_aside "$(cat "$LIB_FINDINGS")")
+    OPEN_LIBS=$(grep -c '^FIND' <<< "$kept")
+    OPEN_LIBS_HIGH=$(awk -F'\t' '$6=="CRITICAL"||$6=="HIGH"{c++} END{print c+0}' <<< "$kept")
+  fi
+  if _dpkg_scanned; then
+    [ -f "$VULN_CACHE" ] && OPEN_OS=$(tail -n +2 "$VULN_CACHE" | filter_upgradable | grep -c .)
+  else
+    [ -f "$SYSADV" ] && OPEN_OS=$(grep -c '^FIND' "$SYSADV")
+  fi
+  [ -f "$SW_STATS" ] && OPEN_SOFTWARE=$(cat "$SW_FINDINGS" 2>/dev/null | grep -c .)
+  [ -f "$EXTRA_STATS" ] && OPEN_POSTURE=$(_set_aside "$(awk -F'\t' -v OFS='\t' '$8 !~ /^extra tier/{print "FIND",$2,$3,$4,$5,$6,$7}' "$EXTRA_FINDINGS" 2>/dev/null)" | grep -c '^FIND')
+  for f in hardening-state.txt proc-state.txt health-state.txt perms-state.txt exposure-state.txt addon-state.txt; do
+    [ -f "$DIR/$f" ] || continue
+    [ "$OPEN_HOST" = "-" ] && OPEN_HOST=0
+    OPEN_HOST=$(( OPEN_HOST + $(grep -v "^Sudo rule file" "$DIR/$f" | grep -c .) ))
+  done
+}
+
+_open_row() {   # <label> <count> <error file or "">
+  local n="$2"
+  [ "$n" = "-" ] && n="not checked yet"
+  [ -n "$3" ] && [ -s "$3" ] && n="$n (check incomplete, see below)"
+  printf '  %-26s %s\n' "$1:" "$n"
+}
+
+report_open_text() {
+  _open_counts
+  echo "${C_CYAN}-- Open Now (still needs action, as of the last checks) --${C_RESET}"
+  _open_row "Application findings" "$OPEN_APP" "$APP_ERRSTATE"
+  _open_row "Library vulnerabilities" "$OPEN_LIBS" "$LIB_ERRSTATE"
+  _open_row "  of those critical or high" "$OPEN_LIBS_HIGH" ""
+  if _dpkg_scanned; then _open_row "Packages to upgrade" "$OPEN_OS" "$DIR/vuln-error-state.txt"
+  else _open_row "System advisories" "$OPEN_OS" ""; fi
+  _open_row "Software and images" "$OPEN_SOFTWARE" "$SW_ERRSTATE"
+  _open_row "Posture findings" "$OPEN_POSTURE" ""
+  _open_row "Server settings and state" "$OPEN_HOST" ""
+  echo
+}
+
+# the last block of the text report: what is open, and how to see that a fix worked
+report_next_steps() {
+  _open_counts
+  local app="${OPEN_APP/#-/0}" libs="${OPEN_LIBS_HIGH/#-/0}" host="${OPEN_HOST/#-/0}"
+  echo "${C_CYAN}-- What To Do Next --${C_RESET}"
+  echo "  Open now: $app application, $libs library (critical or high), $host server settings and files."
+  echo "  1. Read each section above; it says how to fix what it lists. Upgrade commands: vorwatch fix"
+  echo "  2. Then check again now: sudo vorwatch check --now   (a plain check repeats the daily scans once a day)"
+  echo "  3. Read the result: sudo vorwatch report"
+  echo
+}
+
 cmd_status() {
   echo "${C_BOLD}Vörwatch v$VERSION${C_RESET} — status"
   echo
@@ -3253,7 +3502,7 @@ cmd_status() {
     local age_h=$(( ($(date +%s) - $(stat -c %Y "$BLOCKLIST")) / 3600 ))
     if [ "$age_h" -lt 25 ]; then ok "Blocklist fresh (${age_h}h old, $(wc -l < "$BLOCKLIST") entries, CIDR-aware matching)"; else warn "Blocklist stale (${age_h}h old)"; fi
   else
-    if [ -f "$CRONLOG" ] || [ -f "$DIR/app-stats.txt" ]; then warn "Blocklist not downloaded: the last check could not get it (network or offline)"
+    if [ -f "$CRONLOG" ] || [ -f "$DIR/app-stats.txt" ]; then warn "Blocklist not downloaded: the last check could not get it ($(command -v curl >/dev/null 2>&1 && echo "network or offline" || echo "curl is not installed"))"
     else warn "Blocklist not yet downloaded — run: vorwatch check"; fi
   fi
   if [ -f /etc/logrotate.d/vorwatch ]; then
@@ -3298,13 +3547,14 @@ cmd_status() {
 cmd_install() {
   local self
   self=$(readlink -f "$0")
+  command -v crontab >/dev/null 2>&1 || { echo "[FAIL] crontab is not installed, so nothing is scheduled. Install cron (cronie on Fedora and Alpine-like systems) and run this again." >&2; return 1; }
   (
     crontab -l 2>/dev/null | grep -v "vorwatch check" | grep -v "vorwatch report --range 7d --email"
     echo "$CRON_SCHEDULE $self check >> \"$CRONLOG\" 2>&1"
     if [ -n "$EMAIL_TO" ]; then
       echo "$EMAIL_CRON $self report --range 7d --email >> \"$CRONLOG\" 2>&1"
     fi
-  ) | crontab -
+  ) | crontab - || { echo "[FAIL] crontab would not take the new schedule, so nothing is scheduled" >&2; return 1; }
   ok "Cron job installed: $CRON_SCHEDULE $self check"
   # cron has no SUDO_UID, so root's cron skips a config or data folder that belongs to another user
   if [ "$(id -u)" = 0 ]; then
@@ -3390,7 +3640,7 @@ vorwatch — Vör's Watch: lightweight VPS anomaly detection
 
 Usage:
   vorwatch baseline              capture current state as "known good"
-  vorwatch check                 run all detection scenarios, log findings
+  vorwatch check [--now]         run all detection scenarios, log findings; --now also repeats the daily scans
   vorwatch history [--json|--csv]  CVEs found and gone, with dates
   vorwatch fix [CVE]             the upgrade command to copy (never run for you)
   vorwatch vex openvex|cyclonedx  VEX export from the history and your triage decisions
@@ -3401,6 +3651,10 @@ Usage:
                                  --extra-tier (also: report, triage, evidence, sarif, ci) adds lower-precision
                                  results; VORWATCH_SHOW_EXTRA_TIER=true does the same everywhere
   vorwatch posture               config, CI and git, risky dependencies, your sites, cloud and attack paths, now
+  vorwatch checks list|add|test|enable|disable|run
+                                 your own checks, written as data (nothing in them is run): docs/CHECKS.md at
+                                 github.com/Vektor-Memory/Vorwatch
+  vorwatch doctor                what this machine supports and what is skipped; safe to paste in a bug report
   vorwatch quantum               quantum-safe readiness of SSH and your https sites (information only)
   vorwatch sbom [--out F] [--format cyclonedx|spdx] [--image TAR]
                                  software bill of materials and licences, of this machine or a saved image
@@ -3479,7 +3733,7 @@ Email config (all optional, set in /etc/vorwatch/vorwatch.conf):
   VORWATCH_EMAIL_FROM              default: Vorwatch <alerts@yourdomain.com>
                                     (must be a domain verified in Resend)
   VORWATCH_RESEND_API_KEY          Resend API key
-  VORWATCH_EMAIL_FREQUENCY         daily | monday (default: monday)
+  VORWATCH_EMAIL_FREQUENCY         daily (22:00) | monday (default: Sunday 22:00 server time)
   VORWATCH_EMAIL_CRON              raw cron override for the digest send time
   VORWATCH_EMAIL_URGENT_COOLDOWN_HOURS
                                     min hours between repeat urgent emails
@@ -3560,7 +3814,8 @@ Noise reduction / signal quality (all optional):
                                      yourself
 
 Urgent alerts (blocklisted outbound/SSH, critical file changes, nginx
-scan/volume anomalies, rootkit hits, CISA KEV matches) email immediately
+scan/volume anomalies, rootkit hits, CISA KEV matches, certificate and token
+warnings, and anything named in VORWATCH_URGENT_ALSO) email immediately
 regardless of schedule, subject to the per-category cooldown above.
 Everything else (new ports, suspicious process trees, CIS findings,
 vulnerable packages, first-seen DNS queries, routine first-seen IPs)
@@ -3595,6 +3850,8 @@ case "${1:-help}" in
   api-check) shift; VORWATCH_DIR="$DIR" cmd_helper vorwatch-apicheck "$@" ;;
   explain)   shift; cmd_helper vorwatch-explain "$@" ;;
   projects)  shift; cmd_helper vorwatch-projects "$@" ;;
+  checks)    shift; cmd_helper vorwatch-checks "$@" ;;
+  doctor)    VORWATCH_VERSION="$VERSION" VORWATCH_CHECKS_DIR="${VORWATCH_CHECKS_DIR:-/etc/vorwatch/checks.d}" exec bash "$(dirname "$(readlink -f "$0")")/vorwatch-doctor" ;;
   html)      shift; exec bash "$(dirname "$(readlink -f "$0")")/vorwatch-web" html "$@" ;;
   fleet)     shift; cmd_fleet "$@" ;;
   triage)    shift; cmd_triage "$@" ;;

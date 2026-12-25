@@ -16,6 +16,7 @@ under the same switches as vorwatch-libscan (os-cve, library-cve, offline) and a
 FIND lines match vorwatch-libscan. ADVICE: the version that clears the listed fixes. LINK: where a package came from.
 """
 import bz2
+import contextlib
 import gzip
 import hashlib
 import importlib.machinery
@@ -620,6 +621,77 @@ def packages(files, notes):
     return out
 
 
+# ---------------------------------------------------------------- the packages of this server (vorwatch-libscan --system)
+HOST_IDS = ("alpine", "rocky", "almalinux", "rhel")
+APK_DB = ("/lib/apk/db/installed", "/usr/lib/apk/db/installed")
+
+
+def host_packages(ident, run):
+    """([(name, version, source name)], the tool that upgrades them), read from this server"""
+    if ident == "alpine":
+        named = os.environ.get("VORWATCH_APK_DB")
+        path = named or next((p for p in APK_DB if os.path.isfile(p)), None)
+        if not path:
+            raise ValueError("the apk package database was not found")
+        with open(path, "rb") as f:
+            rows = [(s.get("P"), s.get("V"), s.get("o") or "") for s in stanzas(f.read(MAX_FILE))]
+        tool = "apk"
+    else:
+        code, out, err = run(["rpm", "-qa", "--qf",
+                              "%{NAME}\\t%|EPOCH?{%{EPOCH}:}:{}|%{VERSION}-%{RELEASE}\\t%{SOURCERPM}\\n"])
+        if code:
+            raise ValueError("`rpm -qa` failed: %s" % (err or out).strip()[:120])
+        rows = []
+        for text in out.splitlines():
+            name, version, source = (text.split("\t") + ["", ""])[:3]
+            if name != "gpg-pubkey":
+                rows.append((name, version, source[:-8].rsplit("-", 2)[0] if source.endswith(".src.rpm") else ""))
+        tool = "dnf"
+    rows = [r for r in rows if r[0] and r[1]]
+    if not rows:
+        raise ValueError("no installed packages could be read")
+    return rows, tool
+
+
+def host_scan(info, run):
+    """FIND, STAT, NOTE and ERR lines for this server. Anything not checked is an ERR, never silence."""
+    ident = info.get("ID", "")
+    label = " ".join(x for x in (ident, info.get("VERSION_ID", "")) if x)
+    out, found = [], {}
+    try:
+        eco = release({"etc/os-release": "".join('%s="%s"\n' % kv for kv in info.items()).encode()})
+        if not eco:
+            raise ValueError("the release number is not known")
+        rows, tool = host_packages(ident, run)
+        for name, version, source in rows:
+            found[(eco, name, version)] = (tool, source)
+        notes, printed = set(), io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            lookup(found, notes, {}, "this server")
+    except Exception as e:   # includes offline and a failed self-test
+        return ["ERR\tsystem packages of %s were NOT checked: %s" % (label, str(e)[:240])]
+    unfixed, unread = set(), 0
+    for text in printed.getvalue().splitlines():
+        p = text.split("\t")
+        if p[0] != "FIND":
+            continue
+        if p[6] in ("no fix listed", "see advisory"):
+            unfixed.add((p[2], p[4]))
+        else:
+            unread += p[6] == "detail not fetched"
+            out.append("\t".join([p[0], label] + p[2:]))
+    checked = not any("not checked" in n.lower() for n in notes)
+    if checked:
+        out.insert(0, "STAT\t%s\t%d\tOSV.dev (installed packages asked)" % (label, len(found)))
+    if unfixed:
+        out.append("NOTE\t%d advisory match(es) have no fixed version listed yet, so there is nothing to upgrade to" % len(unfixed))
+    if unread:
+        notes.add("the detail of %d finding(s) was not fetched, so their fixed versions are not known" % unread)
+    if eco.startswith("Red Hat:"):
+        out.append("NOTE\tRed Hat advisories are asked for the BaseOS and AppStream repositories only")
+    return out + ["ERR\t%s" % n for n in sorted(notes)]
+
+
 # ---------------------------------------------------------------- versions
 def cmp(a, b):
     return (a > b) - (a < b)
@@ -964,7 +1036,7 @@ def repo_lookup(found, keys, notes, links, get=None):
 SEEN = set()      # (name, version, advisory id or CVE) already printed
 
 
-def lookup(found, notes, links):
+def lookup(found, notes, links, origin="a container image"):
     """print FIND, ADVICE and LINK lines; only kinds whose switch is on are sent"""
     base = os.environ.get("VORWATCH_OSV_BASE")
     if base:
@@ -984,7 +1056,7 @@ def lookup(found, notes, links):
         if mine and not ok:
             notes.add("%d %s package(s) were not checked: %s" % (len(mine), "library" if is_lib else "system", why))
         elif mine:
-            cloud.record(service, "api.osv.dev", "%d package names and versions from a container image" % len(mine))
+            cloud.record(service, "api.osv.dev", "%d package names and versions from %s" % (len(mine), origin))
             items += mine
     if not items:
         return
@@ -992,9 +1064,10 @@ def lookup(found, notes, links):
         raise ValueError("self-test failed: no advisories for the lodash 4.17.15 canary")
     print("OK\tself-test")
     # OSV answers "nothing" for a release it does not know, so each SUSE release must first show it has advisories
-    for eco in sorted({k[0] for k in items if k[0].startswith(("SUSE:", "openSUSE:"))}):
+    probed = ("SUSE:", "openSUSE:", "Alpine:", "Rocky Linux:", "AlmaLinux:", "Red Hat:")
+    for eco in sorted({k[0] for k in items if k[0].startswith(probed)}):
         probe = [{"package": {"name": name, "ecosystem": e}, "version": "0"}
-                 for e, name in asked_as((eco, "curl", "0"), "openssl-3")]
+                 for e, name in asked_as((eco, "curl", "0"), "openssl-3" if "SUSE" in eco else "openssl")]
         if not any((r or {}).get("vulns") for r in libscan.post("/querybatch", {"queries": probe}).get("results", [])):
             notes.add("OSV has no advisories for %s, so its system packages were NOT checked" % eco)
             items = [k for k in items if k[0] != eco]

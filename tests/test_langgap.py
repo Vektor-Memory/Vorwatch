@@ -46,6 +46,9 @@ for want, cases in ((True, BAD), (False, OK)):
         check(code, bool(ruby.scan_text("def a\n " + code + "\nend")) == want)
 for want, code in GO:
     check(code, bool(go.scan_text(GH + code + "\n}")) == bool(want))
+for code, want in (("def a(x)\n open x do |f|\n end\nend", True), ("def a(x)\n open(x, 'wb')\nend", True), ("def a(x)\n File.open(x)\nend", False),
+                   ("def a(x)\n open(\"/srv/#{x}\")\nend", False), ("def open(x)\nend\ndef b(x)\n open(x)\nend", False)):
+    check(code, any(r.startswith("command") for r, _ in ruby.scan_text(code)) == want)
 with tempfile.TemporaryDirectory() as d:
     for want, code in CP:
         got = {r for r, _, _ in cflow.scan_file(os.path.join(d, "a.c"), d, CH + code) or ()}

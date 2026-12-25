@@ -60,6 +60,16 @@ rx = dict(s2._load("vorwatch-appscan").SECRET_PATTERNS)["password in a URL"]
 report("URL password is found", bool(rx.search("postgres://svc:%s@db.internal/x" % V)))
 report("URL written to show the shape is not", not any(rx.search(u) for u in (
     "postgres://user:password@dbhost/x", "http://u:%s@proxy.example.com" % V, "mongodb://USER:DB_PASSWORD@cluster0/x", "https://u:%s@hostname/x" % V)))
+check("setter", "a.java", "data.setAppSecret(\"%s\");\n" % V)
+check("container setting", "a.md", "docker run -e DB_PASSWORD=%s -d db\n" % V)
+check("salt", "a.rb", "salt = \"%s\"\n" % V)
+check("example file, no quotes", "app.env.example", "client_secret=%s\n" % V)
+check("messaging key seed", "a.go", "k := \"%s\"\n" % ("SU" + "ABCD2345" * 7))
+for name, path, text in (
+        ("setter of a variable", "a.java", "data.setPassword(userInput);\n"), ("container setting from a variable", "a.sh", "docker run -e DB_PASSWORD=$PW db\n"),
+        ("algorithm name", "a.py", "password_encryption = \"scram-sha-256\"\n"), ("form label", "a.js", "labelPassword: 'Passw0rd:',\n"),
+        ("public API key", "a.json", "{\"publicApiKey\": \"%s\"}\n" % V), ("translated message", "a.js", "password: 'Entr\u00e9e-9x',\n")):
+    check("no: " + name, path, text, False)
 tmp = tempfile.mkdtemp(prefix="vwsec-")
 with open(os.path.join(tmp, ".env"), "w") as f:
     f.write("X_TOKEN=%s\nAWS=%s\n" % (V, "AKIA" + "Q" * 16))

@@ -19,6 +19,7 @@ vwp = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwp", _l)
 _l.exec_module(vwp)
 iac = vwp.load("vorwatch-iacrules")
 engines = vwp.load("vorwatch-engines")
+tpl = vwp.load("vorwatch-tplrules")
 
 DB_PORTS = {"3306", "5432", "6379", "9200", "11211", "27017", "5984", "2375"}
 PIPE_SH = re.compile(r"\b(?:curl|wget)\b[^\n|;&]*\|\s*(?:sudo\s+)?(?:ba|z)?sh\b")
@@ -62,6 +63,16 @@ R = {  # key: (severity, what, why, fix)
 }
 
 R.update(iac.R)
+R.update(tpl.R)
+R.update({
+    "c-root-mount": ("HIGH", "a folder that controls the server is mounted into a container", "the container can change the server itself", "mount only the folder the program needs"),
+    "c-kcap": ("MEDIUM", "a container can change the network, load kernel modules or trace processes", "these widen what a break-in can do", "remove the capability unless it is required"),
+    "c-ns": ("MEDIUM", "a container shares the host's IPC or user namespace", "isolation from the server is gone", "remove ipc: host and userns_mode: host"),
+    "c-noauth": ("HIGH", "a database accepts sign-in without a password", "anyone who reaches it can read and change everything", "set a password and remove the trust or empty-password setting"),
+    "df-uid0": ("HIGH", "a second account with root's user id is created", "it is a hidden root account", "create an ordinary account"),
+    "df-nopasswd": ("MEDIUM", "sudo is allowed without a password", "a break-in in the app becomes root", "remove NOPASSWD and use USER"),
+    "k-rootfs": ("HIGH", "a pod mounts a folder that controls the node", "it can take over the node", "mount only what is needed, read only"),
+})
 
 
 def hits(pattern, text, key, flags=re.M):
@@ -114,6 +125,8 @@ def dockerfile(text):
     yield from hits(r"^[ \t]*ADD\s+(?!--checksum)https?://", joined, "df-add", re.M | re.I)
     yield from hits(r"\bchmod\s+(?:-R\s+)?0?777\b", joined, "df-777")
     yield from hits(r"^[ \t]*EXPOSE\s+(?:.*\s)?22(?:/tcp)?\b", joined, "df-ssh", re.M | re.I)
+    yield from hits(r"\b(?:useradd|usermod|adduser)\b[^\n;&|]*\s(?:-u\s*0\s+(?:[^\n;&|]*\s)?-o|-o\s+(?:[^\n;&|]*\s)?-u\s*0)\b", joined, "df-uid0")
+    yield from hits(r"NOPASSWD\s*:[^\n]*(?:>>?|\btee\b)[^\n]*sudoers", joined, "df-nopasswd")
     yield from secret_pairs(joined, r"(?i:^[ \t]*(?:ENV|ARG))\s+([A-Za-z_]\w*)(?:=|\s+)(\S+)", "df-secret")
 
 
@@ -127,6 +140,10 @@ def compose(text):
     for m in re.finditer(r"^[ \t]*-\s*[\"']?(?:0\.0\.0\.0:)?\d+:(\d+)(?:/\w+)?[\"']?[ \t]*$", text, re.M):
         if m.group(1) in DB_PORTS:
             yield "c-db", vwp.line_of(text, m.start())
+    yield from hits(r"^[ \t]*-[ \t]*[\"']?(?:/|/etc|/root|/boot|/proc|/sys|/var/lib/docker):/", text, "c-root-mount")
+    yield from hits(r"^[ \t]*-[ \t]*[\"']?(?:CAP_)?(?:NET_ADMIN|SYS_MODULE|SYS_PTRACE|SYS_RAWIO|DAC_READ_SEARCH)[\"']?[ \t]*$", _without(text, "cap_drop"), "c-kcap")
+    yield from hits(r"^[ \t]*(?:ipc|userns_mode):[ \t]*[\"']?host\b", text, "c-ns")
+    yield from hits(r"\b(?:POSTGRES_HOST_AUTH_METHOD[\"']?[ \t]*[:=][ \t]*[\"']?trust\b|(?:MYSQL_ALLOW_EMPTY_PASSWORD|MARIADB_ALLOW_EMPTY_ROOT_PASSWORD|ALLOW_EMPTY_PASSWORD)[\"']?[ \t]*[:=][ \t]*[\"']?(?:yes|true|1)\b)", text, "c-noauth")
     yield from secret_pairs(text, r"^[ \t]*-?[ \t]*[\"']?([A-Za-z_]\w*)[\"']?[ \t]*[:=][ \t]*([^\s#]+)", "c-secret")
 
 
@@ -182,6 +199,7 @@ def kubernetes(text):
     yield from hits(r"\badd:\s*\[[^\]]*(?:SYS_ADMIN|ALL)", text, "k-priv")
     yield from hits(r"^[ \t]*(?:hostNetwork|hostPID|hostIPC):\s*true\b|^[ \t]*-?[ \t]*hostPath:", text, "k-host")
     yield from hits(r"^[ \t]*(?:runAsUser:\s*0\b|allowPrivilegeEscalation:\s*true|runAsNonRoot:\s*false)", text, "k-root")
+    yield from hits(r"hostPath:[ \t]*(?:\n[ \t]+)?\{?[ \t]*path:[ \t]*[\"']?(?:/|/etc|/root|/boot|/proc|/var/lib/kubelet|/var/lib/docker)/?[\"']?[ \t]*(?=[,}]|$)", text, "k-rootfs")
     yield from secret_pairs(text, r"-[ \t]*name:[ \t]*[\"']?(\w+)[\"']?[ \t]*\n[ \t]*value:[ \t]*([^\n#]+)", "k-secret")
 
 
@@ -209,7 +227,11 @@ def terraform(text, path=None):
     yield from sorted(opened)
 
 
-RULES = {"dockerfile": dockerfile, "compose": compose, "nginx": nginx, "systemd": systemd, "pm2": pm2,
+def helm(text, path=None):
+    yield from tpl.helm(text, kubernetes, path)
+
+
+RULES = {"cloudformation": tpl.cloudformation, "arm": tpl.arm, "bicep": tpl.bicep, "helm": helm, "dockerfile": dockerfile, "compose": compose, "nginx": nginx, "systemd": systemd, "pm2": pm2,
          "kubernetes": kubernetes, "terraform": terraform}
 
 
@@ -223,6 +245,9 @@ def kind_of(path, read):
         return "pm2"
     if name.endswith(".tf"):
         return "terraform"
+    other = tpl.kind_of(path, name, read)
+    if other:
+        return other
     if name.endswith((".yml", ".yaml")):
         t = read(path) or ""
         return "kubernetes" if re.search(r"(?m)^apiVersion:", t) and re.search(r"(?m)^kind:", t) else None
@@ -298,7 +323,12 @@ def scan(run):
         if kind in infra:
             infra[kind].append(path)
         idle = not_in_use(run.sys_root, path, real, kind, text)
-        for key, line in (terraform(text, path) if kind == "terraform" else RULES[kind](text)):
+        try:
+            found = list(RULES[kind](text, path) if kind in ("terraform", "helm") else RULES[kind](text))
+        except (ValueError, AttributeError, TypeError, RecursionError):
+            run.err("config", "%s was not checked: its layout could not be read" % path)
+            return
+        for key, line in found:
             sev, what, why, fix = R[key]
             if idle and key in ("n-alias", "n-index", "n-tls", "n-tokens", "n-status", "s-root"):
                 sev, why = "LOW", "%s (%s)" % (why, idle)
@@ -331,7 +361,8 @@ def scan(run):
 
 
 # (rule kind, expected rule key, vulnerable text, clean text)
-CANARIES = [
+CANARIES = tpl.CANARIES + [
+    ("compose", "c-root-mount", "      - /:/host\n", "      - ./data:/data\n"),
     ("dockerfile", "df-root", "FROM node:20\nCMD x\n", "FROM node:20\nUSER node\n"),
     ("compose", "c-priv", "    privileged: true\n", "    privileged: false\n"),
     ("compose", "c-db", "      - \"5432:5432\"\n", "      - \"127.0.0.1:5432:5432\"\n"),

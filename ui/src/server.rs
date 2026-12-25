@@ -292,6 +292,16 @@ impl App {
         if path == "/work" {
             return self.save_work(r, dir, &state, &user.name);
         }
+        if path == "/checks" {
+            let (id, turn) = (field(r.body, "id"), field(r.body, "turn"));
+            return match crate::checks::switch(dir, &id, &turn) {
+                Ok(()) => {
+                    println!("checks: {} chose {turn} for {id}", user.name);
+                    see_other("/checks", None)
+                }
+                Err(e) => problem(400, &e),
+            };
+        }
         let id = field(r.body, "id");
         let days = field(r.body, "days").parse::<i64>().ok().filter(|d| (1..=365).contains(d));
         let reason = crate::data::clean(field(r.body, "reason").trim());
@@ -413,8 +423,8 @@ impl App {
             ("GET", "/app.css") => reply(200, "text/css", include_str!("../assets/app.css")),
             ("GET", "/app.js") => reply(200, "text/javascript", include_str!("../assets/app.js")),
             ("POST", "/login") => self.login(r),
-            ("POST", "/logout" | "/triage" | "/work") => self.action(r, path),
-            ("GET", "/" | "/findings" | "/cves" | "/cves.csv" | "/cve-history.csv" | "/cve-history.json" | "/openvex.json" | "/cyclonedx-vex.json" | "/projects" | "/paths" | "/coverage" | "/history" | "/reports" | "/alerts" | "/servers" | "/work" | "/work.csv" | "/report.txt" | "/report.md" | "/report.html" | "/export.csv" | "/export.json") => {
+            ("POST", "/logout" | "/triage" | "/work" | "/checks") => self.action(r, path),
+            ("GET", "/" | "/findings" | "/cves" | "/cves.csv" | "/cve-history.csv" | "/cve-history.json" | "/openvex.json" | "/cyclonedx-vex.json" | "/projects" | "/paths" | "/coverage" | "/checks" | "/history" | "/reports" | "/alerts" | "/servers" | "/work" | "/work.csv" | "/report.txt" | "/report.md" | "/report.html" | "/export.csv" | "/export.json") => {
                 let team = self.team();
                 // once there is a team the shared token opens nothing
                 let user = if team.on() {
@@ -440,6 +450,7 @@ impl App {
                     "/" => render::overview(&c),
                     "/findings" => render::findings(&c),
                     "/coverage" => render::coverage(&c),
+                    "/checks" => crate::checks::page(&c, self.dir.as_deref()),
                     "/projects" => crate::projects::page(&c),
                     "/paths" => crate::projects::path_page(&c),
                     "/cves" => crate::cve::page(&c),

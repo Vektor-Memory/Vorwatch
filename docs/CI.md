@@ -1,6 +1,6 @@
 # Vorwatch in CI
 
-Copy one file from `templates/ci/`:
+Copy one file from `templates/ci/` (in the source repository; not in the npm package):
 
 | Host | Copy `templates/ci/...` to |
 |---|---|
@@ -14,6 +14,19 @@ The job fails at `VORWATCH_FAIL_ON` (empty means `HIGH`) or above, and also if a
 were not looked up. Set it to `"true"` for a grade. The templates in `ci-templates/` take the same two settings.
 
 These templates have not been run on real GitHub or GitLab runners.
+
+## Other hosts (untried)
+
+| Host | Copy `templates/ci/...` to | Pull requests |
+|---|---|---|
+| Bitbucket Pipelines | `bitbucket-pipelines.yml` | changed files, compared with the target branch |
+| Azure Pipelines | `azure-pipelines.yml` | changed files, compared with the target branch |
+| Jenkins (Docker Pipeline plugin) | `Jenkinsfile` | changed files, compared with the target branch |
+| CircleCI | `circleci-config.yml` to `.circleci/config.yml` | full scan; other branches use the default branch's decisions |
+
+They take the same three required settings, post no comment, and keep the reports with the job.
+Each pins the `python:3.12` image by digest and uses no third-party actions, pipes or orbs.
+None has been run on its host.
 
 ## Required settings
 

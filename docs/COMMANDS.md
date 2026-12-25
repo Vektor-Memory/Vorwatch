@@ -27,11 +27,14 @@ Entries that are gone are left out.
 | Command | What it does |
 |---|---|
 | `vorwatch baseline` | Record ports, processes and file hashes as known good |
-| `vorwatch check` | Run all checks, record alerts, send configured notices |
+| `vorwatch check [--now]` | Run all checks, record alerts, send configured notices. Application, library, software, posture and file scans run once a day; `--now` runs them again, for use after a fix |
 | `vorwatch report [--range all\|today\|24h\|7d] [--json] [--email]` | Show results. `--email` sends instead of printing |
 | `vorwatch status` | Is the monitor itself set up |
 | `vorwatch install` | Add the cron jobs |
 | `vorwatch uninstall [--purge]` | Remove the cron jobs and installed files; `--purge` also deletes settings and data |
+| `vorwatch checks list\|add\|test\|enable\|disable\|run` | Your own checks, written as data ([CHECKS.md](CHECKS.md)) |
+| `vorwatch doctor` | What this machine supports and what is skipped |
+| `vorwatch projects` | Grade and merge gate for each project folder |
 | `vorwatch version` / `vorwatch help` | Version and usage |
 
 ## Applications and software
@@ -142,6 +145,7 @@ vorwatch verify watch LIST.json
 | `vorwatch ci --comment` | Pull or merge request summary with your token in `VORWATCH_COMMENT_TOKEN`; off unless given (switch `pr-comment`) |
 | `vorwatch ci --install-hook [FOLDER]` | Git pre-commit hook that stops added secrets |
 | `vorwatch notify --test` | Test Slack, Telegram and the second webhook |
+| `vorwatch-notify-more --test` | Test the signed webhook and Google Chat; check Jira and GitHub without creating a ticket |
 | `vorwatch-notify-chat --test` | Test Discord, Teams, ntfy and PagerDuty |
 
 ## Outside calls
@@ -157,7 +161,7 @@ vorwatch verify watch LIST.json
 | `vorwatch cloud dkim` | Check DKIM keys (switch `dns-mail`) |
 | `vorwatch cloud firewall hetzner\|digitalocean` | Read your cloud firewall rules |
 | `vorwatch cloud aws\|azure\|gcp` | Read-only checks through your own cloud CLI |
-| `vorwatch cloud api aws\|azure\|gcp\|hetzner\|digitalocean` | Read-only account checks over the provider's API with your read-only key (switches `aws-api`, `azure-api`, `gcp-api`, `hetzner-account`, `do-account`; off by default). The Google Cloud API connects; the other providers have not been tried live |
+| `vorwatch cloud api aws\|azure\|gcp\|hetzner\|digitalocean` | Read-only account checks over the provider's API with your read-only key (switches `aws-api`, `azure-api`, `gcp-api`, `hetzner-account`, `do-account`; off by default). The AWS, Azure and Google Cloud APIs have connected live (see the docs page on what has not been tried); Hetzner and DigitalOcean have not been tried |
 | `vorwatch cloud explain FINDINGS [--number N] [--dry-run]` | Ask your own model about one finding, redacted |
 
 ## Line notes and active checks

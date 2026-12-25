@@ -49,6 +49,8 @@ def clean(s):
 def fix_command(kind, name, fixed, tool=""):
     """the upgrade command, or "" when it cannot be written safely. `kind` is an ecosystem or "os"."""
     pattern = NAMES.get(kind)
+    if kind == "os" and tool == "apt":   # apt picks the version itself
+        return "sudo apt-get install --only-upgrade %s" % name if pattern.fullmatch(name) and len(name) <= 200 else ""
     if not pattern or not pattern.fullmatch(name) or len(name) > 200 or not VERSION.fullmatch(fixed):
         return ""
     if kind == "os":
@@ -185,7 +187,7 @@ def rows(source, lines):
         for i in ids:
             out.append(dict(id=i, advisory=p[4], name=p[2], package=("os" if system else p[1]) + ":" + p[2].lower(),
                             version=p[3], severity={"MODERATE": "MEDIUM"}.get(p[5], p[5]),
-                            fixed=p[6] if VERSION.fullmatch(p[6]) else "", place=p[7],
+                            fixed=fixed_for(p[3], p[6]) if VERSION.fullmatch(fixed_for(p[3], p[6])) else "", place=p[7],
                             tool=p[7] if system else "", eco="os" if system else p[1], aliases=",".join([p[4]] + aliases)))
     return [{k: clean(v) for k, v in r.items()} for r in out]
 
@@ -339,9 +341,31 @@ def decision(e, listed, today):
     return None
 
 
+def _order(v):
+    return [(0, int(p), "") if p.isdigit() else (-1, 0, p) for p in re.findall(r"[0-9]+|[A-Za-z]+", v.lstrip("v"))]
+
+
+def fixed_for(version, fixed):
+    """OSV can list one fix per release line ("0.2.4,1.2.6"): the lowest one above the installed version, else ""."""
+    choices = [f.strip() for f in str(fixed).split(",") if f.strip()]
+    if len(choices) == 1:
+        return choices[0]
+    above = [f for f in choices if _order(f) > _order(str(version))]
+    return min(above, key=_order) if above else ""
+
+
+def apt_upgradable():
+    """names apt has a newer version of; empty when that cannot be asked"""
+    try:
+        done = subprocess.run(["apt", "list", "--upgradable"], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    return {x.split("/", 1)[0] for x in done.stdout.splitlines() if "/" in x} if done.returncode == 0 else set()
+
+
 def command_for(e):
     where = "global" if e["eco"] == "npm" and "(global)" in e["place"] else e["tool"]
-    return fix_command(e["eco"], e["name"], e["fixed"], where)
+    return fix_command(e["eco"], e["name"], fixed_for(e.get("version", ""), e["fixed"]), where)
 
 
 def statement(e, d):
@@ -413,7 +437,8 @@ def main(argv):
                     name = "vuln-cache.txt" if source == "os" else "system-advisories.txt"
                     with open(os.path.join(folder, name), encoding="utf-8", errors="replace") as f:
                         lines = f.read().splitlines()
-            roots = os.environ.get("VORWATCH_LIB_ROOTS", "/home /opt /srv /var/www").split()
+            roots = os.environ.get("VORWATCH_LIB_ROOTS", "/home /opt /srv /var/www")
+            roots = [roots] if os.path.isdir(roots) else roots.split()
             record(folder, source, lines, time.strftime("%Y-%m-%d", time.gmtime()),
                    "--not-checked" in rest, "--partial" in rest, roots,
                    None if "--not-checked" in rest else observe())
@@ -446,15 +471,27 @@ def main(argv):
                 print("%s  %-11s %-8s %-18s %s %s%s" % (e["first_seen"], when, e["severity"], e["id"], e["package"], e["version"], use))
         return 0
     wanted = rest[0].upper() if rest else ""
-    shown = set()
+    # one command for each package and place, at the highest version any of its CVEs needs: separate commands
+    # run one after another could install an older, still affected version last
+    shown = {}
+    apt = apt_upgradable()
     for e in entries:
         if e["status"] == "gone" or (wanted and e["id"].upper() != wanted):
             continue
         command = command_for(e)
-        if command and (command, e["place"]) not in shown:
-            shown.add((command, e["place"]))
-            print("# %s, %s %s, found in %s" % (e["id"], e["package"], e["version"], e["place"]))
-            print(command)
+        # Debian and Ubuntu package entries carry no fixed version: apt is offered when it has a newer one
+        if not command and e["eco"] == "os" and e["place"] == "this server" and e["name"] in apt:
+            command = fix_command("os", e["name"], "", "apt")
+        if not command:
+            continue
+        key, need = (e["package"], e["place"]), _order(fixed_for(e.get("version", ""), e["fixed"]))
+        group = shown.setdefault(key, {"ids": [], "need": need, "command": command, "version": e["version"]})
+        group["ids"].append(e["id"])
+        if need > group["need"]:
+            group["need"], group["command"] = need, command
+    for (package, place), group in shown.items():
+        print("# %s, %s %s, found in %s" % (" ".join(sorted(set(group["ids"]))), package, group["version"], place))
+        print(group["command"])
     if not shown:
         print("No command can be given: no fixed version is recorded, or the name cannot be written safely.")
     else:

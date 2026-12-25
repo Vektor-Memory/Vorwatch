@@ -1,3 +1,4 @@
+mod checks;
 mod cve;
 mod data;
 mod fleet;

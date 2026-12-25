@@ -1,6 +1,6 @@
 # Configuration
 
-File: `/etc/vorwatch/vorwatch.conf` (another path: `VORWATCH_CONFIG`). It is run as shell code, so it is only used if it belongs to root or to you and is not writable by everyone. Keep it mode 600: it can hold keys. Unset values use the default. `vorwatch.conf.example` is the annotated template.
+File: `/etc/vorwatch/vorwatch.conf` (another path: `VORWATCH_CONFIG`). It is run as shell code, so it is only used if it belongs to root or to you and is not writable by everyone. Keep it mode 600: it can hold keys. Unset values use the default. The main settings are below; `vorwatch.conf.example` and `vorwatch help` list more.
 
 ## Core
 
@@ -68,7 +68,12 @@ Used only when the matching service is switched on. Use read-only credentials.
 | Setting | Meaning |
 |---|---|
 | `VORWATCH_EMAIL_TO`, `VORWATCH_EMAIL_FROM`, `VORWATCH_RESEND_API_KEY` | Email through Resend |
-| `VORWATCH_EMAIL_FREQUENCY` | `monday` (default) or `daily` |
+| `VORWATCH_EMAIL_FREQUENCY` | `monday` (default: Sunday 22:00 server time, Monday morning in Australia) or `daily` (22:00) |
+| `VORWATCH_EMAIL_CRON` | cron line for the summary email, in place of the above |
+| `VORWATCH_EMAIL_URGENT_COOLDOWN_HOURS` | hours between urgent emails of one type (default 4) |
+| `VORWATCH_URGENT_ALSO` | comma separated pieces of alert text that are also sent at once |
+| `VORWATCH_NEW_WATCH` | set to `false` to turn off the watch for new things |
+| `VORWATCH_CROWDSEC_API_KEY`, `VORWATCH_CROWDSEC_BLOCKLIST_ID` | use a CrowdSec blocklist too |
 | `VORWATCH_WEBHOOK_URL`, `VORWATCH_WEBHOOK_LEVEL` | https webhook; `urgent` (default) or `all` |
 | `VORWATCH_SLACK_WEBHOOK_URL` | Slack (switch `slack`) |
 | `VORWATCH_TELEGRAM_BOT_TOKEN`, `VORWATCH_TELEGRAM_CHAT_ID` | Telegram (switch `telegram`) |
