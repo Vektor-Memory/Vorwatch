@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""vorwatch-ticketclose: comment on and close library tickets whose finding is gone.
+
+  vorwatch-libscan | vorwatch-ticketclose [--dry-run] [--comment-only]
+
+Reads raw vorwatch-libscan output on standard input. Nothing is touched unless that scan completed: it must say
+"OK complete" and have no ERR or GAP line. Only tickets this server name raised from LIB-VULN-WATCH alerts are
+looked at (the first 100 open ones). Uses the same settings and switches as vorwatch-notify-more.
+"""
+import importlib.machinery
+import importlib.util
+import json
+import base64
+import os
+import re
+import socket
+import sys
+import urllib.error
+import urllib.parse
+
+sys.dont_write_bytecode = True
+_l = importlib.machinery.SourceFileLoader("vwnm", os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-notify-more"))
+nm = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwnm", _l))
+_l.exec_module(nm)
+vwc, env = nm.vwc, nm.env
+
+MAX_CLOSE = 20
+ALERT = re.compile(r"LIB-VULN-WATCH: (\S+) (.+?) (\S+) has (\S+) \(")
+NOTE = ("Vorwatch on %s: the last complete library scan no longer reports this finding. "
+        "Check that the folder it was in is still among the scanned ones.")
+
+
+class Scan:
+    def __init__(self, text):
+        rows = [l.rstrip("\r").split("\t") for l in text.split("\n") if l]
+        self.why = None
+        if any(r[0] == "ERR" for r in rows):
+            self.why = "the scan reported an error"
+        elif any(r[0] == "GAP" for r in rows):
+            self.why = "the scan left something unchecked (GAP)"
+        elif ["OK", "complete"] not in rows:
+            self.why = "the scan did not finish"
+        self.scanned = {r[1] for r in rows if r[0] == "STAT" and len(r) > 2 and r[2].isdigit() and int(r[2])}
+        self.present = set()
+        for r in rows:
+            if r[0] != "FIND" or len(r) < 8:
+                continue
+            for ident in [r[4]] + (r[8].split(",") if len(r) > 8 and r[8] else []):
+                # redacted the same way as the ticket text, so the two compare
+                m = ALERT.search(nm.clean("LIB-VULN-WATCH: %s %s %s has %s (x)" % (r[1], r[2], r[3], ident)))
+                if m:
+                    self.present.add(m.groups())
+
+    def gone(self, name, title, body):
+        """True only for a library ticket of this server whose finding this scan would have listed"""
+        prefix = "Vorwatch on %s: " % name
+        m = ALERT.match(title[len(prefix):]) if title.startswith(prefix) else None
+        if not m or m.group(1) not in self.scanned:
+            return False
+        if "(found by trivy)" in body and "trivy" not in self.scanned:
+            return False
+        return m.groups() not in self.present
+
+
+def commented_path():
+    return os.path.join(os.path.dirname(nm.state_path()), "tickets-commented.json")
+
+
+def commented(add=None):
+    try:
+        with open(commented_path(), encoding="utf-8") as f:
+            done = set(json.load(f))
+    except (OSError, ValueError, TypeError):
+        done = set()
+    if add:
+        done.add(add)
+        os.makedirs(os.path.dirname(commented_path()), exist_ok=True)
+        with open(commented_path(), "w", encoding="utf-8") as f:
+            json.dump(sorted(done), f)
+    return done
+
+
+def jira():
+    base, project, token = env("VORWATCH_JIRA_URL").rstrip("/"), env("VORWATCH_JIRA_PROJECT"), env("VORWATCH_JIRA_TOKEN")
+    if not base and not token:
+        return None
+    if not base or not token or not re.match(r"^[A-Z][A-Z0-9_]{1,19}$", project):
+        raise ValueError
+    email = env("VORWATCH_JIRA_EMAIL")
+    auth = "Basic " + base64.b64encode(("%s:%s" % (email, token)).encode()).decode() if email else "Bearer " + token
+    headers = dict(nm.JSON, Authorization=auth)
+    search = "/rest/api/3/search/jql" if email else "/rest/api/2/search"
+
+    def listing():
+        query = urllib.parse.urlencode({"jql": 'project = "%s" AND labels = "vorwatch" AND statusCategory != Done' % project,
+                                        "maxResults": 100, "fields": "summary,description"})
+        found = vwc.call("jira", base + search + "?" + query, "a request for open Vorwatch tickets", headers)["issues"]
+        return [(str(i["key"]), str(i["fields"].get("summary") or ""),
+                 json.dumps(i["fields"].get("description") or "")) for i in found]
+
+    def issue(key):
+        return base + "/rest/api/2/issue/" + urllib.parse.quote(key, safe="")
+
+    def comment(key, text):
+        vwc.call("jira", issue(key) + "/comment", "a comment on 1 ticket", headers, {"body": text})
+
+    def close(key):
+        ways = vwc.call("jira", issue(key) + "/transitions", "a request for ticket states", headers)["transitions"]
+        done = [w for w in ways if (w.get("to") or {}).get("statusCategory", {}).get("key") == "done"]
+        if not done:
+            return False
+        vwc.call("jira", issue(key) + "/transitions", "1 ticket state change", headers,
+                 {"transition": {"id": done[0]["id"]}}, raw=True)
+        return True
+
+    return listing, comment, close
+
+
+def github_issues():
+    repo, token = env("VORWATCH_GITHUB_ISSUES_REPO"), env("VORWATCH_GITHUB_ISSUES_TOKEN")
+    if not repo and not token:
+        return None
+    api = env("VORWATCH_GITHUB_API_BASE") or "https://api.github.com"
+    if not token or not re.match(r"^[A-Za-z0-9\-]+/(?!\.+$)[\w.\-]+$", repo) or \
+            urllib.parse.urlsplit(api).hostname not in vwc.LOOPBACK + ("api.github.com",):
+        raise ValueError
+    headers = dict(nm.JSON, Authorization="Bearer " + token, Accept="application/vnd.github+json")
+    url = "%s/repos/%s" % (api, repo)
+
+    def listing():
+        if vwc.call("github-issues", url, "a check that the repository is private", headers).get("private") is not True:
+            raise PermissionError("the repository is not private")
+        found = vwc.call("github-issues", url + "/issues?state=open&labels=vorwatch&per_page=100",
+                         "a request for open Vorwatch issues", headers)
+        if not isinstance(found, list):
+            raise ValueError
+        return [(str(int(i["number"])), str(i.get("title") or ""), str(i.get("body") or ""))
+                for i in found if "pull_request" not in i]
+
+    def comment(number, text):
+        vwc.call("github-issues", url + "/issues/%s/comments" % number, "a comment on 1 issue", headers, {"body": text})
+
+    def close(number):
+        vwc.call("github-issues", url + "/issues/" + number, "1 issue state change", headers,
+                 {"state": "closed", "state_reason": "completed"}, method="PATCH")
+        return True
+
+    return listing, comment, close
+
+
+def main(argv):
+    if set(argv) - {"--dry-run", "--comment-only"}:
+        sys.stderr.write(__doc__)
+        return 2
+    scan = Scan(sys.stdin.buffer.read().decode("utf-8", "replace"))
+    if scan.why:
+        print("no ticket touched: " + scan.why)
+        return 0
+    name = re.sub(r"[^\w .-]", "", env("VORWATCH_NOTIFY_NAME") or socket.gethostname())[:60] or "server"
+    failed = 0
+    for service, make in (("jira", jira), ("github-issues", github_issues)):
+        ok, why = vwc.allowed(service)
+        if not ok:
+            continue
+        try:
+            made = make()
+            if made is None:
+                continue
+            listing, comment, close = made
+            done = 0
+            for ref, title, body in listing():
+                if done >= MAX_CLOSE:
+                    break
+                if not scan.gone(name, title, body):
+                    continue
+                key = service + ":" + ref
+                if "--dry-run" in argv:
+                    print("%s: would update %s" % (service, ref))
+                else:
+                    if key not in commented():
+                        comment(ref, NOTE % name)
+                        commented(key)
+                    closed = "--comment-only" not in argv and close(ref)
+                    print("%s: %s %s" % (service, "closed" if closed else "commented on", ref))
+                done += 1
+        except Exception as e:
+            why = "HTTP %d" % e.code if isinstance(e, urllib.error.HTTPError) else type(e).__name__
+            sys.stderr.write("vorwatch-ticketclose: %s failed (%s)\n" % (service, why))
+            failed = 1
+    return failed
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

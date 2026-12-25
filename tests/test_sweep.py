@@ -80,6 +80,39 @@ with tempfile.TemporaryDirectory(prefix="vwsw-") as tmp:
     check(".gitattributes cannot hide a file", res.returncode == 1 and "a.py" in res.stdout and TOKEN not in res.stdout,
           res.stdout + res.stderr)
 
+import socket
+import struct
+import threading
+
+name = b"\x01a\x04test\0"
+server = socket.socket()
+server.bind(("127.0.0.1", 0))
+server.listen(1)
+udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+udp.bind(server.getsockname())
+
+
+def answer(q, flags, records):
+    return q[:2] + struct.pack(">HHHHH", flags, 1, len(records), 0, 0) + name + struct.pack(">HH", 16, 1) + b"".join(
+        b"\xc0\x0c" + struct.pack(">HHIH", 16, 1, 60, len(r) + 1) + bytes([len(r)]) + r for r in records)
+
+
+def serve():
+    q, who = udp.recvfrom(512)
+    udp.sendto(answer(q, 0x8380, []), who)
+    conn = server.accept()[0]
+    with conn, conn.makefile("rb") as f:
+        q = f.read(struct.unpack(">H", f.read(2))[0])
+        out = answer(q, 0x8180, [b"v=spf1 -all"])
+        conn.sendall(struct.pack(">H", len(out)) + out)
+
+
+threading.Thread(target=serve, daemon=True).start()
+cloud.resolver = lambda: server.getsockname()
+check("a truncated DNS answer is asked again over TCP", cloud.txt_records("a.test") == ["v=spf1 -all"])
+server.close()
+udp.close()
+
 lang = load("vorwatch-langrules")
 quoted = next(k for k, v in lang.LANGS.items() if '"' in v[4])
 quick("unterminated quotes", lambda: lang.strip('"' + '\\"' * 200000, quoted))

@@ -19,11 +19,11 @@ loader = importlib.machinery.SourceFileLoader("aiscan", TOOL)
 ai = importlib.util.module_from_spec(importlib.util.spec_from_loader("aiscan", loader))
 loader.exec_module(ai)
 
-SECRET = "k9Tq" + "2mZp" + "7Lw4" + "Xc8r"
+PLANTED = "k9Tq" + "2mZp" + "7Lw4" + "Xc8r"
 NPM = "npm_" + "a1B2" * 9
 CODE = ('// password is %s\nconst password = "%s";\nconst t = "%s";\nconst db = "postgres://bob:%s@db.example.com/x";\n'
         'const mail = "a.person@example.org", ip = "10.1.2.3";\napp.get("/x", (req, res) => exec(req.query.c));\n'
-        % (SECRET, SECRET, NPM, SECRET))
+        % (PLANTED, PLANTED, NPM, PLANTED))
 
 
 class Model(BaseHTTPRequestHandler):
@@ -67,7 +67,7 @@ class AiScan(unittest.TestCase):
         os.makedirs(os.path.join(self.src, "node_modules"))
         self.put("app.js", CODE)
         self.put("node_modules/dep.js", "exec(x)\n")
-        self.put(".env", "TOKEN=%s\n" % SECRET)
+        self.put(".env", "TOKEN=%s\n" % PLANTED)
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("VORWATCH_")}
         self.env.update(VORWATCH_DIR=os.path.join(self.tmp, "state"), VORWATCH_CONFIG=os.path.join(self.tmp, "none"),
                         VORWATCH_CLOUD_CONF=os.path.join(self.tmp, "cloud.conf"), VORWATCH_AI_MODEL="mock",
@@ -110,16 +110,16 @@ class AiScan(unittest.TestCase):
         self.switch("AI_CODE")
         self.run_tool("--send")
         for text in (shown, json.dumps(Model.seen)):
-            for value in (SECRET, NPM, "a.person", "10.1.2.3", "password is"):
+            for value in (PLANTED, NPM, "a.person", "10.1.2.3", "password is"):
                 self.assertNotIn(value, text)
         self.assertIn("6| app.get", shown)
         self.assertNotIn("app.js", json.dumps(Model.seen))
 
     def test_private_key_keeps_line_numbers(self):
         key = "-----BEGIN RSA " + "PRIVATE KEY-----\nMIIEabc\nq1w2e3\n-----END RSA " + "PRIVATE KEY-----"
-        out = ai.redact_code("a.py", 'k = """%s"""\nrun(x)  # %s\n' % (key, SECRET))
+        out = ai.redact_code("a.py", 'k = """%s"""\nrun(x)  # %s\n' % (key, PLANTED))
         self.assertNotIn("MIIE", out)
-        self.assertNotIn(SECRET, out)
+        self.assertNotIn(PLANTED, out)
         self.assertEqual(out.split("\n")[4].strip(), "run(x)")
 
     def test_findings_are_a_separate_tier_and_recorded(self):
@@ -197,7 +197,7 @@ class AiScan(unittest.TestCase):
         self.assertLess(time.monotonic() - start, 60)
 
     def test_secrets_in_awkward_places_are_not_sent(self):
-        v = SECRET
+        v = PLANTED
         cases = [("a.py", 'x = """\nuser\n%s\n"""\nrun(1)\n'), ("a.js", "const t = `\nuser\n%s\n`;\nrun(1);\n"),
                  ("a.php", "<?php\n$x = <<<EOT\n%s\nEOT;\nrun(1);\n"), ("a.rb", "x = <<~SQL\n  %s\nSQL\nrun(1)\n"),
                  ("a.php", '<?php\n$x = "a\n%s\nb";\n'), ("a.php", '<?php\n$x = "a\nb"; $y = "\n%s\n";\n'),

@@ -76,8 +76,11 @@ class Mock(http.server.BaseHTTPRequestHandler):
         if "/manifests/" in self.path:
             body = index if ref == "1" else manifest if ref == sha(manifest) else None
             return self.send(200, body) if body else self.send(404)
+        known = next((k for k in blobs if k == ref), None)      # the header is built from our own key
+        if known is None:
+            return self.send(404)
         # another host name, as a blob store would be
-        return self.send(307, headers=[("Location", "http://localhost:%d/cdn/%s" % (self.server.server_address[1], ref))])
+        return self.send(307, headers=[("Location", "http://localhost:%d/cdn/%s" % (self.server.server_address[1], known))])
 
 
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Mock)

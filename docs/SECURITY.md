@@ -6,6 +6,8 @@ Early signs of trouble and exposed mistakes on a Linux server you run. It alerts
 
 ## Threat model
 
+Who we assume might attack, the rules we hold to and how to report a problem: [THREAT-MODEL.md](THREAT-MODEL.md).
+
 | Concern | Handling |
 |---|---|
 | Vorwatch damaging the server | It does not ban, block or repair. It writes its own data, config, cron entries and log rotation |

@@ -25,7 +25,7 @@ site, sysroot = os.path.join(tmp, "site"), os.path.join(tmp, "sys")
 os.makedirs(site)
 os.makedirs(sysroot)
 value = "k9Tq" + "2mZp" + "7Lw4" + "Xc8r"
-for name, text in ((".env", "SERVICE_TOKEN=%s\n" % value), ("a.txt", "npm_" + "a1B2" * 9 + "\n"),
+for name, text in ((".env", "SERVICE_TOKEN=%s\n" % value), ("b.env", "PAYMENTS=sk_" + "test_" + value * 2 + "\n"), ("a.txt", "npm_" + "a1B2" * 9 + "\n"),
                    ("Dockerfile", "FROM node:20\n")):
     with open(os.path.join(site, name), "w") as f:
         f.write(text)
@@ -42,11 +42,12 @@ def run(*args):
 rc, out = run("posture")
 report("second secret pass reported", "a.txt:1" in out, out)
 report("artifact check reported", "Dockerfile:1" in out, out)
-report("guesses are held in the extra tier", ".env:1" not in out and "in the extra tier" in out, out)
+report("a confident guess is listed, a test payment key is held in the extra tier",
+       "site/.env:1" in out and "b.env:1" not in out and "in the extra tier" in out, out)
 report("value never printed", value not in out, out)
 with open(os.path.join(tmp, "state", "extra-findings.txt")) as f:
     rows = f.read().splitlines()
-report("guess kept with its note", any(".env:1" in r and "extra tier" in r for r in rows), "\n".join(rows))
+report("held line kept with its note", any("b.env:1" in r and "extra tier" in r for r in rows), "\n".join(rows))
 report("account checks stay off", not any("Hetzner" in r for r in rows), "\n".join(rows))
 rc, out = run("report", "--json")
 posture = json.loads(out).get("posture", {}) if rc == 0 else {}
