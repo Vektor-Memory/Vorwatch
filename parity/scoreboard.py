@@ -1,0 +1,517 @@
+#!/usr/bin/env python3
+"""python3 parity/scoreboard.py [--only ID,ID]  - one grade for every parity row, from checks run now.
+
+green    shipped, tested, and the command ran here today
+basic    works, but narrower than the row's full meaning
+partial  something in the row has not been run for real, or a check failed
+missing  not built
+
+A row never ranks above the grade written for it below. A check that fails or cannot run lowers it to partial.
+Meant for a throwaway CI runner: it starts containers and uses sudo. Test keys are made at run time, never stored.
+Exit: 1 when a test file fails, else 0.
+"""
+import base64
+import io
+import json
+import os
+import random
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import zipfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BIN = os.path.join(ROOT, "bin")
+CLI = os.path.join(BIN, "vorwatch")
+TRACEE = "aquasec/tracee@sha256:cfbbfee972e64a644f6b1bac74ee26998e6e12442697be4c797ae563553a2a5b"
+
+
+class Failed(Exception):
+    pass
+
+
+def need(cond, why):
+    if not cond:
+        raise Failed(why)
+
+
+def sh(args, env=None, timeout=600, cwd=None, stdin=None, ok=None):
+    """(exit code, output). ok: exit codes that are not a failure."""
+    try:
+        r = subprocess.run(args, env=env, timeout=timeout, cwd=cwd, input=stdin, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, text=True, errors="replace",
+                           stdin=subprocess.DEVNULL if stdin is None else None)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Failed("%s could not run (%s)" % (os.path.basename(args[0]), type(e).__name__))
+    if ok is not None and r.returncode not in ok:
+        print("--- %s\n%s" % (" ".join(map(str, args[:6])), r.stdout[-3000:]))
+        raise Failed("%s ended with %d" % (" ".join(os.path.basename(str(a)) for a in args[:3]), r.returncode))
+    return r.returncode, r.stdout
+
+
+class Box:
+    """a private folder with its own data, settings and switches"""
+
+    def __init__(self):
+        self.dir = tempfile.mkdtemp(prefix="vw-score-")
+        os.chmod(self.dir, 0o755)
+        self.env = dict(os.environ, VORWATCH_DIR=self.path("data"), VORWATCH_CONFIG=self.path("none.conf"),
+                        VORWATCH_CLOUD_CONF=self.path("cloud.conf"))
+        os.makedirs(self.env["VORWATCH_DIR"], exist_ok=True)
+
+    def path(self, *names):
+        return os.path.join(self.dir, *names)
+
+    def put(self, name, data):
+        full = self.path(name)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "wb") as f:
+            f.write(data if isinstance(data, bytes) else data.encode())
+        return full
+
+    def vw(self, *args, ok=(0,), env=None, **kw):
+        return sh(["bash", CLI, *args], env=dict(self.env, **(env or {})), ok=ok, **kw)
+
+    def on(self, service):
+        self.vw("cloud", "on", service)
+
+
+def pick(alphabet, n):
+    return "".join(secrets.choice(alphabet) for _ in range(n))
+
+
+def fake_key():
+    return "AKIA" + pick("BCDFGHJKLMNPQRSTVWXZ23456789", 16)
+
+
+# ---------------------------------------------------------------- live checks: return a short note
+
+def library_scan(b):
+    bom = {"bomFormat": "CycloneDX", "specVersion": "1.5",
+           "components": [{"type": "library", "name": "django", "version": "2.0.0", "purl": "pkg:pypi/django@2.0.0"}]}
+    out = b.vw("libs", "--sbom", b.put("bom.json", json.dumps(bom)), ok=(0, 1))[1]
+    need("FIND" in out, "no advisory came back for an old django")
+    return "%d finding lines for an old django" % out.count("FIND")
+
+
+def licence_online(b):
+    lock = {"name": "d", "lockfileVersion": 3, "packages": {"": {"name": "d"}, "node_modules/lodash": {"version": "4.17.21"}}}
+    b.put("app/package-lock.json", json.dumps(lock))
+    b.on("licences")
+    out = b.path("bom.json")
+    b.vw("sbom", "--online", "--out", out, ok=(0, 1, 2), env={"VORWATCH_LIB_ROOTS": b.path("app")})
+    with open(out) as f:
+        parts = [c for c in json.load(f).get("components", []) if c.get("name") == "lodash"]
+    need(parts and "MIT" in json.dumps(parts[0].get("licenses", [])), "the real licence service gave no licence")
+    return "real licence service answered"
+
+
+def packed_secrets(b):
+    key = fake_key()
+    line = "aws_access_key_id = %s\n" % key
+    z, t = io.BytesIO(), io.BytesIO()
+    with zipfile.ZipFile(z, "w") as f:
+        f.writestr("settings.ini", line)
+    with tarfile.open(fileobj=t, mode="w:gz") as f:
+        info = tarfile.TarInfo("settings.ini")
+        info.size = len(line)
+        f.addfile(info, io.BytesIO(line.encode()))
+    cases = {"zip": ("a.zip", z.getvalue()), "tar": ("a.tar.gz", t.getvalue()),
+             "base64": ("conf.txt", "blob=%s\n" % base64.b64encode(line.encode()).decode())}
+    for label, (name, data) in cases.items():
+        b.put("%s/src/%s" % (label, name), data)
+        rc, out = b.vw("ci", b.path(label), "--fail-on", "HIGH", "--out", b.path("out-" + label), ok=(0, 1, 2, 3))
+        need(rc == 1, "a key inside %s did not fail a HIGH gate" % label)
+        need(key not in out, "a key value was printed")
+    return "zip, tar and base64 each failed a HIGH gate"
+
+
+def starter_rules(b):
+    rules = os.path.join(ROOT, "rules", "starter.json")
+    b.vw("rules", "test", rules)
+    b.put("app/a.py", "import requests\nrequests.get('https://example.com', verify=False)\n")
+    out = b.vw("rules", "run", rules, b.path("app"), ok=(0, 1))[1]
+    need("FIND" in out, "the starter rules found nothing in a planted file")
+    return "starter rules test themselves and find a planted line"
+
+
+def history_secrets(b):
+    key = fake_key()
+    repo = b.path("repo")
+    b.put("repo/c.txt", base64.b64encode(("aws_access_key_id = %s\n" % key).encode()).decode() + "\n")
+    git = ["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    sh(git + ["init", "-q"], ok=(0,))
+    sh(git + ["add", "."], ok=(0,))
+    sh(git + ["commit", "-qm", "a"], ok=(0,))
+    sh(git + ["rm", "-q", "c.txt"], ok=(0,))
+    sh(git + ["commit", "-qm", "b"], ok=(0,))
+    rc, out = b.vw("deep-secrets", "history", repo, ok=(0, 1, 3))
+    need(rc == 1, "a deleted base64 key was not found in history")
+    need(key not in out, "a key value was printed")
+    return "deleted base64 key found in real history"
+
+
+def image_secrets(b):
+    key = fake_key()
+    b.put("img/key.txt", "aws_access_key_id = %s\n" % key)
+    b.put("img/Dockerfile", "FROM alpine:3.20\nCOPY key.txt /app/key.txt\nRUN rm /app/key.txt\n")
+    sh(["docker", "build", "-q", "-t", "vw-score-secret", b.path("img")], ok=(0,))
+    tar = b.path("img.tar")
+    sh(["docker", "save", "vw-score-secret", "-o", tar], ok=(0,))
+    rc, out = b.vw("deep-secrets", "image", tar, ok=(0, 1, 3))
+    need(rc == 1, "a key removed in a later layer was not found")
+    need(key not in out, "a key value was printed")
+    return "real docker save tar, key removed in a later layer, found"
+
+
+def go_binary(b):
+    exe = "/usr/libexec/docker/cli-plugins/docker-buildx"
+    out = b.vw("gobin", "--list", exe)[1]
+    need(len(out.splitlines()) > 10, "no modules read from a real Go program")
+    return "%d lines of modules from a real Go program" % len(out.splitlines())
+
+
+def images(b):
+    notes = []
+    for image in ("debian:11", "ubuntu:20.04", "rockylinux:9"):
+        sh(["docker", "pull", "-q", image], ok=(0,))
+        tar = b.path(re.sub(r"\W", "-", image) + ".tar")
+        sh(["docker", "save", image, "-o", tar], ok=(0,))
+        listed = b.vw("image", tar, "--list")[1]
+        need(len(listed.splitlines()) > 20, "%s: no package list" % image)
+        out = b.vw("image", tar, ok=(0, 1, 2))[1]
+        need(not re.search(r"(?m)^ERR", out), "%s: the scan reported an error" % image)
+        notes.append("%s %d" % (image, len(re.findall(r"(?m)^FIND", out))))
+    return "real images, findings: " + ", ".join(notes)
+
+
+def registry_pull(b):
+    b.on("registry-pull")
+    out = b.vw("image", "--pull", "alpine:3.19", "--list")[1]
+    need("musl" in out, "the pulled image gave no package list")
+    return "real pull of a public image"
+
+
+def docker_audit(b):
+    env = {"VORWATCH_OFFLINE": "true", "VORWATCH_SW_SCAN": "false", "VORWATCH_ROOTKIT_SCAN": "false",
+           "VORWATCH_PKGVERIFY": "false", "VORWATCH_PERMS": "false", "VORWATCH_APP_DIRS": b.dir, "VORWATCH_LIB_ROOTS": b.dir}
+    b.vw("baseline", ok=(0, 1), env=env)
+    b.vw("check", ok=(0, 1), env=env)
+    name = "vw-score-risky"
+    sh(["docker", "run", "-d", "--name", name, "--privileged", "-p", "0.0.0.0:18099:80",
+        "-v", "/var/run/docker.sock:/var/run/docker.sock", "alpine:3.20", "sleep", "900"], ok=(0,))
+    try:
+        b.vw("check", "--now", ok=(0, 1), env=env)
+        with open(os.path.join(b.env["VORWATCH_DIR"], "alerts.log")) as f:
+            log = f.read()
+        for words in (name + " runs privileged", name + " can control Docker", "to the whole network"):
+            need(words in log, "no alert for: " + words.replace(name, "a container that"))
+    finally:
+        sh(["docker", "rm", "-f", name])
+    return "privileged, socket and open port alerts on a real container"
+
+
+def server_checks(b):
+    work = tempfile.mkdtemp(prefix="vw-e2e-", dir="/tmp")
+    os.rmdir(work)
+    out = sh(["sudo", "bash", os.path.join(ROOT, "tests", "linux-e2e.sh"), "--sandbox", work, "--new", ROOT],
+             ok=(0,), timeout=1200)[1]
+    tail = re.findall(r"(\d+) passed, (\d+) failed, (\d+) skipped", out)
+    need(tail and tail[-1][1] == "0", "the end-to-end run did not report zero failures")
+    return "root end-to-end run: %s passed, %s failed, %s skipped" % tail[-1]
+
+
+def end_of_life(b):
+    out = sh([sys.executable, os.path.join(BIN, "vorwatch-eolscan")], env=b.env, ok=(0,))[1]
+    need(re.search(r"(?m)^STAT", out) and not re.search(r"(?m)^ERR", out), "the live end-of-life lookup had an error")
+    return "live end-of-life lookup"
+
+
+def mail_dns(b):
+    b.on("dns-mail")
+    out = b.vw("cloud", "dns", ok=(0, 1), env={"VORWATCH_MAIL_DOMAINS": "github.com"})[1]
+    need(not re.search(r"(?m)^ERR", out) and "github.com" in out, "the live DNS check had an error")
+    return "live SPF and DMARC lookup"
+
+
+def subdomains(b):
+    b.on("ct")
+    out = b.vw("cloud", "ct", ok=(0, 1, 2), env={"VORWATCH_DOMAINS": "example.com"})[1]
+    need(re.search(r"certificates for example\.com: \d+ name", out), "neither certificate source answered")
+    return "live certificate record lookup"
+
+
+def custom_flows(b):
+    def records(lang, source, sink, package=None):
+        rows = [{"lang": lang, "role": "source", "call": source},
+                {"lang": lang, "role": "sink", "call": sink, "class": "command", "arg": 0}]
+        return json.dumps({"records": [dict(r, package=package) if package else r for r in rows]})
+
+    cases = {"js": (records("js", "readTicket", "runJob", "corp"), "a.js",
+                    "const corp = require('corp');\nfunction f() {\n  corp.runJob(corp.readTicket());\n}\n"),
+             "go": (records("go", "corp.ReadTicket", "corp.RunJob"), "a.go",
+                    "package a\nimport \"corp\"\nfunc f() {\n\tcorp.RunJob(corp.ReadTicket())\n}\n"),
+             "ruby": (records("ruby", "Corp.read_ticket", "Corp.run_job"), "a.rb", "def f\n  Corp.run_job(Corp.read_ticket)\nend\n"),
+             "php": (records("php", "read_ticket", "run_job"), "a.php", "<?php\nfunction f() {\n  run_job(read_ticket());\n}\n")}
+    for lang, (rec, name, code) in cases.items():
+        b.put("%s/%s" % (lang, name), code)
+        rc = b.vw("userflow", b.put(lang + ".json", rec), b.path(lang), ok=(0, 1, 2))[0]
+        need(rc == 1, "the %s flow was not found" % lang)
+    return "JavaScript, Go, Ruby and PHP flows found"
+
+
+def dashboard(b):
+    sh(["cargo", "test", "--locked"], cwd=os.path.join(ROOT, "ui"), ok=(0,), timeout=1500)
+    return "dashboard tests pass"
+
+
+def build_ui():
+    sh(["cargo", "build", "--release", "--locked"], cwd=os.path.join(ROOT, "ui"), ok=(0,), timeout=1500)
+    return os.path.join(ROOT, "ui", "target", "release", "vorwatch-ui")
+
+
+def http(url, headers=None):
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
+                urllib.request.Request(url, headers=headers or {}), timeout=10) as r:
+            return r.status, r.read().decode(errors="replace")
+    except urllib.error.HTTPError as e:
+        return e.code, ""
+    except OSError:
+        return 0, ""
+
+
+def sso_proxy(b):
+    ui = build_ui()
+    if not shutil.which("nginx"):
+        sh(["sudo", "apt-get", "install", "-y", "-q", "nginx"], ok=(0,))
+    data = b.env["VORWATCH_DIR"]
+    sh([ui, "user", "add", "ada", "--role", "viewer", "--data", data], stdin=secrets.token_hex(16) + "\n", ok=(0,))
+    shared = secrets.token_hex(20)
+    app = subprocess.Popen([ui, "--data", data, "--port", "7878", "--allow-host", "localhost:8088"],
+                           env=dict(b.env, VORWATCH_UI_PROXY_HEADER="X-Remote-User", VORWATCH_UI_PROXY_SECRET=shared),
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    conf = b.put("nginx.conf", """pid %s;
+error_log %s;
+events {}
+http { access_log off;
+  server { listen 127.0.0.1:8088; location / {
+    proxy_pass http://127.0.0.1:7878;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Remote-User ada;
+    proxy_set_header X-Vorwatch-Proxy-Secret %s;
+  } } }
+""" % (b.path("nginx.pid"), b.path("nginx.err"), shared))
+    try:
+        sh(["sudo", "nginx", "-c", conf], ok=(0,))
+        time.sleep(2)
+        code, page = http("http://localhost:8088/")
+        need(code == 200 and "ada" in page, "the signed-in page did not come through the proxy (HTTP %d)" % code)
+        direct = http("http://127.0.0.1:7878/", {"X-Remote-User": "ada"})[1]
+        need("ada" not in direct, "a request that skipped the proxy was signed in")
+    finally:
+        app.terminate()
+        sh(["sudo", "nginx", "-c", conf, "-s", "stop"])
+    return "real nginx signs a user in; a direct request is not signed in"
+
+
+def signatures(b):
+    need(shutil.which("cosign"), "cosign is not installed")
+    env = dict(b.env, COSIGN_PASSWORD="")
+    sh(["cosign", "generate-key-pair"], cwd=b.dir, env=env, ok=(0,))
+    key, pub = b.path("cosign.key"), b.path("cosign.pub")
+    release, sig = b.put("release.bin", "release\n"), b.path("release.sig")
+    sh(["cosign", "sign-blob", "--yes", "--key", key, "--tlog-upload=false", "--output-signature", sig, release], env=env, ok=(0,))
+    b.on("signature-verify")
+    check = ["verify", "release", release, "--signature", sig, "--key", pub, "--no-tlog"]
+    b.vw(*check)
+    b.put("release.bin", "changed\n")
+    need(b.vw(*check, ok=(1, 2))[0] == 1, "a changed file still verified")
+    sh(["docker", "run", "-d", "--name", "vw-score-reg", "-p", "127.0.0.1:5000:5000", "registry:2"], ok=(0,))
+    try:
+        time.sleep(3)
+        ref = "localhost:5000/demo:1"
+        sh(["docker", "pull", "-q", "alpine:3.20"], ok=(0,))
+        sh(["docker", "tag", "alpine:3.20", ref], ok=(0,))
+        sh(["docker", "push", "-q", ref], ok=(0,))
+        image = ["verify", "image", ref, "--key", pub, "--no-tlog"]
+        need(b.vw(*image, ok=(1, 2))[0] != 0, "an unsigned image verified")
+        sh(["cosign", "sign", "--yes", "--key", key, "--tlog-upload=false", ref], env=env, ok=(0,))
+        b.vw(*image)
+    finally:
+        sh(["docker", "rm", "-f", "vw-score-reg"])
+    return "real cosign: signed file and image pass, changed and unsigned do not"
+
+
+def tracee(b):
+    if not shutil.which("strace"):
+        sh(["sudo", "apt-get", "install", "-y", "-q", "strace"], ok=(0,))
+    out_dir = b.path("tracee")
+    os.makedirs(out_dir)
+    log = os.path.join(out_dir, "events.json")
+    sh(["docker", "run", "-d", "--name", "vw-score-tracee", "--privileged", "--pid=host", "--cgroupns=host",
+        "-v", "/etc/os-release:/etc/os-release-host:ro", "-e", "LIBBPFGO_OSRELEASE_FILE=/etc/os-release-host",
+        "-v", out_dir + ":/out", TRACEE, "--events", "anti_debugging", "--output", "json:/out/events.json"], ok=(0,))
+    try:
+        for _ in range(12):
+            time.sleep(5)
+            sh(["strace", "-f", "-o", os.devnull, "true"])
+            if os.path.exists(log) and os.path.getsize(log):
+                break
+        if not (os.path.exists(log) and os.path.getsize(log)):
+            print(sh(["docker", "logs", "vw-score-tracee"])[1][-3000:])
+        need(os.path.exists(log) and os.path.getsize(log), "Tracee wrote no events on this runner")
+        sh(["sudo", "chmod", "-R", "a+rX", out_dir])
+        out = b.vw("tracee", log, ok=(0, 1), env={"VORWATCH_TRACEE_LOG": log, "VORWATCH_TRACEE_MIN": "low"})[1]
+        need(re.search(r"(?i)debug", out), "the detection was not reported")
+    finally:
+        sh(["docker", "rm", "-f", "vw-score-tracee"])
+    return "a capture from a running Tracee was read"
+
+
+def vscode(b):
+    for name in ("test_vscode.js", "test_vscode_run.js"):
+        sh(["node", os.path.join(ROOT, "tests", name)], cwd=ROOT, ok=(0,))
+    return "extension tests pass"
+
+
+# ---------------------------------------------------------------- rows: id, title, best grade, what is still needed, tests, live check
+
+G, B, P, M = "green", "basic", "partial", "missing"
+
+
+def T(names):
+    return ["tests/test_%s.py" % n for n in names.split()]
+
+
+ROWS = [
+    ("G1", "Library advisories (OSV)", G, "", T("trivygap"), library_scan),
+    ("G2", "Lockfile readers", G, "", T("trivygap morelocks cheapup"), None),
+    ("G3", "SBOM, CycloneDX and SPDX", G, "", T("trivygap devflow"), None),
+    ("G4", "VEX import, CycloneDX", G, "", T("devflow"), None),
+    ("G5", "Licence report and gate", G, "", T("policy"), licence_online),
+    ("G6", "Malware packages", G, "", T("malware"), None),
+    ("G7", "Package install behaviour", G, "", T("behave"), None),
+    ("G8", "Secrets in files, packed and encoded", G, "", T("packedsecrets secrets2 redact"), packed_secrets),
+    ("G9", "Public files and admin addresses", B, "a run against a web server with a real folder layout", T("web_real"), None),
+    ("G10", "Code scan, request to sink", B, "better recall on unseen code", T("taint code"), None),
+    ("G11", "Cross-file flow", B, "whole-project type resolution", T("xfile"), None),
+    ("G12", "More languages", B, "deeper Kotlin, Rust, Swift and Scala flow", T("langrules ktflow"), None),
+    ("G13", "Custom rules", G, "", T("userrules starter_rules"), starter_rules),
+    ("G14", "Docker, compose, nginx, systemd", G, "", ["tests/test_iacrules.py", "parity/test_parity.py"], None),
+    ("G15", "Kubernetes and Terraform", G, "", T("k8sdepth yaml"), None),
+    ("G16", "CloudFormation, ARM, Bicep, Helm", B, "deeper template and chart rendering", T("iacgaps helmrender"), None),
+    ("G17", "CI and git posture", G, "", T("trivy_pains"), None),
+    ("G18", "Checksum and signature checks", G, "", T("medium"), None),
+    ("G19", "Attack paths", P, "a Linux host with real running services", T("depth"), None),
+    ("G20", "Personal data exposure", B, "more data types, repeated card numbers", T("dataclass"), None),
+    ("G21", "Passive web checks", B, "checks beyond loopback sites", T("web_real"), None),
+    ("G22", "Merge gate, new findings only", G, "", T("policy"), None),
+    ("G23", "SARIF and GitLab reports", G, "", T("devflow"), None),
+    ("G24", "Triage and ignore", G, "", T("devflow falsealarm"), None),
+    ("G25", "Many servers", B, "live collection from real servers", T("next"), None),
+    ("G26", "MCP server, read only", G, "", T("mcp"), None),
+    ("1", "Secrets in git history", G, "", T("deepsecrets packedsecrets"), history_secrets),
+    ("2", "Secrets in image layers", G, "", T("deepsecrets"), image_secrets),
+    ("3", "Reachability", B, "call-level data for affected functions", T("reach reach_fn"), None),
+    ("4", "Go programs", G, "", T("image"), go_binary),
+    ("5", "Published parity table", P, "a parity table document in the repository", [], None),
+    ("6", "Image package scan", G, "", T("image oci"), images),
+    ("7", "Registry pull", G, "", T("pull_sig"), registry_pull),
+    ("8", "Docker runtime audit", G, "", T("opsfix"), docker_audit),
+    ("9", "Server checks", G, "", T("hostchecks"), server_checks),
+    ("10", "Alert delivery", P, "a real mail or chat destination", T("notify_more"), None),
+    ("11", "End of life", G, "", T("watchmore"), end_of_life),
+    ("12", "Dashboard and roles", G, "", [], dashboard),
+    ("13", "DNS mail records", G, "", T("cloudrules"), mail_dns),
+    ("14", "Subdomains from certificate records", G, "", [], subdomains),
+    ("15", "Pre-commit hook", G, "", T("devflow"), None),
+    ("16", "Model explain, scan, review", P, "a real model run", T("aiscan review"), None),
+    ("17", "VS Code extension", B, "marketplace publishing", [], vscode),
+    ("18", "Cloudflare posture", P, "a read-only token", T("cloudapi"), None),
+    ("19", "Pull request comments", P, "a run on a real pull request", T("prcomment"), None),
+    ("20", "CI templates", P, "one hosted run of the GitHub and GitLab templates", T("ci_hosts"), None),
+    ("21", "Image and file signatures", G, "", T("pull_sig"), signatures),
+    ("22", "Live key check", P, "a throwaway key that should pass", T("keycheck"), None),
+    ("23", "Ticket creation", P, "a test tracker and token", T("ticketpath"), None),
+    ("24", "Ticket closing", P, "a test tracker and token", T("ticketclose"), None),
+    ("25", "Sign-in through a proxy", G, "", [], sso_proxy),
+    ("26", "Dashboard install", P, "a published binary and an installer step", [], None),
+    ("27", "Runtime detections (Tracee)", G, "", T("tracee"), tracee),
+    ("28", "renv, Podfile, cpanfile", P, "an advisory source for CocoaPods", T("cpan morelocks"), None),
+    ("29", "Your own data-flow records", G, "", T("userflow userflow_langs"), custom_flows),
+    ("30", "OpenVEX import", G, "", T("openvex"), None),
+    ("31", "AWS, Azure, Google Cloud", P, "read-only cloud credentials", T("cloudapi"), None),
+    ("32", "Hetzner and DigitalOcean", P, "read-only tokens", T("cloudapi"), None),
+    ("33", "Independent accuracy", P, "better recall on unseen test sets", [], None),
+    ("34", "Active web attack testing", M, "not built by choice", [], None),
+    ("35", "Runtime blocking", M, "not built by choice", [], None),
+    ("36", "Automated penetration agents", M, "not built by choice", [], None),
+    ("37", "Automatic fix pull requests", M, "not built by choice (a fix plan is printed)", [], None),
+]
+
+
+def run_test(path, done={}):
+    """same conditions as tests/run_all.sh: nothing may call out, no CI branch names"""
+    if path not in done:
+        env = {k: v for k, v in os.environ.items() if k != "GITHUB_BASE_REF" and not k.startswith("CI_")}
+        for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
+            env[k] = "http://127.0.0.1:9"
+        env["no_proxy"] = env["NO_PROXY"] = "localhost,127.0.0.1,::1"
+        try:
+            rc, out = sh([sys.executable, os.path.join(ROOT, path)], env=env, cwd=ROOT, timeout=900)
+        except Failed as e:
+            rc, out = 1, str(e)
+        if rc:
+            print("--- %s\n%s" % (path, out[-4000:]))
+        done[path] = rc == 0
+    return done[path]
+
+
+def main():
+    only = sys.argv[2].split(",") if sys.argv[1:2] == ["--only"] else None
+    for name in os.listdir(BIN):
+        os.chmod(os.path.join(BIN, name), 0o755)
+    results, broken = [], False
+    for rid, title, best, wanted, tests, live in ROWS:
+        if only and rid not in only:
+            continue
+        grade, why, start = best, wanted, time.time()
+        bad = [t for t in tests if not run_test(t)]
+        if bad:
+            broken = True
+            grade, why = P, "test failed: " + ", ".join(bad)
+        elif live:
+            try:
+                note = live(Box())
+                why = wanted + ("; " if wanted else "") + note
+            except Exception as e:   # anything unexpected is a row that did not pass, never a pass
+                grade = P if best != M else M
+                why = "live check failed: %s" % (e if isinstance(e, Failed) else type(e).__name__)
+        elif grade == G:
+            why = "tests run here"
+        results.append((rid, title, grade, why))
+        print("%-4s %-8s %s - %s (%ds)" % (rid, grade, title, why, time.time() - start), flush=True)
+    count = {g: sum(1 for r in results if r[2] == g) for g in (G, B, P, M)}
+    lines = ["## Parity scoreboard", "",
+             "| Rows | Green | Basic | Partial | Missing |", "|--|--|--|--|--|",
+             "| %d | %d | %d | %d | %d |" % (len(results), count[G], count[B], count[P], count[M]), "",
+             "| Row | Feature | Grade | Reason or need |", "|--|--|--|--|"]
+    lines += ["| %s | %s | %s | %s |" % (r[0], r[1], r[2], r[3].replace("|", "/")) for r in results]
+    text = "\n".join(lines) + "\n"
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+            f.write(text)
+    print(text)
+    return 1 if broken else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
