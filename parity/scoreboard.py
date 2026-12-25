@@ -108,15 +108,15 @@ def library_scan(b):
 
 def licence_online(b):
     lock = {"name": "d", "lockfileVersion": 3, "packages": {"": {"name": "d"}, "node_modules/lodash": {"version": "4.17.21"}}}
-    b.put("img/app/package-lock.json", json.dumps(lock))
-    b.put("img/Dockerfile", "FROM scratch\nCOPY app /app\n")   # an image that holds only this, so the runner's own packages stay out
-    sh(["docker", "build", "-q", "-t", "vw-score-licence", b.path("img")], ok=(0,))
-    tar, out = b.path("img.tar"), b.path("bom.json")
-    sh(["docker", "save", "vw-score-licence", "-o", tar], ok=(0,))
-    b.on("licences")
-    said = b.vw("sbom", "--image", tar, "--online", "--out", out, ok=(0, 1, 2))[1]
-    with open(out) as f:
-        parts = [c for c in json.load(f).get("components", []) if c.get("name") == "lodash"]
+    b.put("app/package-lock.json", json.dumps(lock))
+    # a small clean container, so the runner's own few thousand packages are not looked up as well
+    said = sh(["docker", "run", "--rm", "-v", ROOT + ":/vw:ro", "-v", b.dir + ":/w", "-e", "VORWATCH_LIB_ROOTS=/w/app",
+               "-e", "VORWATCH_CLOUD_CONF=/w/cloud.conf", "-e", "VORWATCH_DIR=/w/data", "python:3.13-slim", "bash", "-c",
+               "bash /vw/bin/vorwatch cloud on licences && bash /vw/bin/vorwatch sbom --online --out /w/bom.json; chmod a+r /w/bom.json"])[1]
+    parts = []
+    if os.path.exists(b.path("bom.json")):
+        with open(b.path("bom.json")) as f:
+            parts = [c for c in json.load(f).get("components", []) if c.get("name") == "lodash"]
     if not (parts and "MIT" in json.dumps(parts[0].get("licenses", []))):
         print(said[-3000:])
         raise Failed("the real licence service gave no licence")
