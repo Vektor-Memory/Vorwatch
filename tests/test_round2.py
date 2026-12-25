@@ -79,5 +79,30 @@ class Round2(unittest.TestCase):
         self.assertIn("(2 files watched)", status("aa /etc/a\nbb /etc/b\n"))
 
 
+    def test_unwritable_report_folder_is_said(self):
+        self.write("a.py", "x = 1\n")
+        blocker = os.path.join(self.tmp, "file")
+        open(blocker, "w").close()
+        r = self.run_py("vorwatch-ci", self.repo, "--out", blocker + "/out")
+        self.assertEqual(r.returncode, 2)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertIn("--out", r.stderr)
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and hasattr(os, "geteuid") and os.geteuid(), "needs Linux, not root")
+    def test_unreadable_config_is_not_a_syntax_error(self):
+        conf = self.tmp + "/locked.conf"
+        open(conf, "w").close()
+        os.chmod(conf, 0)
+        r = subprocess.run(["bash", BIN + "/vorwatch", "status"], env=dict(self.env, VORWATCH_CONFIG=conf),
+                           capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("cannot be read", r.stderr)
+        self.assertNotIn("syntax error", r.stderr)
+
+    def test_wizard_does_not_claim_success_when_scheduling_fails(self):
+        with open(ROOT + "/install.sh") as f:
+            self.assertIn("if ! /usr/local/bin/vorwatch install; then", f.read())
+
+
 if __name__ == "__main__":
     unittest.main()

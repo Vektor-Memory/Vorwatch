@@ -30,14 +30,13 @@ Categories scoring under 90 on all cases, with `--extra-tier` / default.
 - NIST Juliet 1.3 Java: divzero 87 / 0; intoverflow 72 / 0; null 0 / 0; pathtraver 77 / 77
 - NIST Juliet 1.3 C/C++: buffer 66 / 66; cleartext 88 / 88; cmdi 79 / 79; divzero 81 / 0; format 88 / 88; intoverflow 77 / 0; ldapi 88 / 88; memfree 59 / 59; null 78 / 0; pathtraver 48 / 48
 - NIST Juliet 1.3 C#: cleartext 47 / 47; divzero 89 / 0; intoverflow 81 / 0; null 82 / 0
-- Dependencies, django: 6 of 6 packages Trivy lists were not read.
 - Dependencies, kafka: 2 of 11 packages Trivy lists were not read.
 
 ## OWASP BenchmarkPython 0.1
 
-Run 2026-12-25. Windows 11, AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD, 12 logical CPUs. Python 3.13.3. Vorwatch 0.17.0, code digest `5abfb89d84f71cc4`.
+Run 2026-12-25. Windows 11, AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD, 12 logical CPUs. Python 3.13.3. Vorwatch 0.17.0, code digest `0c719d47068dc2fc`.
 
-1230 cases. Vorwatch scan 10 s. Files or problems skipped: 0.
+1230 cases. Vorwatch scan 11 s. Files or problems skipped: 0.
 
 | category (all cases: caught % / false alarms %) | Vorwatch default | Vorwatch with --extra-tier |
 |---|--:|--:|
@@ -58,9 +57,9 @@ Run 2026-12-25. Windows 11, AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD, 1
 
 ## OWASP BenchmarkJava 1.2
 
-Run 2026-12-25. Windows 11, AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD, 12 logical CPUs. Python 3.13.3. Vorwatch 0.17.0, code digest `5abfb89d84f71cc4`.
+Run 2026-12-25. Windows 11, AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD, 12 logical CPUs. Python 3.13.3. Vorwatch 0.17.0, code digest `0c719d47068dc2fc`.
 
-2740 cases. Vorwatch scan 32 s. Files or problems skipped: 0.
+2740 cases. Vorwatch scan 35 s. Files or problems skipped: 0.
 
 | category (all cases: caught % / false alarms %) | Vorwatch default | Vorwatch with --extra-tier |
 |---|--:|--:|
@@ -78,9 +77,9 @@ Run 2026-12-25. Windows 11, AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD, 1
 
 ## NIST Juliet 1.3 Java
 
-Run 2026-12-25. Windows 11, AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD, 12 logical CPUs. Python 3.13.3. Vorwatch 0.17.0, code digest `5abfb89d84f71cc4`.
+Run 2026-12-25. Windows 11, AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD, 12 logical CPUs. Python 3.13.3. Vorwatch 0.17.0, code digest `0c719d47068dc2fc`.
 
-14912 cases. Vorwatch scan 54 s. Files or problems skipped: 0.
+14912 cases. Vorwatch scan 55 s. Files or problems skipped: 0.
 
 | category (all cases: caught % / false alarms %) | Vorwatch default | Vorwatch with --extra-tier |
 |---|--:|--:|
@@ -104,9 +103,9 @@ Run 2026-12-25. Windows 11, AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD, 1
 
 ## NIST Juliet 1.3 C/C++
 
-Run 2026-12-25. Windows 11, AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD, 12 logical CPUs. Python 3.13.3. Vorwatch 0.17.0, code digest `5abfb89d84f71cc4`.
+Run 2026-12-25. Windows 11, AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD, 12 logical CPUs. Python 3.13.3. Vorwatch 0.17.0, code digest `0c719d47068dc2fc`.
 
-36321 cases. Vorwatch scan 106 s. Files or problems skipped: 0.
+36321 cases. Vorwatch scan 103 s. Files or problems skipped: 0.
 
 | category (all cases: caught % / false alarms %) | Vorwatch default | Vorwatch with --extra-tier |
 |---|--:|--:|
@@ -126,9 +125,9 @@ Run 2026-12-25. Windows 11, AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD, 1
 
 ## NIST Juliet 1.3 C#
 
-Run 2026-12-25. Windows 11, AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD, 12 logical CPUs. Python 3.13.3. Vorwatch 0.17.0, code digest `5abfb89d84f71cc4`.
+Run 2026-12-25. Windows 11, AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD, 12 logical CPUs. Python 3.13.3. Vorwatch 0.17.0, code digest `0c719d47068dc2fc`.
 
-11696 cases. Vorwatch scan 26 s. Files or problems skipped: 0.
+11696 cases. Vorwatch scan 27 s. Files or problems skipped: 0.
 
 | category (all cases: caught % / false alarms %) | Vorwatch default | Vorwatch with --extra-tier |
 |---|--:|--:|
@@ -152,16 +151,16 @@ Run 2026-12-25. Windows 11, AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD, 1
 
 ## Dependency package reading
 
-Run 2026-12-25. Windows 11, AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD, 12 logical CPUs. Python 3.13.3. Vorwatch 0.17.0, code digest `5abfb89d84f71cc4`.
+Run 2026-12-25. Windows 11, AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD, 12 logical CPUs. Python 3.13.3. Vorwatch 0.17.0, code digest `0c719d47068dc2fc`.
 
 Reference list: Trivy 0.77.0. Counts of name and version pairs; this is not advisory accuracy.
 
 | project | read by Vorwatch | in reference list | in both | Vorwatch s |
 |---|--:|--:|--:|--:|
-| django | 0 | 6 | 0 | 0.2 |
-| kafka | 9 | 11 | 9 | 0.2 |
-| curl | 10 | 10 | 10 | 0.0 |
-| efcore | 258 | 224 | 224 | 0.9 |
+| django | 7 | 6 | 6 | 0.2 |
+| kafka | 110 | 11 | 9 | 0.2 |
+| curl | 12 | 10 | 10 | 0.0 |
+| efcore | 258 | 224 | 224 | 0.8 |
 | nest | 1471 | 1471 | 1471 | 0.1 |
 
 ## Code measured
@@ -172,14 +171,15 @@ The scanning files are the same in every run.
 | scanning file | SHA-256 |
 |---|---|
 | vorwatch-cflow | `fcbb24d6fb200c9d692746d3b89b2ba8b5f036918e7965f3f8f8800e2acb8dc4` |
-| vorwatch-coderules | `4cd9b52f25c108a043d8329262d9cae2f0b88cb4a586762bfa74f68dceb6e127` |
-| vorwatch-coderules-more | `78a5d4305eaa40d86930283092773fa4e95c7272ea370c0f544661f692adbc86` |
+| vorwatch-coderules | `dc5bf74d0ba22f8d1ad043f11cd1f83034f10d4dda74a3156d8316e4fd1dc419` |
+| vorwatch-coderules-more | `ec8f314b9376a5d7a94632769c523d64ad9e8f95f2b8482b30350365cb97a95a` |
 | vorwatch-csflow | `01f6dfab64a504d1d9195a8b533609a5637be8401708a31cc78707ad966d5c6e` |
-| vorwatch-flowcore | `65c52efd69a137dcea1f8055409f6332d2f952a9ad9735f179c4ca2bdb0772ab` |
-| vorwatch-goflow | `5400bb7414a1d15a556bd255c4bc35e88ce7995341928bb563a29270f7105007` |
+| vorwatch-flowcore | `680e82482d051fb4337160741543f3a250e599bee9774da34d2aea1ddbdd838c` |
+| vorwatch-goflow | `cd46527bb45d35b3187e4c04f06ef74d0d5bba99dd9884cbb0b096a705f5d035` |
 | vorwatch-javaflow | `ae4015ba7e1c9ab244339a762aa0f4d2cba7cd0a001a2cd20e9634257ba5917f` |
-| vorwatch-jsflow | `2c57223253c8a32fc3b77b58766a9f6211c6f5fa1feba6d23cc1e30d062fe2af` |
-| vorwatch-libscan | `af2f5dd90abbc9a5940eedd02024f704241d079951da6286a70add6cb4347c13` |
-| vorwatch-phpflow | `2809f41987416cf92e235640ccbd9bfda50d3f2c1ee00bafb9565c0e983673d4` |
-| vorwatch-rbflow | `085d06b439ac607a24d0c9da88a9e15382b391e0a33222b8d9dbda42219ffa15` |
+| vorwatch-jsflow | `368b4b728a8130804c97c252d76742ad36e023c221ba9df2ac151d639d643807` |
+| vorwatch-libscan | `35f663c09daea3f07916f5eac4c2f73b0cfdfd242cca072af17326d7b7f78e50` |
+| vorwatch-phpflow | `7b4cce112ad1b3d82352e705850235575bb7a4b475b4a7f683c8f2a7746ac938` |
+| vorwatch-rbflow | `3b1710280bec5e1fa445add3e2436742ba837efe666ec50715ec058c4793b01f` |
 | vorwatch-taint | `438b74b044c9c20b8b69cd8411d68546cc2d7766c07c6f05650a7283445b1dfe` |
+| vorwatch-userflow | `f24a808dc70e28071ad595e35c0007d1efa79c68fe0948db5ffae7de79d316b2` |

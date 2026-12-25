@@ -31,7 +31,7 @@ Figures here are over all cases.
 - Juliet C/C++: path traversal 48, memory release 59, buffer errors 66 (with 3.6% false alarms), command injection 79.
 - Juliet C#: cleartext 47. Juliet Java: null dereference 0, path traversal 77.
 - In the default tier, Juliet divide by zero and integer overflow score 0 (Java, C/C++, C#), as does null dereference (C/C++, C#).
-- Package reading: against the package list of Trivy 0.77.0, none of django's 6 packages were read, and 9 of kafka's 11.
+- Package reading: against the package list of Trivy 0.77.0, all 6 of django's packages were read, and 9 of kafka's 11 (Vorwatch lists 110 names and versions for kafka).
 - Older Python does worse: BenchmarkPython held-out was 58.9 on Python 3.10, where some files cannot be parsed.
 
 ## Reproduce

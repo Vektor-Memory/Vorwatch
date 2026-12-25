@@ -270,6 +270,7 @@ class Val:
         self.tainted, self.const, self.kind, self.items = tainted, const, kind, items
         self.deps, self.weak, self.prefix, self.cls = frozenset(deps), weak, prefix, cls
         self.hs = hs             # already escaped for HTML
+        self.remote = False      # came back from another server
 
     def dirty(self):
         """this value or anything it holds is request input (containers can hold themselves)"""
@@ -286,6 +287,7 @@ class Val:
     def copy(self, **changes):
         new = Val(self.tainted, self.const, self.kind, None if self.items is None else self.items.copy(), self.deps, self.weak,
                   self.prefix, self.cls, self.hs)
+        new.remote = self.remote
         new.__dict__.update(changes)
         return new
 
@@ -297,7 +299,9 @@ def mix(vals, **changes):
     for v in vals:
         deps |= v.deps
     dirty = [v for v in vals if v.dirty()]
-    return Val(**dict(dict(tainted=bool(dirty), deps=deps, weak=any(v.weak for v in vals), hs=bool(dirty) and all(v.hs for v in dirty)), **changes))
+    out = Val(**dict(dict(tainted=bool(dirty), deps=deps, weak=any(v.weak for v in vals), hs=bool(dirty) and all(v.hs for v in dirty)), **changes))
+    out.remote = any(v.remote for v in vals)
+    return out
 
 
 def merge(a, b, depth=0):
@@ -802,6 +806,10 @@ class Flow:
         first = args[0] if args else Val()
         every = args + list(kw.values())
         self.sinks(node, env, name, last, receiver, first, args, kw)
+        if re.match(r"(?:requests|httpx)\.(?:get|post|put|patch|request)$|urllib\.request\.urlopen$", name):
+            answer = Val()
+            answer.remote = True
+            return answer
 
         low = last.lower()
         if last in CLEANERS or ("escape" in low and "unescape" not in low and ("filter" in low or "shell" in low or "dn" in low or name == "re.escape")):
@@ -893,9 +901,15 @@ class Flow:
                 self.hit("injection", name, node)
         if method and last in ("execute", "executemany", "executescript", "raw") and first.dirty() and first.kind != "request":
             self.hit("sqli", last, node)
+        if re.match(r"sqlalchemy(?:\.sql)?(?:\.expression)?\.text$", name) and node.args and isinstance(node.args[0], ast.JoinedStr):
+            holes = [self.ev(v.value, env) for v in node.args[0].values if isinstance(v, ast.FormattedValue)]
+            if not first.dirty() and any(h.const is UNKNOWN for h in holes):
+                self.hit("sqli-maybe", "text", node)
         if name in ("open", "io.open", "codecs.open", "os.open", "os.remove", "os.unlink", "os.rmdir", "shutil.rmtree",
                     "send_file", "flask.send_file") + OS_PROBES and first.dirty():
             self.hit("pathtraver", name, node)
+        elif name in ("open", "io.open") and first.remote:
+            self.hit("pathtraver-maybe", name, node)
         if receiver.kind == "path" and receiver.dirty() and last in ("open", "read_text", "read_bytes", "write_text", "write_bytes", "unlink") + PATH_PROBES:
             self.hit("pathtraver", last, node)
         if (last in ("xpath", "XPath") and first.dirty()) or (name.startswith("elementpath.") and last in ("select", "iter_select") and second.dirty()):
@@ -950,7 +964,7 @@ class Flow:
 
 
 # every Python rule needs request input, a route, or one of these words: other files are not walked
-PY_GATE = re.compile(r"request|@[\w.]+\.(?:route|get|post|put|patch|delete)\(|hashlib|random|set_cookie|verify|unverified|jwt|debug|AutoAddPolicy|mktemp")
+PY_GATE = re.compile(r"request|@[\w.]+\.(?:route|get|post|put|patch|delete)\(|hashlib|random|set_cookie|verify|unverified|jwt|debug|AutoAddPolicy|mktemp|\btext\(\s*f[\"']")
 
 
 def py_flows(text, path=""):
