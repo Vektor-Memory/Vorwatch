@@ -4,6 +4,7 @@ import importlib.util
 import io
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 from contextlib import redirect_stdout
@@ -95,6 +96,20 @@ with redirect_stdout(out):
 rows = out.getvalue().splitlines()
 check("kept", rows[0].startswith("FIND\tnpm\tlodash"), True)
 check("labelled", rows[1].split("\t")[5], "imported")
+
+# OSV.dev not reached: both commands must say so with exit 2, never 0
+def piped(text):
+    r = subprocess.run([sys.executable, os.path.join(BIN, "vorwatch-reach")], input=text, capture_output=True, text=True)
+    return r.returncode
+
+
+check("reach exit, OSV down", piped("ERR\tOSV.dev could not be reached (x)\n"), 2)
+check("reach exit, no input", piped(""), 2)
+check("reach exit, clean scan", piped("OK\tself-test\nOK\tcomplete\n"), 0)
+dead = dict(os.environ, **{k: "http://127.0.0.1:9" for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY")})
+dead.update(no_proxy="", NO_PROXY="")
+r = subprocess.run([sys.executable, os.path.join(BIN, "vorwatch-gobin"), exe], env=dead, capture_output=True, text=True)
+check("gobin exit, OSV down", (r.returncode, "could not be reached" in r.stdout), (2, True))
 
 shutil.rmtree(root)
 print("\n".join(bad) or "reach: all passed")

@@ -53,6 +53,43 @@ NS = "kind: Namespace\nmetadata:\n  name: a\n"
 case("nopsa", NS, NS + "  labels:\n    pod-security.kubernetes.io/enforce: restricted\n")
 case("nopsa", NS + "  labels:\n    pod-security.kubernetes.io/enforce: privileged\n", "kind: Namespace\nmetadata: {name: kube-system}\n")
 
+# a Helm template must not end the check of the other files
+import shutil
+import subprocess
+import tempfile
+
+HEAD = "apiVersion: v1\nkind: Pod\n"
+for t in ("metadata:\n  name: {{ .Release.Name }}\n", "metadata: {name: {{ .n }}}\n", "spec:\n  ports: {{ .Values.ports }}\n"):
+    try:
+        k8s.yaml_docs(HEAD + t)
+        check("template refused", False, t)
+    except ValueError:
+        check("template refused", True)
+folder = tempfile.mkdtemp()
+for name, text in (("a-template.yaml", "{{- if .Values.x }}\n" + HEAD + "{{- end }}\n"),
+                   ("z-role.yaml", "apiVersion: v1\nkind: ClusterRole\nmetadata: {name: r}\nrules:\n- {verbs: ['*'], resources: ['*']}\n"),
+                   ("z-pod.json", '{"apiVersion": "v1", "kind": "Pod", "spec": {"containers": [{"securityContext": {"privileged": true}}]}}')):
+    with open(os.path.join(folder, name), "w") as f:
+        f.write(text)
+out = subprocess.run([sys.executable, path, "files"], env=dict(os.environ, VORWATCH_PAR_ROOTS=folder),
+                     capture_output=True, text=True).stdout
+check("template reported", "a-template.yaml could not be read" in out, out)
+check("no crash", "crashed" not in out, out)
+check("other files still checked", "every verb" in out, out)
+check("privileged in one-line JSON", "privileged container" in out, out)
+shutil.rmtree(folder)
+
+_c = importlib.machinery.SourceFileLoader("conf", os.path.join(os.path.dirname(path), "vorwatch-confscan"))
+conf = importlib.util.module_from_spec(importlib.util.spec_from_loader("conf", _c))
+_c.exec_module(conf)
+for text in ("    securityContext: {privileged: true}\n", "  - {name: a, securityContext: {privileged: True}}\n",
+             "  securityContext: {runAsUser: 1, \"privileged\": true}\n", "      privileged: true\n"):
+    check("one-line privileged " + text.strip(), "k-priv" in {k for k, _ in conf.kubernetes(text)})
+    check("one-line privileged, compose " + text.strip(), "c-priv" in {k for k, _ in conf.compose(text)})
+for text in ("    securityContext: {privileged: false}\n", "  image: x  # not {privileged: true}\n", "  # privileged: true\n",
+             "  isprivileged: true\n"):
+    check("not privileged " + text.strip(), "k-priv" not in {k for k, _ in conf.kubernetes(text)})
+
 check("every key has a description", all(len(v) == 5 for v in k8s.K.values()))
 check("self-test", k8s.self_test() is None, k8s.self_test())
 print("\n%d failed" % failed)
