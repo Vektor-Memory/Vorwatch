@@ -64,7 +64,7 @@ class FalseAlarms(unittest.TestCase):
         for p in ("src/main/Audit.java", "lib/latest/a.js", "app/contest.py", "src/attest/x.go"):
             self.assertFalse(vwp.NONPROD_PATH.search(p), p)
         self.assertTrue(vwp.MADE_UP.search("xoxp-XXXXXXXXXX-XXXX"))
-        self.assertFalse(vwp.MADE_UP.search('KEY = "AIzaSyAx2WZYe0My0i-uGurpvraYJxO7XNbwiGs"'))
+        self.assertFalse(vwp.MADE_UP.search('KEY = "%s"' % ("AIza" + "Sy" + "Q7r" * 11)))  # not a real key
 
     def test_first_party_tag_is_extra_tier(self):
         ci = load("cicheck")
