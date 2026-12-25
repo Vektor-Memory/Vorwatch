@@ -11,6 +11,12 @@ All notable changes to Vörwatch are documented here.
 - Dashboard: long finding lists are paged and filtered; the report lists the top 50; sign-in refuses an unknown origin; a table cell cannot carry live HTML.
 - Fewer false alarms in the Go, PHP and Ruby "maybe" rules. A private key or written password in docs, example or test files is now LOW, so it no longer fails a HIGH gate; vendor key formats stay HIGH.
 - Fixed: setup no longer reports success when nothing is scheduled; a config or report folder you cannot use is said plainly.
+- Hostile repositories: code under the report folder, in tracked vendor folders, in UTF-16 or with a stray NUL byte is now read; a repository's git settings can no longer hide history or run a hook; skipped or partly read files are said. The GitHub template checks a side branch with the default branch's helpers and decisions.
+- Secrets: more token formats; fewer alerts on examples, placeholders and settings that only describe a secret; tokens in file names are hidden in reports.
+- Moved to the extra tier: a GitHub-owned action pinned only by tag; private keys, written passwords and URL passwords in test, example and documentation files (these now rank LOW); code findings under docs, examples, samples and demo folders. Folders named spec, testdata, fixtures and __mocks__ are no longer read by the web code rules.
+- New checks: XML readers left open to outside entities (Java, Kotlin, Scala; default tier). Extra tier: folder checks by text prefix, one-pass removal of `../`, archive extraction without a filter, archive entry names used as paths.
+- Fixed: SBOM no longer crashes on `renv.lock`, `cpanfile.snapshot` or `Podfile.lock`; `projects` no longer files other folders' findings under one project; `fleet export` creates the folder; `doctor` reads VORWATCH_CONFIG.
+- Server checks: port, account and critical file alerts are said once, not every 15 minutes; a firewall that is off and a weak sshd setting are no longer missed; one check runs at a time. Deep JSON, a very large change in git history and control codes in file names no longer crash a scan, hide later commits or erase output lines.
 
 - Also: `vorwatch ticket-close`, `vorwatch userflow` (your own data-flow records), OpenVEX import and `renv.lock`, `Podfile.lock` and `cpanfile.snapshot` readers.
 - Opt-in commands: `vorwatch deep-secrets` (git history and image layers), `vorwatch reach` (which vulnerable packages your code imports) and `vorwatch gobin` (module versions inside Go programs).

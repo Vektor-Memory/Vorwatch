@@ -459,6 +459,7 @@ check_urgent_and_notify() {
       mv "$EMAIL_URGENT_STATE.tmp" "$EMAIL_URGENT_STATE"
     done
   elif [ "$rc" = 2 ]; then
+    rm -f "$DIR"/once-*.txt   # so the next check raises them again and the email is retried
     echo "[$DATE] EMAIL-ERROR: urgent email not sent; it will be tried again on the next check" >> "$LOG"
   fi
   return 0
@@ -613,7 +614,18 @@ hash_critical_files() {
 
 _ports_recorded() { ! grep -qx '##_ports_not_recorded' "$BASELINE" 2>/dev/null; }
 
+# checks and baselines share their state files, so a second one waits for the first
+_one_at_a_time() {
+  [ -z "${_LOCK_FD:-}" ] && command -v flock >/dev/null 2>&1 || return 0
+  mkdir -p "$DIR" 2>/dev/null; [ -w "$DIR" ] || return 0
+  exec {_LOCK_FD}>>"$DIR/check.lock"
+  flock -w "${VORWATCH_LOCK_WAIT:-600}" "$_LOCK_FD" && return 0
+  echo "vorwatch: another check is still running, so this did not run" >&2
+  return 1
+}
+
 cmd_baseline() {
+  _one_at_a_time || return 2
   local ports ports_ok=true
   ports=$(sudo ss -tlnp 2>/dev/null) || ports_ok=false
   {
@@ -628,6 +640,7 @@ cmd_baseline() {
     echo "## file_hashes"
     hash_critical_files
   } > "$BASELINE"
+  rm -f "$DIR"/once-*.txt
   sudo cat /etc/passwd > "$PASSWD_SNAPSHOT" 2>/dev/null && chmod 600 "$PASSWD_SNAPSHOT"
   sudo cat /etc/shadow > "$SHADOW_SNAPSHOT" 2>/dev/null && chmod 600 "$SHADOW_SNAPSHOT"
   # an empty copy would later look like every account had changed
@@ -713,8 +726,11 @@ check_account_files() {
   status_s=$(echo "$result_s" | cut -d'|' -f1)
   reason_s=$(echo "$result_s" | cut -d'|' -f2)
 
-  [ "$status_p" = "URGENT" ] && alert "$reason_p"
-  [ "$status_s" = "URGENT" ] && alert "$reason_s"
+  local key_p="" key_s=""
+  [ "$status_p" = "URGENT" ] && key_p=$(comm -3 <(sort "$PASSWD_SNAPSHOT") <(sort "$cur_p") | sha256sum)
+  [ "$status_s" = "URGENT" ] && key_s=$(comm -3 <(sort "$SHADOW_SNAPSHOT") <(sort "$cur_s") | sha256sum)
+  _alert_once passwd "$key_p" "$reason_p"
+  _alert_once shadow "$key_s" "$reason_s"
 
   if [ "$status_p" != "URGENT" ] && [ "$status_s" != "URGENT" ]; then
     if [ "$reason_p" != "no change" ] || [ "$reason_s" != "no unexplained change" ]; then
@@ -747,13 +763,21 @@ check_history_tampering() {
   [ -n "$flagged" ] && alert "SUSPICIOUS: Shell history evasion detected: $flagged"
 }
 
+# one alert per finding, not one per check: again only when something not yet reported appears.
+# $1 name of the state, $2 what is wrong now (one item per line, empty when fine), $3 the alert text
+_alert_once() {
+  local state="$DIR/once-$1.txt"
+  [ -n "$2" ] || { rm -f "$state"; return 0; }
+  [ -n "$(comm -23 <(printf '%s\n' "$2" | sort) <(sort "$state" 2>/dev/null))" ] && alert "$3"
+  printf '%s\n' "$2" > "$state"
+}
+
 check_listening_ports() {
   [ -f "$BASELINE" ] && _ports_recorded && command -v ss >/dev/null 2>&1 || return 0
   local known current new filtered=""
   known=$(sed -n '/## listening_ports/,/## docker_containers/p' "$BASELINE" | grep -v '##')
-  current=$(sudo ss -tlnp 2>/dev/null)
+  current=$(sudo ss -tlnp 2>/dev/null) || return 0
   new=$(comm -13 <(echo "$known" | sort -u) <(echo "$current" | awk 'NR>1{print $4}' | sort -u))
-  [ -n "$new" ] || return
   while read -r portspec; do
     [ -z "$portspec" ] && continue
     local ip="${portspec%:*}" port="${portspec##*:}"
@@ -767,7 +791,7 @@ check_listening_ports() {
     fi
     filtered="${filtered}${portspec} "
   done <<< "$new"
-  [ -n "$filtered" ] && alert "New listening port(s) not in baseline: $filtered"
+  _alert_once ports "$(tr ' ' '\n' <<< "$filtered" | sed '/^$/d')" "New listening port(s) not in baseline: $filtered"
 }
 
 check_file_integrity() {
@@ -780,7 +804,7 @@ check_file_integrity() {
   known=$(echo "$known" | awk '{print $2, $1}' | sort)
   current=$(echo "$current" | awk '{print $2, $1}' | sort)
   changed=$( { comm -23 <(echo "$known") <(echo "$current") | sed 's/^/< /'; comm -13 <(echo "$known") <(echo "$current") | sed 's/^/> /'; } )
-  [ -n "$changed" ] && alert "Critical file hash changed since baseline: $(echo "$changed" | tr '\n' ' | ')"
+  _alert_once integrity "$changed" "Critical file hash changed since baseline: $(echo "$changed" | tr '\n' ' | ')"
 }
 
 # addresses that never leave your own network (loopback, link-local and the reserved private and shared ranges)
@@ -884,14 +908,37 @@ check_recent_auth_against_blocklist() {
 # has changed since the last run -- an unfixed issue won't re-alert
 # every 15 minutes forever, only when something changes (new problem,
 # or the old one gets fixed).
+# the global settings of an sshd_config in the order sshd reads them: "key value", lower case
+_sshd_lines() {   # <file> [depth]
+  local k rest g f
+  [ "${2:-0}" -lt 8 ] || return 0
+  while read -r k rest || [ -n "$k" ]; do
+    k=${k%$'\r'}; rest=${rest%$'\r'}
+    case "$k" in *=*) rest="${k#*=} $rest"; k=${k%%=*} ;; esac
+    rest=${rest#=}; rest=${rest//\"/}; rest=${rest# }; rest=${rest% }
+    case "${k,,}" in
+      ""|"#"*) ;;
+      match) break ;;
+      include)
+        for g in $rest; do
+          case "$g" in /*) g="$SYS_ROOT$g" ;; *) g="$SYS_ROOT/etc/ssh/$g" ;; esac
+          for f in $g; do [ -e "$f" ] && _sshd_lines "$f" $(( ${2:-0} + 1 )); done
+        done ;;
+      *) echo "${k,,} ${rest,,}" ;;
+    esac
+  done < <(sudo -n cat "$1" 2>/dev/null || cat "$1" 2>/dev/null)
+}
+
 check_cis_benchmarks() {
   [ "$CIS_CHECKS" = "true" ] || return
   local findings=""
-  local sshd_conf="/etc/ssh/sshd_config"
+  local sshd_conf="$SYS_ROOT/etc/ssh/sshd_config"
   if [ -r "$sshd_conf" ] || sudo test -r "$sshd_conf" 2>/dev/null; then
     local root_login pass_auth
-    root_login=$(sudo grep -iE '^[[:space:]]*PermitRootLogin' "$sshd_conf" 2>/dev/null | tail -1 | awk '{print tolower($2)}')
-    pass_auth=$(sudo grep -iE '^[[:space:]]*PasswordAuthentication' "$sshd_conf" 2>/dev/null | tail -1 | awk '{print tolower($2)}')
+    local settings
+    settings=$(_sshd_lines "$sshd_conf")
+    root_login=$(awk '$1=="permitrootlogin" {print $2; exit}' <<< "$settings")
+    pass_auth=$(awk '$1=="passwordauthentication" {print $2; exit}' <<< "$settings")
     [ "$root_login" = "yes" ] && findings="${findings}PermitRootLogin is 'yes' in sshd_config (recommend: no or prohibit-password)
 "
     [ "$pass_auth" = "yes" ] && findings="${findings}PasswordAuthentication is 'yes' in sshd_config (recommend: no, use key-only auth)
@@ -2479,6 +2526,23 @@ _kernel_findings() {
   _sysctl_is net/ipv4/conf/all/accept_source_route "0" "Source routed packets are accepted (net.ipv4.conf.all.accept_source_route=0)"
 }
 
+# true when the rules on stdin hold back incoming traffic. Docker, fail2ban and the like add rules of their own
+# that do not close this machine, so their chains do not count.
+_ipt_blocks_input() {
+  awk '$0=="-P INPUT DROP" {f=1}
+    $1=="-A" && $2=="INPUT" {for (i=3; i<NF; i++) if (($i=="-j" || $i=="-g") && $(i+1) !~ /^(ACCEPT|LOG|NFLOG|RETURN|MARK|f2b|ts-|DOCKER|KUBE|CROWDSEC)/) f=1}
+    END {exit !f}'
+}
+_nft_blocks_input() {
+  awk '$1=="table" {skip = ($3 ~ /^(f2b|crowdsec)/)}
+    $1=="chain" {hook = 0; own = ($2 ~ /^f2b/)}
+    skip || own {next}
+    /hook input/ {hook = 1; sub(/.*hook input[^;]*;/, ""); if (/policy drop/) f=1}
+    hook && /(^|[ \t])(drop|reject)([ \t;]|$)/ && !/policy drop/ {f=1}
+    hook && /(jump|goto) / && !/(jump|goto) (f2b|ts-|DOCKER|KUBE|CROWDSEC)/ {f=1}
+    END {exit !f}'
+}
+
 _firewall_findings() {
   local ufw_out nft_out ipt_out
   ufw_out=$(sudo -n ufw status 2>/dev/null || true)
@@ -2486,9 +2550,9 @@ _firewall_findings() {
   # without root the rule list cannot be read: say nothing rather than guess
   sudo -n true 2>/dev/null || [ "$(id -u)" = "0" ] || return 0
   nft_out=$(sudo -n nft list ruleset 2>/dev/null || true)
-  ipt_out=$(sudo -n iptables -S 2>/dev/null | grep -E '^-A|^-P INPUT DROP' || true)
-  case "$nft_out" in *"hook input"*) return 0 ;; esac
-  [ -n "$ipt_out" ] || echo "No firewall rules found for incoming traffic (ufw, nftables or iptables)"
+  ipt_out=$(sudo -n iptables -S 2>/dev/null || true)
+  _nft_blocks_input <<< "$nft_out" && return 0
+  _ipt_blocks_input <<< "$ipt_out" || echo "No firewall rules found for incoming traffic (ufw, nftables or iptables)"
 }
 
 _update_findings() {
@@ -2706,6 +2770,7 @@ check_addons() {
 
 cmd_check() {
   RUN_ALERTS=""
+  _one_at_a_time || return 2
   case "${1:-}" in
     "") ;;
     --now) rm -f "$DIR/app-stamp" "$DIR/libs-stamp" "$DIR/software-stamp" "$DIR/extra-stamp" "$DIR/perms-stamp" \

@@ -1,8 +1,8 @@
 # vorwatch-ui
 
 A small local web dashboard for [Vorwatch](https://github.com/Vektor-Memory/Vorwatch). It reads Vorwatch's data folder
-and changes nothing that Vorwatch watches. The one file it can write
-for you is `decisions.json`, when a team member sets a finding aside.
+and changes nothing that Vorwatch watches. It can write three files for you: `decisions.json` (a finding set
+aside), `ui-work.json` (team work notes) and, for a team admin, which add-on checks are on.
 
 | Page | Shows |
 |---|---|
@@ -83,7 +83,7 @@ New CRITICAL and HIGH findings, and new critical alerts, can be sent on. Set env
 | `VORWATCH_UI_STATE` | record of what was sent (default `ui-forwarded.txt` in the data folder) |
 
 Messages contain finding titles and file paths, so these leave your server. The first pass only records what already
-exists. It forwards only while the dashboard is running. The record file is the one thing the program writes.
+exists. It forwards only while the dashboard is running. The record file is all that forwarding writes.
 
 ## Security
 

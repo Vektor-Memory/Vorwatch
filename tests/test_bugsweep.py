@@ -61,7 +61,7 @@ class Shell(Base):
 
     def test_changed_critical_file_is_seen_without_diff(self):
         self.put("baseline.txt", "## file_hashes\naaa  /etc/x\n")
-        r = self.sh(["check_file_integrity"], 'BASELINE="$DIR/baseline.txt"\ndiff() { return 127; }\n'
+        r = self.sh(["_alert_once", "check_file_integrity"], 'BASELINE="$DIR/baseline.txt"\ndiff() { return 127; }\n'
                     'hash_critical_files() { echo "bbb  /etc/x"; }\ncheck_file_integrity')
         self.assertIn("> /etc/x bbb", r.stdout, r.stderr)
 

@@ -34,7 +34,7 @@ Categories scoring under 90 on all cases, with `--extra-tier` / default.
 
 ## OWASP BenchmarkPython 0.1
 
-Run 2026-12-25. Windows 11, AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD, 12 logical CPUs. Python 3.13.3. Vorwatch 0.17.0, code digest `0c719d47068dc2fc`.
+Run 2026-12-25. Windows 11, AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD, 12 logical CPUs. Python 3.13.3. Vorwatch 0.17.0, code digest `7616f39f43890568`.
 
 1230 cases. Vorwatch scan 11 s. Files or problems skipped: 0.
 
@@ -57,7 +57,7 @@ Run 2026-12-25. Windows 11, AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD, 1
 
 ## OWASP BenchmarkJava 1.2
 
-Run 2026-12-25. Windows 11, AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD, 12 logical CPUs. Python 3.13.3. Vorwatch 0.17.0, code digest `0c719d47068dc2fc`.
+Run 2026-12-25. Windows 11, AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD, 12 logical CPUs. Python 3.13.3. Vorwatch 0.17.0, code digest `7616f39f43890568`.
 
 2740 cases. Vorwatch scan 35 s. Files or problems skipped: 0.
 
@@ -151,35 +151,35 @@ Run 2026-12-25. Windows 11, AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD, 1
 
 ## Dependency package reading
 
-Run 2026-12-25. Windows 11, AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD, 12 logical CPUs. Python 3.13.3. Vorwatch 0.17.0, code digest `0c719d47068dc2fc`.
+Run 2026-12-25. Windows 11, AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD, 12 logical CPUs. Python 3.13.3. Vorwatch 0.17.0, code digest `7616f39f43890568`.
 
 Reference list: Trivy 0.77.0. Counts of name and version pairs; this is not advisory accuracy.
 
 | project | read by Vorwatch | in reference list | in both | Vorwatch s |
 |---|--:|--:|--:|--:|
 | django | 7 | 6 | 6 | 0.2 |
-| kafka | 110 | 11 | 9 | 0.2 |
+| kafka | 110 | 11 | 9 | 0.3 |
 | curl | 12 | 10 | 10 | 0.0 |
-| efcore | 258 | 224 | 224 | 0.8 |
+| efcore | 258 | 224 | 224 | 0.9 |
 | nest | 1471 | 1471 | 1471 | 0.1 |
 
 ## Code measured
 
 The code digest covers all of `package/bin`; it differs when any file there changes.
-The scanning files are the same in every run.
+**Scanning files differ between runs: vorwatch-coderules, vorwatch-coderules-more, vorwatch-goflow, vorwatch-jsflow, vorwatch-libscan, vorwatch-phpflow, vorwatch-rbflow, vorwatch-taint, vorwatch-userflow.**
 
 | scanning file | SHA-256 |
 |---|---|
 | vorwatch-cflow | `fcbb24d6fb200c9d692746d3b89b2ba8b5f036918e7965f3f8f8800e2acb8dc4` |
-| vorwatch-coderules | `dc5bf74d0ba22f8d1ad043f11cd1f83034f10d4dda74a3156d8316e4fd1dc419` |
-| vorwatch-coderules-more | `ec8f314b9376a5d7a94632769c523d64ad9e8f95f2b8482b30350365cb97a95a` |
+| vorwatch-coderules | `3c8531c4cb436a5090c0fa363828494b0378442c19691a8e4757ed8fa5fd4d3e / dc5bf74d0ba22f8d1ad043f11cd1f83034f10d4dda74a3156d8316e4fd1dc419` |
+| vorwatch-coderules-more | `ec8f314b9376a5d7a94632769c523d64ad9e8f95f2b8482b30350365cb97a95a / ecfa76caa79cbe01679aa880cb5dd5207baf3ab691540e93c6cd5fdb861fde7a` |
 | vorwatch-csflow | `01f6dfab64a504d1d9195a8b533609a5637be8401708a31cc78707ad966d5c6e` |
 | vorwatch-flowcore | `680e82482d051fb4337160741543f3a250e599bee9774da34d2aea1ddbdd838c` |
-| vorwatch-goflow | `cd46527bb45d35b3187e4c04f06ef74d0d5bba99dd9884cbb0b096a705f5d035` |
+| vorwatch-goflow | `cd46527bb45d35b3187e4c04f06ef74d0d5bba99dd9884cbb0b096a705f5d035 / f943b02cbb22e2eb94e191c5f356ef2f12c727f6cd08c3706a7db56955b6a3ad` |
 | vorwatch-javaflow | `ae4015ba7e1c9ab244339a762aa0f4d2cba7cd0a001a2cd20e9634257ba5917f` |
-| vorwatch-jsflow | `368b4b728a8130804c97c252d76742ad36e023c221ba9df2ac151d639d643807` |
-| vorwatch-libscan | `35f663c09daea3f07916f5eac4c2f73b0cfdfd242cca072af17326d7b7f78e50` |
-| vorwatch-phpflow | `7b4cce112ad1b3d82352e705850235575bb7a4b475b4a7f683c8f2a7746ac938` |
-| vorwatch-rbflow | `3b1710280bec5e1fa445add3e2436742ba837efe666ec50715ec058c4793b01f` |
-| vorwatch-taint | `438b74b044c9c20b8b69cd8411d68546cc2d7766c07c6f05650a7283445b1dfe` |
-| vorwatch-userflow | `f24a808dc70e28071ad595e35c0007d1efa79c68fe0948db5ffae7de79d316b2` |
+| vorwatch-jsflow | `368b4b728a8130804c97c252d76742ad36e023c221ba9df2ac151d639d643807 / 4cfce46adc14f4fe16a0e8bcec3b06b5c99cab73e72c3ba8b861859bf2f0b5f3` |
+| vorwatch-libscan | `35f663c09daea3f07916f5eac4c2f73b0cfdfd242cca072af17326d7b7f78e50 / 791a8ed1385abd28b91bcf17ce128ace93bb22b46eb4b8cf2d6a9454cea6c428` |
+| vorwatch-phpflow | `7b4cce112ad1b3d82352e705850235575bb7a4b475b4a7f683c8f2a7746ac938 / eae19100eba8b629934fbad0b2b3312f5abd7e1ae84652d6a11a990e5b63d3ba` |
+| vorwatch-rbflow | `3b1710280bec5e1fa445add3e2436742ba837efe666ec50715ec058c4793b01f / 4dedb788c3e8c06167820c1ebb0d47bb587f74a16e390aad9065890be5d15a5b` |
+| vorwatch-taint | `438b74b044c9c20b8b69cd8411d68546cc2d7766c07c6f05650a7283445b1dfe / 67d8f97709f7607b0abde7fd12016df1bfc625a590ce46a8d938ca8f565df392` |
+| vorwatch-userflow | `f24a808dc70e28071ad595e35c0007d1efa79c68fe0948db5ffae7de79d316b2 / f4fb31d7087a5e44653afc0f3afc2906fe647662b68aacb3c897cfcd5be5a22a` |

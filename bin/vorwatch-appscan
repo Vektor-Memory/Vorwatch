@@ -74,6 +74,7 @@ coderules = helper("vorwatch-coderules")
 engines = helper("vorwatch-engines")
 jsflow = helper("vorwatch-jsflow")
 exclude = helper("vorwatch-exclude")
+pcommon = helper("vorwatch-pcommon")
 
 MAX_READ = 1024 * 1024
 MAX_PER_CHECK = 100
@@ -118,6 +119,9 @@ ADVICE = (
     ("debugger is open", "anyone who reaches it can run code", "turn debug off outside your own machine"),
     ("unknown SSH host keys", "a machine in the middle would be trusted", "load known host keys and reject others"),
     ("temporary file name can be taken", "another user can put a file there first", "use mkstemp or NamedTemporaryFile"),
+    ("folder check compares path text", "a name such as ../app-old reaches a sibling folder that starts with the same letters", "compare with the folder plus a separator, or compare whole path parts"),
+    ("archive members are extracted with no filter", "a crafted archive can overwrite files anywhere the program can write", "pass filter=\"data\" (Python 3.12+), or check each member's resolved path"),
+    ("removing \"../\" once", "the removal itself joins the pieces of ....// into ../", "resolve the full path and check it stays inside the folder"),
     ("request input reaches", "a visitor can run commands on this server", "pass arguments as a list without a shell, or allow only known values"),
     ("admin route", "anyone who finds the address can use admin functions", "add authentication middleware to this route"),
     ("webhook route", "anyone can send fake events, such as a payment that never happened", "verify the sender's signature before acting"),
@@ -134,7 +138,7 @@ def advice(what):
     return next(((why, fix) for key, why, fix in ADVICE if key in what), ("it was flagged by an application check", "review the file"))
 
 SKIP_DIRS = {"node_modules", "vendor", "venv", "__pycache__", "site-packages", "bower_components", "lost+found"}
-CODE_SKIP_DIRS = {"dist", "build", "test", "tests", "__tests__", "coverage"}
+CODE_SKIP_DIRS = {"dist", "build", "test", "tests", "__tests__", "coverage", "spec", "specs", "testdata", "fixtures", "__mocks__"}
 CODE_EXT = (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx", ".py")
 APP_MARKERS = ("package.json", "requirements.txt", "pyproject.toml", "setup.py", "Pipfile")
 
@@ -157,7 +161,7 @@ KEY_SHAPES = [
     ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_\-]{35}")),
     ("password in a URL", re.compile(r"\b(?:https?|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp|ftp)://[^\s/:@'\"<>]{1,80}:(?!(?i:password|passwd|secret|token|mypassword)@|[A-Z]+(?:_[A-Z]+)+@)"
                                      r"[^\s/@'\"<>${}]{6,200}@(?!(?:[\w\-]+\.)*example\.(?:com|org|net)\b|host(?:name)?\b)[A-Za-z0-9\[]")),
-    ("hard-coded secret", re.compile(r"(?i)\b(?:password|passwd|client_secret|secret_key|api_?key|api_secret|access_token|auth_token)\b['\"]?\s*[:=]\s*['\"](?!(?:your|example|change|xxx|test|dummy|placeholder|<|\$|\{))(?=[^'\"\s]*\d)(?=[^'\"\s]*[A-Za-z])[^'\"\s]{12,200}['\"]")),
+    ("hard-coded secret", re.compile(r"(?i)\b(?:password|passwd|client_secret|secret_key|api_?key|api_secret|access_token|auth_token)\b['\"]?\s*[:=]\s*['\"](?!(?:your|example|change|xxx|test|dummy|placeholder|<|\$|\{|#\{|%\())(?=[^'\"\s]*\d)(?=[^'\"\s]*[A-Za-z])[^'\"\s]{12,200}['\"]")),
 ]
 # a password, a token shaped user name, or a stored header; a plain user name before the @ is not a credential
 GIT_CRED = re.compile(r"[A-Za-z+]+://[^/\s:@\"\]]*:[^/\s@\"]+@|https?://(?:(?:gh[pousr]_|github_pat_|glpat-)[^/\s@\"]*|(?=[^/\s@\":]*\d)[^/\s@\":]{20,}):?@|(?i:extraheader\s*=\s*authorization:)")
@@ -205,8 +209,20 @@ def runtime_folders(base, dirs, files):
     return None
 
 
+# a documentation example or a filler run (AKIAIOSFODNN7EXAMPLE, ghp_xxxx..., sk_live_****) is no secret. "FAKE" is kept:
+# test canaries (this repository's own) are marked that way and must still be found
+PLACEHOLDER_SHAPE = re.compile(r"(?i)example|dummy|sample|placeholder|not[_\-]?a[_\-]?real|\*{4}|([xX0])\1{7,}")
+
+
+def real_shape(kind, matched):
+    """False for a match that is a known example or a filler; a private key body is not judged by repeats"""
+    if kind == "private key":
+        return not re.search(r"(?i)example|dummy", matched[:80])
+    return not PLACEHOLDER_SHAPE.search(matched)
+
+
 def secret_kinds(text):
-    return [kind for kind, rx in KEY_SHAPES if rx.search(text)]
+    return [kind for kind, rx in KEY_SHAPES if any(real_shape(kind, m.group(0)) for m in rx.finditer(text))]
 
 
 MORE = None   # vorwatch-coderules-more, loaded once and shared with the worker processes
@@ -417,6 +433,7 @@ class Scan:
             return None
         except OSError:
             return None
+        data = pcommon.text_bytes(path, data)   # UTF-16 or a planted NUL must not make a source file unread
         if b"\0" in data[:4096]:
             return None
         return data.decode("utf-8", "replace")
@@ -1076,6 +1093,9 @@ FLOW_TEXT = {
     "debug": ("the debugger is open on every network address", "HIGH"),
     "sshkey": ("unknown SSH host keys are accepted", "MEDIUM"),
     "tempfile": ("a temporary file name can be taken by others", "LOW"),
+    "path-prefix": ("a folder check compares path text by its start with no separator, so a sibling folder passes [path-prefix-maybe]", "MEDIUM"),
+    "path-archive": ("archive members are extracted with no filter, so \"../\" or absolute names write outside the folder [path-archive-maybe]", "MEDIUM"),
+    "path-filter": ("a path is cleaned by removing \"../\" once, which \"....//\" gets around [path-filter-maybe]", "MEDIUM"),
 }
 
 
@@ -1087,14 +1107,19 @@ def code_folders(scan, base, dirs, files):
         drop = set(runtime[1]) & set(dirs)
         scan.skipped[base] = "%s runtime" % runtime[0]
     for d in dirs:
-        if d in CODE_SKIP_DIRS:
+        if d.lower() in CODE_SKIP_DIRS:     # Tests/ (PHP) and Test/ are test folders too
             scan.skipped[os.path.join(base, d)] = "build or test output"
         elif d in SKIP_DIRS and d != "__pycache__":
             scan.skipped[os.path.join(base, d)] = "installed packages"
         elif d in exclude.VENDORED:
             scan.skipped[os.path.join(base, d)] = "vendored code"
             drop.add(d)
-    dirs[:] = [d for d in dirs if d not in CODE_SKIP_DIRS and d not in drop]
+    dirs[:] = [d for d in dirs if d.lower() not in CODE_SKIP_DIRS and d not in drop]
+
+
+def too_large(scan, path):
+    if not any(m.startswith("some code files are larger than 600 kB") for _, m in scan.errors):
+        scan.err("code", "some code files are larger than 600 kB, so the code rules did not read them (first: %s)" % path)
 
 
 def skipped_note(scan):
@@ -1122,8 +1147,14 @@ def check_code(scan, roots, extra_files):
                 if scan.out_of_time("code"):
                     break
                 path = os.path.join(base, name)
+                # a link that leaves the folder is not this application's code (and, run as root, may be anyone's file)
+                if os.path.islink(path) and not os.path.realpath(path).startswith(os.path.realpath(root).rstrip(os.sep) + os.sep):
+                    continue
                 text = scan.read(path, "code")
-                if not text or len(text) > 600000 or not (coderules.worth_reading(path, text) or jsflow.worth_reading(path, text)):
+                if text and len(text) > 600000:
+                    too_large(scan, path)
+                    continue
+                if not text or not (coderules.worth_reading(path, text) or jsflow.worth_reading(path, text)):
                     continue
                 app = app_of(path, root, markers)
                 if coderules.guarded_globally(text, path.endswith(".py")) and re.search(r"\bapp\.|before_request|Middleware", text):
@@ -1193,6 +1224,11 @@ def check_code(scan, roots, extra_files):
             scan.find("code", sev, where, what, folder=app, route=route)
         # JavaScript and TypeScript data flow: what the rules above have not already said about this line
         for rule, detail, line, where in followed(path, text):
+            if rule == "partial":
+                if not any(m.startswith("some JavaScript files were too complex") for _, m in scan.errors):
+                    scan.err("code", "some JavaScript files were too complex to follow to the end, so they were only "
+                                     "partly checked (first: %s)" % where)
+                continue
             if where == path and (line, "code" if rule == "injection" else rule) in said:
                 continue
             what, sev = jsflow.message(rule, detail)
@@ -1327,6 +1363,8 @@ def check_more(scan, roots, cache=None):
                 if scan.out_of_time("code"):
                     return
                 text = scan.read(path, "code")
+                if text and len(text) > 600000:
+                    too_large(scan, path)
                 if not text or len(text) > 600000:
                     continue
                 key = "l:%s:%s" % (lang, digest(text))
@@ -1877,6 +1915,9 @@ def allowed(path):
         return [], "the allowlist %s could not be read" % path
 
 
+DOC_CODE = re.compile(r"(?i)(?:^|/)(?:docs?|docs_src|documentation|examples?|_examples?|samples?|demos?)/")
+
+
 def tier_of(scan, f, texts):
     if (f[0], f[2], f[3]) in scan.lower:
         return "extra"
@@ -1891,6 +1932,14 @@ def tier_of(scan, f, texts):
             texts[m.group(1)] = []
     if jsflow.EXTRA_MARK in f[3]:
         return "extra"
+    # code in a docs, examples or samples folder of the project is shown to readers, not run for visitors.
+    # Only the part of the path below a scanned folder counts, so a folder named docs above it changes nothing.
+    where = os.path.abspath(m.group(1))
+    tops = [(scan.places.get(f) or (None,))[0]] + os.environ.get("VORWATCH_APP_DIRS", "").split()
+    for top in tops:
+        top = os.path.abspath(top) if top and top != "none" else None
+        if top and where.startswith(top + os.sep) and DOC_CODE.search(os.path.relpath(where, top).replace(os.sep, "/")):
+            return "extra"
     return coderules.tier(m.group(1), int(m.group(2)), f[3], texts[m.group(1)])
 
 

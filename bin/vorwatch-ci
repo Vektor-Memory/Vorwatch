@@ -125,6 +125,8 @@ def shape_hits(appscan, text):
     hits = {}
     for kind, rx in appscan.KEY_SHAPES:
         for m in rx.finditer(text):
+            if hasattr(appscan, "real_shape") and not appscan.real_shape(kind, m.group(0)):
+                continue
             start = text.rfind("\n", 0, m.start()) + 1
             end = text.find("\n", m.start())
             if (len(text) if end < 0 else end) - start < 4000:
@@ -155,18 +157,44 @@ def repo_secrets(folder, out_dir):
         return "ERR\tsecrets\tself-test failed", "the secret patterns missed a planted key"
     run = vwg.vwp.Run()
     run.deadline = time.monotonic() + 240
-    for base, dirs, files in run.walk(folder, "secrets"):
-        dirs[:] = [d for d in dirs if os.path.join(base, d) != out_dir]
+    # folders the shared walk skips (vendor, node_modules, backups, ...) are read when git tracks files in them:
+    # a committed secret is in the repository whatever its folder is called. Without git they are named as not read.
+    listed = git(folder, "ls-files", "-z")
+    tracked = set()
+    for p in (listed or "").split("\0"):
+        parts = p.split("/")[:-1]
+        tracked.update("/".join(parts[:i + 1]) for i in range(len(parts)))
+    unread = []
+    for base, dirs, files in run.walk(folder, "secrets", skip={".git"}):
+        keep = []
+        for d in dirs:
+            rel = os.path.relpath(os.path.join(base, d), folder).replace(os.sep, "/")
+            if d in vwg.vwp.SKIP_DIRS and d != ".git" and rel not in tracked:
+                if listed is None:
+                    unread.append(rel)
+                continue
+            keep.append(d)
+        dirs[:] = keep
         for name in files:
             path = os.path.join(base, name)
-            if os.path.islink(path) or own_helper(folder, os.path.relpath(path, folder)):
+            if os.path.islink(path) or own_helper(folder, os.path.relpath(path, folder)) or own_report(path, out_dir):
                 continue
             if name in JSON_LOCKS and not readable_json(path):
                 run.errors.append(("libraries", "%s could not be read as JSON, so its packages were not checked" % path))
-            for n, kind in shape_hits(appscan, run.read(path, "secrets") or ""):
-                sev = appscan.secret_severity(kind, os.path.relpath(path, folder))
+            sample = vwg.vwp.NONPROD_PATH.search(os.path.relpath(path, folder).replace("\\", "/"))
+            text = run.read(path, "secrets") or ""
+            rows = text.split("\n") if sample else []
+            for n, kind in shape_hits(appscan, text):
+                # a provider's key shape in a sample is still a leak unless the line shows the value is made up
+                low = sample and (kind in vwg.vwp.GENERIC_KINDS or bool(vwg.vwp.MADE_UP.search(rows[n - 1] if n <= len(rows) else "")))
+                # a test, fixture, document or example file mostly holds made-up values: kept, ranked low, extra tier
+                sev = "LOW" if low else appscan.secret_severity(kind, os.path.relpath(path, folder))
                 run.find("secrets", sev, "%s:%d" % (path, n), "looks like it contains %s" % kind,
-                         "everyone with the repository has it", "remove it, then issue a new one")
+                         "everyone with the repository has it", "remove it, then issue a new one",
+                         "extra tier (lower precision)" if low else "")
+    if unread:
+        run.errors.append(("secrets", "git could not list the tracked files, so %d folder(s) named like installed or "
+                           "vendored code were not read (first: %s)" % (len(unread), unread[0])))
     lines += ["\t".join(("FIND",) + f) for f in run.finds]
     lines += ["ERR\t%s\t%s" % e for e in run.errors]
     return "\n".join(lines) + "\n", None
@@ -177,11 +205,13 @@ def git(folder, *args):
     try:
         # a scanned repository's own config can name filter programs that "git diff" would run: each is blanked.
         # Passed in the environment, because a filter name may hold "=".
-        env = dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_CONFIG_COUNT="0")
+        # GIT_OPTIONAL_LOCKS=0: "git diff" must not rewrite the index, which runs a post-index-change hook
+        env = dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_CONFIG_COUNT="0", GIT_OPTIONAL_LOCKS="0")
         names = subprocess.run(["git", "-C", folder, "config", "--null", "--name-only", "--get-regexp", r"^filter\."],
                                capture_output=True, timeout=30, env=env).stdout.decode("utf-8", "surrogateescape")
         drivers = {n.rsplit(".", 1)[0] for n in names.split("\0") if n.count(".") >= 2}
-        pairs = [("protocol.allow", "never")] + [(d + "." + k, v) for d in sorted(drivers) for k, v in
+        # no hook runs; "rev-parse --git-path" still has to name the real hooks folder for --install-hook
+        pairs = [("protocol.allow", "never")] + ([] if args[:1] == ("rev-parse",) else [("core.hooksPath", os.devnull)]) + [(d + "." + k, v) for d in sorted(drivers) for k, v in
                                                  (("clean", ""), ("smudge", ""), ("process", ""), ("required", "false"))]
         for i, (key, value) in enumerate(pairs):
             env["GIT_CONFIG_KEY_%d" % i], env["GIT_CONFIG_VALUE_%d" % i] = key, value
@@ -226,7 +256,7 @@ def changed_tree(folder, names, out_dir, tree):
 
     def copy(rel):
         src, dst = os.path.join(folder, rel), os.path.join(tree, rel)
-        if os.path.islink(src) or not os.path.isfile(src) or os.path.realpath(src).startswith(out_dir + os.sep) \
+        if os.path.islink(src) or not os.path.isfile(src) or own_report(os.path.realpath(src), out_dir) \
                 or not os.path.realpath(src).startswith(folder.rstrip(os.sep) + os.sep):
             return False
         os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -258,7 +288,7 @@ def mark_new(entries, path):
         assert data["vorwatchBaseline"] == 1
         for key, lines in data["findings"].items():
             known[key] = list(lines)
-    except (OSError, ValueError, AssertionError, KeyError, TypeError, AttributeError):
+    except (OSError, ValueError, AssertionError, KeyError, TypeError, AttributeError, RecursionError):
         known, problem = {}, "the baseline %s could not be read, so every problem counts as new" % path
     groups = {}
     for e in entries:
@@ -293,6 +323,11 @@ def base_ref():
     branch, default = env.get("CI_COMMIT_BRANCH"), env.get("CI_DEFAULT_BRANCH")
     if branch and default and branch != default:
         return "origin/" + default
+    # a GitHub push to a side branch: the job sets VORWATCH_BASE_BRANCH to the default branch
+    branch, default = env.get("GITHUB_REF_NAME"), env.get("VORWATCH_BASE_BRANCH")
+    if env.get("GITHUB_EVENT_NAME") == "push" and env.get("GITHUB_REF_TYPE", "branch") == "branch" and branch \
+            and default and branch != default:
+        return "origin/" + default
     return None
 
 
@@ -317,6 +352,17 @@ def trusted(path, folder, base, scratch, said):
             if f.read().replace("\r\n", "\n") != text.replace("\r\n", "\n"):
                 said.append("%s was changed by this pull request; the base branch copy was used" % rel)
     return copy
+
+
+REPORTS = ("vorwatch.sarif", "vorwatch-triage.json", "sbom.cdx.json", "vorwatch.vex.cdx.json", "outbound.jsonl",
+           "comment.md")
+
+
+def own_report(path, out_dir):
+    """True only for a file this tool writes into the output folder. Anything else there, such as code committed
+    under vorwatch-reports/, is part of the repository and is scanned."""
+    full = os.path.abspath(path if os.path.exists(path) else re.sub(r":\d+$", "", path))
+    return os.path.dirname(full) == out_dir and os.path.basename(full) in REPORTS + tuple(n for _, n in GL.values())
 
 
 def own_helper(folder, rel):
@@ -776,7 +822,7 @@ def main(argv):
         finds, notes, live = vwg.read_inputs(files)
         more_finds, broken_inputs, _ = vwg.read_inputs(extra)
     # our own reports from an earlier run, and the copied helpers, are not part of the repository
-    finds = [f for f in finds + more_finds if not os.path.abspath(f["path"]).startswith(out_dir + os.sep)]
+    finds = [f for f in finds + more_finds if not own_report(f["path"], out_dir)]
     finds = [f for f in finds if triage.relpath(f["path"], folder) not in context
              and not own_helper(folder, triage.relpath(f["path"], folder).split(":")[0])]
     ignore = opts.get("--decisions") or os.path.join(folder, "vorwatch-decisions.json")
@@ -879,7 +925,7 @@ def main(argv):
     if held:
         print(vwg.extra_line(held, "vorwatch ci --extra-tier (all are in vorwatch-triage.json)"))
     for line in said:
-        print(line)
+        print(triage.vwg.vwp.clean(line))
     if "--baseline" in opts:
         print("%d problem(s) already in the baseline are not listed" % (len(listed) - len(shown)))
     if flags & {"--comment", "--annotate"}:
@@ -925,7 +971,7 @@ def main(argv):
     for line in loosened:
         print("WARNING: %s in the repository would loosen the gate and was ignored: %s" % (policy.NAME, triage.vwg.vwp.clean(line)[:300]))
     for line in policy_problems:
-        print(line)
+        print(triage.vwg.vwp.clean(line))
     if bad:
         print("FAILED: " + "; ".join(bad))
         return 1
