@@ -25,107 +25,454 @@ vwp = vwg.vwp
 confscan = vwg.load("vorwatch-confscan")
 
 
-# ------------------------------------------------------------ a small YAML reader
+# ------------------------------------------------------------ a small, bounded YAML subset reader
+# Block and flow collections, quoted, plain and block scalars, anchors, aliases, merge keys; tags are ignored.
+# Anything else raises ValueError: the file was not checked. Aliases share one object, and what they would
+# expand to is counted, so an "anchor bomb" is refused.
 
-def flow_items(s):
-    """the comma separated parts of a [..] or {..} body; commas inside quotes or inner brackets do not split"""
-    out, depth, quote, start = [], 0, "", 0
-    for i, ch in enumerate(s):
-        if quote:
-            quote = "" if ch == quote else quote
-        elif ch in "\"'" and (not s[start:i].strip() or s[:i].rstrip()[-1:] in ":[{"):
-            quote = ch
-        elif ch in "[{":
-            depth += 1
-        elif ch in "]}":
-            depth -= 1
-        elif ch == "," and not depth:
-            out.append(s[start:i])
-            start = i + 1
-    if quote or depth:
-        raise ValueError("unsupported YAML")
-    return [x for x in out + [s[start:]] if x.strip()]
+MAX_TEXT, MAX_DEPTH, MAX_SIZE = 5 * 1024 * 1024, 64, 400000
+
+
+class Map(dict):
+    """a mapping that knows the line of each key, and of each block scalar value"""
+    def __init__(self):
+        super().__init__()
+        self.line, self.block = {}, {}
+
+
+class Seq(list):
+    def __init__(self):
+        super().__init__()
+        self.block = {}
+
+
+def bad(why="unsupported YAML"):
+    raise ValueError(why)
 
 
 def scalar(s):
-    s = s.strip()
+    value = {"true": True, "false": False, "null": None, "~": None, "": None}
+    low = s.lower() if len(s) < 6 else s
+    if low in value:
+        return value[low]
+    return int(s) if len(s) < 30 and re.fullmatch(r"-?\d+", s) else s
+
+
+def comment_cut(s):
+    """s without its comment; only for text that is outside quotes"""
+    m = re.search(r"(?:^|(?<=\s))#", s)
+    return (s[:m.start()] if m else s).rstrip()
+
+
+def key_split(s):
+    """(key, quoted, rest) when the line starts a mapping entry, else None"""
     if s[:1] in ("\"", "'"):
-        return s[1:s.rfind(s[0])] if s.rfind(s[0]) > 0 else s[1:]
-    if s[:1] == "[" and s[-1:] == "]":
-        return [scalar(x) for x in flow_items(s[1:-1])]
-    if s[:1] == "{" and s[-1:] == "}":
-        pairs = [(scalar(k), scalar(v)) for k, _, v in (x.partition(":") for x in flow_items(s[1:-1]))]
-        if any(isinstance(k, (dict, list)) for k, _ in pairs):     # {{ .Values.x }} of a template
-            raise ValueError("unsupported YAML")
-        return dict(pairs)
-    if s.startswith(("*", "&", "[", "{")):
-        raise ValueError("unsupported YAML")
-    return {"true": True, "false": False, "null": None, "~": None, "": None}.get(s.lower(), int(s) if re.fullmatch(r"-?\d+", s) else s)
+        m = re.match(r'"(?:[^"\\]|\\.)*"' if s[0] == '"' else r"'(?:[^']|'')*'", s)
+        if not m:
+            return None
+        after = s[m.end():].lstrip(" \t")
+        if after[:1] == ":" and after[1:2] in ("", " ", "\t"):
+            return unquote(m.group(0)), True, after[1:].strip()
+        return None
+    if s[:1] in ("[", "{", "|", ">", "#"):
+        return None
+    m = re.search(r":(?=[ \t]|$)", s)
+    if not m or re.search(r"(?:^|\s)#", s[:m.start()]):
+        return None
+    return s[:m.start()].rstrip(), False, s[m.end():].strip()
 
 
-def yaml_docs(text):
-    docs = []
-    for doc in re.split(r"(?m)^---.*$", text):
-        rows, block, dash = [], None, None
-        for raw in doc.split("\n"):
-            indent = len(raw) - len(raw.lstrip(" "))
-            if block is not None:
-                if not raw.strip() or indent > block:
-                    continue          # the text of a block scalar is not needed by any rule
-                block = None
-            line = re.sub(r"(^|\s)#[^\"']*$", "", raw).rstrip()
-            if not line.strip() or line.lstrip().startswith("%"):
+ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "0": "\0", "\"": "\"", "\\": "\\", "/": "/", " ": " "}
+
+
+def unquote(s):
+    body = s[1:-1]
+    if s[0] == "'":
+        return body.replace("''", "'")
+
+    def one(m):
+        e = m.group(1)
+        if len(e) > 1:
+            n = int(e[1:], 16)
+            return chr(n) if n <= 0x10FFFF else bad()
+        return ESCAPES.get(e, "\\" + e)
+    return re.sub(r"\\(x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|.)", one, body, flags=re.S)
+
+
+class Reader:
+    def __init__(self, lines, first, strict, size):
+        self.lines, self.first, self.strict, self.size = lines, first, strict, size
+        self.i, self.anchors = 0, {}
+
+    def spend(self, n):
+        self.size[0] += n
+        if self.size[0] > MAX_SIZE:
+            bad("YAML too large once expanded")
+
+    def peek(self):
+        """(indent, text) of the next line that holds something, or None"""
+        while self.i < len(self.lines):
+            raw = self.lines[self.i]
+            text = raw.lstrip(" ")
+            if text.strip() and not text.lstrip().startswith("#"):
+                if text[0] == "\t" or text.startswith("{{"):     # a tab indent, or a template action
+                    bad()
+                return len(raw) - len(text), text.rstrip()
+            self.i += 1
+        return None
+
+    def document(self):
+        got = self.peek()
+        if got is None:
+            return None
+        value = self.block(got[0], 0)
+        if self.peek() is not None:
+            bad()
+        return value
+
+    def block(self, n, depth):
+        """the node whose first line is the current one, at indent n"""
+        if depth > MAX_DEPTH:
+            bad("YAML nested too deeply")
+        text = self.peek()[1]
+        if text == "-" or text.startswith("- "):
+            return self.sequence(n, depth)
+        if key_split(text):
+            return self.mapping(n, depth)
+        return self.value(text, n - 1, n, depth)[0]
+
+    def sequence(self, n, depth):
+        out = Seq()
+        while True:
+            got = self.peek()
+            if not got or got[0] != n or not (got[1] == "-" or got[1].startswith("- ")):
+                break
+            self.spend(1)
+            rest = got[1][1:].lstrip(" ")
+            at = self.i + self.first
+            if not rest or rest.startswith("#"):
+                self.i += 1
+                below = self.peek()
+                out.append(self.block(below[0], depth + 1) if below and below[0] > n else None)
                 continue
-            body, dash = line.strip(), None
-            while body.startswith("- ") or body == "-":
-                rows.append((indent, "-"))
-                dash = indent
-                rest = body[1:].lstrip()
-                indent += len(body) - len(rest) if rest else 2
-                body = rest
-            if body:
-                if re.search(r"(?:^|:\s)[|>][+\-0-9]*$", body):
-                    block = dash if dash is not None and ":" not in body else indent
-                    body = re.sub(r"[|>][+\-0-9]*$", "text", body)
-                rows.append((indent, body))
-        if rows:
-            value, used = node(rows, 0, rows[0][0])
-            if used != len(rows):
-                raise ValueError("unsupported YAML")
-            docs.append(value)
+            col = n + len(got[1]) - len(rest)
+            if rest == "-" or rest.startswith("- ") or key_split(rest):     # "- key: value": read on from its column
+                self.lines[self.i] = " " * col + rest
+                out.append(self.block(col, depth + 1))
+            else:
+                value, is_block = self.value(rest, n, col, depth + 1)
+                if is_block:
+                    out.block[len(out)] = at + 1
+                out.append(value)
+        self.check_end(n)
+        return out
+
+    def check_end(self, n):
+        got = self.peek()
+        if got and got[0] > n:
+            bad()
+
+    def mapping(self, n, depth):
+        out, merged = Map(), []
+        while True:
+            got = self.peek()
+            if not got or got[0] != n or got[1] == "-" or got[1].startswith("- "):
+                break
+            part = key_split(got[1])
+            if not part:
+                bad()
+            key, quoted, rest = part
+            if not quoted:
+                if key == "?" or key.startswith(("? ", "{{")):
+                    bad()
+                key, _ = self.props(key)
+                if key.startswith("*"):
+                    key = self.alias(key[1:])
+                    if isinstance(key, (dict, list)):
+                        bad()
+                elif key != "<<":
+                    key = scalar(key)
+            number = self.i + self.first + 1
+            value, is_block = self.after_key(rest, n, depth)
+            self.spend(1)
+            if key == "<<" and not quoted:
+                merged += value if isinstance(value, list) else [value]
+                continue
+            if self.strict and key in out:
+                bad("a key is written twice")
+            out[key], out.line[key] = value, number
+            if is_block:
+                out.block[key] = number + 1
+        for source in merged:
+            if not isinstance(source, dict):
+                bad()
+            self.spend(len(source))
+            for k, v in source.items():
+                if k not in out:
+                    out[k], out.line[k] = v, source.line.get(k, 1)
+                    if k in source.block:
+                        out.block[k] = source.block[k]
+        self.check_end(n)
+        return out
+
+    def props(self, rest):
+        """take leading !tags and &anchor off a value"""
+        anchor = None
+        while rest[:1] in ("!", "&"):
+            word = rest.split(None, 1)
+            if word[0][0] == "&":
+                anchor = word[0][1:]
+            rest = word[1] if len(word) > 1 else ""
+        return rest, anchor
+
+    def alias(self, name):
+        if name not in self.anchors:
+            bad("unknown alias")
+        value, size = self.anchors[name]
+        self.spend(size)
+        return value
+
+    def keep(self, anchor, value, before):
+        if anchor:
+            extra = len(value) // 64 if isinstance(value, str) else 0
+            self.anchors[anchor] = value, self.size[0] - before + 1 + extra
+
+    def after_key(self, rest, n, depth):
+        rest, anchor = self.props(rest)
+        before = self.size[0]
+        if not rest or rest.startswith("#"):
+            self.i += 1
+            got = self.peek()
+            value, is_block = None, False
+            if got and got[0] > n:
+                head, inner = self.props(got[1])
+                if inner and (not head or head.startswith("#")):     # an anchor on its own line
+                    bad()
+                if got[1][:1] in "[{\"'|>*&!" and not key_split(got[1]):
+                    value, is_block = self.value(got[1], n, got[0], depth + 1)
+                else:
+                    value = self.block(got[0], depth + 1)
+            elif got and got[0] == n and (got[1] == "-" or got[1].startswith("- ")):
+                value = self.sequence(n, depth + 1)
+        else:
+            col = len(self.lines[self.i].rstrip()) - len(rest)
+            value, is_block = self.value(rest, n, col, depth + 1)
+        self.keep(anchor, value, before)
+        return value, is_block
+
+    def value(self, rest, n, col, depth):
+        """(value, is it a block scalar) for a value that starts with `rest` on the current line"""
+        if depth > MAX_DEPTH:
+            bad("YAML nested too deeply")
+        rest, anchor = self.props(rest)
+        before, is_block = self.size[0], False
+        self.spend(1)
+        if not rest or rest.startswith("#"):
+            self.i += 1
+            got = self.peek()
+            value = self.block(got[0], depth + 1) if got and got[0] > n else None
+        elif rest[0] == "*":
+            value = self.alias(comment_cut(rest[1:]))
+            self.i += 1
+        elif rest[0] in "|>":
+            value, is_block = self.block_scalar(comment_cut(rest), n), True
+        elif rest[0] in "[{\"'":
+            line = self.lines[self.i].rstrip()
+            pos = [self.i, len(line) - len(rest)]
+            value = self.flow(pos, depth)
+            tail = self.lines[pos[0]][pos[1]:].strip()
+            if tail and not tail.startswith("#"):
+                bad()
+            self.i = pos[0] + 1
+        else:
+            value = self.plain(rest, n)
+        self.keep(anchor, value, before)
+        return value, is_block
+
+    def plain(self, rest, n):
+        parts = [comment_cut(rest)]
+        ended = parts[0] != rest.rstrip()
+        self.i += 1
+        while not ended:
+            got = self.peek()
+            if not got or got[0] <= n:
+                break
+            if key_split(got[1]):
+                bad()
+            parts.append(comment_cut(got[1]))
+            ended = parts[-1] != got[1]
+            self.i += 1
+        return scalar(" ".join(parts))
+
+    def block_scalar(self, head, n):
+        m = re.fullmatch(r"([|>])([1-9]?)([+\-]?)([1-9]?)", head)
+        if not m:
+            bad()
+        step = m.group(2) or m.group(4)
+        inner = max(n, 0) + int(step) if step else None
+        self.i += 1
+        body = []
+        while self.i < len(self.lines):
+            raw = self.lines[self.i]
+            lead = len(raw) - len(raw.lstrip(" "))
+            if raw.strip():
+                if inner is None:
+                    if lead <= n:
+                        break
+                    inner = lead
+                elif lead < inner:
+                    break
+            body.append(raw[inner:] if inner is not None else "")
+            self.i += 1
+        while body and not body[-1].strip():
+            body.pop()
+        if m.group(1) == "|":
+            text = "\n".join(body)
+        else:
+            text = "".join(a + ("\n" if not a or not b or a[:1] == " " or b[:1] == " " else " ") for a, b in zip(body, body[1:]))
+            text += body[-1] if body else ""
+        return text + "\n" if body and m.group(3) != "-" else text
+
+    # flow style: a cursor [line, column] that may run over several lines
+    def skip(self, pos):
+        while True:
+            line = self.lines[pos[0]]
+            while pos[1] < len(line) and line[pos[1]] in " \t\r":
+                pos[1] += 1
+            if pos[1] < len(line) and not (line[pos[1]] == "#" and (pos[1] == 0 or line[pos[1] - 1] in " \t")):
+                return line[pos[1]]
+            if pos[0] + 1 >= len(self.lines):
+                bad("unclosed YAML")
+            pos[0], pos[1] = pos[0] + 1, 0
+
+    def flow(self, pos, depth):
+        if depth > MAX_DEPTH:
+            bad("YAML nested too deeply")
+        c = self.skip(pos)
+        self.spend(1)
+        if c in "[{":
+            pos[1] += 1
+            return self.flow_list(pos, depth) if c == "[" else self.flow_map(pos, depth)
+        if c in "\"'":
+            return self.quoted(pos)
+        props = re.compile(r"(?:[!&][^\s,\[\]{}]*\s*)*").match(self.lines[pos[0]], pos[1])
+        if props.end() > pos[1]:
+            anchor = re.findall(r"&([^\s,\[\]{}]+)", props.group(0))
+            pos[1] = props.end()
+            before = self.size[0]
+            value = None if self.skip(pos) in ",]}" else self.flow(pos, depth + 1)
+            self.keep(anchor and anchor[-1], value, before)
+            return value
+        m = re.compile(r"(?:[^,\[\]{}:#]|:(?![ \t,\[\]{}]|$)|(?<![ \t])#)*").match(self.lines[pos[0]], pos[1])
+        word = m.group(0).strip()
+        if not word:
+            bad()
+        pos[1] = m.end()
+        return self.alias(word[1:]) if word[0] == "*" else scalar(word)
+
+    def quoted(self, pos):
+        q = self.lines[pos[0]][pos[1]]
+        rx = re.compile(r'(?:[^"\\]|\\.)*(?:\\$)?' if q == '"' else r"(?:[^']|'')*")
+        parts, col = [], pos[1] + 1
+        while True:
+            line = self.lines[pos[0]]
+            m = rx.match(line, col)
+            if line[m.end():m.end() + 1] == q:
+                parts.append(m.group(0))
+                pos[1] = m.end() + 1
+                break
+            if pos[0] + 1 >= len(self.lines):
+                bad("unclosed quote")
+            parts.append(line[col:].rstrip())
+            pos[0] += 1
+            col = len(self.lines[pos[0]]) - len(self.lines[pos[0]].lstrip())
+        joined = parts[0]
+        for p in parts[1:]:
+            joined = joined[:-1] + p if q == '"' and joined.endswith("\\") else joined + " " + p
+        return unquote(q + joined + q)
+
+    def flow_list(self, pos, depth):
+        out = Seq()
+        while True:
+            if self.skip(pos) == "]":
+                pos[1] += 1
+                return out
+            value = self.flow(pos, depth + 1)
+            if self.skip(pos) == ":":                  # [a: b]
+                pos[1] += 1
+                pair = Map()
+                number = pos[0] + self.first + 1
+                if isinstance(value, (dict, list)):
+                    bad()
+                pair[value] = None if self.skip(pos) in ",]" else self.flow(pos, depth + 1)
+                pair.line[value] = number
+                value = pair
+            out.append(value)
+            c = self.skip(pos)
+            if c == ",":
+                pos[1] += 1
+            elif c != "]":
+                bad()
+
+    def flow_map(self, pos, depth):
+        out = Map()
+        while True:
+            if self.skip(pos) == "}":
+                pos[1] += 1
+                return out
+            number = pos[0] + self.first + 1
+            key = self.flow(pos, depth + 1)
+            if isinstance(key, (dict, list)):          # {{ .Values.x }} of a template
+                bad()
+            value = None
+            if self.skip(pos) == ":":
+                pos[1] += 1
+                if self.skip(pos) not in ",}":
+                    value = self.flow(pos, depth + 1)
+            if self.strict and key in out:
+                bad("a key is written twice")
+            out[key], out.line[key] = value, number
+            c = self.skip(pos)
+            if c == ",":
+                pos[1] += 1
+            elif c != "}":
+                bad()
+
+
+def yaml_docs(text, strict=False):
+    """the documents of a YAML text; ValueError when it cannot be read. strict: a repeated key is refused too"""
+    if len(text) > MAX_TEXT:
+        bad("YAML too large")
+    lines = text.lstrip("\ufeff").replace("\r\n", "\n").split("\n")
+    size, docs, start, chunk = [0], [], 0, []
+    for number, raw in enumerate(lines + ["---"]):
+        mark = re.match(r"(---|\.\.\.)(?=\s|$)", raw)
+        if not mark:
+            if not (raw.startswith("%") and not any(x.strip() for x in chunk)):
+                chunk.append(raw)
+            else:
+                chunk.append("")
+            continue
+        doc = Reader(chunk, start, strict, size)
+        if doc.peek() is not None:
+            docs.append(doc.document())
+        rest = raw[3:].strip()
+        if rest and not rest.startswith("#") and mark.group(1) == "---":
+            chunk, start = [rest], number
+        else:
+            chunk, start = [], number + 1
     return docs
 
 
-PAIR = r"(\"[^\"]*\"|'[^']*'|[^\"'\[{].*?):(?:\s+(.*))?$"
-
-
-def node(rows, i, indent):
-    if rows[i][1] == "-":
-        out = []
-        while i < len(rows) and rows[i][0] == indent and rows[i][1] == "-":
-            i += 1
-            if i < len(rows) and rows[i][0] > indent:
-                value, i = node(rows, i, rows[i][0])
-                out.append(value)
-            else:
-                out.append(None)
-        return out, i
-    if not re.match(PAIR, rows[i][1]):
-        return scalar(rows[i][1]), i + 1
-    out = {}
-    while i < len(rows) and rows[i][0] == indent and rows[i][1] != "-":
-        m = re.match(PAIR, rows[i][1])
-        if not m:
-            raise ValueError("unsupported YAML")
-        key, value = scalar(m.group(1)), m.group(2)
-        i += 1
-        if value:
-            out[key] = scalar(value)
-        elif i < len(rows) and (rows[i][0] > indent or (rows[i][0] == indent and rows[i][1] == "-")):
-            out[key], i = node(rows, i, rows[i][0])
-        else:
-            out[key] = None
-    return out, i
+def walk(value):
+    """every mapping and list once, however often an alias repeats it"""
+    seen, stack = set(), [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, (dict, list)) and id(item) not in seen:
+            seen.add(id(item))
+            yield item
+            stack.extend(reversed(list(item.values()) if isinstance(item, dict) else item))
 
 
 # ------------------------------------------------------------ rules over objects (files and live)

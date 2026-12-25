@@ -214,7 +214,70 @@ def pm2(text):
     yield from hits(DEBUG_OPEN, text, "debug")
 
 
+UNREAD = []          # filled when a manifest could not be read as YAML; scan() reports it
+NODE_ROOT = {"", "/etc", "/root", "/boot", "/proc", "/var/lib/kubelet", "/var/lib/docker"}
+
+
+def yaml_reader(cache=[]):
+    """the YAML reader of vorwatch-k8s, loaded on first use (that helper itself loads vorwatch-confscan)"""
+    if not cache:
+        cache.append(vwp.load("vorwatch-k8s"))
+    return cache[0]
+
+
+def manifest_keys(tree, reader):
+    """(key, line) for each pod setting anywhere in one parsed document"""
+    yes = lambda v: v is True or v in ("True", "TRUE")
+    for node in reader.walk(tree):
+        if not isinstance(node, dict):
+            for i, line in node.block.items():     # a manifest kept inside a block of text
+                for key, at in kubernetes_lines(node[i]):
+                    yield key, line + at - 1
+            continue
+        for k, v in node.items():
+            line = node.line.get(k, 1)
+            if k in node.block:
+                for key, at in kubernetes_lines(v):
+                    yield key, node.block[k] + at - 1
+            if k == "privileged" and yes(v):
+                yield "k-priv", line
+            elif k == "add" and isinstance(v, list) and any(x in ("SYS_ADMIN", "ALL") for x in v if isinstance(x, str)):
+                yield "k-priv", line
+            elif k in ("hostNetwork", "hostPID", "hostIPC") and v is True:
+                yield "k-host", line
+            elif k == "hostPath":
+                yield "k-host", line
+                path = v.get("path") if isinstance(v, dict) else None
+                if isinstance(path, str) and path.startswith("/") and path.rstrip("/") in NODE_ROOT:
+                    yield "k-rootfs", line
+            elif (k == "runAsUser" and v == 0 and v is not False) or (k == "allowPrivilegeEscalation" and v is True) \
+                    or (k == "runAsNonRoot" and v is False):
+                yield "k-root", line
+        name, value = node.get("name"), node.get("value")
+        if isinstance(name, str) and isinstance(value, (str, int)) and not isinstance(value, bool) and re.fullmatch(r"\w+", name):
+            for key, _ in secret_pairs("%s\n%s" % (name, str(value).split("\n")[0]), r"\A(\w+)\n(.*)", "k-secret"):
+                yield key, node.line.get("name", 1)
+
+
 def kubernetes(text):
+    """the pod rules, read from the YAML; a document that cannot be read gets the line search and is reported"""
+    reader = yaml_reader()
+    # a template action alone on its line (an include, say) is left out, and what it would add counts as not checked
+    lines = text.split("\n")
+    kept = ["" if line.strip() == tpl.FN else line for line in lines]
+    try:
+        docs = reader.yaml_docs("\n".join(kept), strict=True)
+    except (ValueError, RecursionError):
+        UNREAD.append(True)
+        yield from kubernetes_lines(text)
+        return
+    if kept != lines:
+        UNREAD.append(True)
+    for doc in docs:
+        yield from manifest_keys(doc, reader)
+
+
+def kubernetes_lines(text):
     text = uncomment(text)
     yield from hits(PRIVILEGED, text, "k-priv")
     yield from hits(r"^[ \t]*-\s*[\"']?(?:SYS_ADMIN|ALL)[\"']?[ \t]*$", _without(text, "drop"), "k-priv")
@@ -345,11 +408,14 @@ def scan(run):
         if kind in infra:
             infra[kind].append(path)
         idle = not_in_use(run.sys_root, path, real, kind, text)
+        del UNREAD[:]
         try:
             found = list(RULES[kind](text, path) if kind in ("terraform", "helm") else RULES[kind](text))
         except (ValueError, AttributeError, TypeError, RecursionError):
             run.err("config", "%s was not checked: its layout could not be read" % path)
             return
+        if UNREAD:
+            run.err("config", "%s was not fully checked: its YAML could not all be read (a template?)" % path)
         for key, line in found:
             sev, what, why, fix = R[key]
             if idle and key in ("n-alias", "n-index", "n-tls", "n-tokens", "n-status", "s-root"):
