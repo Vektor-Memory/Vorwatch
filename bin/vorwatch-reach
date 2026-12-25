@@ -9,6 +9,9 @@ Java FIND line comes:   REACH  <ecosystem>  <name>  <version>  <advisory id>  <l
   unknown   it could not be told (no project code, unread files, dynamic loading, unclear package name)
 Exit 2 when the library scan this reads says something was not checked (an ERR line), or none arrived.
 Go advisories that name affected packages and functions are checked at that level.
+Python and JavaScript advisories that list functions add one of these to an 'imported' detail:
+  affected function seen / affected functions not seen (in your code, not inside libraries)
+  affected functions unknown (none listed, or the use cannot be followed)
 """
 import ast
 import importlib.machinery
@@ -54,6 +57,179 @@ RB_IMPORT = re.compile(r"""(?m)^[ \t]*require(?:_dependency)?[\s(]+['"]([^'"]+)[
 JAVA_IMPORT = re.compile(r"(?m)^[ \t]*import\s+(?:static\s+)?([\w.]+)")
 
 
+JS_DECL = (r"(?:\b(?:const|let|var)\s+(?P<lhs>[\w$]+|\{[^{}=]*\})\s*=\s*)?\brequire\s*\(\s*['\"`]%s['\"`]\s*\)"
+           r"(?P<tail>\s*\??\.\s*[\w$]+|\s*[(\[])?")
+JS_ESM = r"\bimport\b(?P<what>[\w$*\s,{}]{1,2000}?)\bfrom\s{0,20}['\"]%s['\"]|\bimport\s{1,20}['\"]%s['\"]"
+
+
+def listed_functions(advisory, name):
+    """(function names, every matching entry listed some)"""
+    def norm(n):
+        return re.sub(r"[-_.]+", "-", str(n).lower())
+    found, complete = set(), True
+    for a in (advisory or {}).get("affected") or []:
+        if norm((a.get("package") or {}).get("name")) != norm(name):
+            continue
+        mine = []
+        for key in ("ecosystem_specific", "database_specific"):
+            d = a.get(key) or {}
+            for i in d.get("imports") or []:
+                mine += (i.get("symbols") or []) if isinstance(i, dict) else []
+            for k in ("affected_functions", "affected_symbols", "vulnerable_functions"):
+                mine += d.get(k) or []
+            mine += (d.get("affects") or {}).get("functions") or []
+        mine = [m for m in mine if isinstance(m, str) and re.search(r"\w", m)]
+        complete = complete and bool(mine)
+        found.update(mine)
+    return found, complete
+
+
+def last_name(symbol):
+    parts = [x for x in re.split(r"[.:#/()\s]+", symbol) if x and x != "prototype"]
+    while len(parts) > 1 and re.match(r"__\w+__$|constructor$", parts[-1]):
+        parts.pop()
+    return parts[-1] if parts else symbol
+
+
+def fix_hint(advisory):
+    urls = [r.get("url", "") for r in (advisory or {}).get("references") or []
+            if r.get("type") == "FIX" or "/commit/" in r.get("url", "")]
+    return "; fix commit to review: " + urls[0] if urls else ""
+
+
+def py_uses(text, roots):
+    """(names used from the package, it is passed around or star imported)"""
+    tree, bound, used, opaque, inner, called = ast.parse(text), {}, set(), False, set(), set()
+
+    def ours(q):
+        return any(q.lower() == r or q.lower().startswith(r + ".") for r in roots)
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            for a in n.names:
+                if ours(a.name):
+                    bound[a.asname or a.name.split(".")[0]] = (a.name if a.asname else a.name.split(".")[0], True)
+        elif isinstance(n, ast.ImportFrom) and n.module and not n.level:
+            for a in n.names:
+                q = n.module + "." + a.name
+                if a.name == "*":
+                    opaque = opaque or ours(n.module)
+                elif ours(n.module) or ours(q):
+                    bound[a.asname or a.name] = (q, False)
+                    used.add(q.split(".")[-1])
+        elif isinstance(n, ast.Call):
+            called.add(id(n.func))
+    for n in ast.walk(tree):  # breadth first: the outermost attribute comes before its parts
+        if isinstance(n, ast.Attribute) and id(n) not in inner:
+            attrs, base = [], n
+            while isinstance(base, ast.Attribute):
+                attrs.append(base.attr)
+                inner.add(id(base))
+                base = base.value
+            if isinstance(base, ast.Name) and base.id in bound:
+                inner.add(id(base))
+                used.update(attrs)
+                opaque = opaque or any(a.startswith("__") for a in attrs)
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id in bound and id(n) not in inner:
+            if bound[n.id][1] or id(n) not in called:
+                opaque = True
+    return used, opaque
+
+
+def js_uses(text, package):
+    used, opaque, local, spans = set(), False, set(), []
+    code = re.sub(r"(?m)^[ \t]*(?://|\*|/\*).*$", "", text)
+    specs = {m.group(2) for m in JS_IMPORT.finditer(code) if under([m.group(2)], package, "/")}
+
+    def braces(body, sep):
+        nonlocal opaque
+        for part in filter(None, (x.strip() for x in body.strip("{} \t\r\n").split(","))):
+            m = re.match(r"(?:type\s+)?([\w$]+)(?:%s([\w$]+))?$" % sep, part)
+            if not m:
+                opaque = True
+            elif m.group(1) == "default":
+                local.add(m.group(2) or "default")
+            else:
+                used.add(m.group(1))
+    for spec in specs:
+        s = re.escape(spec)
+        if spec != package:
+            used.add(re.sub(r"\.[cm]?js$", "", spec.split("/")[-1]))
+        handled = 0
+        for m in re.finditer(JS_ESM % (s, s), code):
+            handled += 1
+            spans.append(m.span())
+            what = re.sub(r"^\s*type\s+(?=[\w$*{])", "", m.group("what") or "")
+            brace = re.search(r"\{[^}]*\}", what)
+            if brace:
+                braces(brace.group(0), r"\s+as\s+")
+                what = what.replace(brace.group(0), "")
+            for part in filter(None, (x.strip() for x in what.split(","))):
+                local.add(part.split()[-1])
+        for m in re.finditer(JS_DECL % s, code):
+            handled += 1
+            spans.append(m.span())
+            lhs, tail = m.group("lhs"), (m.group("tail") or "").strip()
+            if tail.endswith("["):
+                opaque = True
+            elif tail.startswith((".", "?")):
+                used.add(tail.lstrip("?. \t\r\n"))
+            elif lhs and lhs.startswith("{"):
+                braces(lhs, r"\s*:\s*")
+            elif lhs:
+                local.add(lhs)
+            elif tail != "(" and code[max(0, m.start() - 200):m.start()].rstrip()[-1:] not in ("", ";", "{", "}"):
+                opaque = True
+        if handled < sum(1 for m in JS_IMPORT.finditer(code) if m.group(2) == spec):
+            opaque = True  # export from, import() and other forms
+    kept, at = [], 0
+    for a, b in sorted(spans):
+        kept.append(code[at:max(a, at)])
+        at = max(at, b)
+    code = ";".join(kept + [code[at:]])
+    for name in local:
+        for m in re.finditer(r"(?<![\w$.])%s(?![\w$])" % re.escape(name), code):
+            rest = code[m.end():m.end() + 200]
+            member = re.match(r"\s*\??\.\s*([\w$]+)", rest)
+            if member:
+                used.add(member.group(1))
+            elif re.match(r"\s*\(", rest):
+                used.update(("default", package.split("/")[-1]))
+            else:
+                opaque = True
+    return used, opaque
+
+
+def functions(eco, name, roots, code, advisory):
+    """the function-level detail for an imported Python or JavaScript package"""
+    if not advisory:
+        return ""
+    symbols, complete = listed_functions(advisory, name)
+    unknown = "affected functions unknown: "
+    if not symbols:
+        return unknown + "none listed" + fix_hint(advisory)
+    used, opaque = set(), False
+    for text in code.texts:
+        try:
+            u, o = py_uses(text, roots) if eco == "PyPI" else js_uses(text, name)
+        except (SyntaxError, ValueError, RecursionError):
+            u, o = set(), True
+        used |= u
+        opaque = opaque or o
+    hit = sorted(s for s in symbols if last_name(s) in used)
+    if hit:
+        return "affected function seen: " + ", ".join(hit[:5])
+    if code.why:
+        return unknown + code.why
+    if opaque:
+        return unknown + "the package is passed around or loaded indirectly"
+    if any(re.search(r"(?<![\w$])%s(?![\w$])" % re.escape(last_name(s)), t) for s in symbols for t in code.texts):
+        return unknown + "a listed name appears where it cannot be followed"
+    if not complete:
+        return unknown + "only some affected ranges list them"
+    return "affected functions not seen: " + ", ".join(sorted(symbols)[:5])
+
+
 def read(path):
     with libscan.open(path, encoding="utf-8", errors="replace") as f:
         text = f.read(MAX_SOURCE + 1)
@@ -66,7 +242,7 @@ class Code:
     """the imports of one project folder in one language"""
 
     def __init__(self, root, eco):
-        self.names, self.files, self.why, self.go = set(), 0, "", []
+        self.names, self.files, self.why, self.go, self.texts = set(), 0, "", [], []
         for d, dirs, files in os.walk(root, onerror=lambda e: self.miss("unread folder")):
             dirs[:] = [x for x in dirs if x not in SKIP and not os.path.islink(os.path.join(d, x))]
             for name in files:
@@ -85,6 +261,8 @@ class Code:
         self.why = self.why or why
 
     def add(self, eco, text):
+        if eco in ("PyPI", "npm"):
+            self.texts.append(text)
         if eco == "PyPI":
             for node in ast.walk(ast.parse(text)):
                 if isinstance(node, ast.Import):
@@ -162,9 +340,13 @@ def judge(eco, name, code, advisory):
         if low.startswith("python-"):
             options.add(low[7:].replace("-", "_"))
         seen = any(under(code.names, o, ".") for o in options)
+        if seen:
+            detail = functions(eco, name, options, code, advisory)
     elif eco == "npm":
         wanted = name[7:].replace("__", "/") if name.startswith("@types/") else name
         seen = under(code.names, wanted, "/")
+        if seen and wanted == name:
+            detail = functions(eco, name, (), code, advisory)
     elif eco == "RubyGems":
         options = {name, name.replace("-", "/"), name.replace("-", "_"), RUBY_NAMES.get(name, name)}
         seen = any(under(code.names, o, "/") for o in options)
@@ -229,7 +411,8 @@ def label(finds, cache, listed):
             if (folder, eco) not in codes:
                 codes[(folder, eco)] = Code(folder, eco)
             results.append(judge(eco, name, codes[(folder, eco)], cache.get(vid)))
-        best = min(results, key=lambda r: ("imported", "unknown", "not seen").index(r[0]))
+        best = min(results, key=lambda r: (("imported", "unknown", "not seen").index(r[0]),
+                                           0 if " seen: " in r[1] else 1 if "unknown" in r[1] else 2))
         out.append((eco, name, version, vid) + best)
     return out
 

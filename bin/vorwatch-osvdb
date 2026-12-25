@@ -1,0 +1,316 @@
+#!/usr/bin/env python3
+"""vorwatch-osvdb: optional offline copy of the OSV.dev advisories, for vorwatch-libscan.
+
+  vorwatch-osvdb sync --dir DIR ECOSYSTEM...            download and index (npm, PyPI, Go, crates.io)
+  vorwatch-osvdb sync --dir DIR ECOSYSTEM --from ZIP [--sha256 HEX]   index a zip carried over by hand
+  vorwatch-osvdb status --dir DIR
+
+Off unless VORWATCH_OSV_DB=DIR is set; then libraries are looked up there and nothing is asked of any service.
+Data older than VORWATCH_OSV_MAX_AGE_DAYS (default 7), missing data and damaged data are reported as errors.
+The checksum finds damage and half-written files; whoever can write DIR can still replace the data.
+"""
+import base64
+import contextlib
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import sqlite3
+import stat
+import sys
+import tempfile
+import time
+import urllib.parse
+import urllib.request
+import zipfile
+
+sys.dont_write_bytecode = True
+
+URL = "https://osv-vulnerabilities.storage.googleapis.com/%s/all.zip"
+ECOSYSTEMS = ("npm", "PyPI", "Go", "crates.io")   # the ones whose version order is implemented below
+MAX_ZIP = 2 << 30
+MAX_RECORD = 16 << 20
+MAX_TOTAL = 8 << 30
+KEEP = ("id", "aliases", "withdrawn", "database_specific", "severity", "affected", "references")
+
+
+class Unusable(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- versions
+def semver(v):
+    m = re.fullmatch(r"v?(\d+(?:\.\d+){0,3})(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?", str(v).strip())
+    if not m:
+        return None
+    core = [int(x) for x in m.group(1).split(".")]
+    core += [0] * (4 - len(core))
+    pre = tuple((0, int(x), "") if x.isdigit() else (1, 0, x) for x in (m.group(2) or "").split(".") if x)
+    return (tuple(core), 0 if pre else 1, pre)
+
+
+def pep440(v):
+    m = re.fullmatch(r"v?(?:(\d+)!)?(\d+(?:\.\d+)*)(?:[-_.]?(alpha|a|beta|b|preview|pre|rc|c)[-_.]?(\d*))?"
+                     r"(?:-(\d+)|[-_.]?(post|rev|r)[-_.]?(\d*))?(?:[-_.]?(dev)[-_.]?(\d*))?(?:\+[a-z0-9._-]+)?",
+                     str(v).strip().lower())
+    if not m:
+        return None
+    epoch, release, pre, pre_n, post_short, post, post_n, dev, dev_n = m.groups()
+    release = [int(x) for x in release.split(".")]
+    while len(release) > 1 and release[-1] == 0:
+        release.pop()
+    post_key = int(post_short) if post_short is not None else (int(post_n or 0) if post else -1)
+    if pre:
+        rank = {"a": 0, "alpha": 0, "b": 1, "beta": 1}.get(pre, 2)
+        pre_key = (rank, int(pre_n or 0))
+    else:
+        pre_key = (-1, 0) if dev and post_key < 0 else (3, 0)
+    return (int(epoch or 0), tuple(release), pre_key, post_key, int(dev_n or 0) if dev else float("inf"))
+
+
+def norm(eco, name):
+    return re.sub(r"[-_.]+", "-", name).lower() if eco == "PyPI" else name
+
+
+def affects(eco, record, name, version):
+    """True, False, or None when it cannot be told"""
+    key = pep440 if eco == "PyPI" else semver
+    mine, unsure = key(version), False
+    for a in record.get("affected") or []:
+        pk = a.get("package") or {}
+        if str(pk.get("ecosystem", "")).split(":")[0] != eco or norm(eco, str(pk.get("name", ""))) != norm(eco, name):
+            continue
+        listed = a.get("versions") or []
+        if version in listed or (mine is not None and any(key(x) == mine for x in listed)):
+            return True
+        ranges = [r for r in a.get("ranges") or [] if r.get("type") in ("SEMVER", "ECOSYSTEM")]
+        if not ranges and not listed:
+            unsure = True
+        for rng in ranges:
+            events = []
+            for ev in rng.get("events") or []:
+                for kind, at in ev.items():
+                    point = (0,) if kind == "introduced" and at == "0" else None
+                    if point is None:
+                        k = key(at)
+                        point = None if k is None else (1, k)
+                    events.append((point, kind))
+            if mine is None or not events or any(p is None for p, _ in events):
+                if not (events and all(k == "introduced" and p == (0,) for p, k in events)):
+                    unsure = True
+                    continue
+                return True
+            here, hit = (1, mine), False
+            for point, kind in sorted(events, key=lambda e: e[0]):
+                if kind == "introduced" and here >= point:
+                    hit = True
+                elif kind in ("fixed", "limit") and here >= point:
+                    hit = False
+                elif kind == "last_affected" and here > point:
+                    hit = False
+            if hit:
+                return True
+    return None if unsure else False
+
+
+# ---------------------------------------------------------------- files
+def paths(folder, eco):
+    if eco not in ECOSYSTEMS:    # the only part of a file name that is not fixed
+        raise Unusable("no offline database for this ecosystem")
+    return os.path.join(folder, eco + ".sqlite"), os.path.join(folder, eco + ".json")
+
+
+def check_folder(folder):
+    info = os.stat(folder)
+    if not stat.S_ISDIR(info.st_mode):
+        raise Unusable("the database folder is not a folder")
+    if os.name == "posix" and (info.st_mode & 0o022 or info.st_uid not in (0, os.geteuid())):
+        raise Unusable("other users can change the database folder")
+
+
+def sha256_of(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def plain(path):
+    if not stat.S_ISREG(os.lstat(path).st_mode):
+        raise Unusable("a database file is not a plain file")
+    return path
+
+
+def open_db(folder, eco):
+    """(connection, manifest), or Unusable"""
+    db, side = paths(folder, eco)
+    try:
+        check_folder(folder)
+        with open(plain(side), encoding="utf-8") as f:
+            man = json.load(f)
+        if sha256_of(plain(db)) != man["sha256"]:
+            raise Unusable("the checksum does not match (damaged, or a sync was interrupted)")
+        float(man["as_of"])
+        uri = "file:%s?mode=ro&immutable=1" % urllib.request.pathname2url(os.path.abspath(db))
+        return sqlite3.connect(uri, uri=True), man
+    except FileNotFoundError:
+        raise Unusable("not synced")
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as e:
+        raise Unusable("cannot be read (%s)" % type(e).__name__)
+
+
+def stale(man, now=None):
+    """a sentence, or '' when fresh enough"""
+    try:
+        limit = float(os.environ.get("VORWATCH_OSV_MAX_AGE_DAYS") or 7)
+    except ValueError:
+        limit = 7
+    age = ((now or time.time()) - float(man["as_of"])) / 86400
+    if not -1 <= age <= limit:     # also catches nan and dates in the future
+        return "is %d days old (limit %g), so newer advisories are missing" % (age, limit)
+    return ""
+
+
+def lookup(con, eco, name, version):
+    """(records that apply, ids that could not be judged)"""
+    found, unsure = [], []
+    for (text,) in con.execute("SELECT r.body FROM names n JOIN records r ON r.id = n.id WHERE n.name = ?",
+                               (norm(eco, name),)):
+        record = json.loads(text)
+        if record.get("withdrawn"):
+            continue
+        hit = affects(eco, record, name, version)
+        if hit:
+            found.append(record)
+        elif hit is None:
+            unsure.append(record["id"])
+    return found, unsure
+
+
+# ---------------------------------------------------------------- sync
+def index(archive, eco, out):
+    """zip of OSV records -> sqlite at out. Nothing is unpacked to disk. Any bad record refuses the whole zip."""
+    count, total, newest = 0, 0, 0.0
+    with contextlib.closing(sqlite3.connect(out)) as con, zipfile.ZipFile(archive) as z:
+        con.executescript("CREATE TABLE records(id TEXT PRIMARY KEY, body TEXT); CREATE TABLE names(name TEXT, id TEXT);")
+        for info in z.infolist():
+            if not info.filename.endswith(".json"):
+                continue
+            total += info.file_size
+            if info.file_size > MAX_RECORD or total > MAX_TOTAL:
+                raise Unusable("the zip holds more data than is accepted")
+            d = json.loads(z.read(info).decode("utf-8"))
+            vid = d.get("id")
+            if not isinstance(vid, str) or not vid:
+                raise Unusable("a record has no id")
+            con.execute("INSERT INTO records VALUES (?,?)", (vid, json.dumps({k: d[k] for k in KEEP if k in d})))
+            names = set()
+            for a in d.get("affected") or []:
+                pk = a.get("package") or {}
+                if str(pk.get("ecosystem", "")).split(":")[0] == eco and pk.get("name"):
+                    names.add(norm(eco, str(pk["name"])))
+            con.executemany("INSERT INTO names VALUES (?,?)", [(n, vid) for n in names])
+            count += bool(names)
+            m = re.match(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d", str(d.get("modified", "")))
+            if m:
+                newest = max(newest, time.mktime(time.strptime(m.group(0), "%Y-%m-%dT%H:%M:%S")) - time.timezone)
+        if not count:
+            raise Unusable("the zip holds no advisory for %s" % eco)
+        con.execute("CREATE INDEX by_name ON names(name)")
+        con.commit()
+    return count, newest
+
+
+def _beside(name):
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), os.path.join(os.path.dirname(os.path.realpath(__file__)), name))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(mod)
+    return mod
+
+
+def download(eco, out):
+    url = URL % urllib.parse.quote(eco)
+    cloud = _beside("vorwatch-cloud")
+    if not cloud.allowed("library-cve"):
+        raise Unusable("library lookups are switched off or offline mode is on (use --from ZIP)")
+    cloud.record("library-cve", url, "the ecosystem name %s" % eco)
+    md5, size = hashlib.md5(), 0
+    with urllib.request.urlopen(url, timeout=60) as r, open(out, "wb") as f:
+        if urllib.parse.urlsplit(r.geturl()).scheme != "https":
+            raise Unusable("the download left https")
+        want = re.search(r"md5=([A-Za-z0-9+/=]+)", ",".join(r.headers.get_all("x-goog-hash") or []))
+        for block in iter(lambda: r.read(1 << 20), b""):
+            size += len(block)
+            if size > MAX_ZIP:
+                raise Unusable("the download is larger than accepted")
+            md5.update(block)
+            f.write(block)
+    if not want or base64.b64encode(md5.digest()).decode() != want.group(1):
+        raise Unusable("the download does not match the server's checksum, or none was sent")
+
+
+def sync(folder, eco, source=None, expect=None):
+    db, side = paths(folder, eco)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    check_folder(folder)
+    with tempfile.TemporaryDirectory(dir=folder, prefix="sync-") as tmp:
+        if source:
+            archive = source
+            if expect and sha256_of(source) != expect.lower():
+                raise Unusable("the zip does not have the expected sha256")
+        else:
+            archive = os.path.join(tmp, "all.zip")
+            download(eco, archive)
+        new_db, new_side = os.path.join(tmp, "db"), os.path.join(tmp, "side")
+        count, newest = index(archive, eco, new_db)
+        # a zip carried by hand is as old as its newest record, not as old as the import
+        as_of = newest if source else time.time()
+        man = {"sha256": sha256_of(new_db), "zip_sha256": sha256_of(archive), "as_of": as_of, "advisories": count}
+        with open(new_side, "w", encoding="utf-8") as f:
+            json.dump(man, f)
+        os.replace(new_db, db)     # between these two the checksum does not match, which is reported
+        os.replace(new_side, side)
+    return man
+
+
+def main(argv):
+    args, opts = [], {}
+    it = iter(argv)
+    for a in it:
+        if a in ("--dir", "--from", "--sha256"):
+            opts[a] = next(it, "")
+        else:
+            args.append(a)
+    folder = opts.get("--dir") or os.environ.get("VORWATCH_OSV_DB")
+    cmd, ecos = (args[0], args[1:]) if args else ("", [])
+    if not folder or cmd not in ("sync", "status") or any(a.startswith("-") for a in ecos) \
+            or (cmd == "sync" and (not ecos or (opts.get("--from") is not None and len(ecos) != 1))):
+        print(__doc__)
+        return 2
+    bad = 0
+    for eco in ecos or ECOSYSTEMS:
+        try:
+            if cmd == "sync":
+                man = sync(folder, eco, opts.get("--from"), opts.get("--sha256"))
+            else:
+                con, man = open_db(folder, eco)
+                con.close()
+            old = stale(man)
+            bad |= bool(old)
+            print("%s: %d advisories, data as of %s%s" % (eco, man["advisories"], time.strftime(
+                "%Y-%m-%d", time.gmtime(man["as_of"])), "; STALE: the data " + old if old else ""))
+        except Exception as e:
+            bad = 1
+            why = str(e) if isinstance(e, Unusable) else "%s: %s" % (type(e).__name__, str(e)[:100])
+            print("%s: NOT %s: %s" % (re.sub(r"[^\w.-]", "?", eco), "synced" if cmd == "sync" else "usable", why))
+    return int(bad)
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):
+        if hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

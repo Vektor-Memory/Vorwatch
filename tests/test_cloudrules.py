@@ -33,6 +33,8 @@ for cmd in sorted(table, key=len, reverse=True):
 else:
     sys.exit(2)
 ''')
+if os.name == "nt":  # Windows runs the fake .py CLI only when PATHEXT lists it
+    os.environ["PATHEXT"] = os.environ.get("PATHEXT", ".EXE") + ";.PY"
 os.chmod(FAKE, 0o755)   # Linux looks for a program only among executable files
 ENV = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", VORWATCH_CLOUD_CONF=os.path.join(TMP, "cloud.conf"),
            VORWATCH_CLOUD_LEDGER=os.path.join(TMP, "ledger.jsonl"), FAKE_LOG=os.path.join(TMP, "cli.log"),

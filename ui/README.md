@@ -98,7 +98,7 @@ exists. It forwards only while the dashboard is running. The record file is all 
 
 ## Not yet
 
-- Editor and CI integration, managing users from the web, undoing a set-aside before it expires.
+- Editor and CI links inside the dashboard, managing users from the web, undoing a set-aside before it expires.
 - Operating system package (apt) findings appear only as alerts, not as findings.
 
 Licence: Apache-2.0, as Vorwatch.

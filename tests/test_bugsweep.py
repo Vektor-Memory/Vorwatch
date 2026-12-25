@@ -92,7 +92,7 @@ class Shell(Base):
         self.put("scan.txt", output)
         return self.sh(["check_libraries"], 'LIB_SCAN=true LIB_HOURS=24 LIB_MAX_ALERTS=5 KEV_SCAN=false\n'
                        'LIB_ERRSTATE="$DIR/err" LIB_STATS="$DIR/stats" LIB_FINDINGS="$DIR/findings" LIB_STATE="$DIR/state"\n'
-                       '_gate() { true; }\nscan_libraries() { cat "$DIR/scan.txt"; }\n_cve_history() { [ "$2" = --not-checked ] || cat >/dev/null; }\n'
+                       '_gate() { true; }\n_libgate() { true; }\nscan_libraries() { cat "$DIR/scan.txt"; }\n_cve_history() { [ "$2" = --not-checked ] || cat >/dev/null; }\n'
                        '_sev_rank() { echo 3; }\n_set_aside() { printf "%s\\n" "$1"; }\n_helper_bin() { :; }\n'
                        'LIB_MIN_SEVERITY=HIGH\ncheck_libraries')
 
