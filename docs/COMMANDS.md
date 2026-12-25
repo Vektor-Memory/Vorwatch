@@ -101,6 +101,7 @@ Entries that are gone are left out.
 | Command | What it does |
 |---|---|
 | `vorwatch fleet [FILE]` | Ask each server in `/etc/vorwatch/fleet.conf` over SSH keys |
+| `vorwatch fleet pull FOLDER` | Fetch each listed server's report over SSH keys. To sign and limit the key, on the server use `authorized_keys`: `restrict,command="VORWATCH_FLEET_KEY_FILE=/etc/vorwatch/fleet.key vorwatch fleet export - --name web1"` |
 | `vorwatch fleet export OUTFILE [--name NAME]` | Write one server's findings to a file you move yourself |
 | `vorwatch fleet view FOLDER [--json]` | Read the exported files. Set `VORWATCH_FLEET_KEY_FILE` to sign and verify them |
 
