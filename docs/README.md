@@ -98,7 +98,7 @@ sudo vorwatch uninstall           # removes cron jobs and installed files; keeps
 sudo vorwatch uninstall --purge   # also deletes settings and data
 ```
 
-`--purge` only deletes a data folder whose name contains `vorwatch`. For an npm install, also run `sudo npm uninstall -g @vektormemory/vorwatch`.
+`--purge` only deletes a data folder whose name contains `vorwatch` and that Vorwatch made (it holds a `.vorwatch-data` file). Folders made by older versions are kept, with a message. Uninstall removes only the cron lines `vorwatch install` wrote for that program; other lines and other users' crontabs are left alone. For an npm install, also run `sudo npm uninstall -g @vektormemory/vorwatch`.
 
 ## More
 

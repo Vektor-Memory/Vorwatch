@@ -9,6 +9,12 @@ All notable changes to Vörwatch are documented here.
 - Changed: `vorwatch ci` lists confident secrets in test, document and example files as LOW.
 - New: `vorwatch reach` notes whether listed affected functions are used (Python, JavaScript). None of 486 real npm and PyPI records checked listed any, so it rarely helps yet.
 - New, optional: an offline advisory database (`vorwatch-osvdb sync`, then set `VORWATCH_OSV_DB`). Compared with online lookups on a small sample; the full OSV download is not yet tried.
+- Fixed: `vorwatch fix-plan` runs from the `vorwatch` command, and with the offline database both it and `vorwatch reach` read advisories from it.
+- Fixed: `vorwatch install` keeps your own cron lines that mention `vorwatch check`.
+- Fixed: `uninstall` removes only the cron lines `vorwatch install` wrote. Other users' crontabs are never changed.
+- Fixed: `uninstall --purge` deletes only data folders Vorwatch made (marked `.vorwatch-data`). Folders from older versions are kept.
+- Fixed: privileged pods behind a byte-order mark or written as `yes` or `on` are reported.
+- Fixed: `VORWATCH_OFFLINE` accepts `1`, `yes` and `on`; a bad offline database record is refused at sync; a named Twilio key and a web token in JavaScript are listed by default; `reach` says unknown for a computed `require`.
 - Fixed: `uninstall --purge` keeps source checkouts, linked folders and other cron lines that only mention Vorwatch.
 - A check that did not run no longer reads as clean: `vorwatch ci` exits 3 when something was not read (`--allow-incomplete` passes it), and the report says "not checked" in place of zero.
 - Fixed: deleted secret files are found in git history, a request value sent straight back is reported, a failed rootkit scan is said and retried, and watching no critical files is a warning.
