@@ -41,9 +41,9 @@ def scan(ssh="10.0", openssl="3.5.6", sshd=None, pq="yes", files=None, urls="", 
         return 0, ("Signature Algorithm: %s\nNot After : %s\nPublic Key Algorithm: rsaEncryption\nPublic-Key: (%d bit)\n"
                    % (sig, end, bits))
 
-    root = ""
+    # without an sshd -T answer the config files are read: never this machine's own
+    root = "" if sshd else tempfile.mkdtemp(dir=TMP)
     if files is not None:
-        root = tempfile.mkdtemp(dir=TMP)
         for path, data in files.items():
             os.makedirs(os.path.dirname(root + path), exist_ok=True)
             with open(root + path, "w") as f:

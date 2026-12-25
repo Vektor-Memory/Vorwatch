@@ -109,7 +109,7 @@ class Qa(unittest.TestCase):
         self.put("app/util.py", "import hashlib\n\n\ndef short_name(data):\n    return hashlib.md5(data).hexdigest()\n")
         self.put("app/users.py", "import hashlib\n\n\ndef hash_password(password):\n    return hashlib.md5(password).hexdigest()\n")
         env = {"VORWATCH_APP_DIRS": self.tmp + "/app", "VORWATCH_WEB_ROOTS": "none", "VORWATCH_ADMIN_URLS": "none",
-               "VORWATCH_VULN_SCAN": "false"}
+               "VORWATCH_VULN_SCAN": "false", "VORWATCH_SYS_ROOT": self.tmp + "/root"}   # never this machine's own cron or units
         r = self.vw("app", **env)
         self.assertIn("users.py", r.stdout)
         self.assertNotIn("util.py", r.stdout)
