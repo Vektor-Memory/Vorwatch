@@ -23,7 +23,8 @@ engines = vwp.load("vorwatch-engines")
 tpl = vwp.load("vorwatch-tplrules")
 
 DB_PORTS = {"3306", "5432", "6379", "9200", "11211", "27017", "5984", "2375"}
-PIPE_SH = re.compile(r"\b(?:curl|wget)\b[^\n|;&]*\|\s*(?:sudo\s+)?(?:ba|z)?sh\b")
+PIPE_SH = re.compile(r"\b(?:curl|wget)\b[^\n|;&]*\|\s*(?:sudo\s+)?(?:ba|z)?sh\b"
+                     r"|(?<![\w.\-])(?:(?:ba|z|k)?sh|eval)[ \t]+(?:-\w+[ \t]+)*(?:<[ \t]*)?[\"']?(?:\$\(|<\()\s*(?:curl|wget)\b")  # sh -c \"$(curl ..)\", bash <(curl ..), eval
 DEBUG_OPEN = re.compile(r"--inspect(?:-brk)?=(?:0\.0\.0\.0|\[?::\]?)")
 
 R = {  # key: (severity, what, why, fix)
@@ -72,6 +73,7 @@ R.update({
     "c-noauth": ("HIGH", "a database accepts sign-in without a password", "anyone who reaches it can read and change everything", "set a password and remove the trust or empty-password setting"),
     "df-uid0": ("HIGH", "a second account with root's user id is created", "it is a hidden root account", "create an ordinary account"),
     "df-nopasswd": ("MEDIUM", "sudo is allowed without a password", "a break-in in the app becomes root", "remove NOPASSWD and use USER"),
+    "c-root-user": ("MEDIUM", "a container is set to run as root", "a flaw in the app gives root inside the container", "set user to an ordinary id such as 1000:1000"),
     "k-rootfs": ("HIGH", "a pod mounts a folder that controls the node", "it can take over the node", "mount only what is needed, read only"),
 })
 
@@ -82,9 +84,13 @@ def hits(pattern, text, key, flags=re.M):
         yield key, vwp.line_of(text, m.start())
 
 
+SHORT_SECRET = re.compile(r"(?i)(?:^|_)(?:pass|pwd)$")   # DB_PASS, APP_PWD
+NOT_PASSWORD = re.compile(r"(?i)[\"']?(?:/|(?:true|false|yes|no|on|off|\d+)[\"']?$)")
+
+
 def secret_pairs(text, pattern, key):
     for m in re.finditer(pattern, text, re.M):
-        if vwp.SECRET_NAME.search(m.group(1)) and not re.search(r"(?i)(_file|_path|_name|_ttl|_version|_date|_expir\w*|_created|_timeout|_len|_length|_id)$", m.group(1)) \
+        if (vwp.SECRET_NAME.search(m.group(1)) or SHORT_SECRET.search(m.group(1)) and not NOT_PASSWORD.match(m.group(2))) and not re.search(r"(?i)(_file|_path|_name|_ttl|_version|_date|_expir\w*|_created|_timeout|_len|_length|_id)$", m.group(1)) \
                 and vwp.literal(m.group(2)):
             yield key, vwp.line_of(text, m.start())
 
@@ -150,13 +156,13 @@ def dockerfile(text):
 
 
 # privileged: true on its own line, or inside a one-line { } mapping
-PRIVILEGED = r"^\ufeff?(?:[^#\n]*[{,])?[ \t]*(?:-[ \t]+)?[\"']?privileged[\"']?[ \t]*:[ \t]*(?:!!bool[ \t]+)?(?:true|True|TRUE|yes|Yes|YES|on|On|ON|y|Y)\b"
+PRIVILEGED = r"^\ufeff?(?:[^#\n]*[{,])?[ \t]*(?:-[ \t]+)?[\"']?privileged[\"']?[ \t]*:[ \t]*(?:!!bool[ \t]+)?[\"']?(?:true|True|TRUE|yes|Yes|YES|on|On|ON|y|Y)(?!\w)"
 
 
 def compose(text):
     text = uncomment(text)
     yield from hits(PRIVILEGED, text, "c-priv")
-    yield from hits(r"^[ \t]*-\s*[\"']?/var/run/docker\.sock:|source:\s*/var/run/docker\.sock", text, "c-sock")
+    yield from hits(r"^[ \t]*-\s*[\"']?(?:/var)?/run/docker\.sock:|source:\s*(?:/var)?/run/docker\.sock|[\[,][ \t]*[\"'](?:/var)?/run/docker\.sock:", text, "c-sock")
     yield from hits(r"^[ \t]*(?:network_mode|pid):\s*[\"']?host\b", text, "c-host")
     yield from hits(r"^[ \t]*-\s*[\"']?(?:CAP_)?(?:SYS_ADMIN|ALL)[\"']?[ \t]*$", _without(text, "cap_drop"), "c-cap")
     yield from hits(r"(?:seccomp|apparmor)[:=]unconfined", text, "c-unconf")
@@ -164,10 +170,13 @@ def compose(text):
         if m.group(1) in DB_PORTS:
             yield "c-db", vwp.line_of(text, m.start())
     yield from hits(r"^[ \t]*-[ \t]*[\"']?(?:/|/etc|/root|/boot|/proc|/sys|/var/lib/docker):/", text, "c-root-mount")
+    yield from hits(r"^[ \t]*cap_add:[ \t]*\[[^\]\n]*(?<!\w)(?:CAP_)?(?:SYS_ADMIN|ALL)(?!\w)", _without(text, "cap_drop"), "c-cap")
+    yield from hits(r"^[ \t]*user:[ \t]*[\"']?(?:root|0)(?::(?:root|0))?[\"']?[ \t]*(?:#.*)?$", text, "c-root-user")
     yield from hits(r"^[ \t]*-[ \t]*[\"']?(?:CAP_)?(?:NET_ADMIN|SYS_MODULE|SYS_PTRACE|SYS_RAWIO|DAC_READ_SEARCH)[\"']?[ \t]*$", _without(text, "cap_drop"), "c-kcap")
     yield from hits(r"^[ \t]*(?:ipc|userns_mode):[ \t]*[\"']?host\b", text, "c-ns")
     yield from hits(r"\b(?:POSTGRES_HOST_AUTH_METHOD[\"']?[ \t]*[:=][ \t]*[\"']?trust\b|(?:MYSQL_ALLOW_EMPTY_PASSWORD|MARIADB_ALLOW_EMPTY_ROOT_PASSWORD|ALLOW_EMPTY_PASSWORD)[\"']?[ \t]*[:=][ \t]*[\"']?(?:yes|true|1)\b)", text, "c-noauth")
     yield from secret_pairs(text, r"^[ \t]*-?[ \t]*[\"']?([A-Za-z_]\w*)[\"']?[ \t]*[:=][ \t]*([^\s#]+)", "c-secret")
+    yield from secret_pairs(text, r"[{,][ \t]*[\"']?([A-Za-z_]\w*)[\"']?[ \t]*:[ \t]*[\"']?([^\s,\"'}]+)", "c-secret")   # flow maps
 
 
 def blocks(text, head):

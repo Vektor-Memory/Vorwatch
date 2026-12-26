@@ -21,6 +21,7 @@ All notable changes to Vörwatch are documented here.
 - `vorwatch probe` caps response headers and pages; `vorwatch-deepsecrets history` caps git memory (`VORWATCH_DEEP_GIT_MB`, not on Windows).
 - File watch hashes files in batches. `allow.txt` and `VORWATCH_URGENT_ALSO` match a file change only by full path, `folder/` or `FILE-WATCH` text.
 - More data flow: nested destructuring, `then`, `for of`, `Promise.all` and server actions in JavaScript; PHP code after a function is read on its own.
+- More code and config checks in Java, Go, Kotlin, Scala, PHP, C#, Ruby, Swift, Rust, Docker and CI files, including XML parsers open to outside entities.
 - Fixed: model calls name the client, which some providers require.
 - Personal data: `vorwatch data` also finds card security codes, card stripe data and US routing numbers, and says when a card number is in several files; values are not printed.
 - More data flow in JavaScript, Python and PHP; `vorwatch reach` also matches Rust function names; template and IaC checks resolve more values.

@@ -533,8 +533,26 @@ class Parser(jf.Parser):
             return ("lit", line, jf.number(t.rstrip("mM")))
         if s == "switch":
             raise Bad("switch expression")
+        if s == "from" and self.kind(1) == "id" and self.peek(2) == "in":
+            # query syntax (from x in y where ... select ...): its value is not followed, the rest of the file still is
+            self.i += 1
+            self.query_rest()
+            return ("lit", line, UNK)
         node = jf.Parser.primary(self)
         return node
+
+    def query_rest(self):
+        """skips the rest of a query expression up to the end of its enclosing statement or argument"""
+        depth = 0
+        while self.kind() != "eof":
+            s = self.peek()
+            if depth == 0 and s in (";", ")", "]", "}"):
+                return
+            if s in ("(", "[", "{"):
+                depth += 1
+            elif s in (")", "]", "}"):
+                depth -= 1
+            self.i += 1
 
     def creation(self):
         line = self.line()
@@ -689,6 +707,15 @@ WEAK_CIPHER_TYPES = re.compile(r"^(?:TripleDES|DES|RC2)(?:CryptoServiceProvider|
 REQUEST_FIELDS = {"Cookies", "Params", "QueryString", "Form", "Headers", "InputStream", "Url", "RawUrl", "Path", "PathInfo", "UserAgent", "UrlReferrer",
                   "Query", "Body", "RouteValues", "ServerVariables", "QueryString"}
 REQUEST_NAME = re.compile(r"(?i)^(?:http)?req(?:uest)?$")
+
+
+def _is_http_context(node):
+    """HttpContext, HttpContext.Current, System.Web.HttpContext.Current: the holder of the ASP.NET request"""
+    if node[0] == "field" and node[3] == "Current":
+        node = node[2]
+    if node[0] == "name":
+        return node[2] == "HttpContext"
+    return node[0] == "field" and node[3] == "HttpContext"
 RESPONSE_NAME = re.compile(r"(?i)^(?:http)?res(?:p|ponse)?$")
 LISTS = {"List", "LinkedList", "ArrayList", "Queue", "Stack", "HashSet", "Collection"}
 MAPS = {"Dictionary", "Hashtable", "SortedDictionary", "SortedList", "ConcurrentDictionary", "NameValueCollection"}
@@ -883,12 +910,16 @@ class Flow(jf.Flow):
                 return self.source(True, type="string")
         if base[0] == "name" and base[2] == "Request" and name in REQUEST_FIELDS:
             return self.source(type="RequestData")
+        if name == "Request" and _is_http_context(base):
+            return V(type="RequestData")              # the request object itself; its members carry the data
+        if base[0] == "field" and base[3] == "Request" and name in REQUEST_FIELDS and _is_http_context(base[2]):
+            return self.source(type="RequestData")   # HttpContext.Current.Request.QueryString
         got = jf.Flow.field(self, node, fr)
         holder = None
         if base[0] == "name" and base[2] in fr.env:
             holder = fr.env[base[2]]
             self.deref(base, holder, fr, line)
-            if name in REQUEST_FIELDS and ((holder.type or "").endswith("Request") or REQUEST_NAME.match(base[2])):
+            if name in REQUEST_FIELDS and ((holder.type or "").endswith("Request") or holder.type == "RequestData" or REQUEST_NAME.match(base[2])):
                 return self.source(type="RequestData")
             if name == "Length":
                 return V(const=len(holder.items) if holder.items is not None else UNK, type="int")
@@ -1244,6 +1275,38 @@ class A {
 """
 
 
+PLANTED_LINQ = """using System;
+class B {
+  public void Go(HttpRequest req) {
+    string a = req.QueryString["a"];
+    var q = from x in items where x.Name == a orderby x.Id, x.Name select x;
+    var c = new SqlCommand($"select {a}");
+  }
+}
+"""
+
+
+HTTPCONTEXT_PLANTED = """class C {
+  public string E => System.Web.HttpContext.Current.Request.QueryString["e"];
+  public void Go() {
+    var r = HttpContext.Current.Request;
+    var a = new SqlCommand("select " + HttpContext.Current.Request.QueryString["e"]);
+    var b = new SqlCommand("select " + r.QueryString["e"]);
+    var c = new SqlCommand("select " + E);
+  }
+}
+"""
+
+HTTPCONTEXT_SAFE = """class C {
+  public void Go() {
+    var a = new SqlCommand("select " + Helper.Current.Request.QueryString["e"]);
+    var b = new SqlCommand("select " + HttpContext.Current.Request.Url.ToString().Length);
+    var c = new SqlCommand("select " + Session.Current.Name);
+  }
+}
+"""
+
+
 def self_test():
     with tempfile.TemporaryDirectory(prefix="vorwatch-csflow-") as tmp:
         path = os.path.join(tmp, "A.cs")
@@ -1253,6 +1316,23 @@ def self_test():
     found = sorted((rule, line) for rule, _, line in got or ())
     if found != [("hash", 8), ("sql", 7)]:
         return "the C# flow rules did not find their planted problem: %s" % found
+    with tempfile.TemporaryDirectory(prefix="vorwatch-csflow-") as tmp:
+        path = os.path.join(tmp, "B.cs")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(PLANTED_LINQ)
+        got = scan_file(path, tmp)
+    found = sorted((rule, line) for rule, _, line in got or ())
+    if found != [("sql", 6)]:
+        return "query syntax hid the planted problem or broke the file: %s" % found
+    for text, want in ((HTTPCONTEXT_PLANTED, [5, 6, 7]), (HTTPCONTEXT_SAFE, [])):
+        with tempfile.TemporaryDirectory(prefix="vorwatch-csflow-") as tmp:
+            path = os.path.join(tmp, "B.cs")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+            got = scan_file(path, tmp)
+        lines = sorted(line for rule, _, line in got or () if rule == "sql")
+        if lines != want:
+            return "HttpContext request chain: expected sql lines %s, got %s" % (want, lines)
 
 
 def main(argv):

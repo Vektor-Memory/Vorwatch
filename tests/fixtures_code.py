@@ -14,6 +14,7 @@ function g() { echo "<p>" . $_GET['q'] . "</p>"; } # EXPECT xss
 function h() { header("Location: " . $_GET['to']); } // EXPECT redirect
 function i() { $u = $_GET['u']; $c = curl_init($u); } // EXPECT ssrf
 function j($c) { curl_setopt($c, CURLOPT_SSL_VERIFYPEER, false); } // EXPECT tls
+function k() { $x = simplexml_load_string($_POST['x'], 'SimpleXMLElement', LIBXML_NOENT); } // EXPECT xxe
 '''
 CLEAN["php"] = r'''<?php
 // system($_GET['x']);
@@ -26,6 +27,7 @@ function d() { echo htmlspecialchars($_GET['q']); }
 function e() { readfile("/srv/" . basename($_GET['f'])); }
 function f() { $h = $_GET['h']; $h = "fixed"; system($h); }
 function g() { log_it("never call eval($_GET[x]) // here"); include 'header.php'; }
+function h() { $x = simplexml_load_string($_POST['x'], 'SimpleXMLElement', LIBXML_NOCDATA | LIBXML_NONET); }
 '''
 
 VULN["go"] = r'''package a
@@ -36,6 +38,10 @@ func d(w http.ResponseWriter, r *http.Request) { fmt.Fprintf(w, "<p>%s", r.FormV
 func e(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, r.FormValue("to"), 302) } // EXPECT redirect
 func f(r *http.Request) { u := r.FormValue("u"); http.Get(u) } // EXPECT ssrf
 var t = &tls.Config{InsecureSkipVerify: true} // EXPECT tls
+import "math/rand" // EXPECT weakrand
+func g() { token := rand.Int63(); _ = token }
+func h() { md5.New() } // EXPECT hash
+func i(k []byte) { des.NewCipher(k) } // EXPECT crypto
 '''
 CLEAN["go"] = r'''package a
 // exec.Command(r.FormValue("x"))
@@ -45,6 +51,7 @@ func b(db *sql.DB, r *http.Request) { db.Query("select * from t where id = $1", 
 func c(r *http.Request) { n, _ := strconv.Atoi(r.FormValue("n")); os.ReadFile(fmt.Sprint(n)) }
 func d(r *http.Request) { os.ReadFile("/srv/" + filepath.Base(r.FormValue("f"))) }
 func e() { log.Println("InsecureSkipVerify: true is bad // really") }
+func f() { n := rand.Intn(3); _ = token.NewFileSet(); sha256.New(); aes.NewCipher(nil); _ = n }
 '''
 
 VULN["ruby"] = r'''def a; h = params[:h]; system("ping #{h}"); end # EXPECT command
@@ -79,6 +86,8 @@ VULN["java"] = r'''class A {
   void g(HttpServletRequest request, HttpServletResponse res) throws Exception { res.sendRedirect(request.getParameter("to")); } // EXPECT redirect
   void h(HttpServletRequest request) throws Exception { String u = request.getParameter("u"); new URL(u).openStream(); } // EXPECT ssrf
   void i(Builder b) { b.hostnameVerifier(NoopHostnameVerifier.INSTANCE); } // EXPECT tls
+  void j() throws Exception { DocumentBuilderFactory safe = DocumentBuilderFactory.newInstance(); safe.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true); }
+  void k(HttpServletRequest request) throws Exception { DocumentBuilderFactory f = DocumentBuilderFactory.newInstance(); f.newDocumentBuilder().parse(request.getInputStream()); } // EXPECT xxe
 }
 '''
 CLEAN["java"] = r'''class A {
@@ -91,6 +100,7 @@ CLEAN["java"] = r'''class A {
   void e(HttpServletRequest request) { new File("/srv/" + FilenameUtils.getName(request.getParameter("f"))); }
   void f() { log.info("never use NoopHostnameVerifier // or TrustAllStrategy"); }
   void g(String name) { new File("/srv/" + name); }
+  void h() throws Exception { SAXParserFactory f = SAXParserFactory.newInstance(); f.setFeature("http://xml.org/sax/features/external-general-entities", false); }
 }
 '''
 
@@ -181,6 +191,9 @@ async fn c(web::Query(name): web::Query<String>) { fs::read_to_string(format!("/
 async fn d(Query(to): Query<String>) { Redirect::to(&to); } // EXPECT redirect
 async fn e(Query(url): Query<String>) { reqwest::get(url).await; } // EXPECT ssrf
 async fn f(Query(q): Query<String>) { Html(format!("<p>{q}")); } // EXPECT xss
+fn h(req: HttpRequest) { let h = req.query_string(); let mut s = String::new(); s.push_str(&h); Command::new("sh").arg("-c").arg(s); } // EXPECT command
+fn m(req: HttpRequest) { match req.query_string() { Some(v) => { Command::new("sh").arg("-c").arg(v); } None => {} } } // EXPECT command
+fn n(req: HttpRequest) { if let Some(v) = req.query_string() { Command::new("sh").arg("-c").arg(v); } } // EXPECT command
 fn g(b: Builder) { b.danger_accept_invalid_certs(true); } // EXPECT tls
 '''
 CLEAN["rust"] = r'''
@@ -190,6 +203,11 @@ async fn b(Path(id): Path<String>) { sqlx::query("select * from t where id = $1"
 async fn c(Path(id): Path<u32>) { fs::read_to_string(format!("/srv/{id}")); }
 fn d(req: HttpRequest) { let n = req.query_string().parse::<u32>(); fs::read_to_string(format!("/srv/{n:?}")); }
 fn e() { println!("danger_accept_invalid_certs(true)"); let s = r#"reqwest::get(url) // "#; }
+fn f(req: HttpRequest) { let mut s = String::from("ping "); s.push_str("x"); Command::new("sh").arg("-c").arg(s); }
+fn g(req: HttpRequest) { match req.query_string().parse::<u32>() { Ok(n) => { Command::new("sh").arg("-c").arg(n.to_string()); } Err(_) => {} } }
+fn k(req: HttpRequest) { match req.query_string() { Some(_) => { Command::new("ls").arg("-l"); } None => {} } }
+fn l(req: HttpRequest) { let v = "ls"; match req.query_string() { Some(x) => { Command::new(v).arg(x.len().to_string()); } None => {} } }
+fn o(req: HttpRequest) { match req.query_string() { Some(_) => { match std::fs::read_to_string("/etc/hostname") { Ok(h) => { Command::new("ls").arg(h); } Err(_) => {} } } None => {} } }
 '''
 
 VULN["c"] = r'''

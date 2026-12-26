@@ -62,9 +62,14 @@ _JVM_XML_SAFE = (r"disallow-doctype-decl|external-general-entities|external-para
                  r"|IS_SUPPORTING_EXTERNAL_ENTITIES|SUPPORT_DTD|setExpandEntityReferences\(\s*false|FEATURE_SECURE_PROCESSING")
 _JVM_ZIP = r"\b(?:new\s+File|Paths\.get|Path\.of|\.resolve)\(\s*[\w.()\[\]]+\s*,?\s*\w+\.getName\(\)\s*\)"
 _JVM_ZIP_SAFE = r"\.normalize\(\)\s*\.startsWith\(|\.startsWith\(|getCanonicalPath\(\)|getCanonicalFile\(\)|\.\.(?:[\"']|/)"
+# PHP: LIBXML_NOENT substitutes external entities, so a call that passes it is flagged (no safe form in the same call)
+_PHP_XML = r"(?:\bsimplexml_load_(?:string|file)|->(?:loadXML|loadHTML|load)|::(?:loadXML|load))\s*\([^;]*?\bLIBXML_NOENT\b"
 WHOLE_FILE = {
+    "php": [("xxe", _PHP_XML, r"(?!)")],
     "java": [("xxe", _JVM_XML, _JVM_XML_SAFE), ("zipslip-maybe", _JVM_ZIP, _JVM_ZIP_SAFE)],
     "kotlin": [("xxe", _JVM_XML, _JVM_XML_SAFE)], "scala": [("xxe", _JVM_XML, _JVM_XML_SAFE)],
+    # math/rand is predictable; it only counts when the file also names a secret and never uses crypto/rand
+    "go": [("weakrand", r'"math/rand(?:/v2)?"(?=[\s\S]*?(?i:token|secret|password|nonce|salt|csrf|sessionid)\w*\s*:?=(?!=)[^\n]*\brand\.\w+\()', r'"crypto/rand"')],
 }
 ARCHIVE_WORDS = re.compile(r"\b(?:ZipEntry|JarEntry|ZipInputStream|ZipFile|JarFile|ArchiveEntry|TarArchiveEntry|getNextEntry|getNextTarEntry)\b")
 
@@ -115,7 +120,7 @@ _JVM = {
     "command": r"\bRuntime\.getRuntime\(\)\.exec\(|\bProcessBuilder\(",
     "sql": r"(?:\.(?:executeQuery|executeUpdate|execute|prepareStatement|prepareCall|createQuery|createNativeQuery|queryForObject|queryForList|queryForMap)|\bjdbcTemplate\.(?:query|update))\(",
     "code": r"\b(?:engine|scriptEngine|shell|GroovyShell\(\))\.(?:eval|evaluate)\(|\bparser\.parseExpression\(",
-    "unsafe-load": r"\bObjectInputStream\(|\.fromXML\(|\byaml\.load\(",
+    "unsafe-load": r"\bObjectInputStream\(|\bXMLDecoder\(|\.fromXML\(|\byaml\.load\(",
     "file": r"\b(?:File|FileInputStream|FileOutputStream|FileReader|FileWriter|RandomAccessFile)\(|\b(?:Paths\.get|Path\.of|Source\.fromFile)\(",
     "xss": r"\bgetWriter\(\)\.(?:print|println|write|printf)\(|\bcall\.respondText\(",
     "redirect": r"\b(?:sendRedirect|respondRedirect|RedirectView)\(",
@@ -204,7 +209,9 @@ _JVM_FIXED = {"tls": r"\b(?:NoopHostnameVerifier|ALLOW_ALL_HOSTNAME_VERIFIER|Tru
                      r"|\bHostnameVerifier\s*\{[^}]*->\s*true\s*\}|\bsetHostnameVerifier\(\s*\([^)]*\)\s*->\s*true"}
 FIXED = {
     "php": {"tls": r"CURLOPT_SSL_VERIFY(?:PEER|HOST)\s*(?:,|=>)\s*(?:false|0)\b|['\"]verify_peer['\"]\s*=>\s*false"},
-    "go": {"tls": r"\bInsecureSkipVerify\s*:\s*true\b|\.InsecureSkipVerify\s*=\s*true\b"},
+    "go": {"tls": r"\bInsecureSkipVerify\s*:\s*true\b|\.InsecureSkipVerify\s*=\s*true\b",
+           "hash": r"\b(?:md5|sha1)\.(?:New|Sum)\(",
+           "crypto": r"\bdes\.New(?:Cipher|TripleDESCipher)\(|\brc4\.NewCipher\("},
     "ruby": {"tls": r"\bVERIFY_NONE\b|\bverify_ssl\s*(?:=|:|=>)\s*false\b"},
     "java": _JVM_FIXED, "kotlin": _JVM_FIXED, "scala": _JVM_FIXED,
     "csharp": {"tls": r"ValidationCallback\s*\+?=\s*(?:\([^)]*\)|\w+)\s*=>\s*true\b|\bDangerousAcceptAnyServerCertificateValidator\b",
@@ -274,13 +281,18 @@ def mask(stmt, lang):
 
 def statements(text, lang):
     """(line number, statement) with comments blanked and open brackets joined"""
-    buf, start, depth = [], 0, 0
+    buf, start, depth, triple = [], 0, 0, False
     for n, row in enumerate(strip_comments(text, lang).split("\n"), 1):
         if not buf:
             start = n
         buf.append(row)
         bare = mask(row, lang)
         depth += bare.count("(") + bare.count("[") - bare.count(")") - bare.count("]")
+        if lang == "scala" and row.count('"""') % 2:      # a Scala """ string may run over lines
+            triple = not triple
+        if triple and len(buf) < 15:       # an unclosed """ ends at the same 15-line cap
+            continue
+        triple = False
         if depth <= 0 and not row.rstrip().endswith("\\") or len(buf) >= 15:
             yield start, " ".join(buf)
             buf, depth = [], 0
@@ -377,8 +389,14 @@ def dirty(expr, lang, followed):
 
 def assignment(stmt, lang):
     """(names, value, adds) or None"""
-    if "=" not in stmt and lang != "ruby":      # every form but ruby's << needs one
+    if "=" not in stmt and lang not in ("ruby", "rust"):      # every form but ruby's << and rust's push_str needs one
         return None
+    if lang == "rust":
+        m = re.match(r"^\s*([A-Za-z_]\w*)\.(?:push_str|push)\(\s*(.*?)\s*\)\s*;?\s*$", stmt)
+        if m:      # a call that appends to a String or Vec keeps its argument, as += does
+            return [m.group(1)], m.group(2), True
+    if lang == "swift":                         # optional binding: if let / while let / if var keep the input
+        stmt = re.sub(r"^\s*(?:if|while)\s+(?=(?:let|var)\s)", "", stmt)
     if lang == "php":
         m = re.match(r"^\s*(?:\{\s*)?\$(\w+)\s*(\.?=)(?![=>])\s*(.*)$", stmt)
         return ([m.group(1)], m.group(3), m.group(2) == ".=") if m else None
@@ -395,6 +413,31 @@ def assignment(stmt, lang):
     if not m:
         return None
     return [n.strip() for n in m.group(1).split(",") if n.strip() != "_"], m.group(3), m.group(2) in ("+=", "<<")
+
+
+RUST_HEAD = re.compile(r"(?<![\w.])(?:match|if\s+let|while\s+let)\b|[{}]|"
+                       r"\b(?:Some|Ok|Err)\s*\(\s*(?:ref\s+|mut\s+)*([a-z_]\w*)\s*\)\s*(?:=>|=(?!=))")
+
+
+def rust_arms(stmt, followed, state):
+    """rust match and if-let: names bound by Some/Ok/Err get the input when the scrutinee carries it"""
+    masked, blocks = mask(stmt, "rust"), state["blocks"]
+    for m in RUST_HEAD.finditer(masked):
+        if m.group(0) == "{":
+            blocks.append(state["pending"])
+            state["pending"] = None
+        elif m.group(0) == "}":
+            if blocks:
+                blocks.pop()
+        elif m.group(1):
+            near = state["pending"]
+            if near is None:
+                near = next((b for b in reversed(blocks) if b is not None), False)
+            if near:
+                followed.add(m.group(1))
+        else:
+            end = masked.find("{", m.end())
+            state["pending"] = dirty(stmt[m.end(): end if end >= 0 else len(stmt)], "rust", followed)
 
 
 def filled(stmt, lang, followed):
@@ -539,11 +582,20 @@ def scan_text(text, lang, skipped=None):
     if lang in TEMPLATES:
         return {("markup-xss-maybe", n) for _, n in markup.scan(text, "x." + lang)}
     out, followed = set(), set()
+    arms = {"blocks": [], "pending": None}
     plain = strip_comments(text, lang) if lang in ("php", "go", "ruby", "java", "kotlin", "scala") else ""
     for rule, line in cr.weak_path_checks(plain, lang) if lang in ("php", "go", "ruby", "java") else ():
         out.add((rule + "-maybe", line))
     for rule, pattern, safe in WHOLE_FILE.get(lang, ()):
         if rule == "zipslip-maybe" and not ARCHIVE_WORDS.search(plain):
+            continue
+        if rule == "xxe" and lang in JVM:
+            # each factory is judged on the text up to the next factory, so a safe one elsewhere in the file does not hide this one
+            starts = [m.start() for m in re.finditer(pattern, plain)]
+            for i, s in enumerate(starts):
+                end = starts[i + 1] if i + 1 < len(starts) else len(plain)
+                if not re.search(safe, plain[s:end]):
+                    out.add((rule, plain.count("\n", 0, s) + 1))
             continue
         if re.search(safe, plain):
             continue
@@ -558,6 +610,9 @@ def scan_text(text, lang, skipped=None):
         masked = mask(stmt, lang)
         if NEW_FUNCTION.match(masked):
             followed = set()
+            arms["blocks"], arms["pending"] = [], None
+        if lang == "rust":
+            rust_arms(stmt, followed, arms)
         for m in params.finditer(stmt) if params else ():
             g = m.groupdict()
             name, kind = g.get("n") or g.get("n2"), g.get("t") or g.get("t2") or ""
@@ -607,6 +662,10 @@ def self_test():
     for lang, sample in SAMPLES.items():
         if not scan_text(sample, lang):
             return "the %s rules did not find their planted problem" % lang
+    if not any(r == "sql" for r, _ in scan_text('func f(req: Request, db: Database) {\n    if let a = req.query["a"] {\n        db.raw("select \\(a)")\n    }\n}', "swift")):
+        return "the swift follower missed input bound with if let"
+    if any(r == "sql" for r, _ in scan_text('func f(req: Request, db: Database) {\n    if let a = Int(req.query["a"] ?? "0") {\n        db.raw("select \\(a)")\n    }\n}', "swift")):
+        return "the swift follower flagged an Int-converted if let value"
 
 
 # language -> the reader that follows values through it, and the label in the message

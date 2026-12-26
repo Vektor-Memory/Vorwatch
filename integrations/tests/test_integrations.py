@@ -318,6 +318,9 @@ class Yaml(unittest.TestCase):
         action = self.load("github-action", "action.yml")[0]
         self.assertTrue(all("shell" in s for s in action["runs"]["steps"] if "run" in s))
         self.assertFalse(any("${{" in s.get("run", "") for s in action["runs"]["steps"]))
+        for s in action["runs"]["steps"]:
+            if "uses" in s:
+                self.assertRegex(s["uses"], r"@[0-9a-f]{40}$", "actions must be pinned to a commit")
         spec, job = self.load("gitlab-component", "templates", "vorwatch.yml")
         for name in re.findall(r"\$\[\[ inputs\.([\w-]+) \]\]", text("gitlab-component", "templates", "vorwatch.yml")):
             self.assertIn(name, spec["spec"]["inputs"])

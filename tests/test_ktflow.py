@@ -23,8 +23,14 @@ BAD = (
     ("xss", H + '    response.writer.println("<p>$a</p>")\n}'),
     ("xss", 'get("/x") {\n    val q = call.request.queryParameters["q"]\n    call.respondText("<b>$q</b>", ContentType.Text.Html)\n}'),
     ("sql", H + '    st.executeQuery(wrap(a))\n}\nfun wrap(v: String) = "select " + v\n'),
+    ("sql", H + '    a.let { v ->\n        st.executeQuery("select " + v)\n    }\n}'),
+    ("sql", H + '    a?.let {\n        st.executeQuery("select " + it)\n    }\n}'),
+    ("sql", H + '    a?.let { st.executeQuery("select " + it) }\n}'),
+    ("sql", H + '    a.let { v -> st.executeQuery("select " + v) }\n}'),
 )
 GOOD = (
+    H + '    a.let { log.info(it) }\n    listOf("x").forEach { st.executeQuery("select " + it) }\n}',
+    H + '    val v = "users"\n    a.let { v ->\n        log.info(v)\n    }\n    st.executeQuery("select * from " + v)\n}',
     H + '    val s = db.prepareStatement("select * from t where n = ?")\n    s.setString(1, a)\n    s.executeQuery()\n}',
     H + '    val n = a.toInt()\n    st.executeQuery("select $n")\n}',
     '@GetMapping("/u")\nfun u(@PathVariable id: Long) {\n    st.executeQuery("select $id")\n}',
@@ -35,6 +41,10 @@ GOOD = (
     H + '    // st.executeQuery("select $a")\n    log.info("select $a")\n}',
     'fun local() {\n    val t = "users"\n    st.executeQuery("select * from $t")\n}',
     H + '    st.executeQuery(wrap(a))\n}\nfun wrap(v: String) = "select 1"\n',
+    H + '    val b = "users"\n    b.let { v ->\n        st.executeQuery("select * from " + v)\n    }\n}',
+    H + '    val n = a.toInt()\n    n.let { v ->\n        st.executeQuery("select " + v)\n    }\n}',
+    H + '    val b = "users"\n    b?.let { st.executeQuery("select * from " + it) }\n}',
+    H + '    val n = a.toInt()\n    n?.let { st.executeQuery("select " + it) }\n}',
 )
 failed = ["missed %s:\n%s" % (r, t) for r, t in BAD if r not in [x for x, _ in k.scan_text(t)]]
 failed += ["flagged %s:\n%s" % (k.scan_text(t), t) for t in GOOD if k.scan_text(t)]
