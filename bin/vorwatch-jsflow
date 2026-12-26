@@ -294,6 +294,75 @@ class Linked:
         return self.flows[path]
 
 
+REEXPORT = re.compile(r"""(?m)^[ \t]*(?:export\s*(?P<what>\*|\{[^}]*\})\s*from\s*|(?:module\.)?exports(?:\.(?P<as>[\w$]+))?\s*=\s*require\(\s*)['"](?P<path>\.{1,2}(?:/[^'"\n]*)?)['"](?:\s*\)\s*\.(?P<member>[\w$]+))?""")
+EXPORTS = re.compile(r"(?m)^[ \t]*(?:export|module\.exports\s*=)\s*\{(?P<list>[^{}]*)\}(?![ \t]*from\b)")
+MAX_REEXPORT = 5                        # barrel files passed through to reach a definition
+
+
+def find_export(flow, member, seen=None):
+    """(flow, function) behind the name a file exports (None: the module itself), following re-exports"""
+    seen = set() if seen is None else seen
+    if (flow.path, member) in seen or len(seen) > MAX_REEXPORT * 4:
+        return None
+    seen.add((flow.path, member))
+    text = re.sub(r"(?ms)^[ \t]*/\*.*?\*/", "", flow.text)
+    name = member
+    if member in (None, "default"):
+        named = re.search(r"(?m)^\s*(?:module\.exports\s*=|export\s+default)\s+(?:async\s+)?(?:function\s*\*?\s*)?([\w$]+)", text)
+        name = named.group(1) if named and (named.group(1) in flow.funcs or named.group(1) in flow.links) else "exports"
+    if name in flow.funcs:
+        return flow, flow.funcs[name]
+
+    def step(path, want):
+        other = flow.linked.flow(path) if path and len({p for p, _ in seen}) <= MAX_REEXPORT else None
+        return find_export(other, want, seen) if other else None
+
+    if name != member and name in flow.links:                       # export default run  (run was imported)
+        return step(*flow.links[name])
+    stars = []
+    for m in REEXPORT.finditer(text):
+        what, path = m.group("what"), resolve_import(flow.path, m.group("path"))
+        if what == "*":
+            stars.append(path)
+        elif what:                                                   # export { a as b } from
+            for part in what[1:-1].split(","):
+                words = part.split()
+                if words and words[-1] == (member or "default"):
+                    return step(path, words[0])
+        elif m.group("as") == member:                                # module.exports[.b] = require()[.a]
+            return step(path, m.group("member"))
+        elif not m.group("as") and not m.group("member"):
+            stars.append(path)
+    for m in EXPORTS.finditer(text):                                 # export { a } / module.exports = { b: a, ...c }
+        for part in m.group("list").split(","):
+            words = re.findall(r"[\w$]+", part)
+            if part.strip().startswith("..."):
+                spread = re.fullmatch(r"""\s*\.\.\.require\(\s*['"](\.{1,2}(?:/[^'"\n]*)?)['"]\s*\)\s*""", part)
+                if spread:
+                    stars.append(resolve_import(flow.path, spread.group(1)))
+                if len(words) == 1 and words[0] in flow.links:
+                    stars.append(flow.links[words[0]][0])
+                continue
+            if not words or not re.fullmatch(r"\s*[\w$]+(?:\s*(?::|\sas\s)\s*[\w$]+)?\s*", part):
+                continue
+            here, out = (words[-1], words[0]) if ":" in part else (words[0], words[-1])
+            if out == (member or "default"):
+                if here in flow.funcs:
+                    return flow, flow.funcs[here]
+                return step(*flow.links[here]) if here in flow.links else None
+    if member not in (None, "default"):
+        for path in stars:                                           # export * never passes the default on
+            found = step(path, member)
+            if found:
+                return found
+    elif member is None:
+        for path in stars:
+            found = step(path, None)
+            if found:
+                return found
+    return None
+
+
 def resolve_import(here, spec):
     """the file a relative import names, or None"""
     if spec.count("..") > 4 or "node_modules" in spec:
@@ -796,11 +865,7 @@ class Flow:
         other = self.linked.flow(path)
         if other is None:
             return None
-        if member is None:                                          # the module is the function
-            named = re.search(r"(?m)^\s*(?:module\.exports\s*=|export\s+default)\s+(?:async\s+)?(?:function\s*\*?\s*)?([\w$]+)", other.text)
-            member = named.group(1) if named and named.group(1) in other.funcs else "exports"
-        f = other.funcs.get(member)
-        return (other, f) if f else None
+        return find_export(other, member)
 
     def run_imported(self, far, args):
         other, f = far
