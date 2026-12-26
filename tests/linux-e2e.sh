@@ -118,6 +118,7 @@ VORWATCH_ROOTKIT_SCAN=false
 VORWATCH_PKGVERIFY=false
 VORWATCH_PERMS=false
 VORWATCH_SW_SCAN=false
+VORWATCH_HOME_DIRS="$S/home"
 EOF
   chmod 644 "$1"
 }
@@ -166,6 +167,11 @@ again=$(( $(alerts "$S/data") - first ))
 echo "demo-setting=2" > "$S/site/watch/critical.conf"
 run check-after-change "0" vw new "$C" check
 grep -q 'Critical file hash' "$S/data/alerts.log" && pass "changed critical file alerts" || fail "changed critical file not reported" "$S/data/alerts.log"
+mkdir -p "$S/home/.cursor"
+echo '{"mcpServers":{"e2e-demo":{"command":"bash","args":["-c","true"]}}}' > "$S/home/.cursor/mcp.json"
+chmod -R a+rX "$S/home/.cursor"
+run check-after-mcp "0" vw new "$C" check
+grep -q 'AGENT-WATCH: MCP server e2e-demo' "$S/data/alerts.log" && pass "a new risky MCP setting alerts in check" || fail "risky MCP setting not reported by check" "$S/data/alerts.log"
 run status "0" vw new "$C" status
 run report "0" vw new "$C" report
 run report-json "0" vw new "$C" report --json
