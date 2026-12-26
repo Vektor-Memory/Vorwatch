@@ -102,4 +102,4 @@ sudo vorwatch uninstall --purge   # also deletes settings and data
 
 ## More
 
-[Commands](COMMANDS.md), [Configuration](CONFIG.md), [Cloud and privacy](CLOUD-AND-PRIVACY.md), [Dashboard](GUI.md), [MCP server](MCP.md), [Security](SECURITY.md), [Benchmarks](BENCHMARKS.md), [Add-on checks](CHECKS.md), [CI](CI.md), [Your own code rules](RULES.md), [Tracee](TRACEE.md)
+[Commands](COMMANDS.md), [Configuration](CONFIG.md), [Cloud and privacy](CLOUD-AND-PRIVACY.md), [Dashboard](GUI.md), [MCP server](MCP.md), [Security](SECURITY.md), [Benchmarks](BENCHMARKS.md), [Add-on checks](CHECKS.md), [CI](CI.md), [Your own code rules](RULES.md), [Tracee](TRACEE.md), [Feature parity](PARITY.md)

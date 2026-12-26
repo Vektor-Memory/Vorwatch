@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""python3 parity/scoreboard.py [--only ID,ID]  - one grade for every parity row, from checks run now.
+"""python3 parity/scoreboard.py [--only ID,ID | --write-doc]  - one grade for every parity row, from checks run now.
 
 green    shipped, tested, and the command ran here today
 basic    works, but narrower than the row's full meaning
@@ -242,7 +242,9 @@ def server_checks(b):
 
 def end_of_life(b):
     out = sh([sys.executable, os.path.join(BIN, "vorwatch-eolscan")], env=b.env, ok=(0,))[1]
-    need(re.search(r"(?m)^STAT", out) and not re.search(r"(?m)^ERR", out), "the live end-of-life lookup had an error")
+    errors = re.findall(r"(?m)^ERR\t(.*)$", out)
+    need(not errors, "the live end-of-life lookup had an error: " + "; ".join(errors)[:300])
+    need(re.search(r"(?m)^STAT", out), "the end-of-life scan gave no summary line")
     return "live end-of-life lookup"
 
 
@@ -433,6 +435,26 @@ def tracee(b):
     return "a capture from a running Tracee was read"
 
 
+def parity_table():
+    """docs/PARITY.md, built from ROWS: written grades only, no comparison with other products"""
+    lines = ["# Feature parity", "",
+             "The best grade each row can get. A run of `parity/scoreboard.py` can lower a grade, never raise it.",
+             "green: shipped and tested. basic: works, but narrower. partial: not fully run for real. missing: not built.",
+             "", "| Row | Feature | Grade | Still needed |", "|--|--|--|--|"]
+    lines += ["| %s | %s | %s | %s |" % r[:4] for r in ROWS]
+    return "\n".join(lines) + "\n"
+
+
+def parity_doc(b):
+    try:
+        with open(os.path.join(ROOT, "docs", "PARITY.md"), encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        raise Failed("docs/PARITY.md is missing")
+    need(text == parity_table(), "docs/PARITY.md does not match the rows; run scoreboard.py --write-doc")
+    return "docs/PARITY.md matches the rows"
+
+
 def vscode(b):
     for name in ("test_vscode.js", "test_vscode_run.js"):
         sh(["node", os.path.join(ROOT, "tests", name)], cwd=ROOT, ok=(0,))
@@ -479,7 +501,7 @@ ROWS = [
     ("2", "Secrets in image layers", G, "", T("deepsecrets"), image_secrets),
     ("3", "Reachability", B, "call-level data for affected functions", T("reach reach_fn"), None),
     ("4", "Go programs", G, "", T("image"), go_binary),
-    ("5", "Published parity table", P, "a parity table document in the repository", [], None),
+    ("5", "Published parity table", G, "", [], parity_doc),
     ("6", "Image package scan", G, "", T("image oci"), images),
     ("7", "Registry pull", G, "", T("pull_sig"), registry_pull),
     ("8", "Docker runtime audit", G, "", T("opsfix"), docker_audit),
@@ -533,6 +555,10 @@ def run_test(path, done={}):
 
 
 def main():
+    if sys.argv[1:] == ["--write-doc"]:
+        with open(os.path.join(ROOT, "docs", "PARITY.md"), "w", encoding="utf-8", newline="\n") as f:
+            f.write(parity_table())
+        return 0
     only = sys.argv[2].split(",") if sys.argv[1:2] == ["--only"] else None
     for name in os.listdir(BIN):
         os.chmod(os.path.join(BIN, name), 0o755)

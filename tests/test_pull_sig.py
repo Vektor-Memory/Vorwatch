@@ -112,6 +112,10 @@ with tempfile.TemporaryDirectory(prefix="vwsig-") as tmp:
                   VORWATCH_REGISTRY_PASSWORD="p")
     report("sign-in sent to the named registry only", rc == 0 and str(state["auth_seen"][0]).startswith("Basic ")
            and ("cdn", None) in state["auth_seen"], str(state["auth_seen"]))
+    if os.name == "posix":   # the command line turns some STAT words into "not checked" (exit 2)
+        p = subprocess.run(["bash", os.path.join(BIN, "vorwatch"), "image", "--pull", ref, "--list"],
+                           capture_output=True, text=True, env=env, timeout=120)
+        report("command line ends with 0 on a clean pull", p.returncode == 0 and "musl" in p.stdout, p.stdout + p.stderr)
     saved = os.path.join(tmp, "saved.tar")
     rc, out = run("vorwatch-pull", ref, "--out", saved)
     report("saved as a tar", rc == 0 and os.path.isfile(saved), out)
