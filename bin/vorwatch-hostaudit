@@ -108,7 +108,7 @@ SSH_END = re.compile(r" from ([0-9a-fA-F.:]+(?:%[\w.-]+)?) port \d+ ssh2(?::.*)?
 SSHD = ("sshd", "sshd-session", "sshd-auth")
 PASSWORD = ("password", "keyboard-interactive/pam")   # both are a typed password
 KEYS = re.compile(r"Accepted |Failed |new user|to group|NOT in sudoers|incorrect password|FAILED SU|Out of memory|"
-                  r"segfault at|EXT4-fs error|I/O error|XFS |audit daemon")
+                  r"segfault at|EXT4-fs error|I/O error|XFS |audit daemon|ROOT LOGIN|session opened|COMMAND=|\(to root\)")
 RULES = [  # programs, pattern, finding; "@" findings are single events and carry the log's own time
     (("useradd",), r"^new user: name=([^,]+)", "@Log: new account created: {0}"),
     (("useradd", "usermod", "gpasswd"), r"(?:add '([^']+)' to group|user (\S+) added by \S+ to group) '?(?:sudo|wheel|root)'?$",
@@ -174,7 +174,7 @@ def journal(root):
         return None
     try:
         r = subprocess.run(["journalctl", "-q", "--no-pager", "-o", "short-iso", "--since", "-2days",
-                            "-t", "sshd", "-t", "sshd-session", "-t", "sshd-auth", "-t", "sudo", "-t", "su",
+                            "-t", "sshd", "-t", "sshd-session", "-t", "sshd-auth", "-t", "sudo", "-t", "su", "-t", "login",
                             "-t", "useradd", "-t", "usermod", "-t", "gpasswd", "-t", "kernel", "-t", "auditd"],
                            capture_output=True, timeout=120)
     except (OSError, subprocess.SubprocessError):
@@ -197,7 +197,54 @@ def parse(line):
     return None
 
 
-def logs(root):
+# successful root sign-ins and sudo: "kind<TAB>who<TAB>time"; vorwatch decides what is new
+ROOT_KEY = re.compile(r"^Accepted (publickey|hostbased|gssapi\S*) for root from ")
+KEY_PRINT = re.compile(r" ssh2: (\S+ SHA256:[\w+/=]+)")
+SUDO_OK = re.compile(r"^\s*(\S+) : (?:TTY=\S+ ; )?PWD=.*? ; USER=root ; (?:GROUP=\S+ ; )?(?:TSID=\S+ ; )?(?:ENV=.*? ; )?COMMAND=")
+SU_OK = (re.compile(r"^\(to root\) (\S+) on "),
+         re.compile(r"^pam_unix\(su(?:-l)?:session\): session opened for user root(?:\(uid=0\))? by ([^\s(]+)"))
+CONSOLE = re.compile(r"^ROOT LOGIN\s+(?:ON|on)\s+'?(?:/dev/)?([\w/.-]+)")
+
+
+def signin(prog, text):
+    """(kind, who) for a successful root sign-in or sudo, else None; every pattern starts at the message start"""
+    if prog in SSHD:
+        m, end = ROOT_KEY.match(text), SSH_END.search(text)
+        if m and end:
+            key = KEY_PRINT.search(text, end.start())
+            return "root", "over SSH with %s from %s%s" % (m.group(1), clean(end.group(1)),
+                                                          " (%s)" % key.group(1) if key else "")
+    elif prog == "su":
+        for pattern in SU_OK:
+            m = pattern.match(text)
+            if m and m.group(1) != "root":
+                return "root", "by su from account %s" % clean(m.group(1))
+    elif prog == "login":
+        m = CONSOLE.match(text)
+        if m:
+            return "root", "on the console %s" % clean(m.group(1))
+    elif prog == "sudo":
+        m = SUDO_OK.match(text)
+        if m and m.group(1) != "root":
+            return "sudo", clean(m.group(1))
+    return None
+
+
+def signins(root):
+    """one line for every successful root sign-in and sudo, or None when no log could be read"""
+    def collect(sources):
+        out = {}
+        for lines in sources:
+            for line in lines:
+                parsed = KEYS.search(line) and parse(line)
+                hit = parsed and signin(parsed[1], parsed[2])
+                if hit:
+                    out["%s\t%s\t%s" % (hit + (clean(parsed[0], 40),))] = None
+        return list(out)
+    return logs(root, collect)
+
+
+def logs(root, collect=None):
     """findings, newest sign-ins first, or None when no log could be read. A sign-in or account change carries
     its log time, so a second one from the same address is a new finding."""
     sources, readable, signins = [], False, False
@@ -215,7 +262,7 @@ def logs(root):
         elif not readable:
             sys.stderr.write("vorwatch-hostaudit: no readable log under var/log and no journal; log rules not run\n")
             return None
-    return rules(sources)
+    return (collect or rules)(sources)
 
 
 def rules(sources):
@@ -351,10 +398,10 @@ def main(argv):
     root = ""
     if "--root" in argv[1:2] and len(argv) > 2:
         root, argv = argv[2], argv[:1] + argv[3:]
-    if not argv or argv[0] not in ("who", "logs", "harden"):
+    if not argv or argv[0] not in ("who", "logs", "signins", "harden"):
         sys.stderr.write(__doc__)
         return 2
-    lines = who(root, argv[1:]) if argv[0] == "who" else logs(root) if argv[0] == "logs" else harden(root)
+    lines = who(root, argv[1:]) if argv[0] == "who" else logs(root) if argv[0] == "logs" else signins(root) if argv[0] == "signins" else harden(root)
     if lines is None:
         return 3   # logs: nothing could be read, so the rules did not run
     for line in lines:
