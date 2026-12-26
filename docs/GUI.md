@@ -59,7 +59,7 @@ New CRITICAL and HIGH findings can be sent to a webhook, Slack or Telegram while
 
 ## Not there yet
 
-Editor and CI integration, managing users from the web, undoing a set-aside early. Operating system packages are listed on the CVEs page, not on Findings.
+Editor and CI integration from inside the dashboard (both exist outside it), managing users from the web, undoing a set-aside early. Operating system packages are listed on the CVEs page, not on Findings.
 
 The dashboard runs on Linux: a static aarch64 build is installed on one server. The CVE, Projects and Attack paths pages have not been confirmed there.
 

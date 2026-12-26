@@ -48,6 +48,7 @@ Several of these do nothing until you give a key or address.
 | `signed-webhook`, `google-chat` | your own address | Redacted alert text and the name you chose |
 | `jira`, `github-issues` | your Jira site; api.github.com | Redacted alert text as tickets, and your token |
 | `key-check` | the provider that issued each key | A key found in your files, to its own provider only (see below) |
+| `engine-modules` | the module sources named in your Terraform files | Requests for the remote modules, made by your own Trivy |
 | `rpm-advisories` | dl.fedoraproject.org or cdn.amazonlinux.com | Nothing about your packages, an advisory list is downloaded when you scan such an image |
 | `pr-comment` | your code host (GitHub or GitLab) | Your token and a summary with problem titles and file paths, only with `ci --comment` or `ci --annotate` |
 | `hetzner-fw` | api.hetzner.cloud | Your token, read only |
@@ -80,7 +81,7 @@ Comments, recognised secrets, email addresses and IP addresses are removed by pa
 
 - Requests to your own servers: `probe`, `fleet` over SSH, certificate checks and admin address checks. Offline mode still stops `fleet` and probes of other machines.
 - `vorwatch engines install` downloads release files from GitHub and PyPI (pip then fetches Checkov's dependencies from your package index) only when you run it. Offline mode blocks it; each download is recorded.
-- Scanners you installed yourself (`gitleaks`, `trivy`, `hadolint`, `checkov`, `semgrep`, `opengrep`) are started with downloads and usage reports switched off where they have such a switch. They are separate programs, so Vorwatch cannot block their network use. Trivy is kept from Terraform with remote modules unless you run `vorwatch cloud on engine-modules`; each such run is recorded. Turn them all off with `VORWATCH_APP_EXTERNAL=false`.
+- Scanners you installed yourself (`gitleaks`, `trivy`, `hadolint`, `checkov`, `semgrep`, `opengrep`) are started with downloads and usage reports switched off where they have such a switch. They are separate programs, so Vorwatch cannot block their network use. Trivy is kept from Terraform with remote modules unless you turn on `engine-modules` (listed above); each such run is recorded. Turn them all off with `VORWATCH_APP_EXTERNAL=false`.
 - Cloud CLIs may contact their vendor to sign in.
 
 ## What stays on the server

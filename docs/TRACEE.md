@@ -6,7 +6,7 @@ Vorwatch can read Tracee's JSON event file and turn detections into alerts.
 - Off until you set `VORWATCH_TRACEE_LOG`.
 - Vorwatch does not include, download, install, start or configure Tracee.
 - Alert only: nothing is blocked or killed.
-- Not yet tried with a running Tracee. Tested with sample events written from its documentation and source.
+- Tried with a running Tracee on a hosted runner (`parity/scoreboard.py` repeats it), not on a long-running server. The other tests use sample events written from its documentation and source.
 
 Tracee is a separate project by Aqua Security (Apache-2.0; its kernel code has its own licence):
 https://github.com/aquasecurity/tracee
