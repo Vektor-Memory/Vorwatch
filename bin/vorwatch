@@ -472,6 +472,7 @@ check_urgent_and_notify() {
     "kev|E|^[0-9]+ installed package CVE\(s\) are on CISA's Known Exploited Vulnerabilities|^LIB-VULN-WATCH: .* is on CISA's Known Exploited Vulnerabilities" \
     "cert|E|^CERT-WATCH:" \
     "token|E|^TOKEN-WATCH:" \
+    "root_signin|E|^NEW-ROOT-SIGNIN:" \
     ${URGENT_ALSO[@]+"${URGENT_ALSO[@]}"}
   do
     cat="${pair%%|*}"
@@ -480,7 +481,7 @@ check_urgent_and_notify() {
     [ -n "$matched" ] || continue
 
     last_sent=$(grep "^$cat " "$EMAIL_URGENT_STATE" 2>/dev/null | tail -1 | awk '{print $2}')
-    if [ -n "$last_sent" ]; then
+    if [ -n "$last_sent" ] && [ "$cat" != root_signin ]; then
       age_h=$(( (now - last_sent) / 3600 ))
       # a time in the future means the clock was set back: send, do not wait for it to catch up
       [ "$now" -ge "$last_sent" ] && [ "$age_h" -lt "$EMAIL_URGENT_COOLDOWN_HOURS" ] && continue
@@ -2718,7 +2719,7 @@ notify_webhook() {
   # plain http only to this machine
   [[ "$WEBHOOK_URL" == https://* || "$WEBHOOK_URL" =~ ^http://127\.0\.0\.1:[0-9]+/ ]] || return 0
   local body="$RUN_ALERTS" esc
-  [ "$WEBHOOK_LEVEL" = "all" ] || body=$(printf '%s' "$RUN_ALERTS" | grep -E "CRITICAL|threat blocklist|KNOWN-BAD IP|Critical file hash|Rootkit scan|Known Exploited" || true)
+  [ "$WEBHOOK_LEVEL" = "all" ] || body=$(printf '%s' "$RUN_ALERTS" | grep -E "CRITICAL|^NEW-ROOT-SIGNIN:|threat blocklist|KNOWN-BAD IP|Critical file hash|Rootkit scan|Known Exploited" || true)
   [ -n "$body" ] || return 0
   # no <!channel> or link syntax from a file name or log line
   esc=$(printf 'Vorwatch on %s\n%s' "$(hostname)" "$(printf '%s' "$body" | _scrub | head -c 1500)" | tr '<>' '()' | json_escape)
@@ -2934,6 +2935,60 @@ check_host_logs() {
   _save_state "$state" "$(grep -vxF -f <(printf '%s\n' "$held") <<< "$found")"
 }
 
+# Root sign-ins by SSH key, su or console, and successful sudo. Each new way in is alerted once and is urgent;
+# repeats go into one summary a day. State: signin-events (log lines handled), signin-seen (ways in already
+# told), signin-day (repeats of the day), signin-more (new ways past the first 10, named in one line, not one each).
+check_signins() {
+  SIGNIN_NEW=""
+  [ "${VORWATCH_LOG_RULES:-true}" = "true" ] || return 0
+  local root_on="${VORWATCH_ROOT_SIGNINS:-true}" sudo_on="${VORWATCH_SUDO_WATCH:-true}"
+  local events="$DIR/signin-events.txt" seen="$DIR/signin-seen.txt" day="$DIR/signin-day.txt"
+  local found fresh out today digest
+  [ "$root_on" = "true" ] || [ "$sudo_on" = "true" ] || return 0
+  found=$(_hostaudit signins) || return 0   # unreadable logs are said by check_host_logs; keep the state
+  [ "$root_on" = "true" ] || found=$(grep -v $'^root\t' <<< "$found")
+  [ "$sudo_on" = "true" ] || found=$(grep -v $'^sudo\t' <<< "$found")
+  today=$(date +%F)
+  touch "$events" "$seen" "$day"
+  # yesterday's repeats, in one line
+  if [ -s "$day" ] && [ "$(head -n 1 "$day" | cut -f1)" != "$today" ]; then
+    digest=$(cut -f2,3 "$day" | LC_ALL=C sort | uniq -c | LC_ALL=C sort -rn |
+      awk '{n=$1; sub(/^ *[0-9]+ /,""); split($0,f,"\t"); if (++i<=15) printf "%s%s x%d", (i>1?"; ":""), (f[1]=="sudo"?"sudo by " f[2]:"root " f[2]), n} END {if (i>15) printf "; and %d more", i-15}')
+    [ "${VORWATCH_SIGNIN_DIGEST:-true}" = "true" ] && alert "SIGNIN-SUMMARY for $(head -n 1 "$day" | cut -f1): $digest"
+    : > "$day"
+  fi
+  fresh=$(LC_ALL=C comm -23 <(sed '/^$/d' <<< "$found" | LC_ALL=C sort) <(LC_ALL=C sort "$events"))
+  # out: N = new way in (first 10), M = further new ways, counted in one alert, R = repeat
+  out=$(LC_ALL=C awk -F'\t' 'FILENAME==ARGV[1] {seen[$0]=1; next}
+    NF<3 {next}
+    { k=$1 "\t" $2
+      if (k in new) next
+      if (k in more) { next }
+      if (k in seen) { print "R\t" $0; next }
+      if (n<10) { n++; new[k]=1; print "N\t" $0 } else { more[k]=1; print "M\t" $0 } }' "$seen" - <<< "$fresh")
+  SIGNIN_NEW=$(awk -F'\t' '$1=="N" || $1=="M" {print $2 "\t" $3}' <<< "$out")
+  local kind who when
+  while IFS=$'\t' read -r _ kind who when; do
+    [ -n "$kind" ] || continue
+    if [ "$kind" = root ]; then alert "NEW-ROOT-SIGNIN: root signed in $who at $when (first time seen; if this was not you, act now)"
+    else alert "SUDO-WATCH: account $who used sudo to run a command as root for the first time seen, at $when"; fi
+  done <<< "$(grep $'^N\t' <<< "$out")"
+  # a long history or a run of new addresses: one line with the count, not 10 more alerts every check for hours
+  local more
+  more=$(awk -F'\t' '$1=="M" {print $2 "\t" $3 "\t" $4}' <<< "$out")
+  if [ -n "$more" ]; then
+    _save_state "$DIR/signin-more.txt" "$more"
+    if grep -q $'^root\t' <<< "$more"; then
+      alert "NEW-ROOT-SIGNIN: $(grep -c $'^root\t' <<< "$more") more new ways in as root ($(grep -c . <<< "$more") new in all past the first 10); the full list: $DIR/signin-more.txt"
+    else
+      alert "SUDO-WATCH: $(grep -c . <<< "$more") more accounts used sudo for the first time seen; the full list: $DIR/signin-more.txt"
+    fi
+  fi
+  awk -F'\t' -v d="$today" '$1=="R" {print d "\t" $2 "\t" $3}' <<< "$out" >> "$day"
+  [ -z "$SIGNIN_NEW" ] || _save_state "$seen" "$( { cat "$seen"; printf '%s\n' "$SIGNIN_NEW"; } | tail -n 1000)"
+  _save_state "$events" "$found"
+}
+
 check_hardening() {
   [ "$HARDENING_CHECKS" = "true" ] || return 0
   local now
@@ -3051,6 +3106,7 @@ cmd_check() {
   check_disk_space
   check_hardening
   check_host_logs
+  check_signins
   check_process_files
   check_health
   check_inventory
@@ -4043,7 +4099,7 @@ _warn_other_crons() {
 # what Vorwatch itself writes in its data folder; anything else there is the user's
 _purge_data() {   # <folder>
   local d="$1" f
-  for f in "$d"/*-state.txt "$d"/*-state.txt.list "$d"/fim-held.txt "$d"/fim-more.txt "$d"/urgent-pending.txt "$d"/*-stamp "$d"/*-stats.txt "$d"/*-alerted.txt "$d"/*-findings.txt "$d"/*-raw.txt "$d"/*-cache.txt \
+  for f in "$d"/*-state.txt "$d"/*-state.txt.list "$d"/fim-held.txt "$d"/fim-more.txt "$d"/urgent-pending.txt "$d"/signin-{events,seen,day,more}.txt "$d"/*-stamp "$d"/*-stats.txt "$d"/*-alerted.txt "$d"/*-findings.txt "$d"/*-raw.txt "$d"/*-cache.txt \
       "$d"/once-*.txt "$d"/probe-*-*.txt "$d"/cron.log "$d"/cron.log.[0-9]* "$d"/alerts.log "$d"/alerts.log.[0-9]* \
       "$d"/{.vorwatch-data,.token-cf-last,allow.txt,allowed.log,app-extra-tier.txt,app-fixed.txt,app-snapshot.txt,baseline.txt,check.lock} \
       "$d"/{daily-alert-keys.txt,rootkit-last-scan.txt,extra-failed.txt,extra-version,imported-strix.txt,last-check,libs-gaps.txt,newthings-error,agent-state.txt,runtime-in.txt} \

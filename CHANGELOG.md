@@ -4,6 +4,7 @@ All notable changes to Vörwatch are documented here.
 
 ## Unreleased
 
+- Alerts for new root sign-ins by SSH key, su or console (urgent) and first sudo use per account; repeats in a daily summary.
 - Mark lines in rule tests (`expect`, `clean`, `known-miss`); new `vorwatch userflow test`.
 - `vorwatch:ignore` comment with a reason for code findings; counted and listed, never for secrets.
 - SARIF lists ignored findings as suppressed.
