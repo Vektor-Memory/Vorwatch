@@ -220,6 +220,15 @@ class Test(unittest.TestCase):
         self.assertEqual([(f[0], f[1]) for f in finds],
                          [("LOW", "DigitalOcean droplet d1"), ("MEDIUM", "DigitalOcean database open")])
 
+    def test_an_empty_account_is_read(self):
+        self.on()
+        for empty in (None, []):
+            finds, errors = self.scan("digitalocean", lambda r: {"droplets": empty, "databases": empty, "links": {}})
+            self.assertEqual((finds, errors), ([], []))
+        # a missing or wrong list is still an error, never an empty account
+        for wrong in ({"links": {}}, {"droplets": 5, "databases": 5, "links": {}}):
+            self.assertTrue(self.scan("digitalocean", lambda r: wrong)[1])
+
     def test_refused_is_not_clean(self):
         self.on()
         for p in capi.PROVIDERS:

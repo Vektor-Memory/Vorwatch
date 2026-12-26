@@ -213,10 +213,15 @@ def routes(text, py):
         yield m.group(1), m.group(3), rest, line_of(text, m.start()), inline
 
 
+_ROUTES = {}
+
+
 def route_at(path, text, line):
     """the route whose handler most likely holds this line, or None"""
-    best = None
-    for _, route, _, at, _ in routes(strip_comments(text, path.endswith(".py")), path.endswith(".py")):
+    best, py = None, path.endswith(".py")
+    if _ROUTES.get("of") != (py, text):         # asked once for each finding of a file: the file is read once
+        _ROUTES.update(of=(py, text), all=[(route, at) for _, route, _, at, _ in routes(strip_comments(text, py), py)])
+    for route, at in _ROUTES["all"]:
         if at <= line:
             best = route
     return best
@@ -266,7 +271,7 @@ FIXED_PATH = True     # request.path is not input on a route with no variable pa
 JS_LEVEL = 3          # 1 direct request use only, 2 plus assigned variables, 3 plus typed and destructured ones
 OS_PROBES = ("os.path.exists", "os.path.isfile", "os.path.isdir", "os.path.getsize", "os.listdir", "os.stat")
 WEB = {"flask", "django", "fastapi", "starlette", "bottle", "pyramid", "sanic", "aiohttp", "tornado", "falcon", "quart", "werkzeug", "rest_framework"}
-FASTAPI_SAFE = {"int", "float", "bool", "UUID", "date", "datetime", "Decimal", "Enum", "Literal"}   # a number, id or fixed choice: no text to inject
+FASTAPI_SAFE = {"int", "float", "bool", "UUID", "UUID1", "UUID3", "UUID4", "UUID5", "UUID7", "date", "datetime", "Decimal", "Enum", "Literal"}   # a number, id or fixed choice: no text to inject
 FASTAPI_SERVICE = {"Request", "Response", "BackgroundTasks", "WebSocket", "Session", "Settings"}  # the framework or the app, not the client
 WEB_ONLY = {"args", "form", "values", "cookies", "GET", "POST", "COOKIES", "query_params"}      # no other "request" object has these
 PATH_PROBES = ("exists", "is_file", "is_dir", "stat", "iterdir")
@@ -278,7 +283,21 @@ class Val:
         self.deps, self.weak, self.prefix, self.cls = frozenset(deps), weak, prefix, cls
         self.hs = hs             # already escaped for HTML
         self.remote = False      # came back from another server
+        self.whole = False       # see own()
+        self.inside = False      # a path that was checked to stay in its folder
         self.answer = False      # what code that is not read here made of input: a looked-up record, an issued token
+
+    def own(self):
+        """only what a function that was handed the whole request object made of it: which part it used is not known"""
+        todo, seen = [self], set()
+        while todo:
+            v = todo.pop()
+            if v.tainted and not v.whole:
+                return False
+            if v.items and id(v.items) not in seen:
+                seen.add(id(v.items))
+                todo.extend(v.items.values() if isinstance(v.items, dict) else v.items)
+        return True
 
     def dirty(self):
         """this value or anything it holds is request input (containers can hold themselves)"""
@@ -307,7 +326,7 @@ class Val:
     def copy(self, **changes):
         new = Val(self.tainted, self.const, self.kind, None if self.items is None else self.items.copy(), self.deps, self.weak,
                   self.prefix, self.cls, self.hs)
-        new.remote, new.answer = self.remote, self.answer
+        new.remote, new.answer, new.whole, new.inside = self.remote, self.answer, self.whole, self.inside
         new.__dict__.update(changes)
         return new
 
@@ -322,6 +341,7 @@ def mix(vals, **changes):
     out = Val(**dict(dict(tainted=bool(dirty), deps=deps, weak=any(v.weak for v in vals), hs=bool(dirty) and all(v.hs for v in dirty)), **changes))
     out.remote = any(v.remote for v in vals)
     out.answer = bool(dirty) and not any(v.raw() for v in dirty)
+    out.whole = bool(dirty) and all(v.own() for v in dirty)
     return out
 
 
@@ -330,6 +350,10 @@ def merge(a, b, depth=0):
         return a if a.dirty() or not b.dirty() else b
     out = mix([a, b])
     out.kind, out.cls = a.kind or b.kind, a.cls or b.cls
+    if a.prefix == b.prefix or not b.dirty():       # both start with the same own address, or the other is no input at all
+        out.prefix = a.prefix
+    elif not a.dirty():
+        out.prefix = b.prefix
     if a.const is not UNKNOWN and type(a.const) is type(b.const) and a.const == b.const:
         out.const = a.const
     if isinstance(a.items, dict) and isinstance(b.items, dict):
@@ -482,6 +506,11 @@ class Flow:
         except Spent:
             pass
 
+    def path_hit(self, value, detail, node):
+        """a path made by a function that was given the whole request (its settings, its user): extra tier"""
+        if not value.inside:
+            self.hit("pathtraver-whole-maybe" if value.own() else "pathtraver", detail, node)
+
     def hit(self, rule, detail, node):
         self.hits.add((node.lineno, rule, detail))
 
@@ -582,6 +611,12 @@ class Flow:
             return join(left) if left else None
         return env
 
+    def is_enum(self, name):
+        """a class of this project whose values are a fixed list"""
+        found = self.find(name if name in self.local else self.aliases.get(name, "")) if name else None
+        return bool(found and isinstance(found[1], ast.ClassDef) and any(
+            dotted(b).rsplit(".", 1)[-1] in ("Enum", "StrEnum", "IntEnum") for b in found[1].bases))
+
     def function(self, node, outer):
         if self.depth > 6:
             return
@@ -603,10 +638,13 @@ class Flow:
             ann = ast.unparse(arg.annotation) if arg.annotation is not None else ""
             base = re.match(r"\s*(?:Annotated\[\s*)?([\w.]+)", ann)
             base = base.group(1).rsplit(".", 1)[-1] if base else ""
+            fixed = base in FASTAPI_SAFE or self.is_enum(base)
+            if fastapi and in_url and fixed:
+                in_url = False                      # the framework refuses anything but such an id, number or listed choice
             # FastAPI: a parameter that is not in the path comes from the client (query, body, header or cookie)
             sent = fastapi and not in_url and arg.arg not in ("self", "cls") and base not in FASTAPI_SERVICE \
                 and not re.search(r"Depends|Security", ast.unparse(defaults[arg.arg]) if arg.arg in defaults else "") \
-                and "Depends" not in ann and base not in FASTAPI_SAFE
+                and "Depends" not in ann and not fixed
             kind = "request" if arg.arg == "request" or base == "Request" else None
             env[arg.arg] = Val(tainted=bool(in_url) or sent, kind=kind)
         env["<route>"] = route
@@ -769,6 +807,7 @@ class Flow:
             parts = [self.ev(v.value if isinstance(v, ast.FormattedValue) else v, env) for v in node.values]
             first = node.values[0].value if parts and isinstance(node.values[0], ast.FormattedValue) else None
             return mix(parts, prefix=parts[0].const if parts and isinstance(parts[0].const, str) else
+                       parts[0].prefix if parts and parts[0].prefix else
                        self.set_host(first, parts[0], parts[1]) if first is not None and len(parts) > 1 else None)
         if isinstance(node, ast.UnaryOp):
             v = self.ev(node.operand, env)
@@ -850,6 +889,8 @@ class Flow:
     @staticmethod
     def set_host(node, start, after):
         """the prefix of an address whose host the program's settings give: a setting, then text that ends the host"""
+        if not start.dirty() and start.kind != "request" and isinstance(after.const, str) and after.const[:1] in ("?", "#"):
+            return "https://setting/"       # what follows a "?" or a "#" is never the host
         if not start.dirty() and SETTING.match(dotted(node)) and isinstance(after.const, str) and after.const[:1] in ("/", "?", "#") \
                 and after.const:
             return "https://setting/"
@@ -900,6 +941,14 @@ class Flow:
             return mix([source], hs=True)
         if last == "replace" and method_of(node) and len(args) > 1 and args[0].const in ("'", '"'):
             return Val()                                        # quotes are being encoded
+        if receiver.kind == "request" and "django" in self.imports and not any(v.dirty() for v in every):
+            if last in ("get_host", "get_port", "is_secure"):
+                return Val()                                    # Django refuses a host that is not in ALLOWED_HOSTS
+            if last == "build_absolute_uri" and not args:
+                return Val(tainted=True, prefix="https://setting/")
+            if last == "replace" and receiver.prefix == "/_" and len(args) > 1 and all(
+                    isinstance(v.const, str) and re.match(r"/[^/\\]", v.const) for v in args[:2]):
+                return Val(tainted=True, prefix="/_")           # request.path.replace("/a/", "/b/"): still a path here
         if receiver.kind == "request":
             return Val(tainted=True, prefix="/_" if last == "get_full_path" else None)
         if last in ("reverse", "reverse_lazy") and name != "reversed" and "django" in self.imports and (args or kw) and not (
@@ -957,9 +1006,15 @@ class Flow:
         if any(v.kind == "request" for v in every):
             out.tainted = True
             out.answer = not any(v.raw() for v in every)
+            out.whole = all(v.own() for v in every + [receiver])
         # str(), json.loads() and the like hand input on; code of the project or a library that is not read answers it
         if out.tainted and not receiver.dirty() and not self.hands_on(name):
             out.answer = True
+        if last == "safe_join" and (self.aliases.get("safe_join", "").startswith(("django.", "werkzeug.", "flask.")) or name.startswith("django.")):
+            out.inside = True                               # raises, or gives None, for a path that leaves the folder
+        elif last in ("Path", "PurePath", "abspath", "realpath", "normpath") and len(every) == 1 or receiver.kind == "path" and not every \
+                and last in ("resolve", "absolute"):
+            out.inside = (every[0] if every else receiver).inside
         if any(v.prefix == "/_" for v in every):       # a helper given one of this site's own addresses gives one back
             out.prefix = "/_"
         if name.startswith("random.") and last not in ("SystemRandom", "seed", "shuffle", "Random"):
@@ -1009,13 +1064,13 @@ class Flow:
                 self.hit("sqli-maybe", "text", node)
         if name in ("open", "io.open", "codecs.open", "os.open", "os.remove", "os.unlink", "os.rmdir", "shutil.rmtree",
                     "send_file", "flask.send_file") + OS_PROBES and first.dirty() and first.kind != "buffer":
-            self.hit("pathtraver", name, node)
+            self.path_hit(first, name, node)
         elif name in ("open", "io.open") and first.remote:
             self.hit("pathtraver-maybe", name, node)
         if name in ("FileResponse", "fastapi.responses.FileResponse", "starlette.responses.FileResponse", "aiofiles.open") and (first.dirty() or kw.get("path", Val()).dirty()):
-            self.hit("pathtraver", name, node)
+            self.path_hit(first if first.dirty() else kw["path"], name, node)
         if receiver.kind == "path" and receiver.dirty() and last in ("open", "read_text", "read_bytes", "write_text", "write_bytes", "unlink") + PATH_PROBES:
-            self.hit("pathtraver", last, node)
+            self.path_hit(receiver, last, node)
         if (last in ("xpath", "XPath") and first.dirty()) or (name.startswith("elementpath.") and last in ("select", "iter_select") and second.dirty()):
             self.hit("xpathi", last, node)
         if method and last in ("search", "search_s", "search_ext_s") and self.imports & {"ldap", "ldap3"} and dotted(node.func.value) != "re":
@@ -1024,7 +1079,8 @@ class Flow:
                 self.hit("ldapi", last, node)
         if name in ("redirect", "flask.redirect") or last in ("RedirectResponse", "HttpResponseRedirect") or name == "django.shortcuts.redirect":
             if first.dirty() and not (first.prefix and re.match(r"/[^/\\]|https?://[^/]+/", first.prefix)):
-                self.hit("redirect", last, node)
+                # an address a function of the project makes from the whole request (its own host and settings): extra tier
+                self.hit("redirect-maybe" if first.own() else "redirect", last, node)
         if re.match(r"(?:requests|httpx)\.(?:get|post|put|patch|delete|head)$|urllib\.request\.urlopen$", name) and first.dirty():
             if not (first.prefix and re.match(r"https?://[^/]+/", first.prefix)):
                 self.hit("ssrf", name, node)
@@ -1090,7 +1146,7 @@ def js_input(expr, names):
     """request input appears anywhere in this expression, outside a call that neutralises it"""
     expr = re.sub(r"(?:parseInt|parseFloat|Number|encodeURIComponent|basename)\([^()]*(?:\([^()]*\))?[^()]*\)", "0", expr)
     expr = re.sub(r"'[^'\n]*'|\"[^\"\n]*\"", "''", expr)
-    return bool(re.search(JS_REQ, expr)) or any(re.search(r"(?<![\w$.])%s(?![\w$])(?!\s*:)" % re.escape(n), expr) for n in names)
+    return bool(re.search(JS_REQ, expr)) or any(n in expr and re.search(r"(?<![\w$.])%s(?![\w$])(?!\s*:)" % re.escape(n), expr) for n in names)
 
 
 def is_number(expr, text):
