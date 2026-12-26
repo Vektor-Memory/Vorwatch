@@ -44,7 +44,7 @@ with tempfile.TemporaryDirectory() as root:
            "key": {"command": "x", "env": {"GITHUB_TOKEN": fake}, "args": ["--api-key", "Zq8" * 8]},
            "box": {"command": "docker", "args": ["run", "-v", "/:/host", "--privileged", "img"]},
            "web": {"url": "http://192.0.2.7/mcp?token=" + "q" * 20, "alwaysAllow": ["run"]}}
-    good = {"ok": {"command": "npx", "args": ["server-filesystem", "/srv/project"], "env": {"API_TOKEN": "${API_TOKEN}"}},
+    good = {"ok": {"command": "npx", "args": ["server-filesystem@1.2.3", "/srv/project"], "env": {"API_TOKEN": "${API_TOKEN}"}},
             "local": {"url": "http://127.0.0.1:9000/mcp"}}
     write(os.path.join(root, "home/a/.cursor/mcp.json"), json.dumps({"mcpServers": bad}), 0o666)
     write(os.path.join(root, "home/b/.cursor/mcp.json"), json.dumps({"mcpServers": good}))
@@ -78,7 +78,8 @@ with tempfile.TemporaryDirectory() as root:
     check("unread program found by port", "Ollama (by port number)" in out and "11434" in out)
     if os.name == "posix":
         check("tool server on every interface", "HexStrike tool server listens on every interface, port 8888" in out)
-        check("loopback, private, other, not listening are quiet", len(out.splitlines()) == 2)
+        check("a private address is reported", "a local network address, port 4000" in out)
+        check("loopback, other, not listening are quiet", len(out.splitlines()) == 3)
     check("bad arguments", run("nonsense")[0] == 2 and run("--root")[0] == 2)
 
 print("%d failed" % len(FAILED))
