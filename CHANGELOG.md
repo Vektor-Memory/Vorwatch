@@ -16,6 +16,11 @@ All notable changes to Vörwatch are documented here.
 - Fixed, install: folders another user owns or can write are refused; uninstall keeps files it did not install.
 - `vorwatch agents` also reports unpinned npx packages, authentication switched off and local network listeners.
 - Fixed: ignore comments inside heredocs and raw strings are not honoured; `--purge` also removes old data folders and copies of the shadow file.
+- Fixed, false alarms: Flask `send_file` answers, `Number.parseInt`, a choice between two fixed words, PHP `(int)(...)` and your own escaper function.
+- More data flow: `export * as name`, and Python `getattr`, lambda and dictionary calls.
+- `vorwatch probe` caps response headers and pages; `vorwatch-deepsecrets history` caps git memory (`VORWATCH_DEEP_GIT_MB`, not on Windows).
+- File watch hashes files in batches. `allow.txt` and `VORWATCH_URGENT_ALSO` match a file change only by full path, `folder/` or `FILE-WATCH` text.
+- More data flow: nested destructuring, `then`, `for of`, `Promise.all` and server actions in JavaScript; PHP code after a function is read on its own.
 - Fixed, upgrades: `vorwatch install` replaces the cron line an older copy wrote for the same data folder (else both ran every time); `install.sh` and `sudo vorwatch` keep using a `~/.vorwatch` an earlier version made, instead of a new empty folder; log rules get `VORWATCH_AUTH_LOG`, `VORWATCH_RULE_LINES` and `VORWATCH_ADDRESS_LABELS`, and `vorwatch fleet` gets `VORWATCH_FLEET` and `VORWATCH_FLEET_KEY`, from the config; file-watch lines are no longer doubled when run as a user.
 
 ## [0.17.0]

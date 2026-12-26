@@ -92,7 +92,7 @@ Used only when the matching service is switched on. Use read-only credentials.
 | `VORWATCH_AI_STRINGS` | `keep` lets `ai-scan` send strings to another machine; recognised secrets are still removed |
 | `VORWATCH_OFFLINE` | `true` blocks all outside calls |
 
-To silence a known item until a date, add `YYYY-MM-DD text` to `allow.txt` in the data folder.
+To silence a known item until a date, add `YYYY-MM-DD text` to `allow.txt` in the data folder. For a file change, the text must be the full path, a folder ending in `/`, or text starting `FILE-WATCH`.
 
 Service switches are in `/etc/vorwatch/cloud.conf`; see [CLOUD-AND-PRIVACY.md](CLOUD-AND-PRIVACY.md).
 
