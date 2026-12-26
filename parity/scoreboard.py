@@ -606,7 +606,7 @@ ROWS = [
     ("15", "Pre-commit hook", G, "", T("devflow"), None),
     ("16", "Model explain, scan, review", P, "a live model check that can be rerun", T("aiscan review"), None),
     ("17", "VS Code extension", B, "marketplace publishing", [], vscode),
-    ("18", "Cloudflare posture", P, "a read-only token", T("cloudapi"), None),
+    ("18", "Cloudflare posture", G, "nothing; run for real on 2026-12-26 with read requests only (the token used also had write access)", T("cloudapi"), None),
     ("19", "Pull request comments", G, "", T("prcomment"), None),
     ("20", "CI templates", G, "", T("ci_hosts"), None),
     ("21", "Image and file signatures", G, "", T("pull_sig"), signatures),
