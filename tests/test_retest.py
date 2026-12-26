@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""outside retest of ae3e962: BOM, YAML 1.1 booleans, offline words, bad records, two secret shapes, computed require"""
+"""regression checks: BOM, YAML 1.1 booleans, offline words, bad records, two secret shapes, computed require"""
 import importlib.machinery
 import importlib.util
 import json

@@ -46,6 +46,9 @@ class Pull(unittest.TestCase):
             self.assertEqual(json.load(f)["body"]["server"], "web1")
         self.assertIn("skipped bad line: ../bad", r.stderr)
         self.assertIn("skipped bad line: opt", r.stderr)
+        os.symlink(out, os.path.join(d, "link"))
+        r = subprocess.run(["bash", WEB, "fleet", "pull", os.path.join(d, "link") + "/"], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 2, r.stderr)
 
 
 if __name__ == "__main__":
