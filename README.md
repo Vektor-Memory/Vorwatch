@@ -4,15 +4,7 @@ Security monitoring for a Linux server. It looks for early signs of a break-in, 
 
 **0.17.0 is not yet released.** This page describes the `release-0.17.0` branch.
 
-## Why and who for
-
-Small servers are often set up once and then left alone. Packages age, a config file gets opened up, a secret ends up in a web folder, and nobody notices.
-
-Vörwatch is for people who look after one server or a handful: developers, small teams, self-hosters. It runs from cron as a bash script with Python helpers. No daemon, no database, no account to create. Free and open source (Apache-2.0).
-
-It is alert only. It never blocks, bans, fixes or deletes anything it watches.
-
-## Quick start
+## Install
 
 ```bash
 git clone -b release-0.17.0 https://github.com/Vektor-Memory/Vorwatch.git && cd Vorwatch
@@ -20,13 +12,31 @@ sudo bash install.sh                            # asks a few questions, offers t
 sudo vorwatch check && sudo vorwatch report     # run once, read the result
 ```
 
-Say yes at the end of `install.sh` to record a baseline and add the cron job. The baseline treats whatever is already on the server as normal, so read the sections of your first report and not only the alert counts.
+It installs on Linux only. Say yes at the end of `install.sh` to record a baseline and add the cron job. The baseline treats whatever is already on the server as normal, so read the sections of your first report and not only the alert counts.
 
 Run it as root. Without root it cannot read `/etc/shadow` or see other users' programs. If you use `install.sh --defaults` and then run it as root from cron, give root the config and data folder (`sudo chown -R root:root`), or the scheduled run skips them.
 
 After fixing something, run `sudo vorwatch check --now`: a plain check repeats the daily scans only once a day.
 
 Needs Linux with bash, coreutils, `ss` (package iproute2), `ps` (procps), `curl`, cron (`crontab`) for scheduled checks, and `python3` for most checks. Optional, used if present: Docker, journald, fail2ban, `chkrootkit` or `rkhunter`, gitleaks, trivy, semgrep. More setup detail is in [docs/README.md](docs/README.md).
+
+## What you get alerted about
+
+Each check writes what it finds to a local log. With email or a chat channel set up, these are sent as urgent:
+
+- a connection to, or SSH attempt from, a blocklisted address
+- a changed critical file, such as `sshd_config` or root's crontab
+- request floods and path scanning in nginx logs
+- a rootkit scan finding
+- software on the CISA known-exploited list
+
+Email also treats certificate and watched-token warnings as urgent. Everything else is in the report and the scheduled email digest. Chat channels can be set to send all alerts (`VORWATCH_NOTIFY_LEVEL=all`). It only alerts: it never blocks, bans or fixes anything it watches.
+
+## Why and who for
+
+Small servers are often set up once and then left alone. Packages age, a config file gets opened up, a secret ends up in a web folder, and nobody notices.
+
+Vörwatch is for people who look after one server or a handful: developers, small teams, self-hosters. It runs from cron as a bash script with Python helpers. No daemon, no database, no account to create. Free and open source (Apache-2.0).
 
 ## What it checks
 
@@ -64,7 +74,7 @@ There are two kinds of code check.
 | Kind | Languages | What it means |
 |---|---|---|
 | Data flow | Python, Java, C#, C/C++ | follows outside input towards a risky call, across files in places |
-| Data flow, basic | JavaScript, TypeScript, Go, PHP, Ruby | same idea, thinner coverage. Expect missed problems |
+| Data flow, basic | JavaScript, TypeScript, Go, PHP, Ruby, Kotlin | same idea, thinner coverage. Expect missed problems |
 | Pattern rules | PowerShell, Windows batch, Perl, Lua, R, Julia, Tcl, Groovy, Visual Basic .NET, VBScript and VBA, classic ASP, Objective-C, Elixir, Erlang, Clojure, SQL dialects, F#, OCaml, Haskell, Nim, Crystal, Apex, Solidity, ColdFusion, Pascal, GDScript, Zig | one line at a time. Does not show that outside input reaches it |
 
 Most pattern languages have only a handful of rules, and for most of them false alarms have not been measured on real code.
@@ -73,7 +83,7 @@ Results come in two tiers. The default shows the higher-precision ones. `--extra
 
 ## Alerts
 
-Everything goes to a local log. You can also send alerts to:
+Besides the local log, alerts can go to:
 
 - email (through Resend) and webhooks, including a signed webhook
 - Slack, Telegram, Discord, Microsoft Teams, Google Chat, ntfy, PagerDuty
@@ -193,7 +203,7 @@ sudo vorwatch uninstall              # keeps settings and data
 sudo vorwatch uninstall --purge      # deletes them too
 ```
 
-After fixing something, run `sudo vorwatch check --now`, because a plain check repeats the daily scans only once a day.
+`--purge` deletes each marked Vörwatch data folder whole, including any files you put in it. It keeps folders it cannot tell are its own and says so.
 
 The npm package `@vektormemory/vorwatch` gives an earlier version until 0.17.0 is released.
 
