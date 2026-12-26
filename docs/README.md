@@ -75,9 +75,10 @@ Full list: [CLOUD-AND-PRIVACY.md](CLOUD-AND-PRIVACY.md).
 - Installed on one server (aarch64), where it runs from cron. `install.sh` and cron were also run in WSL. New-user runs were also made in Ubuntu 24.04 and Debian 12 containers (x86_64).
 - The AWS API check has connected (identity, IAM summary and users, bucket list) on a new account where an organisation policy refused the S3 account block, security group, RDS and CloudTrail reads, so those are untested. The Azure API check has run without errors on an empty subscription, so its rules are untested on real resources. Hetzner and DigitalOcean accounts have not been tried. The Google Cloud API connects; its results have not been checked. The Cloudflare posture check has run against a real zone. crt.sh, DNS and model endpoint checks through `vorwatch cloud` have not been tried.
 - Kubernetes checks have run live on a local kind cluster only.
-- Slack, Telegram, EPSS and OSV calls, VS Code, TLS and local-socket syslog have not been tried.
-- The CI templates have not been run on real GitHub or GitLab runners.
-- Not proven: a running Tracee, merging results with the Trivy database, and installing Checkov with `vorwatch engines install`.
+- Slack, Telegram and EPSS calls, VS Code, TLS and local-socket syslog have not been tried.
+- The GitHub Actions and GitLab templates have run on hosted runners; the Bitbucket, Azure, Jenkins and CircleCI templates have not.
+- Tracee: a capture from a running Tracee was read on a hosted runner; it has not been tried on a long-running server.
+- Not proven: merging results with the Trivy database, and installing Checkov with `vorwatch engines install`.
 - Registry pull was tried on one public Docker Hub image. Sign-in to a registry was tried against mocks. Signature checks were tried with cosign 3.1.7 on Windows against public signed images and release files.
 - Line notes on pull requests have been posted from a PC to a private test repository, not from inside GitHub Actions.
 - The dashboard runs on Linux: a static aarch64 build is installed on one server.

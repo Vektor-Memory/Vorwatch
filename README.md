@@ -78,7 +78,7 @@ There are two kinds of code check.
 |---|---|---|
 | Data flow | Python, Java, C#, C/C++ | follows outside input towards a risky call, across files in places |
 | Data flow, basic | JavaScript, TypeScript, Go, PHP, Ruby, Kotlin | same idea, thinner coverage. Expect missed problems |
-| Pattern rules | PowerShell, Windows batch, Perl, Lua, R, Julia, Tcl, Groovy, Visual Basic .NET, VBScript and VBA, classic ASP, Objective-C, Elixir, Erlang, Clojure, SQL dialects, F#, OCaml, Haskell, Nim, Crystal, Apex, Solidity, ColdFusion, Pascal, GDScript, Zig | one line at a time. Does not show that outside input reaches it |
+| Pattern rules | Scala, Swift, Rust, shell, Dart, PowerShell, Windows batch, Perl, Lua, R, Julia, Tcl, Groovy, Visual Basic .NET, VBScript and VBA, classic ASP, Objective-C, Elixir, Erlang, Clojure, SQL dialects, F#, OCaml, Haskell, Nim, Crystal, Apex, Solidity, ColdFusion, Pascal, GDScript, Zig | one line at a time. Does not show that outside input reaches it |
 
 Most pattern languages have only a handful of rules, and for most of them false alarms have not been measured on real code.
 
@@ -159,7 +159,8 @@ It finds common signs and known problems. It will miss things. It is not a penet
 - AWS has connected, but several services were refused and are untested. Azure ran on an empty subscription only. The Google Cloud API connects, results unchecked. Hetzner and DigitalOcean not tried
 - Kubernetes: a local test cluster only
 - certificate, DNS and model endpoint checks
-- reverse-proxy sign-in, the Azure, Bitbucket, Jenkins and CircleCI templates, VS Code, a running Tracee
+- reverse-proxy sign-in, the Azure, Bitbucket, Jenkins and CircleCI templates, VS Code
+- Tracee: one capture from a running Tracee, on a hosted runner
 
 The package behaviour checks read text signs. They are not proof, and hidden variants are missed.
 

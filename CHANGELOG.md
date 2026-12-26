@@ -30,6 +30,7 @@ All notable changes to Vörwatch are documented here.
 - Fixed, false alarms found on real web applications: query builders that hold only their own text, redirects after your own allow-list check, translated labels read as passwords, digests used only as cache keys, images that only build a package. Guessed passwords in tests, examples and man pages move to the extra tier.
 - Fixed: a Go file using MD5, SHA-1, DES, RC4 or `math/rand` for a secret ended the code check for all remaining files.
 - Fixed: small files made of blank lines, open comments or open brackets no longer hold up a scan. `vorwatch ci` leaves the runner's own packages out of the library check.
+- Fixed: `sudo vorwatch baseline` recorded the `authorized_keys` of the person who typed `sudo`, not root's. Run it once more after the update.
 
 ## [0.17.0]
 
