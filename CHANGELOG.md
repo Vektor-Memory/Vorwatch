@@ -2,6 +2,13 @@
 
 All notable changes to Vörwatch are documented here.
 
+## Unreleased
+
+- Mark lines in rule tests (`expect`, `clean`, `known-miss`); new `vorwatch userflow test`.
+- `vorwatch:ignore` comment with a reason for code findings; counted and listed, never for secrets.
+- SARIF lists ignored findings as suppressed.
+- Propagator records for your own data-flow rules.
+
 ## [0.17.0]
 
 - New: `vorwatch fix-plan` prints a suggested upgrade per library. It runs nothing; the commands have not been run against real package managers.

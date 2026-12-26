@@ -3,11 +3,15 @@
 
 usage: vorwatch-userflow RECORDS.json FOLDER
        vorwatch-userflow check RECORDS.json
+       vorwatch-userflow test RECORDS.json
 
 RECORDS.json: {"records": [{"lang": "python|js|go|ruby|php", "role": "source|sink|sanitiser", "call": "db.run",
                             "class": "command|code|sql|file|redirect|ssrf|xss", "arg": 0, "package": "my-lib"}]}
 A sink needs "class"; "arg" is the argument that matters (default 0). A sanitiser without "class" cleans for every class
-(Python sanitisers always do). JavaScript and TypeScript records need "package": the library the call is imported from.
+(Python sanitisers always do).
+A propagator moves input from argument "arg" to "to": "result" (default), "receiver" (the object before the dot) or another
+argument number (not for js). "tests": [{"lang": "go", "code": "..."}] with vorwatch:expect, clean or known-miss comments on
+lines is run by "test". A vorwatch:ignore comment with a reason sets a finding aside and is listed. JavaScript and TypeScript records need "package": the library the call is imported from.
 Prints every flow finding with the records loaded. Exit: 0 none, 1 findings, 2 bad input. Standard library only.
 """
 import importlib.machinery
@@ -15,7 +19,9 @@ import importlib.util
 import json
 import os
 import re
+import subprocess
 import sys
+import tempfile
 import time
 
 sys.dont_write_bytecode = True
@@ -52,14 +58,17 @@ def read_records(path):
             why = "not an object"
         elif r.get("lang") not in LANGS:
             why = "lang must be one of " + ", ".join(LANGS)
-        elif r.get("role") not in ("source", "sink", "sanitiser"):
-            why = "role must be source, sink or sanitiser"
+        elif r.get("role") not in ("source", "sink", "sanitiser", "propagator"):
+            why = "role must be source, sink, sanitiser or propagator"
         elif not (isinstance(r.get("call"), str) and re.fullmatch(r"[\w$]+[?!]?(?:(?:\.|::|->)[\w$]+[?!]?)*", r["call"])):
             why = "call must be a name such as run, db.run, DB::run or obj->run"
         elif r.get("class") not in CLASSES and (r["role"] == "sink" or r.get("class") is not None):
             why = "class must be one of " + ", ".join(CLASSES)
         elif not (type(r.get("arg", 0)) is int and 0 <= r.get("arg", 0) < 20):
             why = "arg must be a number from 0 to 19"
+        elif r["role"] == "propagator" and not (r.get("to", "result") in ("result", "receiver") or
+                                               (type(r.get("to")) is int and 0 <= r["to"] < 20 and r["lang"] != "js")):
+            why = "to must be result, receiver or an argument number (no number for js)"
         elif r["lang"] == "js" and not (isinstance(r.get("package"), str) and r["package"]):
             why = "a js record needs package"
         if why:
@@ -88,15 +97,17 @@ def patch_follower(module, records):
     fc = module.fc
     cls = type(module.LANG)
     before = cls.prepare
-    sources, sinks, cleaners = [], [], []
+    sources, sinks, cleaners, moves = [], [], [], []
     for r in records:
         name = r"(?<![\w$])" + re.escape(r["call"]) + (r"(?![\w?!])\(?" if r["lang"] == "ruby" else r"\s*\(")
         if r["role"] == "source":
             sources.append(name)
         elif r["role"] == "sink":
             sinks.append((r["class"], re.compile(name), fc.arg(r.get("arg", 0)), "user"))
-        else:
+        elif r["role"] == "sanitiser":
             cleaners.append((re.compile(name), frozenset([r["class"]]) if r.get("class") else fc_all(module)))
+        else:
+            moves.append((re.compile(name), r.get("arg", 0), r.get("to", "result")))
 
     def prepare(self, reader, text):
         before(self, reader, text)
@@ -106,6 +117,31 @@ def patch_follower(module, records):
         self.cleaners = tuple(self.cleaners) + tuple(cleaners)
 
     cls.prepare = prepare
+    extra = cls.extra
+
+    def moved(self, reader, unit, line, indent, code, masked):
+        extra(self, reader, unit, line, indent, code, masked)
+        for pattern, at, to in moves:
+            for m in pattern.finditer(masked):
+                open_at = masked.find("(", m.start())
+                if open_at < 0:
+                    continue
+                inside = slice(open_at + 1, fc.closing(masked, open_at))
+                args = fc.split_args(code[inside], masked[inside])
+                if at >= len(args):
+                    continue
+                value = reader.value(unit, *args[at])
+                if not value.user or to == "result":      # the follower already passes arguments on to a result
+                    continue
+                if to == "receiver":
+                    got = re.search(r"([$@]?\w+)(?:\.|->|::)\w+[?!]?\s*\($", masked[:open_at + 1])
+                else:
+                    got = re.match(r"\s*&?\s*([$@]?\w+)\s*$", args[to][1]) if to < len(args) else None
+                if got:
+                    name = got.group(1)
+                    unit.env[name] = unit.env[name] | value if name in unit.env else value
+
+    cls.extra = moved
 
 
 def fc_all(module):
@@ -126,7 +162,7 @@ def follow(lang, records, root):
 def javascript(records, root):
     js = load("vorwatch-jsflow")
     extra = []
-    for r in records:
+    for r in (x for x in records if x["role"] != "propagator"):
         for name in ([r["class"]] if r.get("class") else CLASSES if r["role"] == "sanitiser" else [None]):
             call = r["call"][len(r["package"]) + 1:] if r["call"].startswith(r["package"] + ".") else r["call"]
             record = {"package": r["package"], "call": call, "role": r["role"], "arg": r.get("arg", 0)}
@@ -134,13 +170,45 @@ def javascript(records, root):
                 record["class"] = JS_CLASS.get(name, name)
             extra.append(record)
     js.load_specs([s for v in js.SPECS.values() for s in v] + extra)
+    call = js.Flow.call
+
+    moves = [r for r in records if r["role"] == "propagator"]
+
+    def moved(self, names, args, receiver, env):
+        written = ".".join(names)
+        for r in moves:
+            call_name = r["call"][len(r["package"]) + 1:] if r["call"].startswith(r["package"] + ".") else r["call"]
+            if written != call_name and not written.endswith("." + call_name):
+                continue
+            if not any(bound[0] == r["package"] for bound in self.bound.values()):
+                continue
+            at, to = r.get("arg", 0), r.get("to", "result")
+            value = args[at] if at < len(args) else js.NONE
+            if to == "result":
+                return value
+            if value.level and len(names) > 1:
+                base = ".".join(names[:-1])
+                env[base] = env.get(base, js.NONE) | value
+            return js.NONE
+        return call(self, names, args, receiver, env)
+
+    sinks = js.Flow.sinks
+
+    def statement(self, names, j, start, env):
+        """a call used as a statement is not evaluated as a value, so a move to the receiver is applied here"""
+        sinks(self, names, j, start, env)
+        if moves and self.v(j) == "(" and j in self.m:
+            moved(self, names, [self.value(a, b, env) for a, b in self.args(j)], js.NONE, env)
+
+    js.Flow.sinks = statement
+    js.Flow.call = moved
     return [(path, line, rule) for path in files(root, LANGS["js"]) for rule, _, line, *_ in js.check_project(path, text_of(path)) if rule != "partial"]
 
 
 def python(records, root):
     taint = load("vorwatch-taint")
     cr = taint.load_coderules(None)
-    by = {role: [r for r in records if r["role"] == role] for role in ("source", "sink", "sanitiser")}
+    by = {role: [r for r in records if r["role"] == role] for role in ("source", "sink", "sanitiser", "propagator")}
     cr.CLEANERS = set(cr.CLEANERS) | {r["call"].split(".")[-1] for r in by["sanitiser"]}
     call, sinks = cr.Flow.call, cr.Flow.sinks
 
@@ -151,6 +219,16 @@ def python(records, root):
         value = call(self, node, env)
         name = cr.dotted(node.func)
         name = self.aliases.get(name, name)
+        for r in by["propagator"]:
+            at, to = r.get("arg", 0), r.get("to", "result")
+            if not matches(name, r) or at >= len(node.args) or not self.ev(node.args[at], env).dirty():
+                continue
+            if to == "result":
+                return cr.Val(tainted=True)
+            target = node.func.value if to == "receiver" and isinstance(node.func, cr.ast.Attribute) else \
+                node.args[to] if type(to) is int and to < len(node.args) else None
+            if isinstance(target, cr.ast.Name):
+                env[target.id] = cr.Val(tainted=True)
         return cr.Val(tainted=True) if any(matches(name, r) for r in by["source"]) else value
 
     def user_sinks(self, node, env, name, last, receiver, first, args, kw):
@@ -168,10 +246,47 @@ def python(records, root):
     return [(path, line, rule) for path, line, rule, _ in found]
 
 
+def run_tests(path, records):
+    """each test snippet is scanned alone, in a new process, with the records of the file"""
+    rules = load("vorwatch-coderules")
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            tests = json.load(f).get("tests") or []
+        cases = [(t["lang"], t["code"]) for t in tests]
+        if not cases or any(lang not in LANGS or not isinstance(code, str) for lang, code in cases):
+            raise ValueError
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        print("ERR\tuserflow\t%s needs \"tests\": [{\"lang\": ..., \"code\": ...}]" % path)
+        return 2
+    failed = 0
+    for n, (lang, code) in enumerate(cases, 1):
+        with tempfile.TemporaryDirectory() as d:
+            name = "case" + LANGS[lang][0]
+            with open(os.path.join(d, name), "w", encoding="utf-8", newline="\n") as f:
+                f.write(code)
+            done = subprocess.run([sys.executable, os.path.realpath(__file__), os.path.abspath(path), d], capture_output=True,
+                                  text=True, timeout=300, env=dict(os.environ, VORWATCH_IGNORE_COMMENTS="false"))
+        if done.returncode not in (0, 1) or "ERR\t" in done.stdout:
+            wrong, good, missed = ["could not be scanned"], 0, 0
+        else:
+            hits = {int(x) for x in re.findall(r"^FIND\tuserflow\t[^\t]*:(\d+)\t", done.stdout, re.M)}
+            wrong, good, missed = rules.score(code, hits)
+        failed += bool(wrong)
+        print("%s  test %d (%s): %d found, %d known miss(es)%s" %
+              ("FAIL" if wrong else "pass", n, lang, good, missed, "; " + "; ".join(wrong) if wrong else ""))
+    print("%d test(s), %d failed" % (len(cases), failed))
+    return 1 if failed else 0
+
+
 def main(argv):
     if len(argv) != 2:
         sys.stderr.write(__doc__)
         return 2
+    if argv[0] == "test":
+        records, problems = read_records(argv[1])
+        for p in problems:
+            print("ERR\tuserflow\t" + p)
+        return 2 if problems else run_tests(argv[1], records)
     checking = argv[0] == "check"
     records, problems = read_records(argv[1] if checking else argv[0])
     for p in problems:
@@ -184,14 +299,19 @@ def main(argv):
         print("ERR\tuserflow\t%s is not a folder" % argv[1])
         return 2
     total = 0
+    ignores = load("vorwatch-ignore").Ignores()
     for lang in LANGS:
         mine = [r for r in records if r["lang"] == lang]
         if not mine:
             continue
         run = python if lang == "python" else javascript if lang == "js" else lambda m, d, lang=lang: follow(lang, m, d)
         for path, line, rule in sorted(set(run(mine, root))):
+            if ignores.covers("%s:%d" % (path, line), rule, rule):
+                continue
             print("FIND\tuserflow\t%s:%d\t%s" % (os.path.relpath(path, root).replace("\\", "/"), line, rule))
             total += 1
+    for note in ignores.notes():
+        print("STAT\t" + note.replace(root + os.sep, ""))
     return 1 if total else 0
 
 

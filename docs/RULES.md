@@ -30,6 +30,43 @@ Copy it before editing: an upgrade replaces it. Some rules overlap built-in chec
 
 No result is not proof of safety.
 
+## Tests with marked lines
+
+A rule's `tests` may also hold `annotated`: longer examples where comments mark the lines.
+
+| Comment on a line | Meaning |
+|---|---|
+| `vorwatch:expect` | the rule must find this line |
+| `vorwatch:clean` | it must not (so must every unmarked line) |
+| `vorwatch:known-miss` | a gap you know about; counted, and the test fails once it is found so you can update the mark |
+
+`vorwatch rules test` runs them. Data-flow record files take `"tests": [{"lang": "python", "code": "..."}]` with the same
+marks; run them with `vorwatch userflow test RECORDS.json`.
+
+## Ignoring one finding
+
+```
+x = risky(y)   # vorwatch:ignore reason it is safe here
+// vorwatch:ignore[rule-id] reason       <- alone on a line: applies to the next line
+```
+
+- Works for code findings of `vorwatch app`, `vorwatch rules run` and `vorwatch userflow`. Other checks disregard it.
+- A reason is required. `[rule-id]` limits it to one rule of yours, or one userflow class.
+- Secrets are never ignored this way, nor any finding next to a line that holds one.
+- Every ignored finding is counted and listed with its reason, so a result is never silently clean.
+- Anyone who can edit the code can write the comment. `VORWATCH_IGNORE_COMMENTS=false` disregards them all.
+
+## Propagators
+
+A `userflow` record with `"role": "propagator"` says a call moves input somewhere: from argument `arg` to `to`, which is
+`result` (default), `receiver` (the object before the dot) or another argument number (not for JavaScript).
+
+```
+{"lang": "python", "role": "propagator", "call": "box.put", "arg": 0, "to": "receiver"}
+```
+
+Calls are matched by the name written, and Go, Ruby and PHP need brackets around the arguments.
+
 ## A rule
 
 | Key | Meaning |
