@@ -39,7 +39,7 @@ class Pull(unittest.TestCase):
         env = dict(os.environ, PATH=d + os.pathsep + os.environ["PATH"], VORWATCH_FLEET=conf)
         r = subprocess.run(["bash", WEB, "fleet", "pull", out], env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertEqual(sorted(os.listdir(out)), ["gone.json", "last.json", "web1.json"])
+        self.assertEqual(sorted(n for n in os.listdir(out) if not n.startswith(".")), ["gone.json", "last.json", "web1.json"])
         with open(os.path.join(out, "gone.json")) as f:
             self.assertEqual(f.read(), "earlier")
         with open(os.path.join(out, "web1.json")) as f:
@@ -49,6 +49,51 @@ class Pull(unittest.TestCase):
         os.symlink(out, os.path.join(d, "link"))
         r = subprocess.run(["bash", WEB, "fleet", "pull", os.path.join(d, "link") + "/"], env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 2, r.stderr)
+
+    def test_hostile_and_failed(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        with open(os.path.join(d, "ssh"), "w", newline="\n") as f:
+            f.write(SSH.replace('printf \'{"body": {"server": "%s"}}\' "$name"',
+                                'case "$target" in *@inf) printf \'{"body":{"format":1,"server":"%s","time":1e999,"sources":{}}}\' "$name"; exit 0 ;; esac\n'
+                                'printf \'{"body": {"format": 1, "server": "%s", "time": %s, "sources": {}}}\' "$name" "$(date +%s)"'))
+        os.chmod(os.path.join(d, "ssh"), 0o755)
+        conf, out = os.path.join(d, "fleet.conf"), os.path.join(d, "out")
+        with open(conf, "w", newline="\n") as f:
+            f.write("web1 u@up\ninf u@inf\nnew u@down\n")
+        env = dict(os.environ, PATH=d + os.pathsep + os.environ["PATH"], VORWATCH_FLEET=conf)
+        subprocess.run(["bash", WEB, "fleet", "pull", out], env=env, capture_output=True, text=True, timeout=60)
+        view = os.path.join(ROOT, "bin", "vorwatch-fleetview")
+        r = subprocess.run([sys.executable, "-I", view, "view", out, "--json"], capture_output=True, text=True, timeout=60)
+        self.assertNotIn("Traceback", r.stderr)
+        rows = {x["server"]: x for x in json.loads(r.stdout)}
+        self.assertTrue(rows["inf"]["problem"])           # a hostile time does not stop the view
+        self.assertIn("never collected", rows["new"]["problem"])
+        self.assertEqual(r.returncode, 1)
+        # web1 worked, then fails: its old report is no longer shown as current
+        with open(conf, "w", newline="\n") as f:
+            f.write("web1 u@down\n")
+        subprocess.run(["bash", WEB, "fleet", "pull", out], env=env, capture_output=True, text=True, timeout=60)
+        r = subprocess.run([sys.executable, "-I", view, "view", out, "--json"], capture_output=True, text=True, timeout=60)
+        self.assertIn("not current", {x["server"]: x for x in json.loads(r.stdout)}["web1"]["problem"])
+        # an output folder that is a link is refused
+        os.symlink(out, os.path.join(d, "link"))
+        r = subprocess.run(["bash", WEB, "fleet", "pull", os.path.join(d, "link")], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 2)
+
+    def test_silent_host_is_cut_off(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        with open(os.path.join(d, "ssh"), "w", newline="\n") as f:
+            f.write("#!/bin/sh\nexec sleep 30\n")
+        os.chmod(os.path.join(d, "ssh"), 0o755)
+        conf = os.path.join(d, "fleet.conf")
+        with open(conf, "w", newline="\n") as f:
+            f.write("quiet u@host\n")
+        env = dict(os.environ, PATH=d + os.pathsep + os.environ["PATH"], VORWATCH_FLEET=conf, VORWATCH_FLEET_TIMEOUT="2")
+        r = subprocess.run(["bash", WEB, "fleet", "pull", os.path.join(d, "out")], env=env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("quiet: not collected", r.stderr)
 
 
 if __name__ == "__main__":
