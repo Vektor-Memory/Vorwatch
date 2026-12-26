@@ -86,9 +86,9 @@ try:
     report("Terraform with a comment never closed is said to be not checked", False)
 except ValueError:
     report("Terraform with a comment never closed is said to be not checked", True)
-secret = "k9Tq" + "2mZp" + "7Lw4"
-for row in ("      - DB_PASSWORD=" + secret, "      DB_PASSWORD: " + secret, "  -   DB_PASSWORD=" + secret):
-    report("compose secret: " + row.split(secret)[0].strip(), "c-secret" in {k for k, _ in conf.compose("services:\n" + row + "\n")})
+planted = "k9Tq" + "2mZp" + "7Lw4"
+for shape, row in (("list", "      - DB_PASSWORD="), ("map", "      DB_PASSWORD: "), ("spaced list", "  -   DB_PASSWORD=")):
+    report("compose, a value in a " + shape, "c-secret" in {k for k, _ in conf.compose("services:\n" + row + planted + "\n")})
 report("a secrets file copied into an image", any(k8s.re.search(p, "FROM a\n\n  COPY .env /app/\n") for p, _, _ in k8s.DF))
 
 # a file refused this way must not pass a merge gate unseen
