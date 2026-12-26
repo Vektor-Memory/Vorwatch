@@ -158,17 +158,100 @@ def mask(code, lang, deep=0):
     return "".join(out)
 
 
+def sub_heredocs(text, head, closer, replace, shortest=1):
+    """re.sub(head + body + closer) for here-documents, where head's group 1 is the word: a word with no closing
+    line is looked for once, not again from every later head (thousands of unclosed heads took minutes)"""
+    head, out, pos, at, dead = re.compile(head), [], 0, 0, {}
+    while True:
+        m = head.search(text, pos)
+        if not m:
+            break
+        found, word = None, m.group(1)
+        for k in range(len(word), shortest - 1, -1):     # a shorter word, as the old pattern would backtrack to
+            w = word[:k]
+            if m.end() < dead.get(w, len(text) + 1):
+                found = re.compile(closer % re.escape(w)).search(text, m.end())
+                if found:
+                    break
+                dead[w] = m.end()
+        if not found:
+            pos = m.start() + 1
+            continue
+        out.append(text[at:m.start()])
+        out.append(replace(m, k, found))
+        at = pos = found.end()
+    out.append(text[at:])
+    return "".join(out)
+
+
+class Quick:
+    """rx.sub and rx.finditer with the same results, for an expression whose {name} places hold the strings in quotes
+    (name: (quote, body)). A string that is never closed was read again from every quote inside it, minutes for a
+    small crafted file. Here it is read once: the quotes of that kind up to where the read stopped were escaped in
+    it, so none of them starts a string either, and they are passed over."""
+
+    def __init__(self, template, quotes, flags=0):
+        self.template, self.quotes, self.flags, self.variants = template, quotes, flags, {}
+
+    def variant(self, off):
+        rx = self.variants.get(off)
+        if rx is None:
+            pattern = self.template
+            for name, (q, body) in self.quotes.items():
+                q = re.escape(q)
+                pattern = pattern.replace("{%s}" % name, "(?P<k_%s>%s)" % (name, q) if name in off else
+                                          "%s%s(?:%s|(?P<o_%s>))" % (q, body, q, name))
+            rx = self.variants[off] = re.compile(pattern, self.flags)
+        return rx
+
+    def finditer(self, text, pos=0):
+        until = {}
+        while pos <= len(text):
+            off = frozenset(k for k, e in until.items() if e > pos)
+            m = self.variant(off).search(text, pos)
+            if not m:
+                return
+            opened = next((k for k in self.quotes if k not in off and m.group("o_" + k) is not None), None)
+            skipped = next((k for k in self.quotes if k in off and m.group("k_" + k) is not None), None)
+            if opened:                  # no string here: the old expression went on from the next character
+                until[opened] = m.end()
+                pos = m.start() + 1
+            elif skipped and m.start() >= until[skipped]:
+                until.pop(skipped)      # past where the unclosed string stopped: this quote may start one
+                pos = m.start()
+            elif skipped:
+                pos = m.start() + 1
+            else:
+                yield m
+                pos = max(m.end(), m.start() + 1)
+
+    def sub(self, fn, text):
+        out, at = [], 0
+        for m in self.finditer(text):
+            out.append(text[at:m.start()])
+            out.append(fn(m))
+            at = m.end()
+        out.append(text[at:])
+        return "".join(out)
+
+
+_UNCOMMENT = {}
+
+
 def uncomment(text, lang):
     """comments and here-documents out, line numbers kept; here-documents become one quoted string"""
     if lang.name in ("php", "ruby"):
         head = r"<<<\s*[\"']?(\w+)[\"']?" if lang.name == "php" else r"<<[-~]?[\"']?([A-Z_]{2,})[\"']?"
 
-        def heredoc(m):
-            body = m.group(3).replace("\\", " ").replace('"', "'")
+        def heredoc(m, k, end):
+            text = m.string
+            rest = m.group(2) if k == len(m.group(1)) else text[m.start(1) + k:m.end(2)]   # what follows the word on its line
+            body = text[m.end():end.start()].replace("\\", " ").replace('"', "'")
             # one string on one line, so that it stays one statement; the line numbers are made up after it
-            return '"' + body.replace("\n", " ") + '"' + m.group(2) + "\n" * (body.count("\n") + 1)
-        text = re.sub(head + r"([^\n]*)\n((?:.*\n)*?)[ \t]*\1\b", heredoc, text)
-    pattern = r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\\n])*'|`[^`]*`|/\*.*?(?:\*/|$)"
+            return '"' + body.replace("\n", " ") + '"' + rest + "\n" * (body.count("\n") + 1)
+        text = sub_heredocs(text, head + r"([^\n]*)\n", r"(?m)^[ \t]*%s\b", heredoc, 2 if lang.name == "ruby" else 1)
+    quotes = {"dq": ('"', r'(?:\\.|[^"\\])*'), "sq": ("'", r"(?:\\.|[^'\\\n])*")}
+    pattern = r"{dq}|{sq}|`[^`]*`|/\*.*?(?:\*/|$)"
     pattern += "".join("|" + re.escape(c) + r"[^\n]*" for c in lang.line_comment if c != "#")
     if lang.name == "ruby":
         text = re.sub(r"%[qwi]?\{([^{}\n]*)\}|%[qwi]?\(([^()\n]*)\)", lambda m: "'" + (m.group(1) or m.group(2) or "").replace("'", " ") + "'", text)
@@ -177,15 +260,21 @@ def uncomment(text, lang):
     if lang.name == "ruby":
         text = re.sub(r"(?ms)^=begin\b.*?^=end\b", lambda m: "\n" * m.group(0).count("\n"), text)
     elif lang.name == "go":
-        pattern = r"\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|`[^`]*`|/\*.*?(?:\*/|$)|//[^\n]*"
+        quotes = {"dq": ('"', r'(?:\\.|[^"\\\n])*'), "sq": ("'", r"(?:\\.|[^'\\\n])*")}
+        pattern = r"{dq}|{sq}|`[^`]*`|/\*.*?(?:\*/|$)|//[^\n]*"
 
     def drop(m):
         s = m.group(0)
         return s if s[0] in "\"'`" else "\n" * s.count("\n")
-    return re.sub(pattern, drop, text, flags=re.S)
+    key = (pattern, tuple(sorted(quotes.items())))
+    rx = _UNCOMMENT.get(key)
+    if rx is None:
+        rx = _UNCOMMENT[key] = Quick(pattern, quotes, re.S)
+    return rx.sub(drop, text)
 
 
-PHP_TOKEN = re.compile(r"""(\?>)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|/\*.*?(?:\*/|$)|(?://|#(?!\[))(?:(?!\?>)[^\n])*""", re.S)
+PHP_TOKEN = Quick(r"""(\?>)|{dq}|{sq}|/\*.*?(?:\*/|$)|(?://|#(?!\[))(?:(?!\?>)[^\n])*""",
+                  {"dq": ('"', r'(?:\\.|[^"\\])*'), "sq": ("'", r"(?:\\.|[^'\\])*")}, re.S)
 
 
 def php_only(text):

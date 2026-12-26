@@ -34,7 +34,7 @@ SECRETS = {"aws": "wJalrXUtnFEMI/K7MDENG/" + "bPxRfiCYFAKEKEY99", "password": "S
            "stripe": "sk_live_" + "FAKE51abcdefghij1234567890", "slack": "xoxb-" + "1111111111-2222222222-FAKEfakeFAKE"}
 LINES = ["CRITICAL: env AWS_SECRET_ACCESS_KEY=%(aws)s", "CRITICAL: config password=%(password)s",
          "CRITICAL: log holds %(ghp)s", "CRITICAL: url postgres://app:%(postgres)s@db.internal:5432/x",
-         "CRITICAL: cookie %(jwt)s", "CRITICAL: threat blocklist key %(stripe)s", "CRITICAL: Rootkit scan saw %(slack)s",
+         "CRITICAL: cookie %(jwt)s", "CRITICAL: threat blocklist key %(stripe)s", "Rootkit scan (rkhunter) reported: %(slack)s",
          "CRITICAL: " + "x" * 1400 + " token=%(ghp)s"]
 ALERTS = "".join(l % SECRETS + "\n" for l in LINES)
 

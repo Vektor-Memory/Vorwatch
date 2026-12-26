@@ -2,6 +2,7 @@
 """secrets inside zip, tar and base64: rank, history, limits. All values are made here from pieces."""
 import base64
 import io
+import json
 import os
 import subprocess
 import sys
@@ -94,8 +95,14 @@ class Rank(Base):
 
     def test_high_gate_fails(self):
         self.put("a.zip", zipped({"n.py": "k = '%s'\n" % NPM}))
-        r = self.run_tool("vorwatch-ci", self.dir, "--fail-on", "HIGH", "--out", os.path.join(self.tmp.name, "out"))
+        out = os.path.join(self.tmp.name, "out")
+        r = self.run_tool("vorwatch-ci", self.dir, "--fail-on", "HIGH", "--out", out)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        # a crash also ends with 1: the gate must have failed on this very finding
+        self.assertNotIn("Traceback", r.stdout + r.stderr)
+        with open(os.path.join(out, "vorwatch-triage.json"), encoding="utf-8") as f:
+            found = [(e["sev"], e["path"]) for e in json.load(f)["findings"] if e["category"] == "secret"]
+        self.assertIn(("HIGH", "a.zip!n.py"), found)
 
 
 class History(Base):

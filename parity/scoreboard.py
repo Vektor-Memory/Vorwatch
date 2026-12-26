@@ -42,6 +42,14 @@ def need(cond, why):
         raise Failed(why)
 
 
+def no_crash(name, rc_out):
+    """a Python helper that crashes ends with 1, the same code as "found": a crash must never grade as a find"""
+    if "Traceback (most recent call last)" in rc_out[1]:
+        print(rc_out[1][-3000:])
+        raise Failed("%s crashed" % name)
+    return rc_out
+
+
 def sh(args, env=None, timeout=600, cwd=None, stdin=None, ok=None):
     """(exit code, output). ok: exit codes that are not a failure."""
     try:
@@ -81,7 +89,8 @@ class Box:
         return full
 
     def vw(self, *args, ok=(0,), env=None, **kw):
-        return sh(["bash", CLI, *args], env=dict(self.env, **(env or {})), ok=ok, **kw)
+        return no_crash("vorwatch " + " ".join(map(str, args[:1])),
+                        sh(["bash", CLI, *args], env=dict(self.env, **(env or {})), ok=ok, **kw))
 
     def on(self, service):
         self.vw("cloud", "on", service)
@@ -133,22 +142,45 @@ def packed_secrets(b):
         info = tarfile.TarInfo("settings.ini")
         info.size = len(line)
         f.addfile(info, io.BytesIO(line.encode()))
-    cases = {"zip": ("a.zip", z.getvalue()), "tar": ("a.tar.gz", t.getvalue()),
-             "base64": ("conf.txt", "blob=%s\n" % base64.b64encode(line.encode()).decode())}
-    for label, (name, data) in cases.items():
+    cases = {"zip": ("a.zip", z.getvalue(), "src/a.zip!settings.ini"), "tar": ("a.tar.gz", t.getvalue(), "src/a.tar.gz!settings.ini"),
+             "base64": ("conf.txt", "blob=%s\n" % base64.b64encode(line.encode()).decode(), "src/conf.txt")}
+    for label, (name, data, where) in cases.items():
         b.put("%s/src/%s" % (label, name), data)
         rc, out = b.vw("ci", b.path(label), "--fail-on", "HIGH", "--out", b.path("out-" + label), ok=(0, 1, 2, 3))
         need(rc == 1, "a key inside %s did not fail a HIGH gate" % label)
         need(key not in out, "a key value was printed")
+        found = report(b.path("out-" + label, "vorwatch-triage.json"), "findings")
+        need(("HIGH", where) in [(e.get("sev"), e.get("path")) for e in found if e.get("category") == "secret"],
+             "the HIGH gate for %s did not fail on the planted key" % label)
+        gl = report(b.path("out-" + label, "gl-secret-detection-report.json"), "vulnerabilities")
+        need([v.get("location", {}).get("file") for v in gl] == [where], "the GitLab report for %s does not hold the key" % label)
     return "zip, tar and base64 each failed a HIGH gate"
+
+
+def report(path, key):
+    """a list from a JSON report; a missing or damaged report is a failed check"""
+    try:
+        with open(path, encoding="utf-8") as f:
+            got = json.load(f)[key]
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise Failed("%s could not be read (%s)" % (os.path.basename(path), type(e).__name__))
+    need(isinstance(got, list), "%s has no %s list" % (os.path.basename(path), key))
+    return got
+
+
+def find_lines(out):
+    return [line.split("\t") for line in out.splitlines() if line.startswith("FIND\t")]
 
 
 def starter_rules(b):
     rules = os.path.join(ROOT, "rules", "starter.json")
     b.vw("rules", "test", rules)
     b.put("app/a.py", "import requests\nrequests.get('https://example.com', verify=False)\n")
+    b.put("clean/a.py", "import requests\nrequests.get('https://example.com', timeout=5)\n")
     out = b.vw("rules", "run", rules, b.path("app"), ok=(0, 1))[1]
-    need("FIND" in out, "the starter rules found nothing in a planted file")
+    hits = [f for f in find_lines(out) if f[3:4] == [b.path("app", "a.py") + ":2"] and "[rule py-requests-unverified]" in f[4]]
+    need(hits, "the starter rules did not find the planted line")
+    need(not find_lines(b.vw("rules", "run", rules, b.path("clean"), ok=(0,))[1]), "the starter rules flagged a clean file")
     return "starter rules test themselves and find a planted line"
 
 
@@ -163,7 +195,7 @@ def history_secrets(b):
     sh(git + ["rm", "-q", "c.txt"], ok=(0,))
     sh(git + ["commit", "-qm", "b"], ok=(0,))
     rc, out = b.vw("deep-secrets", "history", repo, ok=(0, 1, 3))
-    need(rc == 1, "a deleted base64 key was not found in history")
+    need(rc == 1 and re.search(r"(?m)^SECRET\t.*\tc\.txt:1\t.*base64", out), "a deleted base64 key was not found in history")
     need(key not in out, "a key value was printed")
     return "deleted base64 key found in real history"
 
@@ -176,7 +208,7 @@ def image_secrets(b):
     tar = b.path("img.tar")
     sh(["docker", "save", "vw-score-secret", "-o", tar], ok=(0,))
     rc, out = b.vw("deep-secrets", "image", tar, ok=(0, 1, 3))
-    need(rc == 1, "a key removed in a later layer was not found")
+    need(rc == 1 and re.search(r"(?m)^SECRET\t.*key\.txt:1\t", out), "a key removed in a later layer was not found")
     need(key not in out, "a key value was printed")
     return "real docker save tar, key removed in a later layer, found"
 
@@ -184,8 +216,10 @@ def image_secrets(b):
 def go_binary(b):
     exe = "/usr/libexec/docker/cli-plugins/docker-buildx"
     out = b.vw("gobin", "--list", exe)[1]
-    need(len(out.splitlines()) > 10, "no modules read from a real Go program")
-    return "%d lines of modules from a real Go program" % len(out.splitlines())
+    mods = [l.split("\t") for l in out.splitlines() if l.startswith("MOD\t")]
+    good = [m for m in mods if len(m) == 5 and m[1] == "Go" and ("/" in m[2] or m[2] == "stdlib") and re.match(r"^v?\d+\.\d+\.\d+", m[3]) and m[4] == exe]
+    need(len(good) > 10 and len(good) == len(mods), "the modules of a real Go program were not read with their versions")
+    return "%d modules with versions from a real Go program" % len(good)
 
 
 def images(b):
@@ -195,7 +229,7 @@ def images(b):
         tar = b.path(re.sub(r"\W", "-", image) + ".tar")
         sh(["docker", "save", image, "-o", tar], ok=(0,))
         listed = b.vw("image", tar, "--list")[1]
-        need(len(listed.splitlines()) > 20, "%s: no package list" % image)
+        need(len(listed.splitlines()) > 20 and not re.search(r"(?m)^(ERR|NOT CHECKED|ERROR)", listed), "%s: no package list" % image)
         out = b.vw("image", tar, ok=(0, 1, 2))[1]
         need(not re.search(r"(?m)^ERR", out), "%s: the scan reported an error" % image)
         notes.append("%s %d" % (image, len(re.findall(r"(?m)^FIND", out))))
@@ -242,7 +276,7 @@ def server_checks(b):
 
 
 def end_of_life(b):
-    out = sh([sys.executable, os.path.join(BIN, "vorwatch-eolscan")], env=b.env, ok=(0,))[1]
+    out = no_crash("vorwatch-eolscan", sh([sys.executable, os.path.join(BIN, "vorwatch-eolscan")], env=b.env, ok=(0,)))[1]
     errors = re.findall(r"(?m)^ERR\t(.*)$", out)
     need(not errors, "the live end-of-life lookup had an error: " + "; ".join(errors)[:300])
     need(re.search(r"(?m)^STAT\t[1-9]", out), "the end-of-life scan detected no tool")
@@ -269,16 +303,22 @@ def custom_flows(b):
                 {"lang": lang, "role": "sink", "call": sink, "class": "command", "arg": 0}]
         return json.dumps({"records": [dict(r, package=package) if package else r for r in rows]})
 
-    cases = {"js": (records("js", "readTicket", "runJob", "corp"), "a.js",
-                    "const corp = require('corp');\nfunction f() {\n  corp.runJob(corp.readTicket());\n}\n"),
-             "go": (records("go", "corp.ReadTicket", "corp.RunJob"), "a.go",
-                    "package a\nimport \"corp\"\nfunc f() {\n\tcorp.RunJob(corp.ReadTicket())\n}\n"),
-             "ruby": (records("ruby", "Corp.read_ticket", "Corp.run_job"), "a.rb", "def f\n  Corp.run_job(Corp.read_ticket)\nend\n"),
-             "php": (records("php", "read_ticket", "run_job"), "a.php", "<?php\nfunction f() {\n  run_job(read_ticket());\n}\n")}
-    for lang, (rec, name, code) in cases.items():
+    cases = {"js": (records("js", "readTicket", "runJob", "corp"), "a.js", 3,
+                    "const corp = require('corp');\nfunction f() {\n  corp.runJob(corp.readTicket());\n}\n", "corp.readTicket()"),
+             "go": (records("go", "corp.ReadTicket", "corp.RunJob"), "a.go", 4,
+                    "package a\nimport \"corp\"\nfunc f() {\n\tcorp.RunJob(corp.ReadTicket())\n}\n", "corp.ReadTicket()"),
+             "ruby": (records("ruby", "Corp.read_ticket", "Corp.run_job"), "a.rb", 2,
+                      "def f\n  Corp.run_job(Corp.read_ticket)\nend\n", "Corp.read_ticket"),
+             "php": (records("php", "read_ticket", "run_job"), "a.php", 3, "<?php\nfunction f() {\n  run_job(read_ticket());\n}\n",
+                     "read_ticket()")}
+    for lang, (rec, name, line, code, source) in cases.items():
+        recs = b.put(lang + ".json", rec)
         b.put("%s/%s" % (lang, name), code)
-        rc = b.vw("userflow", b.put(lang + ".json", rec), b.path(lang), ok=(0, 1, 2))[0]
-        need(rc == 1, "the %s flow was not found" % lang)
+        rc, out = b.vw("userflow", recs, b.path(lang), ok=(0, 1, 2))
+        need(rc == 1 and [f[2] for f in find_lines(out)] == ["%s:%d" % (name, line)], "the %s flow was not found" % lang)
+        b.put("%s-clean/%s" % (lang, name), code.replace(source, "'job'" if lang != "go" else '"job"'))
+        rc, out = b.vw("userflow", recs, b.path(lang + "-clean"), ok=(0, 1, 2))
+        need(rc == 0 and not find_lines(out), "a %s call with no source was reported" % lang)
     return "JavaScript, Go, Ruby and PHP flows found"
 
 
@@ -308,7 +348,8 @@ def sso_proxy(b):
     if not shutil.which("nginx"):
         sh(["sudo", "apt-get", "install", "-y", "-q", "nginx"], ok=(0,))
     data = b.env["VORWATCH_DIR"]
-    for name, role in (("root-admin", "admin"), ("ada", "viewer")):   # the first user must be an admin
+    viewer = "u" + secrets.token_hex(6)   # a name no page holds by chance ("ada" is inside "metadata")
+    for name, role in (("root-admin", "admin"), (viewer, "viewer")):   # the first user must be an admin
         sh([ui, "user", "add", name, "--role", role, "--data", data], stdin=secrets.token_hex(16) + "\n", ok=(0,))
     shared = secrets.token_hex(20)
     app = subprocess.Popen([ui, "--data", data, "--port", "7878", "--allow-host", "localhost:8088"],
@@ -321,17 +362,17 @@ http { access_log off;
   server { listen 127.0.0.1:8088; location / {
     proxy_pass http://127.0.0.1:7878;
     proxy_set_header Host $http_host;
-    proxy_set_header X-Remote-User ada;
+    proxy_set_header X-Remote-User %s;
     proxy_set_header X-Vorwatch-Proxy-Secret %s;
   } } }
-""" % (b.path("nginx.pid"), b.path("nginx.err"), shared))
+""" % (b.path("nginx.pid"), b.path("nginx.err"), viewer, shared))
     try:
         sh(["sudo", "nginx", "-c", conf], ok=(0,))
         time.sleep(2)
         code, page = http("http://localhost:8088/")
-        need(code == 200 and "ada" in page, "the signed-in page did not come through the proxy (HTTP %d)" % code)
-        direct = http("http://127.0.0.1:7878/", {"X-Remote-User": "ada"})[1]
-        need("ada" not in direct, "a request that skipped the proxy was signed in")
+        need(code == 200 and viewer in page, "the signed-in page did not come through the proxy (HTTP %d)" % code)
+        direct = http("http://127.0.0.1:7878/", {"X-Remote-User": viewer})[1]
+        need(viewer not in direct, "a request that skipped the proxy was signed in")
     finally:
         app.terminate()
         sh(["sudo", "nginx", "-c", conf, "-s", "stop"])
@@ -369,7 +410,7 @@ http { access_log off;
         env = dict(b.env, VORWATCH_SYS_ROOT=b.dir, VORWATCH_APP_DIRS=b.path("srv"), VORWATCH_WEB_ROOTS="",
                    VORWATCH_APP_EXTERNAL="false", VORWATCH_APP_LOGS="false",
                    VORWATCH_ADMIN_URLS=" ".join(base + p for p in ("/admin/", "/wp-admin/", "/staff/", "/phpmyadmin/")))
-        out = sh([sys.executable, os.path.join(BIN, "vorwatch-appscan")], env=env, ok=(0, 1, 2))[1]
+        out = no_crash("vorwatch-appscan", sh([sys.executable, os.path.join(BIN, "vorwatch-appscan")], env=env, ok=(0, 1, 2)))[1]
     finally:
         sh(["sudo", "nginx", "-c", conf, "-s", "stop"])
     finds = [line.split("\t") for line in out.splitlines() if line.startswith("FIND\t")]
@@ -430,7 +471,7 @@ def tracee(b):
         need(os.path.exists(log) and os.path.getsize(log), "Tracee wrote no events on this runner")
         sh(["sudo", "chmod", "-R", "a+rX", out_dir])
         out = b.vw("tracee", log, ok=(0, 1), env={"VORWATCH_TRACEE_LOG": log, "VORWATCH_TRACEE_MIN": "low"})[1]
-        need(re.search(r"(?i)debug", out), "the detection was not reported")
+        need(re.search(r"(?im)^FIND\ttracee\t.*debug", out), "the detection was not reported")
     finally:
         sh(["docker", "rm", "-f", "vw-score-tracee"])
     return "a capture from a running Tracee was read"
@@ -473,7 +514,7 @@ def T(names):
 
 ROWS = [
     ("G1", "Library advisories (OSV)", G, "", T("trivygap"), library_scan),
-    ("G2", "Lockfile readers", G, "", T("trivygap morelocks cheapup"), None),
+    ("G2", "Lockfile readers", G, "", T("trivygap morelocks cheapup lockreaders"), None),
     ("G3", "SBOM, CycloneDX and SPDX", G, "", T("trivygap devflow"), None),
     ("G4", "VEX import, CycloneDX", G, "", T("devflow"), None),
     ("G5", "Licence report and gate", G, "", T("policy"), licence_online),
@@ -538,16 +579,21 @@ ROWS = [
 ]
 
 
-def all_skipped(out):
-    """True when a test file ended well but ran nothing"""
-    if re.match(r"(?i)\s*skip(ped)?\b", out) and not re.search(r"(?m)^(ok\b|Ran \d)", out):
-        return True
-    ran = re.search(r"(?m)^Ran (\d+) tests?", out)
-    skipped = re.search(r"(?m)^OK \(.*skipped=(\d+)", out)
-    return bool(ran) and (ran.group(1) == "0" or bool(skipped) and skipped.group(1) == ran.group(1))
+SKIPPED = re.compile(r"(?m)^skipped: (?!nothing\s*$)(.+)$|^skip (\S.*)$|^OK \(skipped=(\d+)\)")
 
 
-def run_test(path, done={}, idle=set()):
+def skipped_in(out):
+    """what a test file said it left out: a part that did not run is not a pass (a missing tool must not look green)"""
+    notes = []
+    for m in SKIPPED.finditer(out):
+        notes.append(m.group(1) or m.group(2) or "%s test(s)" % m.group(3))
+    return "; ".join(n.strip() for n in notes)
+
+
+SKIPS = {}   # test file: what it said it did not run
+
+
+def run_test(path, done={}):
     """same conditions as tests/run_all.sh: nothing may call out, no CI branch names"""
     if path not in done:
         env = {k: v for k, v in os.environ.items() if k != "GITHUB_BASE_REF" and not k.startswith("CI_")}
@@ -561,9 +607,21 @@ def run_test(path, done={}, idle=set()):
         if rc:
             print("--- %s\n%s" % (path, out[-4000:]))
         done[path] = rc == 0
-        if rc == 0 and all_skipped(out):
-            idle.add(path)
+        SKIPS[path] = skipped_in(out) if rc == 0 else ""
     return done[path]
+
+
+def check_rows(rows):
+    """a row may only be graded green from something that runs: tests, a live check, or both"""
+    problems = []
+    for rid, title, best, wanted, tests, live in rows:
+        if best == G and not tests and not live:
+            problems.append("%s is written as green with nothing to run" % rid)
+        if best != G and best != M and not wanted:
+            problems.append("%s is below green but says nothing about what is still needed" % rid)
+    ids = [r[0] for r in rows]
+    problems += ["%s is listed twice" % i for i in sorted(set(i for i in ids if ids.count(i) > 1))]
+    return problems
 
 
 def main():
@@ -572,6 +630,10 @@ def main():
             f.write(parity_table())
         return 0
     only = sys.argv[2].split(",") if sys.argv[1:2] == ["--only"] else None
+    problems = check_rows(ROWS) + ["--only names no row: %s" % i for i in only or [] if i not in [r[0] for r in ROWS]]
+    if problems:
+        print("\n".join(problems))
+        return 1
     for name in os.listdir(BIN):
         os.chmod(os.path.join(BIN, name), 0o755)
     os.chmod(os.path.join(ROOT, "tests", "fake_cli.py"), 0o755)
@@ -581,11 +643,12 @@ def main():
             continue
         grade, why, start = best, wanted, time.time()
         bad = [t for t in tests if not run_test(t)]
+        left = ["%s skipped %s" % (t, SKIPS[t]) for t in tests if SKIPS.get(t)]
         if bad:
             broken = True
             grade, why = P, "test failed: " + ", ".join(bad)
-        elif grade in (G, B) and any(t in run_test.__defaults__[1] for t in tests):
-            grade, why = P, "test skipped here: " + ", ".join(t for t in tests if t in run_test.__defaults__[1])
+        elif left:
+            grade, why = P, "not run here: " + ", ".join(left)
         elif live:
             try:
                 note = live(Box())

@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""The parity scoreboard's grading: a broken feature must not grade green. No network, no docker, no sudo.
+Each live check is fed what a broken helper would print (a crash, a wrong place, empty versions, a flag on every file)."""
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
+import os
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+_l = importlib.machinery.SourceFileLoader("sb", os.path.join(ROOT, "parity", "scoreboard.py"))
+sb = importlib.util.module_from_spec(importlib.util.spec_from_loader("sb", _l))
+_l.exec_module(sb)
+CRASH = "Traceback (most recent call last):\n  File \"x\", line 1\nRuntimeError: broken\n"
+
+
+class Fake:
+    """stands in for `bash bin/vorwatch ...`; every other command runs for real"""
+
+    def __init__(self, answer):
+        self.answer, self.real = answer, sb.sh
+
+    def __enter__(self):
+        def sh(args, env=None, timeout=600, cwd=None, stdin=None, ok=None):
+            if args[:2] == ["bash", sb.CLI]:
+                rc, out = self.answer(list(map(str, args[2:])))
+                if ok is not None and rc not in ok:
+                    raise sb.Failed("ended with %d" % rc)
+                return rc, out
+            return self.real(args, env=env, timeout=timeout, cwd=cwd, stdin=stdin, ok=ok)
+        sb.sh = sh
+        return self
+
+    def __exit__(self, *a):
+        sb.sh = self.real
+
+
+def grade(check, answer):
+    with Fake(answer), contextlib.redirect_stdout(io.StringIO()):
+        try:
+            return "pass: " + check(sb.Box())
+        except sb.Failed as e:
+            return "fail: %s" % e
+
+
+class LiveChecks(unittest.TestCase):
+    def test_a_crash_is_never_a_find(self):
+        for check in (sb.history_secrets, sb.custom_flows, sb.starter_rules, sb.packed_secrets, sb.go_binary):
+            self.assertTrue(grade(check, lambda a: (1, CRASH)).startswith("fail"), check.__name__)
+
+    def test_history_needs_the_planted_file(self):
+        good = "SECRET\tcommit 3ff9ad14fa7e\tc.txt:1\tAWS access key (base64 encoded)\n1 found\n"
+        self.assertTrue(grade(sb.history_secrets, lambda a: (1, good)).startswith("pass"))
+        self.assertTrue(grade(sb.history_secrets, lambda a: (1, "1 found\n")).startswith("fail"))
+
+    def test_flows_need_the_place_and_a_quiet_clean_side(self):
+        def answer(found_clean):
+            def a(args):
+                folder = args[2]
+                name = {"js": "a.js:3", "go": "a.go:4", "ruby": "a.rb:2", "php": "a.php:3"}[os.path.basename(folder).split("-")[0]]
+                if folder.endswith("-clean") and not found_clean:
+                    return 0, ""
+                return 1, "FIND\tuserflow\t%s\tcommand\n" % name
+            return a
+        self.assertTrue(grade(sb.custom_flows, answer(False)).startswith("pass"))
+        self.assertIn("no source was reported", grade(sb.custom_flows, answer(True)))
+        self.assertTrue(grade(sb.custom_flows, lambda a: (1, "FIND\tuserflow\tother.js:9\tcommand\n")).startswith("fail"))
+
+    def test_rules_need_the_planted_line_only(self):
+        def answer(every):
+            def a(args):
+                if args[1] == "test":
+                    return 0, "15 rule(s), 0 failed\n"
+                folder = args[3]
+                if folder.endswith("clean") and not every:
+                    return 0, ""
+                return 1 if every else 0, "FIND\tcode\tHIGH\t%s:2\tcertificate check is off [rule py-requests-unverified]\tw\tf\n" % \
+                    os.path.join(folder, "a.py")
+            return a
+        self.assertTrue(grade(sb.starter_rules, answer(False)).startswith("pass"))
+        self.assertTrue(grade(sb.starter_rules, answer(True)).startswith("fail"))
+        self.assertTrue(grade(sb.starter_rules, lambda a: (0, "FIND\tcode\tHIGH\telsewhere.py:1\tx\tw\tf\n")).startswith("fail"))
+
+    def test_go_modules_need_versions(self):
+        exe = "/usr/libexec/docker/cli-plugins/docker-buildx"
+        lines = lambda v: "".join("MOD\tGo\tgithub.com/m/p%d\t%s\t%s\n" % (i, v, exe) for i in range(20))
+        self.assertTrue(grade(sb.go_binary, lambda a: (0, lines("v1.2.3"))).startswith("pass"))
+        self.assertTrue(grade(sb.go_binary, lambda a: (0, lines("?"))).startswith("fail"))
+        self.assertTrue(grade(sb.go_binary, lambda a: (0, "ERR\tsomething\n" * 20)).startswith("fail"))
+
+    def test_packed_secrets_needs_the_reports(self):
+        # the gate "fails" but writes no report naming the key: a broken scan, not a pass
+        self.assertTrue(grade(sb.packed_secrets, lambda a: (1, "FAILED: 1 high finding(s)\n")).startswith("fail"))
+
+
+class Grading(unittest.TestCase):
+    def test_rows_are_sound(self):
+        self.assertEqual(sb.check_rows(sb.ROWS), [])
+        self.assertTrue(sb.check_rows([("X", "x", sb.G, "", [], None)]))
+        self.assertTrue(sb.check_rows([("X", "x", sb.G, "", ["t"], None)] * 2))
+
+    def test_skips_are_read(self):
+        self.assertEqual(sb.skipped_in("ok a\nskipped: nothing\nFAILED: 0\n"), "")
+        self.assertEqual(sb.skipped_in("ok a\nskipped: ssh-keygen\nFAILED: 0\n"), "ssh-keygen")
+        self.assertEqual(sb.skipped_in("Ran 4 tests\n\nOK (skipped=1)\n"), "1 test(s)")
+        self.assertEqual(sb.skipped_in("skip helmrender (needs Linux user namespaces)\n"), "helmrender (needs Linux user namespaces)")
+
+    def test_a_skipped_part_keeps_a_row_off_green(self):
+        with tempfile.TemporaryDirectory() as t:
+            test = os.path.join(t, "test_x.py")
+            with open(test, "w") as f:
+                f.write("print('ok  a')\nprint('skipped: ssh-keygen')\n")
+            rows, argv = sb.ROWS, sys.argv
+            sb.ROWS, sys.argv = [("Z1", "z", sb.G, "", [test], None)], ["scoreboard.py", "--only", "Z1"]
+            out = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(out):
+                    rc = sb.main()
+            finally:
+                sb.ROWS, sys.argv = rows, argv
+            self.assertEqual(rc, 0)
+            self.assertIn("| Z1 | z | partial | not run here:", out.getvalue())
+
+    def test_unknown_only_is_refused(self):
+        argv = sys.argv
+        sys.argv = ["scoreboard.py", "--only", "NOPE"]
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(sb.main(), 1)
+        finally:
+            sys.argv = argv
+
+
+if __name__ == "__main__":
+    unittest.main()

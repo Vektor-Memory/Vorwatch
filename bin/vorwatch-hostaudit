@@ -2,17 +2,20 @@
 """Read-only host checks: who changed a file, general log rules, extra hardening. Prints one finding per line.
 
 usage: vorwatch-hostaudit who|logs|harden [--root DIR] [FILE...]
+logs reads auth.log/secure/syslog/messages/kern.log and their newest uncompressed rotation, or the journal when
+there is no text log; it exits 3 when nothing could be read.
 """
 import datetime
 import glob
 import os
 import subprocess
 import re
+import shutil
 import stat
+import subprocess
 import sys
 
 TAIL = 4 * 1024 * 1024
-LOG_TAIL = 256 * 1024 * 1024  # sign-in logs: a flood must not push lines out
 BRUTE = 20
 
 
@@ -33,43 +36,6 @@ def tail(path, size=TAIL):
             return f.read(size).decode("utf-8", "replace").split("\n")
     except OSError:
         return []
-
-
-def lines(path, size=LOG_TAIL):
-    """like tail, one line at a time, so a large log is not held in memory"""
-    try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
-        with os.fdopen(fd, "rb") as f:
-            st = os.fstat(f.fileno())
-            if not stat.S_ISREG(st.st_mode):
-                return
-            f.seek(max(0, st.st_size - size))
-            for raw in f:
-                yield raw.decode("utf-8", "replace").rstrip("\n")
-    except OSError:
-        return
-
-
-def journal():
-    """hosts with journald only have no auth.log"""
-    try:
-        out = subprocess.run(["journalctl", "-q", "--no-pager", "-o", "short-iso", "--since", "-2days"],
-                             capture_output=True, timeout=120).stdout
-    except (OSError, subprocess.SubprocessError):
-        return []
-    return out.decode("utf-8", "replace").split("\n")
-
-
-def log_lines(root):
-    """the rotated file first, then the current one, so a sign-in just before rotation is still read"""
-    any_auth = False
-    for name in ("auth.log", "secure", "syslog", "messages", "kern.log"):
-        for path in (at(root, "var/log/" + name + ".1"), at(root, "var/log/" + name)):
-            if name in ("auth.log", "secure") and os.path.isfile(path):
-                any_auth = True
-            yield from lines(path)
-    if not any_auth and os.path.abspath(root or "/") == os.path.abspath("/"):
-        yield from journal()
 
 
 def at(root, path):
@@ -133,13 +99,21 @@ def who(root, paths):
 
 
 # --- log rules --------------------------------------------------------------
-HEADER = re.compile(r"^(?:[A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d|\d{4}-\d\d-\d\dT\S+) \S+ ([^\s\[:]+)(?:\[\d+\])?: (.*)$")
+LOGS_TAIL = 256 * 1024 * 1024   # per file: a flood of failed connections between two checks must not push a sign-in out
+PRI = re.compile(r"^<\d{1,3}>")
+HEADER = re.compile(r"^((?:[A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d|\d{4}-\d\d-\d\dT\S+)) \S+ ([^\s\[:]+)(?:\[\d+\])?: (.*)$")
+# RFC 5424: VERSION TIMESTAMP HOST APP PROCID MSGID [SD] MSG
+R5424 = re.compile(r'^1 (\S+) \S+ (\S+) \S+ \S+ (?:-|(?:\[(?:[^\]"\\]|\\.|"(?:[^"\\]|\\.)*")*\])+) ?(.*)$')
 # the address is taken from the END of the line: the user name before it is chosen by whoever connects
 SSH_END = re.compile(r" from ([0-9a-fA-F.:]+(?:%[\w.-]+)?) port \d+ ssh2(?::.*)?$")
-RULES = [  # programs, pattern, finding
-    (("useradd",), r"^new user: name=([^,]+)", "Log: new account created: {0}"),
+SSHD = ("sshd", "sshd-session", "sshd-auth")
+PASSWORD = ("password", "keyboard-interactive/pam")   # both are a typed password
+KEYS = re.compile(r"Accepted |Failed |new user|to group|NOT in sudoers|incorrect password|FAILED SU|Out of memory|"
+                  r"segfault at|EXT4-fs error|I/O error|XFS |audit daemon")
+RULES = [  # programs, pattern, finding; "@" findings are single events and carry the log's own time
+    (("useradd",), r"^new user: name=([^,]+)", "@Log: new account created: {0}"),
     (("useradd", "usermod", "gpasswd"), r"(?:add '([^']+)' to group|user (\S+) added by \S+ to group) '?(?:sudo|wheel|root)'?$",
-     "Log: account added to an administrator group: {0}"),
+     "@Log: account added to an administrator group: {0}"),
     (("sudo",), r"^\s*(\S+) : user NOT in sudoers", "Log: sudo tried by an account with no sudo rights: {0}"),
     (("sudo",), r"^\s*(\S+) : \d+ incorrect password attempts", "Log: repeated wrong sudo password: {0}"),
     (("su",), r"^FAILED SU \(to root\) (\S+)", "Log: failed switch to root by: {0}"),
@@ -150,36 +124,135 @@ RULES = [  # programs, pattern, finding
 ]
 
 
+def log_lines(path, size=LOGS_TAIL):
+    """the last part of an ordinary file, one line at a time; nothing for a pipe, device or unreadable file"""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return
+    with os.fdopen(fd, "rb") as f:
+        try:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                return
+            f.seek(max(0, st.st_size - size))
+            for raw in f:
+                yield raw.decode("utf-8", "replace")
+        except OSError:
+            return
+
+
+def is_readable(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return False
+    try:
+        return stat.S_ISREG(os.fstat(fd).st_mode)
+    finally:
+        os.close(fd)
+
+
+def rotated(path):
+    """the newest uncompressed rotated copy: name.1 (Debian) or name-YYYYMMDD (dateext, RHEL)"""
+    best = None
+    for p in [path + ".1"] + glob.glob(glob.escape(path) + "-[0-9]*"):
+        if p.endswith((".gz", ".xz", ".bz2", ".zst")):
+            continue
+        try:
+            t = os.stat(p).st_mtime
+        except OSError:
+            continue
+        if best is None or t > best[0]:
+            best = (t, p)
+    return best[1] if best else None
+
+
+def journal(root):
+    """journald-only hosts (no text log): two days of the journal, on the real system only. None when it
+    cannot be read, or only this account's own part of it can."""
+    if root not in ("", "/") or not shutil.which("journalctl"):
+        return None
+    try:
+        r = subprocess.run(["journalctl", "-q", "--no-pager", "-o", "short-iso", "--since", "-2days",
+                            "-t", "sshd", "-t", "sshd-session", "-t", "sshd-auth", "-t", "sudo", "-t", "su",
+                            "-t", "useradd", "-t", "usermod", "-t", "gpasswd", "-t", "kernel", "-t", "auditd"],
+                           capture_output=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    err = r.stderr.decode("utf-8", "replace")
+    if r.returncode != 0 or "insufficient permissions" in err or "not seeing messages from other users" in err:
+        return None
+    return [l for l in r.stdout.decode("utf-8", "replace").split("\n") if l and not l.startswith("-- ")]
+
+
+def parse(line):
+    """(time, program, message) or None; CR, NUL and a syslog <PRI> are tolerated"""
+    line = PRI.sub("", line.replace("\0", "").rstrip("\r\n"))
+    m = HEADER.match(line)
+    if m:
+        return m.groups()
+    m = R5424.match(line)
+    if m:
+        return m.group(1), m.group(2), m.group(3)
+    return None
+
+
 def logs(root):
-    failed, found, seen = {}, set(), False
-    for line in log_lines(root):
-            m = HEADER.match(line)
-            if not m:
+    """findings, newest sign-ins first, or None when no log could be read. A sign-in or account change carries
+    its log time, so a second one from the same address is a new finding."""
+    sources, readable, signins = [], False, False
+    for name in ("auth.log", "secure", "syslog", "messages", "kern.log"):
+        path = at(root, "var/log/" + name)
+        old = rotated(path)   # read first, so a sign-in just before a rotation is still seen
+        sources += ([log_lines(old)] if old else []) + [log_lines(path)]
+        here = is_readable(path) or bool(old and is_readable(old))
+        readable = readable or here
+        signins = signins or (here and name in ("auth.log", "secure"))
+    if not signins:   # journald-only hosts may still have syslog or kern.log
+        lines = journal(root)
+        if lines is not None:
+            sources.append(lines)
+        elif not readable:
+            sys.stderr.write("vorwatch-hostaudit: no readable log under var/log and no journal; log rules not run\n")
+            return None
+    return rules(sources)
+
+
+def rules(sources):
+    failed, events, found = {}, [], set()
+    for lines in sources:
+        for line in lines:
+            parsed = KEYS.search(line) and parse(line)   # most lines name none of the rules: skip them quickly
+            if not parsed:
                 continue
-            seen = True
-            prog, text = m.groups()
-            if prog in ("sshd", "sshd-session"):
+            when, prog, text = parsed
+            when = clean(when, 40)
+            if prog in SSHD:
                 end = SSH_END.search(text)
                 if not end:
                     continue
                 ip = end.group(1)
-                if text.startswith("Failed password for "):
+                if any(text.startswith("Failed %s for " % k) for k in PASSWORD):
                     failed[ip] = failed.get(ip, 0) + 1
                     if failed[ip] == BRUTE:
-                        found.add("Log: %d or more failed SSH passwords from %s" % (BRUTE, ip))
+                        found.add("Log: %d or more failed SSH passwords from %s" % (BRUTE, clean(ip)))
                 elif text.startswith("Accepted "):
                     if re.match(r"Accepted (?:password|keyboard-interactive\S*) for root ", text):
-                        found.add("Log: root signed in over SSH with a password from " + ip)
+                        events.append("Log: root signed in over SSH with a password from %s at %s" % (clean(ip), when))
                     if failed.get(ip, 0) >= 5:
-                        found.add("Log: SSH sign-in succeeded after repeated failures from " + ip)
+                        events.append("Log: SSH sign-in succeeded after repeated failures from %s at %s" % (clean(ip), when))
                 continue
             for progs, pattern, message in RULES:
                 hit = prog in progs and re.search(pattern, text)
                 if hit:
-                    found.add(message.format(clean(next((g for g in hit.groups() if g), ""))))
-    if not seen:
-        sys.stderr.write("vorwatch-hostaudit: no readable syslog-style log under var/log; log rules not run\n")
-    return sorted(found, key=lambda s: (not ("signed in" in s or "succeeded" in s), s))[:50]
+                    what = message.lstrip("@").format(clean(next((g for g in hit.groups() if g), "")))
+                    if message.startswith("@"):
+                        events.append("%s at %s" % (what, when))
+                    else:
+                        found.add(what)
+    ordered = list(dict.fromkeys(reversed(events)))   # newest first, so the cut below never drops a new sign-in
+    return (ordered + sorted(found))[:50]
 
 
 # --- hardening --------------------------------------------------------------
@@ -222,11 +295,53 @@ def harden(root):
                 continue
             if st.st_mode & bad:
                 yield "%s: /%s" % (message, clean(os.path.relpath(path, base).replace(os.sep, "/")))
-    for path in [at(root, "etc/sudoers")] + sorted(glob.glob(os.path.join(glob.escape(base), "etc/sudoers.d/*"))):
-        for line in tail(path):
-            m = re.match(r"\s*([^#\s]\S*)\s+[^#]*NOPASSWD\s*:\s*ALL\s*(?:#.*)?$", line)
-            if m and not line.lstrip().startswith("Defaults"):
-                yield "Full root without a password through sudo: " + clean(m.group(1))
+    yield from sudo_rules(base)
+    try:
+        owner = os.lstat(base).st_uid   # root's on a real host; the test folder's owner under --root
+    except OSError:
+        return
+    # a service drop-in, or a file owned by another account, changes what root runs as much as a writable one
+    for pattern in ("etc/systemd/system/*", "etc/systemd/system/*/*", "etc/profile.d/*", "etc/sudoers.d/*", "etc/cron.d/*"):
+        for path in sorted(glob.glob(os.path.join(glob.escape(base), pattern))):
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            rel = "/" + clean(os.path.relpath(path, base).replace(os.sep, "/"))
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            if pattern.endswith("/*/*") and st.st_mode & 0o022:
+                yield "Others can change a service setting file (chmod go-w): " + rel
+            if st.st_uid != owner:
+                yield "A system start-up or sudo file is owned by another account (chown root): " + rel
+
+
+def sudo_rules(base):
+    """NOPASSWD ALL in any form sudo reads: tags (NOPASSWD:SETENV:), continued lines, a command alias of ALL,
+    ALL with exceptions after it, and Defaults !authenticate"""
+    files = [os.path.join(base, "etc/sudoers")] + sorted(glob.glob(os.path.join(glob.escape(base), "etc/sudoers.d/*")))
+    lines = []
+    for path in files:
+        lines += re.sub(r"\\\r?\n", " ", "\n".join(tail(path))).split("\n")
+    every = {"ALL"}
+    for line in lines:
+        m = re.match(r"\s*Cmnd_Alias\s+(.*)$", line)
+        for part in (m.group(1).split(":") if m else []):
+            name, _, cmds = part.partition("=")
+            if "ALL" in [c.strip() for c in cmds.split("#")[0].split(",")]:
+                every.add(name.strip())
+    for line in lines:
+        text = line.split("#")[0] if not line.lstrip().startswith("#include") else ""
+        word = text.split()[0] if text.split() else ""
+        if word.startswith("Defaults"):
+            if re.search(r"(?:^|[\s,])!\s*authenticate\b", text[len(text) - len(text.lstrip()) + len(word):]):
+                yield "sudo asks no password at all (Defaults !authenticate): " + clean(word)
+            continue
+        if word.endswith("_Alias") or not word:
+            continue
+        m = re.match(r"\s*(\S+)\s+.*?\bNOPASSWD\s*:((?:\s*[A-Z_]+\s*:)*)(.*)$", text)
+        if m and any(c.strip() in every for c in m.group(3).split(",")):
+            yield "Full root without a password through sudo: " + clean(m.group(1))
 
 
 def main(argv):
@@ -237,6 +352,8 @@ def main(argv):
         sys.stderr.write(__doc__)
         return 2
     lines = who(root, argv[1:]) if argv[0] == "who" else logs(root) if argv[0] == "logs" else harden(root)
+    if lines is None:
+        return 3   # logs: nothing could be read, so the rules did not run
     for line in lines:
         print(line)
     return 0

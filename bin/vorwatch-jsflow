@@ -26,7 +26,7 @@ EXTRA_PER_FILE = 8
 MAX_WORK = 3000000          # tokens looked at in one file, so that no file can stall a scan
 MAX_DISPATCH = 12                       # functions followed for one call through an object or dictionary
 MAX_LINKED, MAX_LINK_DEPTH = 40, 3      # imported files read for one file, and how far calls are followed between them
-IMPORT = re.compile(r"""(?m)^[ \t]*(?:import\s+(?:type\s+)?(?P<what>[\w${}\s,*]+?)\s+from\s+|(?:export\s+)?(?:const|let|var)\s+(?P<name>\{[^}=]*\}|[\w$]+)\s*=\s*require\(\s*)['"](?P<path>[^'"\n]{1,200})['"]""")
+IMPORT = re.compile(r"""(?m)^[ \t]*(?:import\s+(?:type\s+)?(?P<what>(?:[\w$,*\t ]|\{[^{}]*\})+?)\s+from\s+|(?:export\s+)?(?:const|let|var)\s+(?P<name>\{[^{}=]*\}|[\w$]+)\s*=\s*require\(\s*)['"](?P<path>[^'"\n]{1,200})['"]""")
 
 # ---------------------------------------------------------------- tokens
 
@@ -37,6 +37,9 @@ TOKEN = re.compile(r"""
  |(?P<num>\d[\w.]*)
  |(?P<p>=>|===|!==|==|!=|<=|>=|&&=|\|\|=|\?\?=|&&|\|\||\?\?|\?\.|\.\.\.|\+\+|--|\+=|-=|\*=|/(?!/|\*)=|[{}()\[\];,.<>+\-*/%&|^!~?:=@\#`'"\\])
 """, re.S | re.X)
+# a string that is not closed on its line is read once: the quotes of that kind up to where it stopped were escaped
+# in that read, so none of them starts a string either (reading again from each took minutes for a small file)
+OPEN_STR = {q: re.compile(r"%s(?:\\.|[^%s\\\n])*(%s)?" % (q, q, q), re.S) for q in "'\""}
 REGEX = re.compile(r"/(?![*/>])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n\[])+/[a-z]*")
 BEFORE_REGEX = {"(", ",", "=", ":", "[", "!", "&", "|", "?", "{", "}", ";", "&&", "||", "??", "=>", "===", "!==", "==", "!=", "+", "return", None}
 
@@ -50,6 +53,7 @@ class T:
 
 def tokenize(text):
     out, pos, line, nl, n = [], 0, 1, False, len(text)
+    until = {}
 
     def template(pos, line):
         """pos is after the opening backtick; returns (fixed text, [token lists], end, line)"""
@@ -86,6 +90,12 @@ def tokenize(text):
                     toks.append(T("re", m.group(0), line, nl))
                     pos, nl = m.end(), False
                     continue
+            if c in "'\"" and (until.get(c, 0) > pos or OPEN_STR[c].match(text, pos).group(1) is None):
+                if until.get(c, 0) <= pos:
+                    until[c] = OPEN_STR[c].match(text, pos).end()
+                toks.append(T("p", c, line, nl))     # as before: a quote that opens no string
+                pos, nl = pos + 1, False
+                continue
             m = TOKEN.match(text, pos)
             if not m:
                 pos += 1
@@ -182,8 +192,9 @@ SPEC_CLASSES = ("code", "injection", "sqli", "xss", "redirect", "ssrf", "pathtra
 SAFE_KIND = {"code": "codeinj", "injection": "cmdi"}        # class -> the name Val.to() asks for
 SPECS = {}                                                  # (package, member) -> [spec]
 SPEC_PACKAGES = set()
-BOUND = re.compile(r"""(?:const|let|var)\s+(\{[^}=]*\}|[\w$]+)\s*=\s*require\(\s*['"]([^'"./][^'"]*)['"]\s*\)([ \t]*\.\s*[\w$]+)?([ \t]*\()?""")
-BOUND_ES = re.compile(r"""(?m)^[ \t]*import\s+(?!type\b)([\w$\s{},*]+?)\s+from\s+['"]([^'"./][^'"]*)['"]""")
+BOUND = re.compile(r"""(?:const|let|var)\s+(\{[^{}=]*\}|[\w$]+)\s*=\s*require\(\s*['"]([^'"./][^'"]*)['"]\s*\)([ \t]*\.\s*[\w$]+)?([ \t]*\()?""")
+# the names may not run over lines outside braces: "import os" on many lines was read again from every one of them
+BOUND_ES = re.compile(r"""(?m)^[ \t]*import\s+(?!type\b)((?:[\w$,*\t ]|\{[^{}]*\})+?)\s+from\s+['"]([^'"./][^'"]*)['"]""")
 
 
 def load_specs(records):
@@ -277,8 +288,9 @@ class Func:
 class Linked:
     """the files one file imports, read when a call leads to them"""
 
-    def __init__(self, path):
+    def __init__(self, path, root=None):
         self.flows, self.depth, self.found = {path: None}, 0, {}
+        self.root = project_root(path, root)
 
     def flow(self, path):
         if path not in self.flows:
@@ -286,7 +298,8 @@ class Linked:
                 return None
             flow = None
             try:
-                if not os.path.islink(path) and os.path.getsize(path) <= MAX_BYTES:
+                # an import, alias or linked folder that leads out of the project is not followed
+                if within(path, self.root) and not os.path.islink(path) and os.path.getsize(path) <= MAX_BYTES:
                     with open(path, encoding="utf-8", errors="replace") as f:
                         flow = Flow(f.read(), path, self)
             except (OSError, Spent, RecursionError):
@@ -295,7 +308,25 @@ class Linked:
         return self.flows[path]
 
 
-REEXPORT = re.compile(r"""(?m)^[ \t]*(?:export\s*(?P<what>\*|\{[^}]*\})\s*from\s*|(?:module\.)?exports(?:\.(?P<as>[\w$]+))?\s*=\s*require\(\s*)['"](?P<path>[^'"\n]{1,200})['"](?:\s*\)\s*\.(?P<member>[\w$]+))?""")
+def project_root(path, root=None):
+    """the folder imports may lead into: the one given, else the repository the file is in, else its own folder"""
+    if root:
+        return os.path.realpath(root)
+    at = os.path.dirname(os.path.abspath(path))
+    while at != os.path.dirname(at):
+        if os.path.exists(os.path.join(at, ".git")):
+            return os.path.realpath(at)
+        at = os.path.dirname(at)
+    return os.path.realpath(os.path.dirname(os.path.abspath(path)))
+
+
+def within(path, root):
+    """True when a path, links resolved, is inside root"""
+    real = os.path.realpath(path)
+    return real == root or real.startswith(root.rstrip(os.sep) + os.sep)
+
+
+REEXPORT = re.compile(r"""(?m)^[ \t]*(?:export\s*(?P<what>\*|\{[^}]{0,2000}\})\s*from\s*|(?:module\.)?exports(?:\.(?P<as>[\w$]+))?\s*=\s*require\(\s*)['"](?P<path>[^'"\n]{1,200})['"](?:\s*\)\s*\.(?P<member>[\w$]+))?""")
 EXPORTS = re.compile(r"(?m)^[ \t]*(?:export|module\.exports\s*=)\s*\{(?P<list>[^{}]*)\}(?![ \t]*from\b)")
 MAX_REEXPORT = 5                        # barrel files passed through to reach a definition
 
@@ -322,7 +353,7 @@ def find_export(flow, member, seen=None):
         return step(*flow.links[name])
     stars = []
     for m in REEXPORT.finditer(text):
-        what, path = m.group("what"), resolve_import(flow.path, m.group("path"))
+        what, path = m.group("what"), resolve_import(flow.path, m.group("path"), flow.linked.root)
         if what == "*":
             stars.append(path)
         elif what:                                                   # export { a as b } from
@@ -340,7 +371,7 @@ def find_export(flow, member, seen=None):
             if part.strip().startswith("..."):
                 spread = re.fullmatch(r"""\s*\.\.\.require\(\s*['"](\.{1,2}(?:/[^'"\n]*)?)['"]\s*\)\s*""", part)
                 if spread:
-                    stars.append(resolve_import(flow.path, spread.group(1)))
+                    stars.append(resolve_import(flow.path, spread.group(1), flow.linked.root))
                 if len(words) == 1 and words[0] in flow.links:
                     stars.append(flow.links[words[0]][0])
                 continue
@@ -365,13 +396,13 @@ def find_export(flow, member, seen=None):
 
 
 JSONC = re.compile(r'''("(?:\\.|[^"\\\n])*")|//[^\n]*|/\*[\s\S]*?(?:\*/|\Z)|,(?=\s*[}\]])''')
-CONFIGS = {}                            # folder -> (base folder or None, paths, folder the paths start from)
+CONFIGS = {}                            # (folder, root) -> (base folder or None, paths, folder the paths start from)
 
 
-def read_config(path, depth=0):
+def read_config(path, root, depth=0):
     """(baseUrl folder or None, paths, their folder) of a tsconfig or jsconfig, following a relative extends"""
     try:
-        if depth > 3 or os.path.islink(path) or os.path.getsize(path) > 100000:
+        if depth > 3 or not within(path, root) or os.path.islink(path) or os.path.getsize(path) > 100000:
             return None, {}, None
         with open(path, encoding="utf-8-sig", errors="replace") as f:
             data = json.loads(JSONC.sub(lambda m: m.group(1) or "", f.read()))
@@ -381,7 +412,7 @@ def read_config(path, depth=0):
         for parent in (parents if isinstance(parents, list) else [parents])[:3]:
             if isinstance(parent, str) and parent.startswith("."):
                 parent = os.path.normpath(os.path.join(here, parent))
-                got = read_config(parent if parent.endswith(".json") else parent + ".json", depth + 1)
+                got = read_config(parent if parent.endswith(".json") else parent + ".json", root, depth + 1)
                 base, paths, start = got[0] or base, got[1] or paths, got[2] if got[1] else start
         options = data.get("compilerOptions") or {}
         if isinstance(options.get("baseUrl"), str):
@@ -393,25 +424,27 @@ def read_config(path, depth=0):
         return None, {}, None
 
 
-def alias_config(folder):
-    """the settings of the nearest tsconfig.json or jsconfig.json above a folder"""
-    if folder not in CONFIGS:
+def alias_config(folder, root):
+    """the settings of the nearest tsconfig.json or jsconfig.json above a folder, inside the project"""
+    if (folder, root) not in CONFIGS:
         at, got = folder, (None, {}, None)
         for _ in range(8):
+            if not within(at, root):
+                break
             found = [p for p in (os.path.join(at, n) for n in ("tsconfig.json", "jsconfig.json")) if os.path.isfile(p)]
             if found:
-                got = read_config(found[0])
+                got = read_config(found[0], root)
                 break
             if os.path.dirname(at) == at or os.path.exists(os.path.join(at, ".git")):
                 break
             at = os.path.dirname(at)
-        CONFIGS[folder] = got
-    return CONFIGS[folder]
+        CONFIGS[(folder, root)] = got
+    return CONFIGS[(folder, root)]
 
 
-def aliased(here, spec):
+def aliased(here, spec, root):
     """the paths a bare import may stand for, by compilerOptions.paths and baseUrl"""
-    base, paths, start = alias_config(os.path.dirname(os.path.abspath(here)))
+    base, paths, start = alias_config(os.path.dirname(os.path.abspath(here)), root)
     best, rest = None, ""
     for pattern in list(paths)[:100]:
         head, star, tail = pattern.partition("*")
@@ -424,17 +457,19 @@ def aliased(here, spec):
     return [os.path.join(base, spec)] if base else []
 
 
-def resolve_import(here, spec):
-    """the file a relative or aliased import names, or None"""
+def resolve_import(here, spec, root=None):
+    """the file a relative or aliased import names inside the project, or None"""
     if spec.count("..") > 4 or "node_modules" in spec:
         return None
+    root = root or project_root(here)
     if re.match(r"\.{1,2}(?:/|$)", spec):
-        return module_file(os.path.join(os.path.dirname(here), spec))
+        path = module_file(os.path.join(os.path.dirname(here), spec))
+        return path if path and within(path, root) else None
     if spec.startswith(("/", "node:")):
         return None
-    for base in aliased(here, spec):
+    for base in aliased(here, spec, root):
         path = None if "node_modules" in base else module_file(base)
-        if path:
+        if path and within(path, root):
             return path
     return None
 
@@ -454,7 +489,7 @@ class Flow:
         self.links = {}                 # local name -> (file, member or None for the module itself)
         if linked is not None:
             for m in IMPORT.finditer(text):
-                target = resolve_import(path, m.group("path"))
+                target = resolve_import(path, m.group("path"), linked.root)
                 if not target:
                     continue
                 what = (m.group("what") or m.group("name")).strip()
@@ -498,8 +533,8 @@ class Flow:
         for name, member in re.findall(r"(?:const|let|var)\s+([\w$]+)\s*=\s*" + CHILD + r"\s*\.\s*(\w+)", self.text):
             if member in ("exec", "execSync"):
                 self.shell_funcs.add(name)
-        for body in re.findall(r"(?:const|let|var)\s+\{([^}]*)\}\s*=\s*" + CHILD, self.text) + re.findall(
-                r"""import\s+\{([^}]*)\}\s+from\s+['"](?:node:)?child_process['"]""", self.text):
+        for body in re.findall(r"(?:const|let|var)\s+\{([^}]{0,2000})\}\s*=\s*" + CHILD, self.text) + re.findall(
+                r"""import\s+\{([^}]{0,2000})\}\s+from\s+['"](?:node:)?child_process['"]""", self.text):
             for part in body.split(","):
                 words = [w for w in re.findall(r"[\w$]+", part) if w != "as"]
                 if words and words[0] in ("exec", "execSync"):
