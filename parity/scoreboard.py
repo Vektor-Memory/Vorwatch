@@ -335,6 +335,50 @@ http { access_log off;
     return "real nginx signs a user in; a direct request is not signed in"
 
 
+def public_files(b):
+    """a real nginx serving a site folder: the files it hands out are proven, guarded addresses are not reported"""
+    if not shutil.which("nginx"):
+        sh(["sudo", "apt-get", "install", "-y", "-q", "nginx"], ok=(0,))
+    planted = [".env", "wp-config.php.bak", "assets/js/app.js.map", "uploads/2026/export.sql", "uploads/site.zip", "logs/error.log"]
+    value = secrets.token_hex(12)
+    for name in ["index.html", "assets/css/site.css", "uploads/2026/photo.jpg", "admin/index.html"]:
+        b.put("srv/shop/public/" + name, "page\n")
+    for name in planted + [".git/config"]:
+        b.put("srv/shop/public/" + name, "DB_PASSWORD=%s\n" % value)
+    b.put("srv/shop/.env", "DB_PASSWORD=%s\n" % value)   # beside the web folder, not in it
+    base = "http://127.0.0.1:8089"
+    b.put("etc/nginx/sites-enabled/shop", "server {\n  listen 8089;\n  root /srv/shop/public;\n}\n")
+    conf = b.put("shop.conf", """pid %s;
+error_log %s;
+events {}
+http { access_log off;
+  server { listen 127.0.0.1:8089; root %s;
+    location /.git { return 403; }
+    location = /wp-admin/ { return 302 /wp-login.php; }
+    location = /staff/ { return 401; }
+    location = /phpmyadmin/ { return 403; }
+  } }
+""" % (b.path("shop.pid"), b.path("shop.err"), b.path("srv", "shop", "public")))
+    sh(["sudo", "nginx", "-c", conf], ok=(0,))
+    try:
+        time.sleep(2)
+        need(http(base + "/index.html")[0] == 200, "nginx did not serve the site")
+        env = dict(b.env, VORWATCH_SYS_ROOT=b.dir, VORWATCH_APP_DIRS=b.path("srv"), VORWATCH_WEB_ROOTS="",
+                   VORWATCH_APP_EXTERNAL="false", VORWATCH_APP_LOGS="false",
+                   VORWATCH_ADMIN_URLS=" ".join(base + p for p in ("/admin/", "/wp-admin/", "/staff/", "/phpmyadmin/")))
+        out = sh([sys.executable, os.path.join(BIN, "vorwatch-appscan")], env=env, ok=(0, 1, 2))[1]
+    finally:
+        sh(["sudo", "nginx", "-c", conf, "-s", "stop"])
+    finds = [line.split("\t") for line in out.splitlines() if line.startswith("FIND\t")]
+    files = {f[3].replace(os.sep, "/").split("/srv/shop/", 1)[-1]: f for f in finds if f[1] == "files"}
+    need(sorted(files) == sorted("public/" + n for n in planted + [".git"]), "the public files found are not the planted ones")
+    need(all("PROVEN" in files["public/" + n][7] for n in planted), "a served file was not proven")
+    need("PROVEN" not in files["public/.git"][7], "a refused address was reported as served")
+    need([f[3] for f in finds if f[1] == "admin"] == [base + "/admin/"], "the open admin address was not the only one reported")
+    need(value not in out, "a planted value was printed")
+    return "real nginx serving a site folder: served files proven, one open admin address found"
+
+
 def signatures(b):
     need(shutil.which("cosign"), "cosign is not installed")
     env = dict(b.env, COSIGN_PASSWORD="")
@@ -413,7 +457,7 @@ ROWS = [
     ("G6", "Malware packages", G, "", T("malware"), None),
     ("G7", "Package install behaviour", G, "", T("behave"), None),
     ("G8", "Secrets in files, packed and encoded", G, "", T("packedsecrets secrets2 redact"), packed_secrets),
-    ("G9", "Public files and admin addresses", B, "a run against a web server with a real folder layout", T("web_real"), None),
+    ("G9", "Public files and admin addresses", G, "", T("web_real"), public_files),
     ("G10", "Code scan, request to sink", B, "better recall on unseen code", T("taint code"), None),
     ("G11", "Cross-file flow", B, "whole-project type resolution", T("xfile"), None),
     ("G12", "More languages", B, "deeper Kotlin, Rust, Swift and Scala flow", T("langrules ktflow"), None),
