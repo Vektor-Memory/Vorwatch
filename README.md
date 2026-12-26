@@ -203,7 +203,7 @@ sudo vorwatch uninstall              # keeps settings and data
 sudo vorwatch uninstall --purge      # deletes them too
 ```
 
-`--purge` deletes each marked Vörwatch data folder whole, including any files you put in it. It keeps folders it cannot tell are its own and says so.
+`--purge` deletes the files Vörwatch made in its data folders. A data folder that also holds files of yours is kept, and it says so.
 
 The npm package `@vektormemory/vorwatch` gives an earlier version until 0.17.0 is released.
 
