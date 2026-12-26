@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""vorwatch-ignore: the "vorwatch:ignore" comment, for code findings. Used by the scanners, not run by itself.
+
+  x = risky(y)   # vorwatch:ignore reason it is safe here
+  // vorwatch:ignore[rule-id] reason        (alone on a line: applies to the next line)
+
+A reason is required. A secret finding, or a finding on a line that holds a secret, is never ignored.
+VORWATCH_IGNORE_COMMENTS=false disregards every such comment. Standard library only.
+"""
+import importlib.machinery
+import importlib.util
+import os
+import re
+import sys
+
+HASH, SLASH = (".py", ".rb"), (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts", ".go", ".java", ".c", ".h",
+                               ".cc", ".cpp", ".hpp", ".cs", ".kt")
+STRING = r"""(?P<str>\'\'\'[\s\S]*?\'\'\'|\"\"\"[\s\S]*?\"\"\"|'(?:\\[\s\S]|[^'\\\n])*'|"(?:\\[\s\S]|[^"\\\n])*"|`(?:\\[\s\S]|[^`\\])*`)"""
+DIRECTIVE = re.compile(r"vorwatch:ignore(?![\w-])(?:\[(?P<rule>[\w.-]+)\])?[ \t:-]*(?P<reason>[^\n]*?)[ \t]*(?:\*/)?[ \t]*$")
+SECRETISH = re.compile(r"(?i)secret|password|passwd|credential|private.key|token|api.?key")
+ASSIGNED = re.compile(r"(?i)(?:password|passwd|secret|token|api_?key|private_?key)\w*['\"]?\s*(?::=|=>|[:=])\s*['\"][^'\"]{6,}")
+MAX_BYTES = 2000000
+
+
+def secret_line(line):
+    if ASSIGNED.search(line):
+        return True
+    try:
+        sys.dont_write_bytecode = True
+        source = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-appscan")
+        module = sys.modules.get("vw_ignore_secrets")
+        if module is None:
+            loader = importlib.machinery.SourceFileLoader("vw_ignore_secrets", source)
+            module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+            loader.exec_module(module)
+            sys.modules[loader.name] = module
+        return bool(list(module.secret_kinds(line)))
+    except Exception:          # cannot tell: the finding stays
+        return True
+
+
+def directives(text, ext):
+    """{line: (rule or None, reason)} for the lines a comment covers"""
+    marks = ([r"#[^\n]*"] if ext in HASH + (".php",) else []) + ([r"//[^\n]*", r"/\*[\s\S]*?\*/"] if ext in SLASH + (".php",) else [])
+    if not marks:
+        return {}
+    out = {}
+    for m in re.finditer("%s|(?P<comment>%s)" % (STRING, "|".join(marks)), text):
+        if m.lastgroup != "comment":
+            continue
+        start = text.count("\n", 0, m.start()) + 1
+        for n, part in enumerate(m.group().split("\n")):
+            d = DIRECTIVE.search(part)
+            if d:
+                line = start + n
+                before = text[text.rfind("\n", 0, m.start()) + 1:m.start()]
+                alone = n == 0 and not before.strip() and "\n" not in m.group()
+                out[line + 1 if alone else line] = (d.group("rule"), d.group("reason").strip())
+    return out
+
+
+class Ignores:
+    def __init__(self):
+        self.files, self.done, self.refused = {}, [], []
+        self.on = os.environ.get("VORWATCH_IGNORE_COMMENTS", "").lower() != "false"
+
+    def covers(self, where, what, rule=None):
+        """True when the finding at "path:line" is set aside; kept in self.done, or why not in self.refused"""
+        path, _, number = where.rpartition(":")
+        if not self.on or not number.isdigit():
+            return False
+        if path not in self.files:
+            self.files[path] = ({}, [])
+            try:
+                if os.path.getsize(path) <= MAX_BYTES:
+                    with open(path, encoding="utf-8", errors="replace") as f:
+                        text = f.read()
+                    if "vorwatch:ignore" in text:
+                        self.files[path] = (directives(text, os.path.splitext(path)[1].lower()), text.split("\n"))
+            except OSError:
+                pass
+        found, lines = self.files[path]
+        line = int(number)
+        if line not in found:
+            return False
+        only, reason = found[line]
+        if only and only != rule and "[rule %s]" % only not in what:
+            return False
+        # the comment line is looked at too: a reason must not carry a secret into the output
+        near = "\n".join(lines[max(0, line - 2):line])
+        if SECRETISH.search(what) or any(secret_line(x) for x in near.split("\n")):
+            self.refused.append("%s %s (a secret is never ignored by comment)" % (where, what))
+        elif len(reason) < 3:
+            self.refused.append("%s %s (the comment gives no reason)" % (where, what))
+        else:
+            self.done.append("%s %s (reason: %s)" % (where, what, re.sub(r"[\x00-\x1f\x7f]", " ", reason)[:120]))
+            return True
+        return False
+
+    def notes(self):
+        """lines for the output: a scan with ignored findings never looks simply clean"""
+        out = []
+        if self.done:
+            out.append("%d finding(s) ignored by comment" % len(self.done))
+            out += ["ignored: " + x for x in self.done[:50]]
+        out += ["ignore comment not honoured: " + x for x in self.refused[:50]]
+        return out
