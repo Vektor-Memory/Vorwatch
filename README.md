@@ -68,7 +68,7 @@ Opt-in commands, run when you ask:
 | `vorwatch reach` | says which vulnerable packages your code imports | reads imports; for Python and JavaScript also notes listed affected functions (none of 486 real npm and PyPI records checked listed any, so it rarely helps yet); no time limit of its own |
 | `vorwatch gobin` | module versions inside Go programs, checked against OSV.dev | |
 | `vorwatch userflow` | your own data-flow sources, sinks and sanitisers (Python, JavaScript/TypeScript, Go, Ruby, PHP) | not part of `ci` or `app` |
-| `vorwatch ticket-close` | closes library tickets whose finding is gone | mocks only, not tried on a live tracker |
+| `vorwatch ticket-close` | closes library tickets whose finding is gone | run on live GitHub Issues, and on Jira Cloud with made-up scan data |
 
 ## Languages
 
@@ -150,11 +150,11 @@ It finds common signs and known problems. It will miss things. It is not a penet
 **Tested only against mocks or stand-ins:**
 
 - the 106 extra cloud posture checks
-- Jira and GitHub Issues tickets, and closing them
 - registry sign-in
 
 **Not tried live, or only partly:**
 
+- tickets: created and closed on live GitHub Issues (test repository) and Jira Cloud (made-up scan data). Jira Data Center not tried
 - Slack and Telegram
 - AWS has connected, but several services were refused and are untested. Azure ran on an empty subscription only. The Google Cloud API connects, results unchecked. Hetzner and DigitalOcean not tried
 - Kubernetes: a local test cluster only
