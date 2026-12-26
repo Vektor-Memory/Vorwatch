@@ -16,7 +16,7 @@ It installs on Linux only. Say yes at the end of `install.sh` to record a baseli
 
 Run it as root. Without root it cannot read `/etc/shadow` or see other users' programs. If you use `install.sh --defaults` and then run it as root from cron, give root the config and data folder (`sudo chown -R root:root`), or the scheduled run skips them.
 
-After fixing something, run `sudo vorwatch check --now`: a plain check repeats the daily scans only once a day.
+After fixing something, run `sudo vorwatch check --now`: without `--now`, a check skips the daily scans already run that day.
 
 Needs Linux with bash, coreutils, `ss` (package iproute2), `ps` (procps), `curl`, cron (`crontab`) for scheduled checks, and `python3` for most checks. Optional, used if present: Docker, journald, fail2ban, `chkrootkit` or `rkhunter`, gitleaks, trivy, semgrep. More setup detail is in [docs/README.md](docs/README.md).
 
