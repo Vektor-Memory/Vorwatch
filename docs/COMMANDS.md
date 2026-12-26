@@ -217,3 +217,5 @@ None of these run in the scheduled check.
 - `renv.lock` is checked against OSV.dev. `cpanfile.snapshot` is checked against the CPAN Security Advisory database when the `cpan-advisories` service is on, or when `VORWATCH_CPANSA_FILE` names your own copy. `Podfile.lock` is read, but no free advisory source covers CocoaPods, so pods are listed as not checked.
 - `vorwatch triage import-vex` also reads OpenVEX.
 - `vorwatch userflow RECORDS.json FOLDER` adds your sources, sinks and sanitisers for Python, JavaScript/TypeScript, Go, Ruby and PHP. `vorwatch userflow check RECORDS.json` checks the file.
+- `vorwatch userflow test RECORDS.json` runs the marked examples in the file ([rule tests and propagators](RULES.md)).
+- A `vorwatch:ignore reason` comment sets aside one code finding in `app`, `rules run` and `userflow`. A reason is required and secrets are never ignored. Ignored findings are counted and listed; SARIF made from that output marks them as suppressed. `VORWATCH_IGNORE_COMMENTS=false` turns the comments off.
