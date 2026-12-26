@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""outside retest of 156b1e6: YAML 1.1 booleans, CPAN findings without OSV.dev, a long max-age, deep nesting. No network."""
+"""regression checks: YAML 1.1 booleans, CPAN findings without OSV.dev, a long max-age, deep nesting. No network."""
 import importlib.machinery
 import importlib.util
 import json

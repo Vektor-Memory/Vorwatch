@@ -102,9 +102,47 @@ class Module:
                 elif old in self.aliases:
                     self.aliases[new] = self.aliases[old]
 
+        self.tables, self.picks = dispatch_tables(tree)
+
     @property
     def triple(self):
         return self.imports, self.aliases, self.local
+
+
+MAX_DISPATCH = 12                       # functions followed for one call through a dictionary
+
+
+def dispatch_tables(tree):
+    """({name: [function names by key]}, {name: (table, key)}) for names given a value exactly once"""
+    bound, dicts, gets = {}, {}, []
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+            bound[n.id] = bound.get(n.id, 0) + 1
+        elif isinstance(n, ast.arg):
+            bound[n.arg] = bound.get(n.arg, 0) + 1
+        if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
+            if isinstance(n.value, ast.Dict):
+                dicts[n.targets[0].id] = n.value
+            else:
+                gets.append((n.targets[0].id, n.value))
+    tables = {name: d for name, d in dicts.items() if bound.get(name) == 1
+              and any(isinstance(v, (ast.Name, ast.Attribute)) for v in d.values)}
+    picks = {}
+    for name, value in gets:
+        got = subscripted(value)
+        if got and got[0] in tables and bound.get(name) == 1:
+            picks[name] = got
+    return tables, picks
+
+
+def subscripted(node):
+    """(name, key node) of  name[key]  or  name.get(key)"""
+    if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+        return node.value.id, node.slice
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get"
+            and isinstance(node.func.value, ast.Name) and len(node.args) == 1):
+        return node.func.value.id, node.args[0]
+    return None
 
 
 class Project:
@@ -221,6 +259,22 @@ def make_flow(cr, project):
                 outer = dict(outer, self=cr.Val(kind="object", items={}, cls=(self.mod, self.klass)))
                 return super().function(clone, outer)
             return super().function(node, outer)
+
+        def call(self, node, env):
+            got = subscripted(node.func)
+            if not got and isinstance(node.func, ast.Name):
+                got = self.mod.picks.get(node.func.id)
+            table = self.mod.tables.get(got[0]) if got else None
+            if table is None:
+                return super().call(node, env)
+            fixed = isinstance(got[1], ast.Constant)
+            chosen = [v for k, v in zip(table.keys, table.values) if isinstance(v, (ast.Name, ast.Attribute))
+                      and (not fixed or (isinstance(k, ast.Constant) and k.value == got[1].value))]
+            out = None
+            for func in chosen[:MAX_DISPATCH]:
+                made = super().call(ast.copy_location(ast.Call(func=func, args=node.args, keywords=node.keywords), node), env)
+                out = made if out is None else cr.merge(out, made)
+            return super().call(node, env) if out is None else out
 
         def ev(self, node, env):
             if isinstance(node, ast.Name) and node.id not in env and node.id in self.aliases and self.following < 3:

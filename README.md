@@ -163,6 +163,8 @@ Independent tests, with our own line-matching scorers, on earlier 0.17.0 code (2
 | CrossVul Go (6, too few to measure) | 0% | 0% |
 | CASTLE C250, hand-written C programs: recall | 18.0% | 22.7% |
 
+The OpenSSF row is from earlier code. A rerun on 2026-12-26 (commit c16aa80) flagged 7.8% on the exact line (18.3% with `--extra-tier`), and 9.6% (24.3%) within 5 lines.
+
 False alarms are common too. On CASTLE, 17 of 100 clean programs were flagged (22 with `--extra-tier`). Of the patched CrossVul files, 6.8% to 20.3% still had a finding (31.4% to 37.7% with `--extra-tier`); these were not checked by hand.
 
 For secrets: `vorwatch ci` also runs the second pass. Measured by running `vorwatch ci` on the whole data folder of Samsung CredData (commit 0d706cd) on 2026-12-25. Recall is the share of labelled secrets found; precision is the share of scored findings that are labelled secrets. By default it listed 33.3% at 97.3% precision over all repositories, and 34.7% at 93.2% on the half not used for development. Earlier 0.17.0 code listed 7.5% at 94.7% (that half: 12.9% at 91.7%); the gain is mostly findings in test, document and example files, now listed as LOW. With `--extra-tier`: 45.6% at 84.0% (that half: 45.7% at 88.3%). Folders more than 7 levels down are not read. Our own line-matching scorer; the data had been scored before, so this is not an independent test. The default build-failing level (`--fail-on HIGH`) is unchanged.

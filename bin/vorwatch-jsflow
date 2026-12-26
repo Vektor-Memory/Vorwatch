@@ -24,8 +24,9 @@ MAX_TOKENS = 120000
 REMOTE, PARAM, CLEAN = 2, 1, 0
 EXTRA_PER_FILE = 8
 MAX_WORK = 3000000          # tokens looked at in one file, so that no file can stall a scan
+MAX_DISPATCH = 12                       # functions followed for one call through an object or dictionary
 MAX_LINKED, MAX_LINK_DEPTH = 40, 3      # imported files read for one file, and how far calls are followed between them
-IMPORT = re.compile(r"""(?m)^[ \t]*(?:import\s+(?:type\s+)?(?P<what>[\w${}\s,*]+?)\s+from\s+|(?:export\s+)?(?:const|let|var)\s+(?P<name>\{[^}=]*\}|[\w$]+)\s*=\s*require\(\s*)['"](?P<path>\.{1,2}(?:/[^'"\n]*)?)['"]""")
+IMPORT = re.compile(r"""(?m)^[ \t]*(?:import\s+(?:type\s+)?(?P<what>[\w${}\s,*]+?)\s+from\s+|(?:export\s+)?(?:const|let|var)\s+(?P<name>\{[^}=]*\}|[\w$]+)\s*=\s*require\(\s*)['"](?P<path>[^'"\n]{1,200})['"]""")
 
 # ---------------------------------------------------------------- tokens
 
@@ -294,7 +295,7 @@ class Linked:
         return self.flows[path]
 
 
-REEXPORT = re.compile(r"""(?m)^[ \t]*(?:export\s*(?P<what>\*|\{[^}]*\})\s*from\s*|(?:module\.)?exports(?:\.(?P<as>[\w$]+))?\s*=\s*require\(\s*)['"](?P<path>\.{1,2}(?:/[^'"\n]*)?)['"](?:\s*\)\s*\.(?P<member>[\w$]+))?""")
+REEXPORT = re.compile(r"""(?m)^[ \t]*(?:export\s*(?P<what>\*|\{[^}]*\})\s*from\s*|(?:module\.)?exports(?:\.(?P<as>[\w$]+))?\s*=\s*require\(\s*)['"](?P<path>[^'"\n]{1,200})['"](?:\s*\)\s*\.(?P<member>[\w$]+))?""")
 EXPORTS = re.compile(r"(?m)^[ \t]*(?:export|module\.exports\s*=)\s*\{(?P<list>[^{}]*)\}(?![ \t]*from\b)")
 MAX_REEXPORT = 5                        # barrel files passed through to reach a definition
 
@@ -363,11 +364,83 @@ def find_export(flow, member, seen=None):
     return None
 
 
+JSONC = re.compile(r'''("(?:\\.|[^"\\\n])*")|//[^\n]*|/\*(?:[^*]|\*(?!/))*\*/|,(?=\s*[}\]])''')
+CONFIGS = {}                            # folder -> (base folder or None, paths, folder the paths start from)
+
+
+def read_config(path, depth=0):
+    """(baseUrl folder or None, paths, their folder) of a tsconfig or jsconfig, following a relative extends"""
+    try:
+        if depth > 3 or os.path.islink(path) or os.path.getsize(path) > 100000:
+            return None, {}, None
+        with open(path, encoding="utf-8-sig", errors="replace") as f:
+            data = json.loads(JSONC.sub(lambda m: m.group(1) or "", f.read()))
+        here = os.path.dirname(path)
+        base, paths, start = None, {}, None
+        parents = data.get("extends") or []
+        for parent in (parents if isinstance(parents, list) else [parents])[:3]:
+            if isinstance(parent, str) and parent.startswith("."):
+                parent = os.path.normpath(os.path.join(here, parent))
+                got = read_config(parent if parent.endswith(".json") else parent + ".json", depth + 1)
+                base, paths, start = got[0] or base, got[1] or paths, got[2] if got[1] else start
+        options = data.get("compilerOptions") or {}
+        if isinstance(options.get("baseUrl"), str):
+            base = os.path.normpath(os.path.join(here, options["baseUrl"]))
+        if isinstance(options.get("paths"), dict):
+            paths, start = options["paths"], here
+        return base, paths, start
+    except (OSError, ValueError, AttributeError, TypeError, RecursionError):
+        return None, {}, None
+
+
+def alias_config(folder):
+    """the settings of the nearest tsconfig.json or jsconfig.json above a folder"""
+    if folder not in CONFIGS:
+        at, got = folder, (None, {}, None)
+        for _ in range(8):
+            found = [p for p in (os.path.join(at, n) for n in ("tsconfig.json", "jsconfig.json")) if os.path.isfile(p)]
+            if found:
+                got = read_config(found[0])
+                break
+            if os.path.dirname(at) == at or os.path.exists(os.path.join(at, ".git")):
+                break
+            at = os.path.dirname(at)
+        CONFIGS[folder] = got
+    return CONFIGS[folder]
+
+
+def aliased(here, spec):
+    """the paths a bare import may stand for, by compilerOptions.paths and baseUrl"""
+    base, paths, start = alias_config(os.path.dirname(os.path.abspath(here)))
+    best, rest = None, ""
+    for pattern in list(paths)[:100]:
+        head, star, tail = pattern.partition("*")
+        if (spec.startswith(head) and spec.endswith(tail) and len(spec) >= len(head) + len(tail)) if star else spec == pattern:
+            if best is None or len(head) > len(best.partition("*")[0]):
+                best, rest = pattern, spec[len(head):len(spec) - len(tail)] if star else ""
+    if best is not None:
+        targets = paths[best] if isinstance(paths[best], list) else []
+        return [os.path.join(base or start, t.replace("*", rest)) for t in targets[:5] if isinstance(t, str) and t.count("..") <= 4]
+    return [os.path.join(base, spec)] if base else []
+
+
 def resolve_import(here, spec):
-    """the file a relative import names, or None"""
+    """the file a relative or aliased import names, or None"""
     if spec.count("..") > 4 or "node_modules" in spec:
         return None
-    base = os.path.normpath(os.path.join(os.path.dirname(here), spec))
+    if re.match(r"\.{1,2}(?:/|$)", spec):
+        return module_file(os.path.join(os.path.dirname(here), spec))
+    if spec.startswith(("/", "node:")):
+        return None
+    for base in aliased(here, spec):
+        path = None if "node_modules" in base else module_file(base)
+        if path:
+            return path
+    return None
+
+
+def module_file(base):
+    base = os.path.normpath(base)
     stem = base[:-3] if base.endswith(".js") else base
     for path in [base] + [stem + e for e in EXTS] + [os.path.join(base, "index" + e) for e in EXTS]:
         if path.endswith(EXTS) and os.path.isfile(path):
@@ -404,6 +477,7 @@ class Flow:
         self.ext = set()                # names built from something nothing here gives a value to
         self.tmpl = {}                  # name -> the fixed text it was built from
         self.objs = {}                  # name -> token range of the object literal it holds
+        self.picks = {}                 # name -> (object, key or None) for  f = handlers[key]
         self.kind = {}                  # name -> library object kind (vm, parser, page, ...)
         self.bound = bound_packages(text)
         self.imports = set(re.findall(r"""(?:require\(\s*|from\s+|import\s+)['"]([@\w./:-]+)['"]""", text))
@@ -770,6 +844,29 @@ class Flow:
         key = self.library(names)
         return SPECS.get(key, ()) if key else ()
 
+    def literal_key(self, bracket):
+        """the key in ['name'], or None when it is worked out while running"""
+        t = self.t[bracket + 1]
+        return t.v[1:-1] if t.k == "str" and self.m[bracket] == bracket + 2 else None
+
+    def targets(self, obj, key):
+        """the functions an object literal names, all of them when the key is not fixed"""
+        span, out = self.objs.get(obj), []
+        if not span or self.t is not self.main[0] or self.v(span[0]) != "{" or span[0] not in self.m:
+            return out
+        for p, q in self.split(span[0] + 1, self.m[span[0]]):
+            if p >= q or self.t[p].k not in ("id", "str"):
+                continue
+            label, at = self.t[p].v.strip("'\""), p
+            if self.v(p + 1) == ":":
+                at = p + 2
+            if at >= q or self.t[at].k != "id" or (key is not None and label != key):
+                continue
+            names, end = self.dotted(at, q)
+            if end == q and len(names) <= 2:
+                out.append(names)
+        return out[:MAX_DISPATCH]
+
     def chain(self, i, b, env):
         names, j = self.dotted(i, b)
         val = self.source(names, env)
@@ -777,12 +874,17 @@ class Flow:
             if self.v(j) == "(" and j in self.m:
                 close = self.m[j]
                 args = [NONE if x in self.by_start else self.value(x, y, env) for x, y in self.split(j + 1, close)]
-                val = self.call(names, args, val, env)
+                got = self.picked_at(names, j)
+                val = self.dispatch(got[0], args, env) if got else self.call(names, args, val, env)
                 if names[-1] in ("replace", "replaceAll") and val.level and self.t[j + 1].k == "re" and self.t[j + 1].v.startswith("/[^") and "g" in self.t[j + 1].v.rsplit("/", 1)[1]:
                     kept = self.t[j + 1].v[3:].split("]")[0]                # everything but these characters is removed
                     if not re.search(r"""[<>"'`;&|$\\ /]""", kept.replace("\\w", "").replace("\\-", "-").replace("\\.", ".").replace("\\s", " ")):
                         val = Val(val.level, val.safe | frozenset(CLEAN_FOR))
                 j = close + 1
+            elif self.v(j) == "[" and self.picked_at(names, j):
+                picked, opened = self.picked_at(names, j)
+                args = [NONE if x in self.by_start else self.value(x, y, env) for x, y in self.split(opened + 1, self.m[opened])]
+                val, j = self.dispatch(picked, args, env), self.m[opened] + 1
             elif self.v(j) == "[" and j in self.m:
                 key = self.value(j + 1, self.m[j], env)
                 if key.level and not val.level:            # fixed table looked up with input: the result is the table's
@@ -798,6 +900,30 @@ class Flow:
             else:
                 break
         return val, j
+
+    def picked_at(self, names, j):
+        """(functions, index of the call's bracket) for  H[key](  H.key(  and  f( after f = H[key]"""
+        if self.v(j) == "(" and j in self.m:
+            if len(names) == 1 and names[0] in self.picks:
+                found, opened = self.targets(*self.picks[names[0]]), j
+            elif len(names) == 2 and names[0] in self.objs:
+                found, opened = self.targets(names[0], names[1]), j
+            else:
+                return None
+        elif self.v(j) == "[" and j in self.m and len(names) == 1 and names[0] in self.objs:
+            opened = self.m[j] + 1
+            if self.v(opened) != "(" or opened not in self.m:
+                return None
+            found = self.targets(names[0], self.literal_key(j))
+        else:
+            return None
+        return (found, opened) if found else None
+
+    def dispatch(self, picked, args, env):
+        out = NONE
+        for names in picked:
+            out |= self.call(names, args, NONE, env)
+        return out
 
     def call(self, names, args, receiver, env):
         last = names[-1]
@@ -1147,6 +1273,9 @@ class Flow:
             self.tmpl[name] = ((self.tmpl.get(name, "") if op != "=" else "") + text)[:2000]
             if first == "{":
                 self.objs[name] = (rhs, end)
+            self.picks.pop(name, None)
+            if first in self.objs and self.v(rhs + 1) == "[" and self.m.get(rhs + 1) is not None and self.v(self.m[rhs + 1] + 1) in (";", "", "const", "let", "var"):
+                self.picks[name] = (first, self.literal_key(rhs + 1))
             if self.t[head].k == "id":
                 made, j = self.dotted(head, end)
                 if made[-1] == "URLSearchParams" or (made[-1] == "URL" and val.level):
@@ -1290,6 +1419,12 @@ class Flow:
             return
         if last == "href" and len(names) == 1 and self.v(j) == "=" and self.v(j + 1) == "{" and j + 1 in self.m:
             self.hit("xss", "href", self.value(j + 2, self.m[j + 1], env), line)
+            return
+        got = self.picked_at(names, j) if self.v(start - 1) not in (".", "new") else None
+        if got:
+            given = [NONE if x in self.by_start else self.value(x, y, env) for x, y in self.split(got[1] + 1, self.m[got[1]])]
+            if any(v.level == REMOTE for v in given):
+                self.dispatch(got[0], given, env)
             return
         if self.v(j) != "(" or j not in self.m:
             return

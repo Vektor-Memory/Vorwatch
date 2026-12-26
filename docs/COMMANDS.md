@@ -103,7 +103,7 @@ Entries that are gone are left out.
 | `vorwatch fleet [FILE]` | Ask each server in `/etc/vorwatch/fleet.conf` over SSH keys |
 | `vorwatch fleet pull FOLDER` | Fetch each listed server's report over SSH keys. To sign and limit the key, on the server use `authorized_keys`: `restrict,command="VORWATCH_FLEET_KEY_FILE=/etc/vorwatch/fleet.key vorwatch fleet export - --name web1"` |
 | `vorwatch fleet export OUTFILE [--name NAME]` | Write one server's findings to a file you move yourself |
-| `vorwatch fleet view FOLDER [--json]` | Read the exported files. Set `VORWATCH_FLEET_KEY_FILE` to sign and verify them |
+| `vorwatch fleet view FOLDER [--json]` | Read the exported files; each must be named `NAME.json`, matching its `--name`. Set `VORWATCH_FLEET_KEY_FILE` to sign and verify them |
 
 ## Model review of code (off until you turn it on)
 
@@ -156,7 +156,7 @@ vorwatch verify watch LIST.json
 |---|---|
 | `vorwatch cloud list [--json]` | Every outside service, its switch, what is sent |
 | `vorwatch cloud on SERVICE` / `off SERVICE` | Change one switch (needs write access to `/etc/vorwatch`) |
-| `vorwatch cloud offline on\|off` | Block or allow all outside calls |
+| `vorwatch cloud offline on\|off` | Block or allow all outside calls (needs write access to `/etc/vorwatch`) |
 | `vorwatch cloud ledger [--json]` | Calls that were recorded |
 | `vorwatch keycheck [--dry-run]` | Ask each found key's own provider whether it still works. Off until `cloud on key-check`; `--dry-run` sends nothing |
 | `vorwatch cloud cloudflare\|ct\|dns` | Check Cloudflare settings, certificate records, mail records |
