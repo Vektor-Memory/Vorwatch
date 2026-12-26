@@ -116,6 +116,17 @@ class Flow(unittest.TestCase):
         self.assertIn("whole repository", r.stdout)
         self.assertEqual(self.found(), {"old.py", "sub/new.py"}, r.stdout)
 
+    def test_gitlab_reports_hold_the_findings(self):
+        write(self.repo, "a.py", "k = '%s'\n" % AWS)
+        r = self.ci(self.repo, "--out", self.out)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        gl = self.report("gl-secret-detection-report.json")
+        self.assertEqual([(v["category"], v["location"]["file"]) for v in gl["vulnerabilities"]], [("secret_detection", "a.py")])
+        self.assertEqual((gl["scan"]["type"], gl["scan"]["status"]), ("secret_detection", "success"))
+        sarif = self.report("vorwatch.sarif")
+        self.assertEqual([x["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] for x in sarif["runs"][0]["results"]],
+                         ["a.py"])
+
     def test_private_key_over_lines(self):
         write(self.repo, "k.txt", KEY)
         self.ci(self.repo, "--out", self.out)

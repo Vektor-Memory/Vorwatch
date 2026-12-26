@@ -444,27 +444,30 @@ check_urgent_and_notify() {
   touch "$EMAIL_URGENT_STATE"
   # VORWATCH_URGENT_ALSO: comma separated pieces of alert text, e.g. "HARDENING-WATCH:,PROCESS-WATCH:"
   local URGENT_ALSO=() extra n=0
-  local IFS_OLD="$IFS"; IFS=','; for extra in ${VORWATCH_URGENT_ALSO:-}; do [ -n "$extra" ] && URGENT_ALSO+=("also$((n+=1))|$extra"); done; IFS="$IFS_OLD"
+  local IFS_OLD="$IFS"; IFS=','; for extra in ${VORWATCH_URGENT_ALSO:-}; do [ -n "$extra" ] && URGENT_ALSO+=("also$((n+=1))|F|$extra"); done; IFS="$IFS_OLD"
 
   local now to_send="" sent_cats=()
   now=$(date +%s)
 
   local pair cat pattern matched last_sent age_h
+  # each kind is matched where its own alert puts the words (mostly the start): a file name, user name or
+  # log text that merely contains them must not use up that kind's cooldown and so hold back the real alert
+  local how
   for pair in \
-    "blocklist_outbound|threat blocklist" \
-    "blocklist_ssh|KNOWN-BAD IP" \
-    "integrity|Critical file hash" \
-    "nginx_volume|High request volume" \
-    "nginx_scan|Path-scanning pattern" \
-    "rootkit|Rootkit scan" \
-    "kev|Known Exploited Vulnerabilities" \
-    "cert|CERT-WATCH:" \
-    "token|TOKEN-WATCH:" \
+    "blocklist_outbound|E|^Outbound connection to NEW IP [^ ]+ via process .* - this IP is on the public threat blocklist" \
+    "blocklist_ssh|E|^SSH attempt in the last hour from a KNOWN-BAD IP " \
+    "integrity|E|^Critical file hash" \
+    "nginx_volume|E|^High request volume" \
+    "nginx_scan|E|^Path-scanning pattern" \
+    "rootkit|E|^Rootkit scan" \
+    "kev|E|^[0-9]+ installed package CVE\(s\) are on CISA's Known Exploited Vulnerabilities|^LIB-VULN-WATCH: .* is on CISA's Known Exploited Vulnerabilities" \
+    "cert|E|^CERT-WATCH:" \
+    "token|E|^TOKEN-WATCH:" \
     ${URGENT_ALSO[@]+"${URGENT_ALSO[@]}"}
   do
     cat="${pair%%|*}"
-    pattern="${pair#*|}"
-    matched=$(echo "$RUN_ALERTS" | grep -F "$pattern" || true)
+    how="${pair#*|}"; pattern="${how#*|}"; how="${how%%|*}"
+    matched=$(printf '%s\n' "$RUN_ALERTS" | LC_ALL=C grep "-$how" -- "$pattern" || true)
     [ -n "$matched" ] || continue
 
     last_sent=$(grep "^$cat " "$EMAIL_URGENT_STATE" 2>/dev/null | tail -1 | awk '{print $2}')
@@ -932,10 +935,13 @@ check_exploit_foundry() {
 
 check_recent_auth_against_blocklist() {
   local recent_ips
-  recent_ips=$(sudo journalctl -u ssh --since "1 hour ago" 2>/dev/null | grep -oE 'from [0-9.]+' | awk '{print $2}' | sort -u)
+  # ssh.service on Debian and Ubuntu, sshd.service elsewhere; the address is the LAST "from ADDR port" on a line,
+  # because an earlier one can be part of a user name chosen by whoever connects
+  recent_ips=$(sudo journalctl -u ssh -u sshd --since "1 hour ago" 2>/dev/null | sed -nE 's/.* from ([0-9A-Fa-f.:]+) port [0-9]+.*/\1/p' | sort -u)
   while read -r ip; do
     [ -z "$ip" ] && continue
-    ip_in_blocklist "$ip" && ! ip_in_trusted "$ip" && alert "SSH attempt in the last hour from a KNOWN-BAD IP (public blocklist): $ip"
+    # the window is an hour and checks run every 15 minutes: one alert per address per day
+    ip_in_blocklist "$ip" && ! ip_in_trusted "$ip" && _once_per_day "knownbad-ssh $ip" && alert "SSH attempt in the last hour from a KNOWN-BAD IP (public blocklist): $ip"
   done <<< "$recent_ips"
 }
 
@@ -1342,7 +1348,7 @@ system_advisories() {
     if [ -z "$bin" ] || ! command -v python3 >/dev/null 2>&1; then
       printf 'ERR\tsystem packages were NOT checked: python3 or the vorwatch-libscan helper is missing\n'; return
     fi
-    python3 "$bin" --system > "$SYSADV" 2>&1 || printf 'ERR\tsystem packages were NOT checked: the scan failed\n' >> "$SYSADV"
+    _with_conf python3 "$bin" --system > "$SYSADV" 2>&1 || printf 'ERR\tsystem packages were NOT checked: the scan failed\n' >> "$SYSADV"
   fi
   cat "$SYSADV"
 }
@@ -1743,8 +1749,9 @@ scan_libraries() {
   [ -n "$bin" ] || { echo "ERR	the vorwatch-libscan helper is missing (expected next to vorwatch)"; return; }
   command -v python3 >/dev/null 2>&1 || { echo "ERR	python3 is not installed, so libraries cannot be scanned"; return; }
   local res rc
-  res=$(VORWATCH_DIR="$DIR" VORWATCH_CLOUD_CONF="$CLOUD_CONF" VORWATCH_LIB_CACHE="$DIR/osv-detail-cache.json" \
-    VORWATCH_OSV_DB="${VORWATCH_OSV_DB:-}" VORWATCH_OSV_MAX_AGE_DAYS="${VORWATCH_OSV_MAX_AGE_DAYS:-}" python3 "$bin" "$@" 2>&1); rc=$?
+  # _with_conf: the library settings of vorwatch.conf (VORWATCH_LIB_ROOTS, VORWATCH_LIB_DEPTH, ...) reach the helper too
+  res=$(VORWATCH_LIB_CACHE="$DIR/osv-detail-cache.json" \
+    VORWATCH_OSV_DB="${VORWATCH_OSV_DB:-}" VORWATCH_OSV_MAX_AGE_DAYS="${VORWATCH_OSV_MAX_AGE_DAYS:-}" _with_conf python3 "$bin" "$@" 2>&1); rc=$?
   printf '%s\n' "$res"
   [ "$rc" -eq 0 ] || printf 'ERR\tthe library scan exited with code %s\n' "$rc"
 }
@@ -1882,7 +1889,7 @@ scan_software() {
   [ -n "$bin" ] || { echo "ERR	the vorwatch-eolscan helper is missing (expected next to vorwatch)"; return; }
   command -v python3 >/dev/null 2>&1 || { echo "ERR	python3 is not installed, so software cannot be checked"; return; }
   local res rc
-  res=$(python3 "$bin" 2>&1); rc=$?
+  res=$(_with_conf python3 "$bin" 2>&1); rc=$?   # with the settings of vorwatch.conf (VORWATCH_EOL_EXTRA, ...)
   printf '%s\n' "$res"
   [ "$rc" -eq 0 ] || printf 'ERR\tthe software scan exited with code %s\n' "$rc"
 }
@@ -2563,7 +2570,8 @@ RULE_CHECKS="${VORWATCH_RULE_CHECKS:-true}"
 HIDDEN_CHECKS="${VORWATCH_HIDDEN_CHECKS:-true}"
 FIM_CHECKS="${VORWATCH_FIM_CHECKS:-true}"
 ATTACK_TAGS="${VORWATCH_ATTACK_TAGS:-true}"
-FIM_SKIP="${VORWATCH_FIM_SKIP:-/etc/(mtab|adjtime|ld\.so\.cache|resolv\.conf|\.pwd\.lock|\.updated|cni|letsencrypt/(csr|keys)/)|\.(swp|dpkg-old|dpkg-new|bak)}"
+# matched against the path alone; anchored, so /etc/profile.d/x.bak.sh or /etc/cnix/ is still watched
+FIM_SKIP="${VORWATCH_FIM_SKIP:-/etc/(mtab|adjtime|ld\.so\.cache|resolv\.conf|\.pwd\.lock|\.updated)$|/etc/(cni|letsencrypt/(csr|keys))/|\.(swp|dpkg-old|dpkg-new|bak)$}"
 WEBHOOK_LEVEL="${VORWATCH_WEBHOOK_LEVEL:-urgent}"   # urgent or all
 SYS_ROOT="${VORWATCH_SYS_ROOT:-}"   # tests only: read /etc, /proc and /var from another folder
 MEM_WARN_PCT="${VORWATCH_MEM_WARN_PCT:-90}"
@@ -2783,44 +2791,78 @@ _drop_own() {   # FILE-WATCH lines on stdin
 
 # the state to save when changes are left for a later check: those files keep their old entry, so they are found again
 _fim_hold_back() {   # <change lines> <old state file> <new list>
-  awk -F'\t' '
-    FILENAME == ARGV[1] { p = $0; if (match(p, /: \//)) p = substr(p, RSTART + 2); else sub(/^(added|removed) /, "", p); hold[p] = 1; next }
+  LC_ALL=C awk -F'\t' '
+    FILENAME == ARGV[1] { '"$_FIM_PATH"'; hold[p] = 1; next }
     FILENAME == ARGV[2] { if ($1 in hold) print; next }
     !($1 in hold)' <(printf '%s\n' "$1") "$2" <(printf '%s\n' "$3") | LC_ALL=C sort
 }
 
+# "mode owner:group size hash  path" for every file and link under a folder, one walk (sudo when it works).
+# A file that cannot be read still counts (hash "unreadable"), and so does one whose path is too long to open.
+# A link is kept with where it points, so enabling a service or pointing ld.so.preload somewhere is seen.
+_fim_list() {   # <folder>
+  local meta target p h
+  sudo -n find "$1" -xdev -type f -printf '%m %u:%g %s ' \( -exec sha256sum {} \; -o -printf 'unreadable  %p\n' \) 2>/dev/null
+  sudo -n find "$1" -xdev -type l -printf 'l%m %u:%g %s\0%l\0%p\0' 2>/dev/null |
+    while IFS= read -r -d '' meta && IFS= read -r -d '' target && IFS= read -r -d '' p; do
+      h=${target//%/%25}; h=${h// /%20}; h=${h//$'\t'/%09}; h=${h//$'\n'/%0A}; h="->$h"   # where it points, as one word
+      case "$p" in *\\*|*$'\n'*) p=${p//\\/\\\\}; p=${p//$'\n'/\\n}; h="\\$h" ;; esac
+      printf '%s %s  %s\n' "$meta" "$h" "$p"
+    done
+  # the walk stays on one file system (-xdev), so a file system mounted inside the folder is listed as itself
+  [ -r /proc/self/mountinfo ] && awk -v d="${1%/}/" 'index($5, d) == 1 { print "mount -:- 0 " $9 ":" $10 "  " $5 " (mount point)" }' /proc/self/mountinfo
+}
+
+_FIM_PATH='p = $0; if (match(p, /^changed( mode [^ ]+)?( owner [^ ]+)?( contents)?: /)) p = substr(p, RLENGTH + 1); else sub(/^(added|removed) /, "", p)'
+# change lines in order: the first <n> (account files) stay first, then those held back before, longest waiting first
+_fim_held_first() {   # <change lines> <held file> <n>
+  LC_ALL=C awk -F'\t' -v n="$3" '
+    FILENAME == ARGV[1] { age[$2] = $1; next }
+    { '"$_FIM_PATH"'; k = FNR <= n ? 0 : (p in age) ? 1 : 2; printf "%d\t%09d\t%09d\t%s\n", k, k == 1 ? 999999999 - age[p] : 0, FNR, $0 }' \
+    "$([ -f "$2" ] && echo "$2" || echo /dev/null)" <(printf '%s\n' "$1") | LC_ALL=C sort -t "$(printf '\t')" -k1,1n -k2,2n -k3,3n | cut -f4-
+}
+_fim_ages() {   # <held change lines> <held file>: "checks waited<TAB>path"
+  LC_ALL=C awk -F'\t' 'FILENAME == ARGV[1] { age[$2] = $1; next } { '"$_FIM_PATH"'; print age[p] + 1 "\t" p }' "$([ -f "$2" ] && echo "$2" || echo /dev/null)" <(printf '%s\n' "$1")
+}
+
 check_file_tree() {
   [ "$FIM_CHECKS" = "true" ] || return 0
-  local state="$DIR/fim-state.txt" now dirs d line all rest
+  local state="$DIR/fim-state.txt" held="$DIR/fim-held.txt" now dirs d line all="" rest=""
   local first='/etc/(passwd|shadow|group|gshadow|sudoers)(-|$|\.d/)|authorized_keys'
   local second='/etc/(ssh|pam\.d|cron|systemd|ld\.so)|/(s?bin)/'
   dirs="${VORWATCH_FIM_DIRS:-/etc /usr/local/bin /usr/local/sbin}"
+  # a state from before links and mount points were listed (0.17.0, no #links line): those are taken in quietly once
+  # byte matching (LC_ALL=C): in a UTF-8 locale grep drops a line that is not valid UTF-8, so such a name went unseen
   now=$(for d in $dirs; do
       [ -d "$SYS_ROOT$d" ] || continue
-      sudo -n find "$SYS_ROOT$d" -xdev -type f -printf '%m %u:%g %s ' -exec sha256sum {} \; 2>/dev/null ||
-        find "$SYS_ROOT$d" -xdev -type f -readable -printf '%m %u:%g %s ' -exec sha256sum {} \; 2>/dev/null
-    done | awk 'match($0, / [ *]/) { p = substr($0, RSTART + 2); n = split(substr($0, 1, RSTART - 1), f, " "); gsub(/\t/, "\\\\t", p)
-              if (n >= 4) print p "\t" f[n-3] " " f[n-2] " " f[n-1] " " substr(f[n],1,16) }' | grep -vE "$FIM_SKIP" | LC_ALL=C sort)
+      _fim_list "$SYS_ROOT$d"
+    done | LC_ALL=C awk 'match($0, / [ *]/) { p = substr($0, RSTART + 2); n = split(substr($0, 1, RSTART - 1), f, " "); gsub(/\t/, "\\\\t", p)
+              if (n >= 4) print p "\t" f[n-3] " " f[n-2] " " f[n-1] " " (f[n] ~ /^\\?->/ ? f[n] : substr(f[n],1,16)) }' | FIM_RE="$FIM_SKIP" LC_ALL=C awk -F'\t' '$1 !~ ENVIRON["FIM_RE"]' | LC_ALL=C sort)
   [ -n "$now" ] || return 0
+  now=$(printf '#links\t1\n%s' "$now")   # marks a state that lists links
   if [ -f "$state" ]; then
-    all=$(awk -F'\t' '
+    all=$(LC_ALL=C awk -F'\t' '
       NR==FNR {old[$1]=$2; next}
-      { if (!($1 in old)) print "added " $1
+      $1 == "#links" { seen[$1]=1; next }
+      { if (!($1 in old)) { if (("#links" in old) || $2 !~ /^(l|mount )/) print "added " $1 }
         else if (old[$1]!=$2) { split(old[$1],o," "); split($2,n," "); w=""; if (o[1]!=n[1]) w=w " mode " o[1] "->" n[1]; if (o[2]!=n[2]) w=w " owner " o[2] "->" n[2]; if (o[4]!=n[4]) w=w " contents"; print "changed" w ": " $1 }
         seen[$1]=1 }
       END {for (p in old) if (!(p in seen)) print "removed " p}' "$state" <(printf '%s\n' "$now") | _drop_own)
     if [ -n "$all" ]; then
       # account and sign-in files first, then other sensitive ones, so that the limit of 50 cannot push them out
-      all=$( { grep -E "$first" <<< "$all"; grep -vE "$first" <<< "$all" | grep -E "$second"; grep -vE "$first|$second" <<< "$all"; } )
+      all=$( { LC_ALL=C grep -E "$first" <<< "$all"; LC_ALL=C grep -vE "$first" <<< "$all" | LC_ALL=C grep -E "$second"; LC_ALL=C grep -vE "$first|$second" <<< "$all"; } )
+      # then what earlier checks held back, oldest first: new changes every check cannot keep pushing one out
+      all=$(_fim_held_first "$all" "$held" "$(LC_ALL=C grep -cE "$first" <<< "$all")")
       while IFS= read -r line; do [ -n "$line" ] && alert "FILE-WATCH: $line"; done < <(head -n 50 <<< "$all")
       rest=$(tail -n +51 <<< "$all")
       if [ -n "$rest" ]; then
-        alert "FILE-WATCH: $(grep -c . <<< "$rest") more changed files, listed on the next checks"
+        alert "FILE-WATCH: $(LC_ALL=C grep -c . <<< "$rest") more changed files, listed on the next checks"
         now=$(_fim_hold_back "$rest" "$state" "$now")
       fi
     fi
   fi
-  _save_state "$state" "$now"
+  _save_state "$state" "$now" || return 0
+  if [ -n "$rest" ]; then _save_state "$held" "$(_fim_ages "$rest" "$held")"; else rm -f "$held"; fi
 }
 
 _hostaudit() {   # harden or logs: the helper only reads
@@ -2831,8 +2873,15 @@ _hostaudit() {   # harden or logs: the helper only reads
 
 check_host_logs() {
   [ "${VORWATCH_LOG_RULES:-true}" = "true" ] || return 0
-  local state="$DIR/once-hostlogs.txt" found new held=""
-  found=$(_hostaudit logs)
+  local state="$DIR/once-hostlogs.txt" found rc new held=""
+  found=$(_hostaudit logs); rc=$?
+  # nothing readable (no text log and no journal, or a log only root may read): say so once, not every run
+  if [ "$rc" = 3 ]; then
+    _alert_once hostlogs-unread "unread" "LOG-WATCH: no sign-in log could be read (/var/log/auth.log, /var/log/secure or the journal), so SSH, sudo and account log rules are not running. Run the checks as root, or give this account read access to the log."
+    return 0
+  fi
+  [ "$rc" = 0 ] || return 0   # the helper failed: keep the old state, so nothing is reported twice later
+  _alert_once hostlogs-unread "" ""
   [ -n "$found" ] || { rm -f "$state"; return 0; }
   new=$(LC_ALL=C comm -23 <(LC_ALL=C sort <<< "$found") <(LC_ALL=C sort "$state" 2>/dev/null))
   if [ -n "$new" ]; then
@@ -4252,7 +4301,6 @@ case "${1:-help}" in
   cloud)     shift; cmd_outside "$@" ;;
   ai-scan)   shift; cmd_helper vorwatch-aiscan "$@" ;;
   keycheck)  shift; cmd_helper vorwatch-keycheck "$@" ;;
-  hostaudit) shift; cmd_helper vorwatch-hostaudit "$@" ;;
   history)   shift; cmd_helper vorwatch-cvehistory show "$DIR" "$@" ;;
   fix)       shift; cmd_helper vorwatch-cvehistory fix "$DIR" "$@" ;;
   vex)       shift; cmd_helper vorwatch-cvehistory vex "$DIR" "$@" ;;
@@ -4279,7 +4327,7 @@ case "${1:-help}" in
   image)     shift; if [ "${1:-}" = "--pull" ]; then shift; _checked vorwatch-pull "$@"; else _checked vorwatch-ociscan "$@"; fi ;;
   verify)    shift; case "${1:-}" in image|release) cmd_helper vorwatch-sigverify "$@" ;; *) cmd_helper vorwatch-verify "$@" ;; esac ;;
   iam)       shift; _checked vorwatch-iam "$@" ;;
-  k8s)       shift; _checked vorwatch-k8s "$@" ;;
+  k8s)       shift; VORWATCH_K8S_BASIC=true _checked vorwatch-k8s "$@" ;;   # run alone: also the pod rules posture leaves to confscan
   runtime)   shift; _checked vorwatch-runtime "$@" ;;
   tracee)    shift; _checked vorwatch-tracee "$@" ;;
   onboard)   shift; cmd_helper vorwatch-onboard "$@" ;;

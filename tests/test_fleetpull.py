@@ -49,6 +49,46 @@ class Pull(unittest.TestCase):
         os.symlink(out, os.path.join(d, "link"))
         r = subprocess.run(["bash", WEB, "fleet", "pull", os.path.join(d, "link") + "/"], env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 2, r.stderr)
+        # "link/." and "link//" name the same link
+        for form in ("link/.", "link//", "link/./"):
+            r = subprocess.run(["bash", WEB, "fleet", "pull", form], env=env, cwd=d, capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 2, form + r.stderr)
+
+    def test_hostile_failed_and_slow(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        with open(os.path.join(d, "ssh"), "w", newline="\n") as f:
+            f.write(SSH.replace('''printf '{"body": {"server": "%s"}}' "$name"''',
+                                'case "$target" in *@inf) printf \'{"body":{"format":1,"server":"%s","time":1e999,"sources":{}}}\' "$name"; exit 0 ;;\n'
+                                '  *@slow) sleep 30; exit 0 ;; esac\n'
+                                'printf \'{"body": {"format": 1, "server": "%s", "time": %s, "sources": {}}}\' "$name" "$(date +%s)"'))
+        os.chmod(os.path.join(d, "ssh"), 0o755)
+        conf, out = os.path.join(d, "fleet.conf"), os.path.join(d, "out")
+        with open(conf, "w", newline="\n") as f:
+            f.write("web1 u@up\ninf u@inf\nnew u@down\nslow u@slow\n")
+        env = dict(os.environ, PATH=d + os.pathsep + os.environ["PATH"], VORWATCH_FLEET=conf, VORWATCH_FLEET_TIMEOUT="3")
+        r = subprocess.run(["bash", WEB, "fleet", "pull", out], env=env, capture_output=True, text=True, timeout=25)
+        self.assertIn("slow: not collected", r.stderr)          # a host that never answers is cut at the limit
+        view = os.path.join(ROOT, "bin", "vorwatch-fleetview")
+        r = subprocess.run([sys.executable, "-I", view, "view", out, "--json"], capture_output=True, text=True, timeout=60)
+        self.assertNotIn("Traceback", r.stderr)
+        rows = {x["server"]: x for x in json.loads(r.stdout)}
+        self.assertTrue(rows["inf"]["problem"])                  # a hostile time does not stop the view
+        self.assertEqual(rows["web1"]["problem"], "")
+        self.assertIn("never collected", rows["new"]["problem"])
+        self.assertEqual(r.returncode, 1)
+        # web1 worked, then fails: its old report is no longer shown as current
+        with open(conf, "w", newline="\n") as f:
+            f.write("web1 u@down\n")
+        subprocess.run(["bash", WEB, "fleet", "pull", out], env=env, capture_output=True, text=True, timeout=60)
+        r = subprocess.run([sys.executable, "-I", view, "view", out, "--json"], capture_output=True, text=True, timeout=60)
+        self.assertIn("not current", {x["server"]: x for x in json.loads(r.stdout)}["web1"]["problem"])
+        # and once it answers again, the mark goes
+        with open(conf, "w", newline="\n") as f:
+            f.write("web1 u@up\n")
+        subprocess.run(["bash", WEB, "fleet", "pull", out], env=env, capture_output=True, text=True, timeout=60)
+        r = subprocess.run([sys.executable, "-I", view, "view", out, "--json"], capture_output=True, text=True, timeout=60)
+        self.assertEqual({x["server"]: x for x in json.loads(r.stdout)}["web1"]["problem"], "")
 
     def test_hostile_and_failed(self):
         d = tempfile.mkdtemp()

@@ -43,6 +43,7 @@ Entries that are gone are left out.
 |---|---|
 | `vorwatch app [--new] [--extra-tier]` | What in your apps can be reached here, and how to fix it. `--new` shows changes only |
 | `vorwatch libs` | Check lockfiles and installed libraries against OSV.dev |
+| `vorwatch libs --sbom FILE` | Check the packages of a CycloneDX JSON file against OSV.dev |
 | `vorwatch fix-plan` | Print the lowest safe version and the command for each vulnerable library; runs nothing |
 | `vorwatch software` | Check installed tools and Docker images against end-of-life dates |
 | `vorwatch posture` | Server and container config, CI and git, risky dependencies, your sites, attack paths, a second secret pass, image and download integrity, and any cloud checks you switched on. Name-and-value secret guesses are in the extra tier (`vorwatch report --extra-tier`) |
@@ -61,7 +62,7 @@ Entries that are gone are left out.
 |---|---|
 | `vorwatch iam` | Users, sudo rules, SSH keys, powerful groups |
 | `vorwatch iam cloud FILE.json...` | Read exported cloud IAM files. Nothing is called |
-| `vorwatch k8s files` / `vorwatch k8s live` | Check manifests and Terraform, or a cluster through your `kubectl` |
+| `vorwatch k8s files [FOLDER...]` / `vorwatch k8s live` | Check manifests, Terraform and Dockerfiles (in FOLDER, else the configured folders), or a cluster through your `kubectl` |
 | `vorwatch rules test FILE.json` / `vorwatch rules run FILE.json FOLDER` | [Your own code rules](RULES.md): test them, then run them |
 | `vorwatch tracee [LOG]` | Detections in the event log of Aqua Tracee, if you installed and run it ([setup](TRACEE.md)) |
 | `vorwatch runtime [SCAN...]` | Which programs listen, run as root, or run from deleted or temporary files |
@@ -76,32 +77,32 @@ Entries that are gone are left out.
 | `vorwatch triage [SCAN...] [--json] [--top N] [--fail-on SEV]` | One ranked list. With no file, uses the latest results |
 | `vorwatch triage ignore ID --days N --reason "why"` | Set a finding aside for a time |
 | `vorwatch triage false-alarm ID --reason "why" [--report FILE]` | Mark a false alarm. With `--report`, also write a redacted file you can send yourself. Nothing is uploaded |
-| `vorwatch triage decide ID PACKAGE STATE [--version V] [--justification J] --detail TEXT [--expires YYYY-MM-DD]` | Record a judgement (`not_affected`, `false_positive`, `resolved`, `accepted`, `in_triage`, `exploitable`). `not_affected` needs `--justification` (run it without one to see the choices) |
+| `vorwatch triage decide ID ECOSYSTEM:NAME STATE [--version V] [--justification J] --detail TEXT [--expires YYYY-MM-DD]` | Record a judgement (`not_affected`, `false_positive`, `resolved`, `accepted`, `in_triage`, `exploitable`). The package is written as in `vorwatch history`, such as `npm:lodash` or `PyPI:flask`. `not_affected` needs `--justification` (run it without one to see the choices); `accepted` needs `--expires`, at most a year ahead |
 | `vorwatch triage import-vex VEX.cdx.json` | Import VEX decisions |
 | `vorwatch confirm [SCAN...] [--yes]` | Does a finding's address answer? Listed loopback sites only; `--yes` makes the requests |
-| `vorwatch opinion FILE [--number N] [--out F] [--dry-run]` | Your model's second opinion and patch, to a new file, never applied |
+| `vorwatch opinion FILE [--number N] [--out F] [--dry-run]` | Your model's second opinion and patch, to a new file, never applied. Off until `vorwatch cloud on ai` (and `ai-remote` for a model on another machine); `--dry-run` prints what would be sent |
 | `vorwatch evidence [SCAN...] [--format text\|md\|html] [--out F]` | Evidence report: summary, actions, findings, what was not checked, accepted risks |
 | `vorwatch evidence bundle [--out NEW_FOLDER] [--no-sbom]` | Action plan CSV (POA&M style), vulnerability handling log, SBOM, incident report template and a CIS, PCI DSS, CRA and DORA topic map. Helps gather evidence; shows no compliance. Exit 2 when something was not checked |
 | `vorwatch attest ARTIFACT [--source FOLDER] [--builder ID] [--build-type URI] [--out F] [--sign --key K]` | in-toto statement with SLSA provenance fields, written after the build (claims no SLSA level). Signed only with your installed cosign and your key, with no transparency-log upload |
 | `vorwatch slim [--all] [--json]` | Debian and Ubuntu: installed packages nothing depends on and no process uses. Suggestions only; nothing is removed. Run with sudo to see every process |
 | `vorwatch schedule add\|list\|test\|pause\|resume\|remove\|next` | Send the report daily, weekly, monthly, quarterly or by cron: email, Slack, Telegram, webhook or a folder |
 | `vorwatch import-strix RESULTS [--out F]` | Read Strix results as Vorwatch findings |
-| `vorwatch sbom [--out FILE] [--licences licences.txt] [--format cyclonedx\|spdx] [--image IMAGE.tar]` | CycloneDX 1.5 or SPDX 2.3 bill of materials and licences, of this machine or of a saved image. An installed Trivy adds the packages and licences it sees, marked as its own. `libs` and `image` also take its advisories, only from a database Trivy already has |
+| `vorwatch sbom [--out FILE] [--licences FILE] [--format cyclonedx\|spdx] [--image IMAGE.tar] [--online]` | CycloneDX 1.5 or SPDX 2.3 bill of materials and licences, of this machine or of a saved image. Both files are written over; the licence list goes to `licences.txt` beside the SBOM unless `--licences` names one. `--online` looks up missing licences (switch `licences`). An installed Trivy adds the packages and licences it sees, marked as its own. `libs` and `image` also take its advisories, only from a database Trivy already has |
 | `vorwatch sarif FILE... [--base FOLDER] [--fail-on HIGH\|MEDIUM\|LOW]` | Convert findings to SARIF (writes to standard output) |
 | `vorwatch pr-comment FILE.sarif [--changed FILE] [--max N]` | Print pull-request comment text from SARIF. Posts nothing |
 | `vorwatch export json [FILE...]` / `vorwatch export syslog [FILE...]` | JSON lines, or send to syslog |
-| `vorwatch html [FILE] [--range R]` | One web page of the report. `FILE` is the output (default `vorwatch-report.html`) and is written over |
+| `vorwatch html [FILE] [--range R]` | One web page of the report (default range `24h`, unlike `report`). `FILE` is the output (default `vorwatch-report.html`) and is written over |
 | `vorwatch inventory add SERVER sbom.cdx.json` | Store a server's SBOM |
 | `vorwatch inventory where NAME [--below V\|--version V]` | Where a library is used |
 | `vorwatch inventory policy RULES.json` | Check your own package rules |
-| `vorwatch inventory trend record SERVER FINDINGS` / `trend show [SERVER]` | Progress over time |
+| `vorwatch inventory trend record SERVER LIBS_FINDINGS` / `trend show [SERVER]` | Progress over time. `LIBS_FINDINGS` is a library scan, such as `libs-findings.txt` in the data folder; other scans are refused |
 
 ## Several servers
 
 | Command | What it does |
 |---|---|
 | `vorwatch fleet [FILE]` | Ask each server in `/etc/vorwatch/fleet.conf` over SSH keys |
-| `vorwatch fleet pull FOLDER` | Fetch each listed server's report over SSH keys; each server is given 300 seconds (`VORWATCH_FLEET_TIMEOUT`, needs the `timeout` command). To sign and limit the key, on the server use `authorized_keys`: `restrict,command="VORWATCH_FLEET_KEY_FILE=/etc/vorwatch/fleet.key vorwatch fleet export - --name web1"` |
+| `vorwatch fleet pull FOLDER` | Fetch each listed server's report over SSH keys. Each server gets `VORWATCH_FLEET_TIMEOUT` seconds (300); one that fails is shown by `fleet view` as not current. To sign and limit the key, on the server use `authorized_keys`: `restrict,command="VORWATCH_FLEET_KEY_FILE=/etc/vorwatch/fleet.key vorwatch fleet export - --name web1"` |
 | `vorwatch fleet export OUTFILE [--name NAME]` | Write one server's findings to a file you move yourself |
 | `vorwatch fleet view FOLDER [--json]` | Read the exported files; each must be named `NAME.json`, matching its `--name`. Set `VORWATCH_FLEET_KEY_FILE` to sign and verify them |
 

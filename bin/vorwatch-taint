@@ -114,25 +114,48 @@ MAX_DISPATCH = 12                       # functions followed for one call throug
 
 def dispatch_tables(tree):
     """({name: [function names by key]}, {name: (table, key)}) for names given a value exactly once"""
-    bound, dicts, gets = {}, {}, []
+    bound, dicts, gets, added = {}, {}, [], []
     for n in ast.walk(tree):
         if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
             bound[n.id] = bound.get(n.id, 0) + 1
         elif isinstance(n, ast.arg):
             bound[n.arg] = bound.get(n.arg, 0) + 1
         if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
-            if isinstance(n.value, ast.Dict):
-                dicts[n.targets[0].id] = n.value
+            pairs = dict_pairs(n.value)
+            if pairs is not None:
+                dicts[n.targets[0].id] = pairs
             else:
                 gets.append((n.targets[0].id, n.value))
+        elif isinstance(n, ast.Assign) and len(n.targets) == 1 and subscripted(n.targets[0]):     # H['k'] = f
+            added.append((n.targets[0].value.id, [(n.targets[0].slice, n.value)]))
+        elif (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name)
+              and n.func.attr in ("update", "setdefault")):                                    # H.update(k=f)
+            pairs = dict_pairs(n.args[0]) if n.func.attr == "update" and len(n.args) == 1 else None
+            if n.func.attr == "setdefault" and len(n.args) == 2:
+                pairs = [(n.args[0], n.args[1])]
+            pairs = (pairs or []) + [(ast.Constant(k.arg), k.value) for k in n.keywords if k.arg]
+            added.append((n.func.value.id, pairs))
+    for name, pairs in added:                       # a table changed after it was made keeps every value it was given
+        if name in dicts:
+            dicts[name] = dicts[name] + pairs
     tables = {name: d for name, d in dicts.items() if bound.get(name) == 1
-              and any(isinstance(v, (ast.Name, ast.Attribute)) for v in d.values)}
+              and any(isinstance(v, (ast.Name, ast.Attribute)) for _, v in d)}
     picks = {}
     for name, value in gets:
         got = subscripted(value)
         if got and got[0] in tables and bound.get(name) == 1:
             picks[name] = got
     return tables, picks
+
+
+def dict_pairs(node):
+    """[(key node, value node)] of  {k: f}  or  dict(k=f), else None"""
+    if isinstance(node, ast.Dict):
+        return [(k, v) for k, v in zip(node.keys, node.values) if k is not None]
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "dict" and not node.args
+            and node.keywords and all(k.arg for k in node.keywords)):
+        return [(ast.Constant(k.arg), k.value) for k in node.keywords]
+    return None
 
 
 def subscripted(node):
@@ -268,7 +291,7 @@ def make_flow(cr, project):
             if table is None:
                 return super().call(node, env)
             fixed = isinstance(got[1], ast.Constant)
-            chosen = [v for k, v in zip(table.keys, table.values) if isinstance(v, (ast.Name, ast.Attribute))
+            chosen = [v for k, v in table if isinstance(v, (ast.Name, ast.Attribute))
                       and (not fixed or (isinstance(k, ast.Constant) and k.value == got[1].value))]
             out = None
             for func in chosen[:MAX_DISPATCH]:
@@ -548,8 +571,35 @@ def mask(text):
     return "".join(out)
 
 
+_BRACKETS = {}
+BRACKET = re.compile(r"[()\[\]{},]")
+
+
+def _brackets(code):
+    """(closing position of each bracket, top-level comma positions inside each bracket), read once per text:
+    reading on from every bracket of a long unclosed run took minutes for a small file"""
+    got = _BRACKETS.get(code)
+    if got is None:
+        if len(_BRACKETS) > 16:
+            _BRACKETS.clear()
+        close, commas, stack = {}, {}, []
+        for m in BRACKET.finditer(code):
+            c, j = m.group(), m.start()
+            if c in "([{":
+                stack.append(j)
+            elif c == ",":
+                if stack:
+                    commas.setdefault(stack[-1], []).append(j)
+            elif stack:
+                close[stack.pop()] = j
+        got = _BRACKETS[code] = (close, commas)
+    return got
+
+
 def close_of(code, i):
     """position of the bracket closing the one at i"""
+    if code[i:i + 1] in ("(", "[", "{"):
+        return _brackets(code)[0].get(i, len(code) - 1)
     depth = 0
     for j in range(i, len(code)):
         if code[j] in "([{":
@@ -563,6 +613,16 @@ def close_of(code, i):
 
 def split_top(code, a, b):
     """spans of the comma separated parts of code[a:b]"""
+    if a > 0 and code[a - 1:a] in ("(", "[", "{") and b == close_of(code, a - 1):
+        parts, start = [], a
+        for j in _brackets(code)[1].get(a - 1, ()):
+            if j >= b:
+                break
+            parts.append((start, j))
+            start = j + 1
+        if code[start:b].strip():
+            parts.append((start, b))
+        return parts
     parts, depth, start = [], 0, a
     for j in range(a, b):
         if code[j] in "([{":
@@ -582,7 +642,7 @@ HEADS = re.compile(
     r"(?:\bfunction\s*\*?\s*(?P<fn>%(i)s)\s*(?=\())"
     r"|(?:(?:\b(?:const|let|var)\s+|\b(?:this|exports|module\.exports)\.)(?P<va>%(i)s)\s*(?::[^=\n]+)?=\s*(?:async\s+)?(?:function\b\s*(?:%(i)s\s*)?)?(?=\(|%(i)s\s*=>))"
     r"|(?:\bmodule\.exports\s*=\s*(?:async\s+)?(?:function\b\s*)?(?=\())"
-    r"|(?:^[ \t]*(?:(?:public|private|protected|static|async)\s+)*(?P<me>(?!(?:if|for|while|switch|catch|function)\b)%(i)s)\s*(?=\([^()]*\)\s*(?::\s*[\w<>\[\] |]+)?\{))" % {"i": ID},
+    r"|(?:^[ \t]*(?:(?:public|private|protected|static|async)\s+)*(?P<me>(?!(?:if|for|while|switch|catch|function)\b)%(i)s)\s*(?=\([^()]*\)\s*(?::\s*[\w<>\[\]|][\w<>\[\] |]*)?\{))" % {"i": ID},
     re.M)
 
 
@@ -682,7 +742,7 @@ def body_of(script, a, b, names=()):
     return "".join(code)
 
 
-ASSIGN = re.compile(r"(?:\b(?:const|let|var)\s+)?(\{[^{}=;]*\}|\[[^\[\]=;]*\]|(?<![\w$.])%s)\s*(?::\s*[\w<>\[\] |]+)?(?<![=!<>+\-*/])\+?=(?![=>])\s*([^\n;]*)" % ID)
+ASSIGN = re.compile(r"(?:\b(?:const|let|var)\s+)?(\{[^{}=;]*\}|\[[^\[\]=;]*\]|(?<![\w$.])%s)\s*(?::\s*[\w<>\[\]|][\w<>\[\] |]*)?(?<![=!<>+\-*/])\+?=(?![=>])\s*([^\n;]*)" % ID)   # type starts with no space: a long run of spaces was quadratic
 
 
 def tainted_in(code, start, request):
@@ -717,6 +777,7 @@ def direct_sinks(script, a, code, names, request):
             if not parts:
                 continue
             x, y = parts[0]
+            y = min(y, x + 6000)     # an argument longer than this is read in part
             first, raw = code[x:y], script.text[a + x:a + y]
             if how == "built" and not re.search(r"\$\{|['\"`]\s*\+|\+\s*['\"`]", raw) and not re.fullmatch(r"\s*%s\s*" % ID, first):
                 continue
