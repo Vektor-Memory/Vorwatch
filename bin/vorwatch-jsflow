@@ -257,6 +257,19 @@ class Spent(Exception):
     pass
 
 
+EACH = {"then", "forEach", "map", "flatMap", "filter", "find"}
+VERBS = {"GET", "POST", "PUT", "PATCH", "DELETE"}
+
+
+class Name(str):
+    """a name bound by a destructured parameter; key is the property it comes from"""
+
+    def __new__(cls, name, key):
+        out = str.__new__(cls, name)
+        out.key = key
+        return out
+
+
 class Val:
     """level, and the sink kinds this value has already been made safe for"""
     __slots__ = ("level", "safe")
@@ -395,6 +408,47 @@ def find_export(flow, member, seen=None):
     return None
 
 
+NS_EXPORT = re.compile(r"""(?m)^[ \t]*export\s*\*\s*as\s+([\w$]+)\s+from\s*['"]([^'"\n]{1,200})['"]""")
+NS_IMPORT = re.compile(r"""(?m)^[ \t]*import\s*\*\s*as\s+([\w$]+)\s+from\s*['"]([^'"\n]{1,200})['"]""")
+
+
+def find_space(flow, name, seen=None):
+    """the file behind `name` when a file exports it as a whole module (export * as name), else None"""
+    seen = set() if seen is None else seen
+    if flow is None or (flow.path, name) in seen or len(seen) > MAX_REEXPORT:
+        return None
+    seen.add((flow.path, name))
+    text = re.sub(r"(?ms)^[ \t]*/\*.*?(?:\*/|\Z)", "", flow.text)
+
+    def resolve(path):
+        return resolve_import(flow.path, path, flow.linked.root)
+
+    for m in NS_EXPORT.finditer(text):
+        if m.group(1) == name:
+            return resolve(m.group(2))
+    spaces = {m.group(1): m.group(2) for m in NS_IMPORT.finditer(text)}
+    for m in EXPORTS.finditer(text):                                 # import * as a ... export { a as name }
+        for part in m.group("list").split(","):
+            words = re.findall(r"[\w$]+", part)
+            if words and words[-1] == name and words[0] in spaces:
+                return resolve(spaces[words[0]])
+    for m in REEXPORT.finditer(text):
+        what = m.group("what")
+        if not what:
+            continue
+        target = resolve(m.group("path"))
+        if what == "*":
+            found = find_space(flow.linked.flow(target), name, seen) if target else None
+            if found:
+                return found
+            continue
+        for part in what[1:-1].split(","):
+            words = part.split()
+            if words and words[-1] == name and target:
+                return find_space(flow.linked.flow(target), words[0], seen)
+    return None
+
+
 JSONC = re.compile(r'''("(?:\\.|[^"\\\n])*")|//[^\n]*|/\*[\s\S]*?(?:\*/|\Z)|,(?=\s*[}\]])''')
 CONFIGS = {}                            # (folder, root) -> (base folder or None, paths, folder the paths start from)
 
@@ -485,6 +539,9 @@ def module_file(base):
 
 class Flow:
     def __init__(self, text, path="", linked=None):
+        self.gave = {}                                   # callback start -> what it returned
+        self.heads, self.starts = {}, {}                 # body start <-> first token of the parameter list
+        self.actions = bool(re.match(r"""\s*['"]use server['"]""", text))
         self.linked, self.shared = linked, {}
         self.links = {}                 # local name -> (file, member or None for the module itself)
         if linked is not None:
@@ -579,6 +636,44 @@ class Flow:
             out.append((start, b))
         return out
 
+    def pattern(self, o, depth=0):
+        """[(name bound, key at the top of the pattern)] for the destructuring that opens at o"""
+        out = []
+        for p, q in self.split(o + 1, self.m[o]):
+            key = next((t.v for t in self.t[p:q] if t.k == "id"), None)
+            j = p + 2 if self.v(p + 1) == ":" else p
+            if self.v(j) == "..." and j < q:
+                j += 1
+            if j < q and self.v(j) in ("{", "[") and j in self.m and depth < 4:
+                out.extend((n, key or k) for n, k in self.pattern(j, depth + 1))
+            elif j < q and self.t[j].k == "id":
+                out.append((self.v(j), key))
+        return out
+
+    def fed_by(self, start, env):
+        """value handed to the callback whose parameters begin at start: x.then(cb), list.forEach(cb)"""
+        k = self.heads.get(start, 0) - 1
+        if self.v(k) == "async":
+            k -= 1
+        if self.v(k) != "(" or self.v(k - 1) not in EACH or self.v(k - 2) not in (".", "?."):
+            return NONE
+        dot = j = k - 2
+        while j > 0 and dot - j < 200:
+            if self.v(j - 1) in (")", "]") and j - 1 in self.m:
+                j = self.m[j - 1]
+            elif self.t[j - 1].k in ("id", "str") and self.v(j - 1) not in KEYWORDS or self.v(j - 1) in (".", "?."):
+                j -= 1
+            else:
+                break
+        # after an earlier then(), only what that callback returned goes on
+        c = dot - 1
+        if self.v(c) == ")" and c in self.m and self.v(self.m[c] - 1) == "then":
+            x = self.m[c] + 1
+            x += self.v(x) == "async"
+            if x in self.starts:
+                return self.gave.get(self.starts[x], NONE)
+        return self.value(j, dot, env)
+
     def params(self, a, b):
         """[(names, decorator names, is destructured)] for the parameter list between a and b"""
         out = []
@@ -595,11 +690,7 @@ class Flow:
             if i >= y:
                 continue
             if self.v(i) in "{[" and i in self.m:
-                names = []
-                for p, q in self.split(i + 1, self.m[i]):
-                    ids = [t.v for t in self.t[p:q] if t.k == "id"]
-                    if ids:
-                        names.append(ids[1] if len(ids) > 1 and self.v(p + 1) == ":" else ids[0])
+                names = [Name(n, key) for n, key in self.pattern(i)]
                 out.append((names, decor, True))
             elif self.t[i].k == "id":
                 out.append(([self.v(i)], decor, False))
@@ -753,6 +844,7 @@ class Flow:
                 self.fed.add(start)
         f = Func(name, params, start, end, set(decor))
         self.by_start[start] = f
+        self.heads[start], self.starts[head] = head, start
         if name:
             self.funcs.setdefault(name, f)
 
@@ -1013,7 +1105,20 @@ class Flow:
 
     def imported(self, names):
         """(flow of another file, function) that a call names through an import"""
-        if self.linked is None or not self.links or len(names) > 2:
+        if self.linked is None or not self.links:
+            return None
+        if names[0] in self.links:                                     # through export * as ns
+            path, export = self.links[names[0]]
+            chain, through = ([export] if export else []) + names[1:], False
+            while len(chain) > 1 and len(chain) <= 6:
+                space = find_space(self.linked.flow(path), chain[0])
+                if not space:
+                    break
+                path, chain, through = space, chain[1:], True
+            if through:
+                other = self.linked.flow(path) if len(chain) == 1 else None
+                return find_export(other, chain[0]) if other else None
+        if len(names) > 2:
             return None
         head, member = names[0], names[-1] if len(names) == 2 else None
         if head in self.links:
@@ -1087,8 +1192,12 @@ class Flow:
                     inside[name], inside["\0req:" + name] = NONE, True
                 elif name in ("res", "response", "reply", "next", "callback", "cb", "done", "resolve", "reject"):
                     inside[name] = NONE
-                elif destructured and k == 0 and name in ("query", "body", "params", "headers", "cookies", "searchParams") and (
-                        len(f.params) > 1 or name == "searchParams" or re.search(r"(?:^|/)(?:app|pages)/.*(?:page|route)\.[jt]sx?$", self.path.replace("\\", "/"))):
+                elif destructured and k == 1 and name.key == "params" and f.name in VERBS and re.search(r"(?:^|/)route\.[jt]s$", self.path.replace("\\", "/")):
+                    inside[name] = Val(REMOTE)
+                elif name == "formData" and self.actions:
+                    inside[name] = Val(REMOTE)
+                elif destructured and k == 0 and name.key in ("query", "body", "params", "headers", "cookies", "searchParams") and (
+                        len(f.params) > 1 or name.key == "searchParams" or re.search(r"(?:^|/)(?:app|pages)/.*(?:page|route)\.[jt]sx?$", self.path.replace("\\", "/"))):
                     inside[name] = Val(REMOTE)
         return inside
 
@@ -1118,7 +1227,12 @@ class Flow:
                 if not self.depth and f.start not in self.walked:
                     self.walked.add(f.start)
                     if len(self.walked) < 3000:
-                        self.body(f.start, f.end, self.open(f, env), f)
+                        inside = self.open(f, env)
+                        given = self.fed_by(f.start, env)
+                        if given.level and f.params:
+                            for name in f.params[0][0]:
+                                inside[name] = given
+                        self.gave[f.start] = self.body(f.start, f.end, inside, f)
                 i = max(i + 1, f.end)
                 continue
             if t.k == "tpl":
@@ -1132,7 +1246,11 @@ class Flow:
             elif t.k == "str":
                 self.string_sinks(t, i, env)
             elif t.k == "id":
-                if t.v == "return" and i + 1 < b and not self.t[i + 1].nl:
+                if t.v == "of" and self.v(i - 3) == "(" and self.v(i - 4) == "for" and self.v(i - 2) in ("const", "let", "var"):
+                    given = self.value(i + 1, self.m.get(i - 3, i + 1), env)
+                    if given.level:
+                        env[self.v(i - 1)] = given
+                elif t.v == "return" and i + 1 < b and not self.t[i + 1].nl:
                     end = self.expr_end(i + 1, b)
                     v = self.value(i + 1, end, env)
                     returned |= v
@@ -1254,13 +1372,14 @@ class Flow:
         k = i - 1
         names, destructured = [], False
         lo = max(a, i - 40)
-        if self.v(k) in ("}", "]") and k in self.m and self.v(self.m[k] - 1) in ("const", "let", "var"):
+        for j in range(k, max(a, k - 12), -1):                    # const { a }: Type = ...
+            if self.v(j) == ":" and self.v(j - 1) in ("}", "]") and j - 1 in self.m and self.v(self.m[j - 1] - 1) in ("const", "let", "var"):
+                k = j - 1
+                break
+        if self.v(k) in ("}", "]") and k in self.m and (self.v(self.m[k] - 1) in ("const", "let", "var")
+                or self.v(self.m[k] - 1) == "(" and self.v(self.m[k] - 2) in (";", "{", "}")):      # ({ a } = ...)
             destructured = True
-            o = self.m[k]
-            for p, q in self.split(o + 1, k):
-                ids = [x.v for x in self.t[p:q] if x.k == "id"]
-                if ids:
-                    names.append((ids[1] if len(ids) > 1 and self.v(p + 1) == ":" else ids[0], ids[0]))
+            names = self.pattern(self.m[k])
         else:
             while k > lo and self.v(k - 1) not in ("const", "let", "var", ";", "{", "}", "(", ",") and not self.t[k].nl:
                 k -= 1
@@ -1278,7 +1397,14 @@ class Flow:
         self.checkable(names, rhs, end, env)
         first = self.v(rhs + 1) if self.v(rhs) == "await" else self.v(rhs)
         head = rhs + (1 if self.v(rhs) in ("await", "new") else 0)
-        for name, key in names:
+        each = []                                                # const [a, b] = await Promise.all([x, y])
+        x = rhs + (self.v(rhs) == "await")
+        if destructured and self.v(k) == "]" and [self.v(x + n) for n in range(5)] == ["Promise", ".", "all", "(", "["] and x + 4 in self.m:
+            each = [self.value(p, q, env) for p, q in self.split(x + 5, self.m[x + 4])]
+        for n, (name, key) in enumerate(names):
+            if n < len(each):
+                env[name] = each[n]
+                continue
             if name is None:
                 continue
             if destructured:
