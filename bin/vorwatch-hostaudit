@@ -6,11 +6,13 @@ usage: vorwatch-hostaudit who|logs|harden [--root DIR] [FILE...]
 import datetime
 import glob
 import os
+import subprocess
 import re
 import stat
 import sys
 
 TAIL = 4 * 1024 * 1024
+LOG_TAIL = 256 * 1024 * 1024  # sign-in logs: a flood must not push lines out
 BRUTE = 20
 
 
@@ -31,6 +33,43 @@ def tail(path, size=TAIL):
             return f.read(size).decode("utf-8", "replace").split("\n")
     except OSError:
         return []
+
+
+def lines(path, size=LOG_TAIL):
+    """like tail, one line at a time, so a large log is not held in memory"""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                return
+            f.seek(max(0, st.st_size - size))
+            for raw in f:
+                yield raw.decode("utf-8", "replace").rstrip("\n")
+    except OSError:
+        return
+
+
+def journal():
+    """hosts with journald only have no auth.log"""
+    try:
+        out = subprocess.run(["journalctl", "-q", "--no-pager", "-o", "short-iso", "--since", "-2days"],
+                             capture_output=True, timeout=120).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return out.decode("utf-8", "replace").split("\n")
+
+
+def log_lines(root):
+    """the rotated file first, then the current one, so a sign-in just before rotation is still read"""
+    any_auth = False
+    for name in ("auth.log", "secure", "syslog", "messages", "kern.log"):
+        for path in (at(root, "var/log/" + name + ".1"), at(root, "var/log/" + name)):
+            if name in ("auth.log", "secure") and os.path.isfile(path):
+                any_auth = True
+            yield from lines(path)
+    if not any_auth and os.path.abspath(root or "/") == os.path.abspath("/"):
+        yield from journal()
 
 
 def at(root, path):
@@ -96,7 +135,7 @@ def who(root, paths):
 # --- log rules --------------------------------------------------------------
 HEADER = re.compile(r"^(?:[A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d|\d{4}-\d\d-\d\dT\S+) \S+ ([^\s\[:]+)(?:\[\d+\])?: (.*)$")
 # the address is taken from the END of the line: the user name before it is chosen by whoever connects
-SSH_END = re.compile(r" from ([0-9a-fA-F.:]+) port \d+ ssh2(?::.*)?$")
+SSH_END = re.compile(r" from ([0-9a-fA-F.:]+(?:%[\w.-]+)?) port \d+ ssh2(?::.*)?$")
 RULES = [  # programs, pattern, finding
     (("useradd",), r"^new user: name=([^,]+)", "Log: new account created: {0}"),
     (("useradd", "usermod", "gpasswd"), r"(?:add '([^']+)' to group|user (\S+) added by \S+ to group) '?(?:sudo|wheel|root)'?$",
@@ -113,8 +152,7 @@ RULES = [  # programs, pattern, finding
 
 def logs(root):
     failed, found, seen = {}, set(), False
-    for name in ("auth.log", "secure", "syslog", "messages", "kern.log"):
-        for line in tail(at(root, "var/log/" + name)):
+    for line in log_lines(root):
             m = HEADER.match(line)
             if not m:
                 continue
@@ -130,7 +168,7 @@ def logs(root):
                     if failed[ip] == BRUTE:
                         found.add("Log: %d or more failed SSH passwords from %s" % (BRUTE, ip))
                 elif text.startswith("Accepted "):
-                    if text.startswith("Accepted password for root "):
+                    if re.match(r"Accepted (?:password|keyboard-interactive\S*) for root ", text):
                         found.add("Log: root signed in over SSH with a password from " + ip)
                     if failed.get(ip, 0) >= 5:
                         found.add("Log: SSH sign-in succeeded after repeated failures from " + ip)
