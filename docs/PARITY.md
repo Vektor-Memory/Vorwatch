@@ -53,8 +53,8 @@ green: shipped and tested. basic: works, but narrower. partial: not fully run fo
 | 20 | CI templates | green |  |
 | 21 | Image and file signatures | green |  |
 | 22 | Live key check | partial | a throwaway key that should pass |
-| 23 | Ticket creation | partial | a test tracker and token |
-| 24 | Ticket closing | partial | a test tracker and token |
+| 23 | Ticket creation | green | nothing; run live on GitHub Issues, and on Jira Cloud with made-up scan data (Jira Data Center not tried) |
+| 24 | Ticket closing | green | nothing; run live on GitHub Issues, and on Jira Cloud with made-up scan data (Jira Data Center not tried) |
 | 25 | Sign-in through a proxy | green |  |
 | 26 | Dashboard install | partial | a published binary and an installer step |
 | 27 | Runtime detections (Tracee) | green |  |

@@ -94,7 +94,7 @@ Set up in `vorwatch.conf`, then `vorwatch cloud on signed-webhook|google-chat|ji
 
 - **Signed webhook:** check `X-Vorwatch-Signature` (`sha256=` HMAC of `X-Vorwatch-Timestamp`, a dot, and the body) and refuse old timestamps.
 - **Tickets:** urgent alerts (all with `VORWATCH_NOTIFY_LEVEL=all`), one per alert, at most 5 new ones a run. Filed ones are kept in `tickets.json` and searched for by label first. A closed ticket is not reopened or raised again.
-- **GitHub Issues:** a public repository is refused. Jira and GitHub were tested against a local mock only.
+- **GitHub Issues:** a public repository is refused. GitHub was run live on a test repository, Jira Cloud live with made-up scan data; Jira Data Center was not tried.
 
 ## Live key check (off by default)
 
