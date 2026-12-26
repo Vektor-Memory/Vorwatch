@@ -22,6 +22,18 @@ req() {  # req <path> [curl args...]
   local p="$1"; shift; sleep "${VORWATCH_PROBE_DELAY:-1}"
   curl -sS -m 15 ${INSECURE:+-k} ${RESOLVE:+--resolve "$HOST:$PORT:$RESOLVE"} -A "vorwatch-probe" "$@" "$URL$p" 2>/dev/null
 }
+MAX_HEAD=65536
+heads() {  # response headers, never more than one byte past MAX_HEAD
+  req / -D - -o /dev/null "$@" | tr -d '\0\r' | head -c $((MAX_HEAD + 1))
+}
+fits() {  # oversized headers: stop, and leave the last result as it was
+  local LC_ALL=C
+  [ "${#1}" -le "$MAX_HEAD" ] || { echo "not checked: $URL sent more than $MAX_HEAD bytes of response headers" >&2; exit 2; }
+}
+body() {  # body <path> <bytes>: the start of a page. A long page must not fail the pipe and hide a match
+  req "$1" -f | head -c "$2" | tr -d '\0'
+  return 0
+}
 
 # offline mode blocks requests to anywhere but this machine
 case "${RESOLVE:-$HOST}" in
@@ -30,13 +42,14 @@ case "${RESOLVE:-$HOST}" in
      if [ "${VORWATCH_OFFLINE:-}" = "true" ] || { [ -f "$_c" ] && python3 -I "$_c" is-offline; }; then echo "not run: offline mode is on" >&2; exit 2; fi ;;
 esac
 INSECURE=""
-HEAD="$(req / -D - -o /dev/null | tr -d '\r')"
+HEAD="$(heads)"
 # a certificate that does not verify is a finding, not an unreachable site: say so and carry on
 if [ -z "$HEAD" ] && [ "$SCHEME" = https ]; then
-  INSECURE=1; HEAD="$(req / -D - -o /dev/null | tr -d '\r')"
+  INSECURE=1; HEAD="$(heads)"
   [ -n "$HEAD" ] && add "HIGH the certificate does not verify (expired, wrong name or unknown issuer)"
 fi
 [ -n "$HEAD" ] || { echo "could not reach $URL" >&2; exit 2; }
+fits "$HEAD"
 hdr() { printf '%s\n' "$HEAD" | grep -i "^$1:" | head -1 | cut -d: -f2- | sed 's/^ *//'; }
 
 # Headers and content policy
@@ -61,7 +74,8 @@ while IFS= read -r c; do
 done < <(printf '%s\n' "$HEAD" | grep -i '^set-cookie:' | sed 's/^[^:]*: *//')
 
 # Cross-origin: a stranger's origin must not be trusted
-C="$(req / -D - -o /dev/null -H 'Origin: https://probe.invalid' | tr -d '\r')"
+C="$(heads -H 'Origin: https://probe.invalid')"
+fits "$C"
 if printf '%s' "$C" | grep -qi '^access-control-allow-origin: *https://probe.invalid'; then
   if printf '%s' "$C" | grep -qi '^access-control-allow-credentials: *true'; then add "HIGH any website can read signed-in responses (CORS)"; else add "MEDIUM any origin is echoed back (CORS)"; fi
 fi
@@ -71,42 +85,42 @@ T="$(req / -X TRACE -o /dev/null -w '%{http_code}')"; [ "$T" = 200 ] && add "MED
 
 # Open redirect through common parameters
 for q in next url redirect return; do
-  L="$(req "/?$q=https://probe.invalid/" -o /dev/null -w '%{redirect_url}')"
+  L="$(req "/?$q=https://probe.invalid/" -o /dev/null -w '%{redirect_url}' | head -c 4096)"
   [[ "$L" == https://probe.invalid* ]] && add "HIGH open redirect through ?$q="
 done
 
 # Plain http should move to https
 if [ "$SCHEME" = https ] && [ "$PORT" = 443 ]; then
-  P="$(curl -sS -m 15 ${RESOLVE:+--resolve "$HOST:80:$RESOLVE"} -o /dev/null -w '%{http_code} %{redirect_url}' "http://$HOST/" 2>/dev/null)"
+  P="$(curl -sS -m 15 ${RESOLVE:+--resolve "$HOST:80:$RESOLVE"} -o /dev/null -w '%{http_code} %{redirect_url}' "http://$HOST/" 2>/dev/null | head -c 4096)"
   [[ "$P" == 200* ]] && add "HIGH the site is served over plain http too"
 fi
 
 # Old TLS
 if [ "$SCHEME" = https ]; then
   for v in tls1 tls1_1; do
-    if echo | timeout 15 openssl s_client -connect "${RESOLVE:-$HOST}:$PORT" -servername "$HOST" "-$v" -cipher 'DEFAULT:@SECLEVEL=0' 2>/dev/null | grep -qE '^ *Cipher *(is|:) *[A-Z0-9_-]{5,}'; then add "MEDIUM old $v is accepted"; fi
+    if echo | timeout 15 openssl s_client -connect "${RESOLVE:-$HOST}:$PORT" -servername "$HOST" "-$v" -cipher 'DEFAULT:@SECLEVEL=0' 2>/dev/null | head -c 262144 | grep -qE '^ *Cipher *(is|:) *[A-Z0-9_-]{5,}'; then add "MEDIUM old $v is accepted"; fi
   done
 fi
 
 # robots.txt naming private places, and folders listed openly
-R="$(req /robots.txt -f | head -c 8000 | tr -d '\r')"
+R="$(body /robots.txt 8000 | tr -d '\r')"
 printf '%s' "$R" | grep -qiE '^(dis)?allow: */[^ ]*(admin|backup|private|secret|\.git|\.env|config)' && add "LOW robots.txt names private places"
 for p in / /uploads/ /static/ /assets/ /files/ /backup/; do
-  req "$p" -f | head -c 3000 | grep -qE '<title>Index of /|<h1>Index of /|Directory listing for /' && add "MEDIUM folder listing is open at $p"
+  grep -qE '<title>Index of /|<h1>Index of /|Directory listing for /' <<<"$(body "$p" 3000)" && add "MEDIUM folder listing is open at $p"
 done
 
 # Weak ciphers and a certificate chain others cannot verify
 if [ "$SCHEME" = https ]; then
   T="${RESOLVE:-$HOST}:$PORT"
-  echo | timeout 15 openssl s_client -connect "$T" -servername "$HOST" -tls1_2 -cipher '3DES:RC4:DES:NULL:aNULL:EXPORT:MD5:@SECLEVEL=0' 2>/dev/null | grep -qE '^ *Cipher *(is|:) *[A-Z0-9_-]{5,}' && add "MEDIUM weak ciphers are accepted"
-  V="$(echo | timeout 15 openssl s_client -connect "$T" -servername "$HOST" -verify_hostname "$HOST" 2>/dev/null | grep -m1 'Verify return code')"
+  echo | timeout 15 openssl s_client -connect "$T" -servername "$HOST" -tls1_2 -cipher '3DES:RC4:DES:NULL:aNULL:EXPORT:MD5:@SECLEVEL=0' 2>/dev/null | head -c 262144 | grep -qE '^ *Cipher *(is|:) *[A-Z0-9_-]{5,}' && add "MEDIUM weak ciphers are accepted"
+  V="$(echo | timeout 15 openssl s_client -connect "$T" -servername "$HOST" -verify_hostname "$HOST" 2>/dev/null | head -c 262144 | grep -a -m1 'Verify return code')"
   [ -z "$INSECURE" ] && [ -n "$V" ] && [[ "$V" != *": 0 (ok)"* ]] && add "HIGH the certificate chain does not verify:${V#*return code:}"
 fi
 
 # Status and debug pages (loopback only)
 if [[ "$RESOLVE" == 127.* || "$HOST" == localhost || "$HOST" == 127.* ]]; then
   for pair in '/server-status|Apache Server Status' '/nginx_status|Active connections:' '/phpinfo.php|PHP Version' '/debug/pprof/|Types of profiles available' '/actuator/env|propertySources' '/metrics|^# HELP ' '/telescope|Laravel Telescope' '/_profiler|Symfony Profiler' '/rails/info/properties|Ruby version' '/swagger.json|"swagger"' '/openapi.json|"openapi"' '/composer.json|"require"' '/package.json|"dependencies"' '/.svn/entries|^[0-9]+' '/web.config|<configuration'; do
-    req "${pair%%|*}" -f | head -c 4000 | grep -aqE "${pair#*|}" && add "MEDIUM status or debug page answers at ${pair%%|*}"
+    grep -aqE "${pair#*|}" <<<"$(body "${pair%%|*}" 4000)" && add "MEDIUM status or debug page answers at ${pair%%|*}"
   done
 fi
 
@@ -116,7 +130,7 @@ if [ "${VORWATCH_PROBE_EXPOSED:-false}" = true ]; then
     for pair in '/.env|^[A-Z_]+=' '/.git/HEAD|^ref: ' '/.git/config|^\[core\]' '/backup.sql|(CREATE TABLE|INSERT INTO)' '/wp-config.php.bak|DB_PASSWORD' '/.DS_Store|Bud1'; do
       p="${pair%%|*}"; sign="${pair#*|}"
       # the content must look like the real file: a friendly 200 error page does not count
-      req "$p" -f | head -c 4000 | grep -aqE "$sign" && add "HIGH $p is readable"
+      grep -aqE "$sign" <<<"$(body "$p" 4000)" && add "HIGH $p is readable"
     done
   else
     echo "note: exposed-file checks skipped, they run only against loopback (set VORWATCH_PROBE_RESOLVE=127.0.0.1 on the server)"
