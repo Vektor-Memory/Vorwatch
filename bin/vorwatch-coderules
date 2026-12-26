@@ -24,7 +24,7 @@ SIGNED = re.compile(r"(?i)signature|constructevent|construct_event|hmac|verify|t
 # ---------------------------------------------------------------- helpers
 
 JS_REQ = r"\b(?:req|request|ctx\.request|ctx)\.(?:query|body|params|headers|cookies)\b"
-PY_REQ = r"\brequest\.(?:args|form|json|values|data|headers|cookies|GET|POST|query_params|get_json)\b"
+PY_REQ = r"\brequest\.(?:args|form|json|values|data|headers|cookies|COOKIES|GET|POST|FILES|body|query_params|get_json)\b"
 
 
 def strip_comments(text, py):
@@ -154,17 +154,19 @@ def injections(text, py):
         sinks = r"\b(os\.system|os\.popen|subprocess\.(?:run|call|Popen|check_output|check_call|getoutput)|eval|exec)\("
     else:
         shells = "child_process" in text
-        sinks = r"(?<![\w.$])(eval|new Function%s)\(|\b((?:child_process|cp)\.exec(?:Sync)?)\(" % ("|exec|execSync|spawn|spawnSync" if shells else "")
+        sinks = r"(?<![\w.$])(eval|new Function%s)\(|\b((?:child_process|cp)\.exec(?:Sync)?)\(" % ("|exec|execSync|spawn|spawnSync|execFile|execFileSync" if shells else "")
     spent = 0     # after 400,000 characters of arguments, read 300 per call: a file of "exec(exec(..." took minutes
     for m in re.finditer(sinks, text):
         sink = next(g for g in m.groups() if g)
         args = call_text(text, m.end() - 1, 6000 if spent < 400000 else 300)
         spent += len(args) + 1
-        if py and sink.startswith("subprocess.") and not sink.endswith("getoutput") and not re.search(r"shell\s*=\s*True", args):
+        # a shell started through an argument list (['sh', '-c', x]) runs x as a command line, so the whole list is the target
+        shell_argv = re.search(r"""[\[,]\s*['"](?:/bin/)?(?:sh|bash|zsh)['"]\s*,\s*['"]-c['"]|['"](?:/bin/)?(?:sh|bash|zsh)['"]\s*,\s*\[\s*['"]-c['"]""", args) is not None
+        if py and sink.startswith("subprocess.") and not sink.endswith("getoutput") and not shell_argv and not re.search(r"shell\s*=\s*True", args):
             continue
-        if not py and sink.startswith("spawn") and not re.search(r"shell\s*:\s*true", args):
+        if not py and (sink.startswith("spawn") or sink.startswith("execFile")) and not shell_argv and not re.search(r"shell\s*:\s*true", args):
             continue
-        target = args if sink == "new Function" else first_argument(args)
+        target = args if sink == "new Function" or shell_argv else first_argument(args)
         if uses_input(target, names, py):
             yield sink, line_of(text, m.start())
 
@@ -264,6 +266,8 @@ FIXED_PATH = True     # request.path is not input on a route with no variable pa
 JS_LEVEL = 3          # 1 direct request use only, 2 plus assigned variables, 3 plus typed and destructured ones
 OS_PROBES = ("os.path.exists", "os.path.isfile", "os.path.isdir", "os.path.getsize", "os.listdir", "os.stat")
 WEB = {"flask", "django", "fastapi", "starlette", "bottle", "pyramid", "sanic", "aiohttp", "tornado", "falcon", "quart", "werkzeug", "rest_framework"}
+FASTAPI_SAFE = {"int", "float", "bool", "UUID", "date", "datetime", "Decimal", "Enum", "Literal"}   # a number, id or fixed choice: no text to inject
+FASTAPI_SERVICE = {"Request", "Response", "BackgroundTasks", "WebSocket", "Session", "Settings"}  # the framework or the app, not the client
 WEB_ONLY = {"args", "form", "values", "cookies", "GET", "POST", "COOKIES", "query_params"}      # no other "request" object has these
 PATH_PROBES = ("exists", "is_file", "is_dir", "stat", "iterdir")
 
@@ -558,10 +562,22 @@ class Flow:
                     and d.args and isinstance(d.args[0], ast.Constant) and str(d.args[0].value).startswith("/"):
                 route = str(d.args[0].value)
         a = node.args
+        positional = a.posonlyargs + a.args
+        defaults = dict(zip([x.arg for x in positional][len(positional) - len(a.defaults):], a.defaults))
+        defaults.update({x.arg: d for x, d in zip(a.kwonlyargs, a.kw_defaults) if d is not None})
+        fastapi = route is not None and "fastapi" in self.imports
         for arg in a.posonlyargs + a.args + a.kwonlyargs:
             name = re.escape(arg.arg)
             in_url = route and re.search(r"[<{:]%s[>}]" % name, route) and not re.search(r"<(?:int|float|uuid):%s>" % name, route)
-            env[arg.arg] = Val(tainted=bool(in_url), kind="request" if arg.arg == "request" else None)
+            ann = ast.unparse(arg.annotation) if arg.annotation is not None else ""
+            base = re.match(r"\s*(?:Annotated\[\s*)?([\w.]+)", ann)
+            base = base.group(1).rsplit(".", 1)[-1] if base else ""
+            # FastAPI: a parameter that is not in the path comes from the client (query, body, header or cookie)
+            sent = fastapi and not in_url and arg.arg not in ("self", "cls") and base not in FASTAPI_SERVICE \
+                and not re.search(r"Depends|Security", ast.unparse(defaults[arg.arg]) if arg.arg in defaults else "") \
+                and "Depends" not in ann and base not in FASTAPI_SAFE
+            kind = "request" if arg.arg == "request" or base == "Request" else None
+            env[arg.arg] = Val(tainted=bool(in_url) or sent, kind=kind)
         env["<route>"] = route
         env["<function>"] = node.name
         self.depth += 1
@@ -767,9 +783,17 @@ class Flow:
             inner = dict(env)
             for gen in node.generators:
                 self.assign(gen.target, mix([self.ev(gen.iter, inner)]), inner, node)
+                for cond in gen.ifs:
+                    self.ev(cond, inner)
             if isinstance(node, ast.DictComp):
-                return mix([self.ev(node.key, inner), self.ev(node.value, inner)])
-            return mix([self.ev(node.elt, inner)])
+                out = mix([self.ev(node.key, inner), self.ev(node.value, inner)])
+            else:
+                out = mix([self.ev(node.elt, inner)])
+            # a walrus inside a comprehension binds in the enclosing scope
+            for sub in ast.walk(node):
+                if type(sub).__name__ == "NamedExpr" and isinstance(sub.target, ast.Name) and sub.target.id in inner:
+                    env[sub.target.id] = inner[sub.target.id]
+            return out
         if isinstance(node, (ast.Await, ast.Starred, ast.YieldFrom, ast.Yield)):
             return self.ev(node.value, env)
         if type(node).__name__ == "NamedExpr":
@@ -907,6 +931,10 @@ class Flow:
                 self.hit("injection", name, node)
         if method and last in ("execute", "executemany", "executescript", "raw") and first.dirty() and first.kind != "request":
             self.hit("sqli", last, node)
+        if method and last == "extra" and any(kw.get(k, Val()).dirty() for k in ("where", "select", "order_by", "tables")):
+            self.hit("sqli", "extra", node)
+        if name.split(".")[-1] == "RawSQL" and first.dirty():
+            self.hit("sqli", "RawSQL", node)
         if re.match(r"sqlalchemy(?:\.sql)?(?:\.expression)?\.text$", name) and node.args and isinstance(node.args[0], ast.JoinedStr):
             holes = [self.ev(v.value, env) for v in node.args[0].values if isinstance(v, ast.FormattedValue)]
             if not first.dirty() and any(h.const is UNKNOWN for h in holes):
@@ -916,6 +944,8 @@ class Flow:
             self.hit("pathtraver", name, node)
         elif name in ("open", "io.open") and first.remote:
             self.hit("pathtraver-maybe", name, node)
+        if name in ("FileResponse", "fastapi.responses.FileResponse", "starlette.responses.FileResponse", "aiofiles.open") and (first.dirty() or kw.get("path", Val()).dirty()):
+            self.hit("pathtraver", name, node)
         if receiver.kind == "path" and receiver.dirty() and last in ("open", "read_text", "read_bytes", "write_text", "write_bytes", "unlink") + PATH_PROBES:
             self.hit("pathtraver", last, node)
         if (last in ("xpath", "XPath") and first.dirty()) or (name.startswith("elementpath.") and last in ("select", "iter_select") and second.dirty()):
@@ -1036,15 +1066,20 @@ def js_flows(text):
         if parts and all(is_number(p, text) for p in parts):
             continue                                            # only numbers are joined in: they cannot carry script
         yield "nosqli", "$where", line_of(text, m.start())
-    for m, args in calls(r"\b(?:res|response)\.redirect\("):
+    for m, args in calls(r"\b(?:res|response)\.(?:redirect|location)\("):
         target = first_argument(args)
+        if re.fullmatch(r"\s*\d{3}\s*", target) and m.group(0).endswith("redirect("):
+            target = first_argument(args[len(target) + 1:])     # res.redirect(301, url): the status comes first
+        fixed = r"""(?:'[^'\\\n]*'|"[^"\\\n]*")"""          # a choice between two written-out addresses
+        if re.fullmatch(r"[^?]*\?\s*%s\s*:\s*%s\s*" % (fixed, fixed), target):
+            continue
         if js_input(target, names) and not re.match(r"\s*['\"`]/[^/$\\]", target):
             yield "redirect", "redirect", line_of(text, m.start())
-    for m, args in calls(r"(?<![\w$.])(?:fetch|got|axios|needle|request)(?:\.(?:get|post|put|head))?\("):
+    for m, args in calls(r"(?<![\w$.])(?:fetch|got|axios|needle|request|superagent|ky|undici)(?:\.(?:get|post|put|head|request|delete|patch))?\(|(?<![\w$.])https?\.(?:get|request)\("):
         target = first_argument(args)
         if js_input(target, names) and not re.match(r"\s*['\"`](?:https?://[^/$'\"`]+)?/", target):
             yield "ssrf", "request", line_of(text, m.start())
-    for m, args in calls(r"\b(?:res\.sendFile|res\.download|fs(?:\.promises)?\.(?:readFile|readFileSync|createReadStream|unlink|writeFile))\("):
+    for m, args in calls(r"\b(?:res\.sendFile|res\.download|(?:fs(?:\.promises)?|fsp|fsPromises|require\(\s*['\"](?:node:)?fs(?:/promises)?['\"]\s*\)(?:\.promises)?)\.(?:readFile|readFileSync|createReadStream|open|unlink|writeFile))\("):
         if js_input(first_argument(args), names):
             yield "pathtraver", "file", line_of(text, m.start())
     for rule, detail, rx in (("xxe", "noent", r"\bnoent\s*:\s*true\b"),
@@ -1218,7 +1253,11 @@ def canaries():
                         ("a.py", "if k != os.getenv('API_TOKEN'):\n    no()\n", "if k != os.environ['API_TOKEN']:\n    no()\n")],
         "injection": [("b.js", "const { exec } = require('child_process');\nexec(`ping ${" + rq + "h}`);\n",
                        "const { execFile } = require('child_process');\nexecFile('ping', [" + rq + "h]);\n"),
-                      ("b.py", "os.system('ping ' + request.args['h'])\n", "subprocess.run(['ping', request.args['h']])\n")],
+                      ("b.py", "os.system('ping ' + request.args['h'])\n", "subprocess.run(['ping', request.args['h']])\n"),
+                      ("b2.py", "from fastapi import FastAPI\napp = FastAPI()\n@app.get('/p')\ndef p(host: str):\n    os.system('ping ' + host)\n",
+                       "from fastapi import FastAPI\napp = FastAPI()\n@app.get('/p')\ndef p(host: int):\n    subprocess.run(['ping', str(host)])\n"),
+                      ("b3.py", "from django.http import HttpResponse\ndef v(request):\n    os.system('ping ' + request.COOKIES['h'])\n",
+                       "from django.http import HttpResponse\ndef v(request):\n    subprocess.run(['ping', request.COOKIES['h']])\n")],
         "admin": [("c.js", "app.get('/admin/users', (req, res) => { res.json(all()) });\n", "app.get('/admin/users', requireAuth, (req, res) => { res.json(all()) });\n"),
                   ("c.py", "@app.route('/admin')\ndef panel():\n    return all()\n", "@app.route('/admin')\n@login_required\ndef panel():\n    return all()\n")],
         "webhook": [("d.js", "app.post('/webhook', (req, res) => { pay(req.body); res.end() });\n",

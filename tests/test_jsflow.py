@@ -28,6 +28,13 @@ CASES = {
     'promise all': ('sqli', "app.get('/a', async (req, res) => {\n  const [x, y] = await Promise.all([req.query.a, one()]); db.query('s' + x);\n});\n"),
     'promise all other part': (None, "app.get('/a', async (req, res) => {\n  const [x, y] = await Promise.all([req.query.a, one()]); db.query('s' + y);\n});\n"),
     'server action': ('sqli', "'use server'\nexport async function save(formData) { db.query('s' + formData.get('a')); }\n"),
+    'new promise resolve': ('sqli', "app.get('/a', async (req, res) => {\n  const id = await new Promise(resolve => resolve(req.query.id));\n  db.query('s' + id);\n});\n"),
+    'new promise block resolve': ('sqli', "app.get('/a', async (req, res) => {\n  const id = await new Promise((resolve) => { resolve(req.query.id); });\n  db.query('s' + id);\n});\n"),
+    'new promise then': ('ssrf', "app.get('/a', async (req, res) => {\n  new Promise(resolve => resolve(req.query.u)).then(v => fetch(v));\n});\n"),
+    'new promise fixed value': (None, "app.get('/a', async (req, res) => {\n  new Promise(resolve => resolve('fixed')).then(v => fetch(v));\n});\n"),
+    'new promise reject only': (None, "app.get('/a', async (req, res) => {\n  const id = await new Promise((resolve, reject) => reject(req.query.id));\n  db.query('s' + id);\n});\n"),
+    "koa request body": ("code", "const Koa = require('koa');\napp.use(async (ctx) => {\n  const v = ctx.request.body.x;\n  eval(v);\n});\n"),
+    "koa request body as a number": (None, "const Koa = require('koa');\napp.use(async (ctx) => {\n  const v = parseInt(ctx.request.body.x, 10);\n  eval(String(v));\n});\n"),
     "express, through a local function": ("sqli", """
 const q = (id) => `select * from t where id=${id}`;
 app.get('/a', (req, res) => { const s = q(req.query.id); db.query(s); });
@@ -43,6 +50,8 @@ import * as fs from 'fs';
     "next route handler": ("ssrf", "export async function GET(request) {\n  const u = request.nextUrl.searchParams.get('u');\n  return fetch(u);\n}\n"),
     "lambda event": ("code", "exports.handler = async (event) => {\n  eval(event.body);\n};\n"),
     "address bar to the page": ("xss", "const h = location.hash;\nbox.innerHTML = '<b>' + h + '</b>';\n"),
+    "object assign copies input into target": ("pathtraver", "app.get('/a', (req, res) => {\n  const o = {};\n  Object.assign(o, { id: req.query.id });\n  fs.readFileSync('/d/' + o.id);\n});\n"),
+    "object assign of a constant stays silent": (None, "app.get('/a', (req, res) => {\n  const o = {};\n  Object.assign(o, { id: 'a.txt' });\n  fs.readFileSync('/d/' + o.id);\n});\n"),
     "number": (None, "app.get('/a', (req, res) => { db.query(`select ${parseInt(req.query.id)}`); });\n"),
     "allowed list": (None, "app.get('/a', (req, res) => {\n  const to = req.query.to;\n  if (!ALLOWED.includes(to)) return;\n  res.redirect(to);\n});\n"),
     "tested name in a ternary": (None, "app.get('/a', (req, res) => {\n  const id = req.query.id;\n  const f = /^[a-z]+$/.test(id) ? '/d/' + id : '';\n  fs.readFileSync(f);\n});\n"),

@@ -49,6 +49,14 @@ AUTH = rule("cl-auth", "MEDIUM", "a weaker sign-in method is left on", "a leaked
 AUDIT = rule("cl-audit", "LOW", "a protection for logs, keys or recovery is off", "there is less to rely on after an incident", "turn the setting on")
 
 
+UNSURE = []   # checked settings whose value could not be worked out; vorwatch-confscan reports them
+REF = "~ref~"   # a CloudFormation !Ref, until the parameters are read
+
+
+def unsure(what):
+    UNSURE.append(what)
+
+
 def known(v):
     return not (isinstance(v, dict) or (isinstance(v, str) and (v.startswith(FN) or v.startswith("[") or "{{" in v)))
 
@@ -66,6 +74,10 @@ def get(obj, path):
             for x in (o if isinstance(o, list) else [o]):
                 if isinstance(x, dict):
                     step += [v for k, v in x.items() if k.lower() == part.lower()]
+                    if any(k == "Ref" or k.startswith("Fn::") for k in x):
+                        unsure(path)
+                elif isinstance(x, str) and not known(x):
+                    unsure(path)
         found = step
     return found
 
@@ -80,6 +92,7 @@ def apply(obj, table):
         for v in found:
             for x in (v if isinstance(v, list) else [v]):
                 if not known(x):
+                    unsure(path)
                     continue
                 if (mode in ("on", "off") and low(x) == "false") or (mode == "yes" and low(x) == "true") \
                         or (mode == "is" and re.search(arg, str(x))):
@@ -87,6 +100,8 @@ def apply(obj, table):
 
 
 def open_to_all(source):
+    if not known(source):
+        unsure("source address")
     return known(source) and str(source).strip() in ("0.0.0.0/0", "::/0", "*", "Internet", "Any")
 
 
@@ -147,6 +162,8 @@ def ingress_open(rule_):
     try:
         return sensitive(int(rule_["FromPort"]), int(rule_["ToPort"]))
     except (KeyError, ValueError, TypeError):
+        if not all(known(rule_.get(k)) for k in ("FromPort", "ToPort")):
+            unsure("port")
         return False
 
 
@@ -176,6 +193,8 @@ def cfn_resource(kind, props):
         yield from apply(props, [("on", "EnableKeyRotation", "", AUDIT)])
     if kind == "AWS::EC2::SecurityGroup":
         rules = props.get("SecurityGroupIngress")
+        if rules is not None and not isinstance(rules, list):
+            unsure("SecurityGroupIngress")
         if any(isinstance(r, dict) and ingress_open(r) for r in (rules if isinstance(rules, list) else [])):
             yield OPEN
     if kind == "AWS::EC2::SecurityGroupIngress" and ingress_open(props):
@@ -201,6 +220,7 @@ def cfn_resource(kind, props):
 def yaml_load(text):
     """the first YAML document, with CloudFormation's short function tags turned into unknown values"""
     text = re.sub(r"(?m)((?:^[ \t]*-|:)[ \t]+)![A-Za-z:]+[ \t]*([|>][+\-]?[ \t]*)$", r"\1\2", text)
+    text = re.sub(r"((?:^[ \t]*-|:|\[|,)[ \t]*)!Ref[ \t]+([\w:]+)", r'\1"~ref~\2"', text, flags=re.M)
     text = re.sub(r"(?m)((?:^[ \t]*-|:|\[|,)[ \t]*)![A-Za-z:]+[ \t]*$", r"\1", text)
     text = re.sub(r"(?m)((?:^[ \t]*-|:|\[|,)[ \t]*)![A-Za-z:]+[ \t]+(\[.*\]|\{.*\}|\"[^\"]*\"|'[^']*'|[^,\]\n]+)", r'\1"~fn~"', text)
     docs = _yaml()(text)
@@ -226,13 +246,35 @@ def line_of(text, name):
     return text.count("\n", 0, m.start()) + 1 if m else 1
 
 
+def cfn_resolve(v, params, depth=0):
+    """Ref and ${name} replaced by the parameter's Default; anything else computed stays unknown"""
+    if depth > 30:
+        return FN
+    if isinstance(v, str) and v.startswith(REF):
+        name = v[len(REF):]
+        return params[name] if name in params else FN
+    if isinstance(v, list):
+        return [cfn_resolve(x, params, depth + 1) for x in v]
+    if isinstance(v, dict):
+        if list(v) == ["Ref"] and isinstance(v["Ref"], str):
+            return cfn_resolve(REF + v["Ref"], params, depth + 1)
+        sub = v.get("Fn::Sub")
+        if len(v) == 1 and isinstance(sub, str):
+            out = re.sub(r"\$\{([\w:]+)\}", lambda m: str(params.get(m.group(1), FN)), sub)
+            return FN if FN in out else out
+        return {k: cfn_resolve(x, params, depth + 1) for k, x in v.items()}
+    return v
+
+
 def cloudformation(text, path=None):
     doc = json.loads(text) if text.lstrip().startswith("{") else yaml_load(text)
     if not isinstance(doc, dict):
         return
+    params = {k: p["Default"] for k, p in (doc.get("Parameters") or {}).items()
+              if isinstance(p, dict) and isinstance(p.get("Default"), (str, int, float, bool))}
     for name, res in (doc.get("Resources") or {}).items():
         if isinstance(res, dict) and isinstance(res.get("Type"), str):
-            props = res.get("Properties")
+            props = cfn_resolve(res.get("Properties"), params)
             for key in sorted(set(cfn_resource(res["Type"], props if isinstance(props, dict) else {}))):
                 yield key, line_of(text, name)
     for name, p in (doc.get("Parameters") or {}).items():
@@ -300,9 +342,31 @@ def arm_walk(resources, parent=""):
             yield from arm_walk(res.get("resources"), kind)
 
 
+ARM_REF = re.compile(r"^\[\s*(parameters|variables)\(\s*'([^']+)'\s*\)\s*\]$")
+
+
+def arm_resolve(v, names, depth=0):
+    """[parameters('x')] and [variables('x')] replaced; other expressions stay as written (unknown)"""
+    if depth > 30:
+        return FN
+    if isinstance(v, str):
+        m = ARM_REF.match(v)
+        if m and m.group(2) in names[m.group(1)]:
+            return arm_resolve(names[m.group(1)][m.group(2)], names, depth + 1)
+        return v
+    if isinstance(v, list):
+        return [arm_resolve(x, names, depth + 1) for x in v]
+    if isinstance(v, dict):
+        return {k: arm_resolve(x, names, depth + 1) for k, x in v.items()}
+    return v
+
+
 def arm(text, path=None):
     doc = json.loads(re.sub(r"(?m)^\s*//.*$", "", text))
     seen = {}
+    names = {"parameters": {k: p["defaultValue"] for k, p in (doc.get("parameters") or {}).items()
+                            if isinstance(p, dict) and "defaultValue" in p},
+             "variables": doc.get("variables") if isinstance(doc.get("variables"), dict) else {}}
     for kind, res in arm_walk(doc.get("resources")):
         name = res.get("name")
         line = 1
@@ -311,7 +375,7 @@ def arm(text, path=None):
             if at:
                 line = text.count("\n", 0, at[min(seen.get(name, 0), len(at) - 1)]) + 1
             seen[name] = seen.get(name, 0) + 1
-        for key in sorted(set(arm_resource(kind, res))):
+        for key in sorted(set(arm_resource(kind, arm_resolve(res, names)))):
             yield key, line
     for name, p in (doc.get("parameters") or {}).items():
         if isinstance(p, dict) and p.get("defaultValue") not in (None, ""):
@@ -323,7 +387,7 @@ def arm(text, path=None):
 BICEP_TOKEN = re.compile(r"'''.*?'''|'(?:\\.|[^'\\\n])*'|//[^\n]*|/\*.*?\*/|[{}\[\]:,\n]|[ \t\r]+|[^'{}\[\]:,\n \t\r/]+|/", re.S)
 
 
-def bicep_value(tokens, i, depth=0):
+def bicep_value(tokens, i, depth=0, names={}):
     """(value, next index) of the value that starts at tokens[i]; an expression is FN"""
     if tokens[i] in "{[" and depth < 30:
         close, out, key = "}" if tokens[i] == "{" else "]", {} if tokens[i] == "{" else [], None
@@ -339,9 +403,9 @@ def bicep_value(tokens, i, depth=0):
                     while i < len(tokens) and tokens[i] not in ("\n", "{", "}"):
                         i += 1
                     if i < len(tokens) and tokens[i] == "{":
-                        _, i = bicep_value(tokens, i, depth + 1)
+                        _, i = bicep_value(tokens, i, depth + 1, names)
             else:
-                value, i = bicep_value(tokens, i, depth + 1)
+                value, i = bicep_value(tokens, i, depth + 1, names)
                 if close == "}":
                     out[key], key = value, None
                 else:
@@ -355,19 +419,37 @@ def bicep_value(tokens, i, depth=0):
     if len(raw) == 1:
         t = raw[0]
         if t.startswith("'"):
-            return (FN if "${" in t else t.strip("'")), i
+            out = re.sub(r"\$\{(\w+)\}", lambda m: str(names.get(m.group(1), FN)), t.strip("'"))
+            return (FN if "${" in out or FN in out else out), i
         if t in ("true", "false"):
             return t == "true", i
         if re.match(r"-?\d+$", t):
             return int(t), i
+        if t in names:
+            return names[t], i
     return FN, max(i, start + 1)
 
 
+def bicep_tokens(text):
+    return [t for t in BICEP_TOKEN.findall(text) if t == "\n" or (t.strip() and not t.startswith(("//", "/*")))]
+
+
+def bicep_names(text):
+    """params with a default, and vars, in the order written (an earlier one may be used by a later one)"""
+    names = {}
+    for m in re.finditer(r"(?m)^[ \t]*(?:param\s+(\w+)\s+\w+|var\s+(\w+))[ \t]*=[ \t]*", text):
+        tokens = bicep_tokens(text[m.end():m.end() + 4000])
+        if tokens:
+            value = bicep_value(tokens, 0, 0, names)[0]
+            if value != FN:
+                names[m.group(1) or m.group(2)] = value
+    return names
+
+
 def bicep(text, path=None):
+    names = bicep_names(text)
     for m in re.finditer(r"(?m)^[ \t]*resource\s+\w+\s+'([^'@]+)@[^']*'[^={\n]*=\s*(?:\[\s*for\b[^:\n]*:\s*)?(?:if\s*\([^{\n]*\)\s*)?\{", text):
-        tokens = [t for t in BICEP_TOKEN.findall(text[m.end() - 1:m.end() + 40000])
-                  if t == "\n" or (t.strip() and not t.startswith(("//", "/*")))]
-        res, _ = bicep_value(tokens, 0)
+        res, _ = bicep_value(bicep_tokens(text[m.end() - 1:m.end() + 40000]), 0, 0, names)
         line = text.count("\n", 0, m.start()) + 1
         for key in sorted(set(arm_resource(m.group(1), res))):
             yield key, line
@@ -502,6 +584,10 @@ def values_only(raw, one):
     return "".join(out) + raw[done:]
 
 
+HELM_CHECKED = re.compile(r"^\s*(?:-\s+)?(privileged|hostNetwork|hostPID|hostIPC|hostPath|allowPrivilegeEscalation|runAsUser|"
+                          r"runAsNonRoot|readOnlyRootFilesystem|automountServiceAccountToken|securityContext|capabilities)\s*:(.*)$")
+
+
 def helm(text, rules, path):
     """rules is the Kubernetes rule function of vorwatch-confscan"""
     values = chart_values(chart_of(path)) if path else {}
@@ -509,6 +595,10 @@ def helm(text, rules, path):
         VALUES_UNREAD.add(chart_of(path))
         values = {}
     rendered, at = render(text, values)
+    for line in rendered.split("\n"):
+        m = HELM_CHECKED.match(line)
+        if m and FN in m.group(2):
+            unsure(m.group(1))
     seen = set()
     for key, line in rules(rendered):
         found = key, at[min(line, len(at)) - 1] if at else 1

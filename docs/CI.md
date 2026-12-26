@@ -13,7 +13,7 @@ The job fails at `VORWATCH_FAIL_ON` (empty means `HIGH`) or above, and also if a
 `VORWATCH_ONLINE_LIBS` is `"false"`, so nothing is sent and the job says "not graded", because library advisories
 were not looked up. Set it to `"true"` for a grade. The templates in `ci-templates/` take the same two settings.
 
-These templates have not been run on real GitHub or GitLab runners.
+The GitHub Actions and GitLab templates have run on hosted runners (2026-12-26): push and pull or merge request. The GitLab merge request comment has not been tried.
 
 ## Other hosts (untried)
 
@@ -125,7 +125,7 @@ every check ran, including when library advisories were not looked up.
 
 Findings carry CWE and OWASP Top 10 (2021) tags where the rule names the weakness clearly; others have none.
 
-## Pull request line notes (GitHub, untried)
+## Pull request line notes (GitHub)
 
 Copy `integrations/github-action/pr-review/vorwatch-pr-review.yml` to `.github/workflows/` in your repository and call it on `pull_request` only, never `pull_request_target`. Pin both values to a full commit SHA. Forks get a job summary and no line notes.
 

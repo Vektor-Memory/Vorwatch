@@ -45,6 +45,9 @@ HASH = re.compile(r"\$2[aby]\$\d\d\$[./A-Za-z0-9]{53}|\$argon2(?:id|i|d)\$v=\d+\
 BIRTH = re.compile(r"(?i)\b(?:date[ _-]?of[ _-]?birth|birth[ _-]?date|dob)\b")
 PHONE_FIELD = re.compile(r"(?i)\b(?:phone|mobile|msisdn)(?:[_-]?number)?\b")
 ADDRESS_FIELD = re.compile(r"(?i)\b(?:street[ _-]?address|home[ _-]?address|address[ _-]?line[ _-]?1|postcode|post[ _-]?code|zip[ _-]?code)\b")
+CVV = re.compile(r"(?i)\b(?:cvv2?|cvc2?|card[ _-]?security[ _-]?code)\b[\"']?[ \t]*[:=,][ \t]*[\"']?(\d{3,4})(?![\w.])")
+# what a card's magnetic stripe holds: number, separator, expiry and service code
+TRACK = re.compile(r"(?:;(\d{13,19})=|%B(\d{13,19})\^[^^\n]{2,30}\^)\d{7}")
 DUMP = re.compile(r"(?m)^(?:INSERT INTO|COPY \S+ \(|-- (?:MySQL|MariaDB|PostgreSQL) (?:database )?dump)")
 
 
@@ -69,6 +72,11 @@ def card(raw):
 def tfn(value):
     d = [int(c) for c in re.sub(r"\D", "", value)]
     return len(d) == 9 and len(set(d)) > 2 and sum(a * b for a, b in zip(d, (1, 4, 3, 7, 5, 8, 6, 9, 10))) % 11 == 0
+
+
+def aba(d):
+    """US bank routing number"""
+    return (0 <= int(d[:2]) <= 12 or 21 <= int(d[:2]) <= 32) and len(set(d)) > 2 and _weighted(d, (3, 7, 1) * 3) % 10 == 0
 
 
 def iban(value):
@@ -241,6 +249,7 @@ NATIONAL = (
     ("Chilean tax numbers (RUT)", r"(?<![\w.-])\d{1,2}\.\d{3}\.\d{3}-[\dkK](?![\w-])", rut, r"(?i)\brut\b"),
     ("US taxpayer numbers (ITIN)", r"(?<![\w-])9\d{2}-(?:5\d|6[0-5]|7\d|8[0-8]|9[0-24-9])-\d{4}(?![\w-])", lambda v: True, r"(?i)\bitin\b"),
 )
+NATIONAL += (("US bank routing numbers", r"(?<![\w.-])\d{9}(?![\w-]|\.\w)", aba, r"(?i)routing[ _-]?(?:number|no\b|transit)|\baba\b"),)
 NATIONAL = tuple((k, re.compile(rx), ok, re.compile(w) if w else None) for k, rx, ok, w in NATIONAL)
 
 HINTS = {"UK NHS numbers": ("nhs",), "Dutch citizen service numbers": ("bsn", "burgerservice"),
@@ -250,7 +259,7 @@ HINTS = {"UK NHS numbers": ("nhs",), "Dutch citizen service numbers": ("bsn", "b
          "German tax identity numbers": ("steuer", "idnr"), "Belgian national numbers": ("rijksregister", "niss", "national"),
          "Norwegian birth numbers": ("dselsnummer", "fnr"), "Singapore identity numbers": ("nric", "fin"),
          "Turkish identity numbers": ("tckn", "kimlik"), "Australian Medicare numbers": ("medicare",),
-         "Chilean tax numbers (RUT)": ("rut",), "US taxpayer numbers (ITIN)": ("itin",)}
+         "Chilean tax numbers (RUT)": ("rut",), "US taxpayer numbers (ITIN)": ("itin",), "US bank routing numbers": ("routing", "aba")}
 
 # +country numbers are recognised on sight; national layouts only in a file that names a phone field
 PHONE_INTL = re.compile(r"(?<![\w+.])\+(?!0)\d{1,3}(?:[ .-]?\(?\d{1,4}\)?){2,5}(?![\w])")
@@ -286,6 +295,12 @@ def inspect(text, seen):
                 add("card word", number)
         elif m.group(0)[0] in "23456" and not re.search(r"[ -]", m.group(0)):
             add("card-like numbers that fail the check", m.group(0))
+    for m in CVV.finditer(text):
+        add("card security codes", m.group(1) + str(m.start()))
+    for m in TRACK.finditer(text):
+        number = card(m.group(1) or m.group(2))
+        if number:
+            add("card magnetic stripe data", number)
     if SSN_WORD.search(text):
         for m in SSN.finditer(text):
             add("US social security numbers", m.group(0))
@@ -351,7 +366,10 @@ def kinds(seen, minimum, is_data_file):
     # order numbers and ids pass the card check one time in ten: many failures and no card word means ids
     if n("card word") or (n("payment card numbers") and n("payment card numbers") >= n("card-like numbers that fail the check")):
         out.append(("payment card numbers", "HIGH"))
-    for k in ("US social security numbers", "tax file numbers"):
+    # a security code must not be kept at all; alone (no card in the file) the field means little
+    if n("card security codes") and n("payment card numbers"):
+        out.append(("card security codes", "HIGH"))
+    for k in ("card magnetic stripe data", "US social security numbers", "tax file numbers"):
         if n(k):
             out.append((k, "HIGH"))
     if n("bank account numbers (IBAN)") >= 3:
@@ -399,6 +417,8 @@ def scan(paths, web=(), minimum=5, seconds=120):
     """(findings [(path, kind, severity, published)], problems, files read)"""
     deadline, found, problems, count, unread = time.time() + seconds, [], [], 0, 0
     web = [os.path.abspath(w) for w in web]
+    holders = {}                      # hash of a card number -> files that hold it
+    cards_at = []                     # (row in found, that file's card hashes)
     for root in list(paths) + [w for w in web if w not in [os.path.abspath(p) for p in paths]]:
         if not os.path.exists(root):
             problems.append("%s does not exist" % safe_name(root))
@@ -433,6 +453,15 @@ def scan(paths, web=(), minimum=5, seconds=120):
             data = inner not in (".js", ".html", ".htm", ".php", ".conf", ".ini", ".yaml", ".yml")
             for kind, severity in kinds(seen, minimum, data):
                 found.append((path, kind, "HIGH" if published else severity, published))
+                if kind == "payment card numbers":
+                    cards_at.append((len(found) - 1, seen[kind]))
+                    for number in seen[kind]:
+                        holders.setdefault(number, set()).add(absolute)
+    for at, numbers in cards_at:
+        others = set().union(*(holders[x] for x in numbers)) - {os.path.abspath(found[at][0])}
+        if others:
+            path, kind, severity, published = found[at]
+            found[at] = (path, "%s (also in %d other file%s)" % (kind, len(others), "s" if len(others) > 1 else ""), severity, published)
     if unread > 10:
         problems.append("%d more files could not be read" % (unread - 10))
     return found, problems, count
