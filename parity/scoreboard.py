@@ -641,12 +641,14 @@ def skipped_in(out):
 
 
 SKIPS = {}   # test file: what it said it did not run
+# what says "this is a pull request or a side branch": a test's own repositories must not be read that way
+CI_NAMES = ("GITHUB_BASE_REF", "GITHUB_EVENT_NAME", "GITHUB_EVENT_PATH", "GITHUB_REF_NAME", "GITHUB_REF_TYPE", "VORWATCH_BASE_BRANCH")
 
 
 def run_test(path, done={}):
     """same conditions as tests/run_all.sh: nothing may call out, no CI branch names"""
     if path not in done:
-        env = {k: v for k, v in os.environ.items() if k != "GITHUB_BASE_REF" and not k.startswith("CI_")}
+        env = {k: v for k, v in os.environ.items() if k not in CI_NAMES and not k.startswith("CI_")}
         for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
             env[k] = "http://127.0.0.1:9"
         env["no_proxy"] = env["NO_PROXY"] = "localhost,127.0.0.1,::1"

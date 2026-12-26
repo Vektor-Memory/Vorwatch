@@ -7,6 +7,7 @@ export http_proxy=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9 HTTP_PROXY=h
 export no_proxy=localhost,127.0.0.1,::1 NO_PROXY=localhost,127.0.0.1,::1
 # tests make their own repositories: a pull request job's base branch must not be applied to them
 unset GITHUB_BASE_REF CI_COMMIT_BRANCH CI_MERGE_REQUEST_DIFF_BASE_SHA CI_MERGE_REQUEST_TARGET_BRANCH_SHA CI_MERGE_REQUEST_TARGET_BRANCH_NAME
+unset GITHUB_EVENT_NAME GITHUB_EVENT_PATH GITHUB_REF_NAME GITHUB_REF_TYPE VORWATCH_BASE_BRANCH
 # a checkout made on Windows holds no executable bits; npm and install.sh set them on a real install
 chmod +x bin/* install.sh tests/fake_cli.py 2>/dev/null
 for t in test_appscan.py test_coderules.py parity/test_parity.py parity/test_cloud.py tests/test_next.py tests/test_gaps.py tests/test_gaps_merge.py \
