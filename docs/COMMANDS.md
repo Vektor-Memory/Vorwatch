@@ -218,4 +218,4 @@ None of these run in the scheduled check.
 - `vorwatch triage import-vex` also reads OpenVEX.
 - `vorwatch userflow RECORDS.json FOLDER` adds your sources, sinks and sanitisers for Python, JavaScript/TypeScript, Go, Ruby and PHP. `vorwatch userflow check RECORDS.json` checks the file.
 - `vorwatch userflow test RECORDS.json` runs the marked examples in the file ([rule tests and propagators](RULES.md)).
-- A `vorwatch:ignore reason` comment sets aside one code finding in `app`, `rules run` and `userflow`. A reason is required and secrets are never ignored. Ignored findings are counted and listed; SARIF made from that output marks them as suppressed. `VORWATCH_IGNORE_COMMENTS=false` turns the comments off.
+- A `vorwatch:ignore reason` comment sets aside one code finding in `app`, `rules run` and `userflow`. A reason is required and secrets are never ignored. Ignored findings are counted and listed; SARIF made from that output marks them as suppressed. `VORWATCH_IGNORE_COMMENTS=false` turns the comments off; the server monitor (`vorwatch check`) disregards them unless it is `true`.
