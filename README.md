@@ -102,6 +102,8 @@ A local web dashboard shows findings, CVEs, projects, attack paths, coverage, hi
 
 `vorwatch-mcp` lets an AI client read your results without changing anything. With a hosted model, what it reads leaves your server: see [docs/MCP.md](docs/MCP.md).
 
+`vorwatch agents` flags risky AI tool settings (MCP) and agent APIs open to the network. Alerts only.
+
 ## CI and editors
 
 - `vorwatch ci` scans a repository and writes SARIF and GitLab reports
