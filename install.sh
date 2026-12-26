@@ -55,6 +55,12 @@ for _d in /etc/vorwatch /usr/local/share/vorwatch /usr/local/share/vorwatch/ci-t
   _root_only_dir "$_d" || exit 1
 done
 
+# said first, before any question: the baseline taken at the end records no ports without ss, and nothing is
+# scheduled without crontab. Install them, then run this again.
+command -v ss >/dev/null 2>&1 || echo "[WARN] ss is missing, so ports and connections are not checked and the baseline will hold no ports. Install the iproute2 package first, then run this again."
+command -v crontab >/dev/null 2>&1 || echo "[WARN] crontab is missing, so checks cannot be scheduled. Install cron (cronie on Fedora and Alpine-like systems) first, then run this again."
+command -v python3 >/dev/null 2>&1 || echo "[WARN] python3 is missing, so most checks cannot run. Install python3 first, then run this again."
+
 FILES="vorwatch vorwatch-apicheck vorwatch-hostaudit vorwatch-exclude vorwatch-explain vorwatch-malware vorwatch-newthings vorwatch-agentaudit vorwatch-aiscan vorwatch-appscan vorwatch-artifactscan vorwatch-attackpath vorwatch-ci vorwatch-cicheck vorwatch-cloud vorwatch-cloudapi vorwatch-cloudposture vorwatch-cvehistory vorwatch-cflow vorwatch-coderules vorwatch-coderules-more vorwatch-confscan vorwatch-csflow vorwatch-context vorwatch-dataclass vorwatch-deprisk vorwatch-dkim vorwatch-engines vorwatch-eolscan vorwatch-export vorwatch-firewall vorwatch-fleetview vorwatch-flowcore vorwatch-gcommon vorwatch-goflow vorwatch-phpflow vorwatch-rbflow vorwatch-iacrules vorwatch-tplrules vorwatch-iam vorwatch-imagescan vorwatch-inventory vorwatch-javaflow vorwatch-jsflow vorwatch-ktflow vorwatch-k8s vorwatch-langrules vorwatch-libscan vorwatch-markup vorwatch-mcp vorwatch-notify vorwatch-notify-more vorwatch-nxcommon vorwatch-ociscan vorwatch-onboard vorwatch-pcommon vorwatch-policy vorwatch-prcomment vorwatch-projects vorwatch-probe vorwatch-pull vorwatch-sigverify vorwatch-quantum vorwatch-review vorwatch-rules vorwatch-runtime vorwatch-sarif vorwatch-sbom vorwatch-schedule vorwatch-secrets2 vorwatch-taint vorwatch-tracee vorwatch-triage vorwatch-verify vorwatch-web vorwatch-webprobe vorwatch-notify-chat vorwatch-exporter vorwatch-check vorwatch_state.py vorwatch-keycheck vorwatch-bundle vorwatch-attest vorwatch-slim vorwatch-checks vorwatch-doctor vorwatch-patterns vorwatch-cloudrules vorwatch-cloudrules.json vorwatch-behave vorwatch-xfile vorwatch-deepsecrets vorwatch-reach vorwatch-gobin vorwatch-ticketclose vorwatch-morelocks vorwatch-openvex vorwatch-userflow vorwatch-ignore vorwatch-osvdb vorwatch-fixplan"
 for f in $FILES; do
   src="$SCRIPT_DIR/bin/$f"; dst="/usr/local/bin/$f"
@@ -296,8 +302,6 @@ if [ "$MODE" != "--defaults" ] && [ "$MODE" != "skip-conf" ]; then
   fi
 fi
 
-command -v ss >/dev/null 2>&1 || echo "[WARN] ss is missing, so ports and connections are not checked. Install the iproute2 package."
-command -v crontab >/dev/null 2>&1 || echo "[WARN] crontab is missing, so checks cannot be scheduled. Install cron (cronie on Fedora and Alpine-like systems)."
 
 echo
 # an upgrade: a new baseline would accept every change made since the last good one
@@ -316,7 +320,7 @@ if ! grep -q '^VORWATCH_DIR=' /etc/vorwatch/vorwatch.conf 2>/dev/null; then
 fi
 echo "  sudo chown root:root /etc/vorwatch/vorwatch.conf"
 echo "  sudo vorwatch baseline    # record what is normal now"
-echo "  sudo vorwatch check       # run all checks once (can take a minute)"
+echo "  sudo vorwatch check       # run all checks once (a few minutes, silent until done)"
 echo "  sudo vorwatch report      # read what it found"
 echo "  sudo vorwatch install     # run the checks every 15 minutes"
 echo "  sudo vorwatch status      # confirm it is set up"

@@ -92,7 +92,16 @@ if [ "$(id -u)" = 0 ] && [ "${SUDO_UID:-0}" != 0 ] && ! _writes_system "${2:-}";
   fi
 fi
 if [ -f "$CONFIG_FILE" ] && [ ! -r "$CONFIG_FILE" ]; then
-  echo "vorwatch: $CONFIG_FILE cannot be read by $(id -un), so nothing was done. Run it with sudo." >&2; exit 2
+  # a developer scanning their own repository, or asking what this machine supports or which services are on, needs
+  # nothing of the server's: run as them with built-in settings. Outside lookups stay blocked, since the server's
+  # offline setting cannot be read (the helpers treat an unreadable config as offline). "sudo vorwatch ci" would leave
+  # root-owned reports in their folder.
+  case "$_cmd ${2:-}" in
+    "ci "*|"cloud list"|"cloud "|"doctor "*)
+      echo "vorwatch: $CONFIG_FILE is root's, so this runs as $(id -un) with built-in settings and no outside lookups" >&2
+      CONFIG_FILE=/nonexistent/vorwatch.conf ;;
+    *) echo "vorwatch: $CONFIG_FILE cannot be read by $(id -un), so nothing was done. Run it with sudo." >&2; exit 2 ;;
+  esac
 fi
 _env_dir="${VORWATCH_DIR:-}"   # a data folder given in the environment wins over the config file (as docs/MCP.md says)
 if [ -f "$CONFIG_FILE" ]; then
@@ -356,6 +365,8 @@ _account_flush() {
 
 alert() {
   set -- "${1//[[:cntrl:]]/ }"   # file names and log text cannot forge lines or move the cursor
+  # nor with the two-byte C1 controls (U+0080-U+009F, such as CSI and NEL), which [[:cntrl:]] misses in a UTF-8 text
+  case "$1" in *$'\xc2'*) set -- "$(printf '%s' "$1" | LC_ALL=C sed 's/\xc2[\x80-\x9f]/ /g')" ;; esac
   if _allowed "$1"; then echo "[$DATE] ALLOWED: $1" >> "$DIR/allowed.log"; return 0; fi
   if [ -n "${ACCT_GROUP:-}" ] && _account_alert "$1"; then ACCT_BUF="${ACCT_BUF:+$ACCT_BUF | }$1"; return 0; fi
   local tag=""; [ "$ATTACK_TAGS" = "true" ] && tag=$(_attack_tag "$1")
@@ -483,7 +494,7 @@ check_urgent_and_notify() {
     "kev|E|^[0-9]+ installed package CVE\(s\) are on CISA's Known Exploited Vulnerabilities|^LIB-VULN-WATCH: .* is on CISA's Known Exploited Vulnerabilities" \
     "cert|E|^CERT-WATCH:" \
     "token|E|^TOKEN-WATCH:" \
-    "root_signin|E|^NEW-ROOT-SIGNIN:" \
+    "root_signin|E|^NEW-ROOT-SIGNIN:|^LOG-WATCH: (.* [|] )?Log: root signed in over SSH with a password from [0-9a-fA-F.:%]+( |$)" \
     ${URGENT_ALSO[@]+"${URGENT_ALSO[@]}"}
   do
     cat="${pair%%|*}"
@@ -715,7 +726,7 @@ cmd_baseline() {
   # an empty copy would later look like every account had changed
   [ -s "$SHADOW_SNAPSHOT" ] || { rm -f "$SHADOW_SNAPSHOT"; warn "/etc/shadow could not be read, so account changes are not watched. Run: sudo vorwatch baseline"; }
   if [ "$ports_ok" = true ]; then ok "Baseline captured -> $BASELINE"
-  else warn "Baseline captured WITHOUT listening ports: ss is missing or failed (package iproute2). Install it, then run: vorwatch baseline -> $BASELINE"; fi
+  else warn "Baseline captured WITHOUT listening ports: ss is missing or failed (package iproute2). Install it, then run: ${SUDO_USER:+sudo }vorwatch baseline -> $BASELINE"; fi
 }
 
 classify_passwd_diff() {
@@ -870,9 +881,10 @@ check_file_integrity() {
   known=$(sed -n '/## file_hashes/,$p' "$BASELINE" | grep -v '##')
   current=$(hash_critical_files)
   # comm, not diff: diff is missing on some small systems
-  known=$(echo "$known" | awk '{print $2, $1}' | sort)
-  current=$(echo "$current" | awk '{print $2, $1}' | sort)
-  changed=$( { comm -23 <(echo "$known") <(echo "$current") | sed 's/^/< /'; comm -13 <(echo "$known") <(echo "$current") | sed 's/^/> /'; } )
+  known=$(echo "$known" | awk 'NF {print $2, $1}' | sort)
+  current=$(echo "$current" | awk 'NF {print $2, $1}' | sort)
+  changed=$( { comm -23 <(echo "$known") <(echo "$current") | sed 's/^/< /'; comm -13 <(echo "$known") <(echo "$current") | sed 's/^/> /'; } | grep -v '^[<>] *$' )
+  # (empty entries: a baseline taken when none of the files was there showed as a changed "<" with no name)
   local detail="" bin
   bin=$(_helper_bin vorwatch-hostaudit)
   if [ -n "$changed" ] && [ -n "$bin" ] && command -v python3 >/dev/null 2>&1; then
@@ -2733,7 +2745,7 @@ notify_webhook() {
   # plain http only to this machine
   [[ "$WEBHOOK_URL" == https://* || "$WEBHOOK_URL" =~ ^http://127\.0\.0\.1:[0-9]+/ ]] || return 0
   local body="$RUN_ALERTS" esc
-  [ "$WEBHOOK_LEVEL" = "all" ] || body=$(printf '%s' "$RUN_ALERTS" | grep -v '^FILE-WATCH: ' | grep -E "CRITICAL|^NEW-ROOT-SIGNIN:|threat blocklist|KNOWN-BAD IP|Critical file hash|Rootkit scan|Known Exploited" || true)
+  [ "$WEBHOOK_LEVEL" = "all" ] || body=$(printf '%s' "$RUN_ALERTS" | grep -v '^FILE-WATCH: ' | grep -E "CRITICAL|^NEW-ROOT-SIGNIN:|^LOG-WATCH: (.* \| )?Log: root signed in over SSH with a password|^High request volume from |^Path-scanning pattern from |threat blocklist|KNOWN-BAD IP|Critical file hash|Rootkit scan|Known Exploited" || true)
   [ -n "$body" ] || return 0
   # no <!channel> or link syntax from a file name or log line
   esc=$(printf 'Vorwatch on %s\n%s' "$(hostname)" "$(printf '%s' "$body" | _scrub | head -c 1500)" | tr '<>' '()' | json_escape)
@@ -2940,8 +2952,11 @@ check_host_logs() {
   # knows them without one: those are not reported again.
   new=$(LC_ALL=C awk 'FILENAME == ARGV[1] { k[$0] = 1; next } { b = $0; sub(/ \(log time [^)]*\)$/, "", b); sub(/ at ([A-Z][a-z][a-z] [ 0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9]|[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[^ ]+)$/, "", b); if (!($0 in k) && !(b in k)) print }' \
     <(cat "$state" 2>/dev/null) <(printf '%s\n' "$found"))
-  # sign-ins first, so that a flood of other findings cannot push them past the first 20
-  [ -n "$new" ] && new=$( { grep -E 'signed in|succeeded' <<< "$new"; grep -vE 'signed in|succeeded' <<< "$new"; } )
+  # root sign-ins, then new or promoted accounts, then other sign-ins, then the rest, so that a flood of findings any
+  # local account can forge (sign-ins after failures, through logger) cannot hold an account change back for hours
+  [ -n "$new" ] && new=$( { grep -E 'root signed in|larger than .* may have been missed' <<< "$new"; grep -E 'new account created|added to an administrator group|account events not listed' <<< "$new"
+                             grep -vE 'root signed in|larger than .* may have been missed|new account created|added to an administrator group|account events not listed' <<< "$new" | grep -E 'signed in|succeeded'
+                             grep -vE 'signed in|succeeded|larger than .* may have been missed|new account created|added to an administrator group|account events not listed' <<< "$new"; } )
   # allow.txt is matched against each finding: an entry for one must not hide another reported with it
   while IFS= read -r line; do
     [ -n "$line" ] || continue
@@ -2978,7 +2993,9 @@ check_signins() {
     [ "${VORWATCH_SIGNIN_DIGEST:-true}" = "true" ] && alert "SIGNIN-SUMMARY for $(head -n 1 "$day" | cut -f1): $digest"
     : > "$day"
   fi
-  fresh=$(LC_ALL=C comm -23 <(sed '/^$/d' <<< "$found" | LC_ALL=C sort) <(LC_ALL=C sort "$events"))
+  # lines not handled before, newest first (the helper gives log order): forged lines written before a real
+  # sign-in cannot push it past the ten that are named
+  fresh=$(LC_ALL=C awk 'FILENAME == ARGV[1] { h[$0] = 1; next } NF && !($0 in h) { a[++n] = $0 } END { for (i = n; i > 0; i--) print a[i] }' "$events" - <<< "$found")
   # out: N = new way in (first 10), M = further new ways, counted in one alert, R = repeat
   out=$(LC_ALL=C awk -F'\t' 'FILENAME==ARGV[1] {seen[$0]=1; next}
     NF<3 {next}
@@ -2992,7 +3009,7 @@ check_signins() {
   while IFS=$'\t' read -r _ kind who when; do
     [ -n "$kind" ] || continue
     if [ "$kind" = root ]; then alert "NEW-ROOT-SIGNIN: root signed in $who at $when (first time seen; if this was not you, act now)"
-    else alert "SUDO-WATCH: account $who used sudo to run a command as root for the first time seen, at $when"; fi
+    else alert "SUDO-WATCH: account $who used sudo (or doas, pkexec, run0) to run a command as root for the first time seen, at $when"; fi
   done <<< "$(grep $'^N\t' <<< "$out")"
   # a long history or a run of new addresses: one line with the count, not 10 more alerts every check for hours
   local more
@@ -3000,14 +3017,17 @@ check_signins() {
   if [ -n "$more" ]; then
     _save_state "$DIR/signin-more.txt" "$more"
     if grep -q $'^root\t' <<< "$more"; then
-      alert "NEW-ROOT-SIGNIN: $(grep -c $'^root\t' <<< "$more") more new ways in as root ($(grep -c . <<< "$more") new in all past the first 10); the full list: $DIR/signin-more.txt"
+      # named, not only counted: many forged lines must not turn a real root sign-in into a number
+      alert "NEW-ROOT-SIGNIN: $(grep -c $'^root\t' <<< "$more") more new ways in as root ($(grep -c . <<< "$more") new in all past the first 10): $(grep $'^root\t' <<< "$more" | cut -f2 | head -n 30 | awk '{ printf "%s%s", (NR > 1 ? " | " : ""), $0 }'); the full list: $DIR/signin-more.txt"
     else
       alert "SUDO-WATCH: $(grep -c . <<< "$more") more accounts used sudo for the first time seen; the full list: $DIR/signin-more.txt"
     fi
   fi
   awk -F'\t' -v d="$today" '$1=="R" {print d "\t" $2 "\t" $3}' <<< "$out" >> "$day"
   [ -z "$SIGNIN_NEW" ] || _save_state "$seen" "$( { cat "$seen"; printf '%s\n' "$SIGNIN_NEW"; } | tail -n 1000)"
-  _save_state "$events" "$found"
+  # no sign-in line at all (log rotated away, or only a log without sign-ins could be read): keep the lines
+  # handled, or the same lines are counted again as repeats once the log is back
+  [ -z "$found" ] || _save_state "$events" "$found"
 }
 
 check_hardening() {
@@ -4241,7 +4261,12 @@ cmd_uninstall() {
     # also after a plain uninstall, when no install.sh copy is left whose settings these are
     if [ "$installed" = true ] || { [ "$(id -u)" = 0 ] && [ ! -e /usr/local/bin/vorwatch ] \
          && [ ! -e /usr/local/share/vorwatch/installed-files ] && [ ! -e /etc/vorwatch/installed.sha256 ]; }; then
-      _purge_dir /etc/vorwatch
+      # a copy told to work somewhere else (a data folder or config file of its own) leaves the machine's settings
+      if [ "$installed" != true ] && { [ -n "$_env_dir" ] || [ "$CONFIG_FILE" != /etc/vorwatch/vorwatch.conf ]; }; then
+        [ ! -d /etc/vorwatch ] || warn "Kept /etc/vorwatch: VORWATCH_DIR or VORWATCH_CONFIG names another place. To delete it too, run this again without them"
+      else
+        _purge_dir /etc/vorwatch
+      fi
     fi
   else
     local kept=""
@@ -4496,7 +4521,11 @@ case "${1:-help}" in
   triage)    shift; cmd_triage "$@" ;;
   inventory) shift; _checked vorwatch-inventory "$@" ;;
   export)    shift; cmd_helper vorwatch-export "$@" ;;
-  notify)    shift; cmd_helper vorwatch-notify "$@" ;;
+  notify)    shift
+             # --test covers every chat and ticket channel, not only Slack, Telegram and the second webhook
+             if [ "$*" = "--test" ]; then _nrc=0; for _h in vorwatch-notify vorwatch-notify-chat vorwatch-notify-more; do
+               cmd_helper "$_h" --test || _nrc=1; done; exit "$_nrc"
+             else cmd_helper vorwatch-notify "$@"; fi ;;
   image)     shift; if [ "${1:-}" = "--pull" ]; then shift; _checked vorwatch-pull "$@"; else _checked vorwatch-ociscan "$@"; fi ;;
   verify)    shift; case "${1:-}" in image|release) cmd_helper vorwatch-sigverify "$@" ;; *) cmd_helper vorwatch-verify "$@" ;; esac ;;
   iam)       shift; _checked vorwatch-iam "$@" ;;
