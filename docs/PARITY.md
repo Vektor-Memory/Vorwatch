@@ -1,0 +1,70 @@
+# Feature parity
+
+The best grade each row can get. A run of `parity/scoreboard.py` can lower a grade, never raise it.
+green: shipped and tested. basic: works, but narrower. partial: not fully run for real. missing: not built.
+
+| Row | Feature | Grade | Still needed |
+|--|--|--|--|
+| G1 | Library advisories (OSV) | green |  |
+| G2 | Lockfile readers | green |  |
+| G3 | SBOM, CycloneDX and SPDX | green |  |
+| G4 | VEX import, CycloneDX | green |  |
+| G5 | Licence report and gate | green |  |
+| G6 | Malware packages | green |  |
+| G7 | Package install behaviour | green |  |
+| G8 | Secrets in files, packed and encoded | green |  |
+| G9 | Public files and admin addresses | green |  |
+| G10 | Code scan, request to sink | basic | better recall on unseen code |
+| G11 | Cross-file flow | basic | whole-project type resolution |
+| G12 | More languages | basic | deeper Kotlin, Rust, Swift and Scala flow |
+| G13 | Custom rules | green |  |
+| G14 | Docker, compose, nginx, systemd | green |  |
+| G15 | Kubernetes and Terraform | green |  |
+| G16 | CloudFormation, ARM, Bicep, Helm | basic | deeper template and chart rendering |
+| G17 | CI and git posture | green |  |
+| G18 | Checksum and signature checks | green |  |
+| G19 | Attack paths | partial | a Linux host with real running services |
+| G20 | Personal data exposure | basic | more data types, repeated card numbers |
+| G21 | Passive web checks | basic | checks beyond loopback sites |
+| G22 | Merge gate, new findings only | green |  |
+| G23 | SARIF and GitLab reports | green |  |
+| G24 | Triage and ignore | green |  |
+| G25 | Many servers | basic | live collection from real servers |
+| G26 | MCP server, read only | green |  |
+| 1 | Secrets in git history | green |  |
+| 2 | Secrets in image layers | green |  |
+| 3 | Reachability | basic | call-level data for affected functions |
+| 4 | Go programs | green |  |
+| 5 | Published parity table | green |  |
+| 6 | Image package scan | green |  |
+| 7 | Registry pull | green |  |
+| 8 | Docker runtime audit | green |  |
+| 9 | Server checks | green |  |
+| 10 | Alert delivery | partial | a real mail or chat destination |
+| 11 | End of life | green |  |
+| 12 | Dashboard and roles | green |  |
+| 13 | DNS mail records | green |  |
+| 14 | Subdomains from certificate records | green |  |
+| 15 | Pre-commit hook | green |  |
+| 16 | Model explain, scan, review | partial | a real model run |
+| 17 | VS Code extension | basic | marketplace publishing |
+| 18 | Cloudflare posture | partial | a read-only token |
+| 19 | Pull request comments | partial | a run on a real pull request |
+| 20 | CI templates | partial | one hosted run of the GitHub and GitLab templates |
+| 21 | Image and file signatures | green |  |
+| 22 | Live key check | partial | a throwaway key that should pass |
+| 23 | Ticket creation | partial | a test tracker and token |
+| 24 | Ticket closing | partial | a test tracker and token |
+| 25 | Sign-in through a proxy | green |  |
+| 26 | Dashboard install | partial | a published binary and an installer step |
+| 27 | Runtime detections (Tracee) | green |  |
+| 28 | renv, Podfile, cpanfile | partial | an advisory source for CocoaPods |
+| 29 | Your own data-flow records | green |  |
+| 30 | OpenVEX import | green |  |
+| 31 | AWS, Azure, Google Cloud | partial | read-only cloud credentials |
+| 32 | Hetzner and DigitalOcean | partial | read-only tokens |
+| 33 | Independent accuracy | partial | better recall on unseen test sets |
+| 34 | Active web attack testing | missing | not built by choice |
+| 35 | Runtime blocking | missing | not built by choice |
+| 36 | Automated penetration agents | missing | not built by choice |
+| 37 | Automatic fix pull requests | missing | not built by choice (a fix plan is printed) |
