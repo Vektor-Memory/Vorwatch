@@ -101,7 +101,7 @@ Entries that are gone are left out.
 | Command | What it does |
 |---|---|
 | `vorwatch fleet [FILE]` | Ask each server in `/etc/vorwatch/fleet.conf` over SSH keys |
-| `vorwatch fleet pull FOLDER` | Fetch each listed server's report over SSH keys. To sign and limit the key, on the server use `authorized_keys`: `restrict,command="VORWATCH_FLEET_KEY_FILE=/etc/vorwatch/fleet.key vorwatch fleet export - --name web1"` |
+| `vorwatch fleet pull FOLDER` | Fetch each listed server's report over SSH keys; each server is given 300 seconds (`VORWATCH_FLEET_TIMEOUT`, needs the `timeout` command). To sign and limit the key, on the server use `authorized_keys`: `restrict,command="VORWATCH_FLEET_KEY_FILE=/etc/vorwatch/fleet.key vorwatch fleet export - --name web1"` |
 | `vorwatch fleet export OUTFILE [--name NAME]` | Write one server's findings to a file you move yourself |
 | `vorwatch fleet view FOLDER [--json]` | Read the exported files; each must be named `NAME.json`, matching its `--name`. Set `VORWATCH_FLEET_KEY_FILE` to sign and verify them |
 
@@ -144,7 +144,7 @@ vorwatch verify watch LIST.json
 | `vorwatch ci --write-baseline F` / `--baseline F` | Record today's problems, then report only new ones |
 | `vorwatch ci --sbom` | Also write an SBOM and a VEX file (CycloneDX 1.5) |
 | `vorwatch ci --staged [FOLDER]` | What the hook runs: secrets in the lines being committed |
-| `vorwatch ci --comment` | Pull or merge request summary with your token in `VORWATCH_COMMENT_TOKEN`; off unless given (switch `pr-comment`) |
+| `vorwatch ci --comment` | Pull or merge request summary with your token in `VORWATCH_COMMENT_TOKEN`; only earlier comments by `VORWATCH_COMMENT_USER` are updated (on GitHub the default is `github-actions[bot]`; set it for another token, and set it on GitLab); off unless given (switch `pr-comment`) |
 | `vorwatch ci --install-hook [FOLDER]` | Git pre-commit hook that stops added secrets |
 | `vorwatch notify --test` | Test Slack, Telegram and the second webhook |
 | `vorwatch-notify-more --test` | Test the signed webhook and Google Chat; check Jira and GitHub without creating a ticket |
