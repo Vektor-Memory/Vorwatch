@@ -63,7 +63,29 @@ include require include_once require_once exit die list unset function fn catch 
         (re.compile(r"(?<![\w>:$])(?:route|url|asset|action|admin_url|site_url|home_url)\("), _r("redirect", "xss")),
     )
 
+    rewrite_call = re.compile(r"(?<![\w>:$])(str_replace|str_ireplace|preg_replace|htmlspecialchars|htmlentities)\(")
+
+    def rewrites(self, reader, code, masked):
+        """calls that take out, or escape, every character that could change an LDAP filter or end an XPath string"""
+        out = []
+        for m in self.rewrite_call.finditer(masked):
+            end = fc.closing(masked, m.end() - 1) + 1
+            args = [a.strip() for a, _ in fc.split_args(code[m.end():end - 1], masked[m.end():end - 1])]
+            made = set()
+            if m.group(1).startswith("html"):
+                if len(args) > 1 and re.search(r"\bENT_QUOTES\b", args[1]):
+                    made.add("xpathi")
+            elif len(args) > 2:
+                removed, harmless = _removed(m.group(1), args[0], args[1])
+                made = {rule for rule, chars in NEEDED if harmless and removed(chars)}
+            if reader.unquoted_xpath:
+                made.discard("xpathi")          # without quotes around the value, removing them proves nothing
+            if made:
+                out.append((m.start(), end, frozenset(made)))
+        return out
+
     def prepare(self, reader, text):
+        reader.unquoted_xpath = bool(UNQUOTED.search(text))
         reader.route = 0
         reader.php_text = text
 
@@ -116,6 +138,49 @@ def _echo(reader, unit, code, masked, m):
     if stop >= 0:
         rest, rmask = rest[:stop], rmask[:stop]
     return [(rest, rmask)]
+
+
+# what has to be gone before a value is safe inside (name=...) or inside a quoted XPath string
+NEEDED = (("ldapi", "*()\\"), ("xpathi", "\"'"))
+# a predicate that compares with a value put in without quotes: [@id=$id] or [@id=" . $id
+UNQUOTED = re.compile(r"""\[[^\]\n"'$]*[=<>]\s*(?:\{?\$\w|["']\s*\.\s*\$)""")
+LITERAL = re.compile(r"""'((?:\\.|[^'\\])*)'|"((?:\\.|[^"\\])*)\"""", re.S)
+
+
+def _literals(text):
+    """the strings of a literal or an array of literals, or None when anything else is in it"""
+    text = text.strip()
+    a = re.fullmatch(r"(?:array\s*\((.*)\)|\[(.*)\])", text, re.S)
+    inner = (a.group(1) if a.group(1) is not None else a.group(2)) if a else text
+    if LITERAL.sub("", inner).strip(", \t\r\n"):
+        return None
+    out = []
+    for m in LITERAL.finditer(inner):
+        body, quote = (m.group(1), "'") if m.group(1) is not None else (m.group(2), '"')
+        out.append(re.sub(r"\\([\\%s])" % quote, r"\1", body))
+    return out
+
+
+def _removed(name, search, replace):
+    """(test: are all these characters taken out, is the replacement harmless)"""
+    search, replace = _literals(search), _literals(replace)
+    no = (lambda chars: False), False
+    if not search or replace is None:
+        return no
+    # nothing, a plain filler, a backslash-hex escape or an entity
+    harmless = all(re.fullmatch(r"[ _-]?|\\[0-9a-fA-F]{2}|&#?\w+;", r) for r in replace)
+    if name != "preg_replace":
+        return (lambda chars: all(c in search for c in chars)), harmless
+    taken = []
+    for pattern in search:
+        m = re.fullmatch(r"([/#~!|])(\[(?:\\.|[^\]\\])+\])[+*]?\1[a-zA-Z]*", pattern, re.S)
+        if not m or "[:" in m.group(2):
+            return no
+        try:
+            taken.append(re.compile(m.group(2)))
+        except re.error:
+            return no
+    return (lambda chars: all(any(t.match(c) for t in taken) for c in chars)), harmless
 
 
 DB_HANDLE = re.compile(r"(?i)(?:db|dbh|pdo|conn|connection|mysqli|sqlite|database|link|wpdb)\w*(?:\(\))?\s*$")
