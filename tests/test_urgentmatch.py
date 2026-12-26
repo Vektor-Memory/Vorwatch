@@ -12,7 +12,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 RUN = r'''
 set -uo pipefail
-eval "$(sed -n "/^check_urgent_and_notify() {/,/^}/p" "$1")"
+eval "$(sed -n "/^_text_hits() {/,/^}/p;/^check_urgent_and_notify() {/,/^}/p" "$1")"
 send_email() { printf 'SENT %s\n%s' "$1" "$2"; }
 DIR="$2"; LOG="$DIR/alerts.log"; DATE=now; EMAIL_TO=a@example.com; EMAIL_URGENT_STATE="$DIR/urgent.txt"
 EMAIL_URGENT_COOLDOWN_HOURS=4; RUN_ALERTS="$3"
