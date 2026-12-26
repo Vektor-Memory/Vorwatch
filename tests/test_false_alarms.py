@@ -40,6 +40,11 @@ class FalseAlarms(unittest.TestCase):
         self.assertNotIn("sqli", self.rules("s.js", js % "req.query.d === 'x' ? 'DESC' : 'ASC'"))
         self.assertIn("sqli", self.rules("s.js", js % "req.query.d ? req.query.d : 'ASC'"))
 
+    def test_fixed_choice_template(self):
+        js = "app.get('/l', async (req, res) => {\n  const d = %s;\n  await db.query(`SELECT * FROM t ORDER BY n ${d}`);\n});\n"
+        self.assertNotIn("sqli", self.rules("s.js", js % "req.query.d === 'x' ? 'DESC' : 'ASC'"))
+        self.assertIn("sqli", self.rules("s.js", js % "req.query.d === 'x' ? req.query.d : 'ASC'"))
+
     def kinds(self, text):
         return str(PHP.scan_text(text))
 

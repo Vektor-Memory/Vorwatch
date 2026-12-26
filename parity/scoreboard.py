@@ -222,6 +222,28 @@ def go_binary(b):
     return "%d modules with versions from a real Go program" % len(good)
 
 
+def reach_calls(b):
+    """invented records in the public OSV shape, run through the real command"""
+    def rec(eco, extra):
+        return {"affected": [{"package": {"name": "zorblib", "ecosystem": eco}, "ecosystem_specific": extra}]}
+    records = {"R1": rec("crates.io", {"affects": {"functions": ["zorblib::boom"]}}), "R2": rec("crates.io", {}),
+               "G1": rec("Go", {"imports": [{"path": "zorblib", "symbols": ["Boom"]}]})}
+    b.put("cache.json", json.dumps(records))
+    b.put("rs/Cargo.lock", '[[package]]\nname = "zorblib"\nversion = "1.0.0"\n')
+    b.put("rs/a.rs", "fn main() { zorblib::boom(); }\n")
+    b.put("go/go.mod", "module d\nrequire zorblib v1.0.0\n")
+    b.put("go/a.go", 'package d\nimport "zorblib"\nfunc f() { zorblib.Boom() }\n')
+    finds = "".join("FIND\t%s\tzorblib\t1.0.0\t%s\tHIGH\t-\t%s\n" % (eco, vid, b.path(*where)) for eco, vid, where in (
+        ("crates.io", "R1", ("rs", "Cargo.lock")), ("crates.io", "R2", ("rs", "Cargo.lock")), ("Go", "G1", ("go", "go.mod"))))
+    env = dict(b.env, VORWATCH_LIB_CACHE=b.path("cache.json"), VORWATCH_LIB_ROOTS=b.dir, VORWATCH_OSV_DB="")
+    out = subprocess.run([sys.executable, os.path.join(BIN, "vorwatch-reach")], input=finds, env=env,
+                         capture_output=True, text=True, timeout=120).stdout
+    got = {f[4]: f[6] for f in (l.split("\t") for l in out.splitlines()) if f[0] == "REACH" and len(f) > 6}
+    need("seen" in got.get("R1", "") and "seen: Boom" in got.get("G1", ""), "a called affected function was not reported")
+    need("unknown" in got.get("R2", ""), "a record with no function list was not reported unknown")
+    return "Go and Rust calls found on invented records"
+
+
 def images(b):
     notes = []
     for image in ("debian:11", "ubuntu:20.04", "rockylinux:9"):
@@ -477,6 +499,34 @@ def tracee(b):
     return "a capture from a running Tracee was read"
 
 
+def personal_data(b):
+    def luhn_card(prefix):
+        body = prefix + pick("0123456789", 15 - len(prefix))
+        for c in "0123456789":
+            d = [int(x) for x in body + c]
+            if sum(x if i % 2 == 0 else x * 2 - 9 * (x > 4) for i, x in enumerate(reversed(d))) % 10 == 0:
+                return body + c
+
+    one, two = luhn_card("4539"), luhn_card("52")
+    routing = []
+    while len(routing) < 3:
+        d = "0" + str(1 + len(routing)) + pick("0123456789", 6)
+        for c in "0123456789":
+            if sum(int(x) * w for x, w in zip(d + c, (3, 7, 1) * 3)) % 10 == 0 and len(set(d + c)) > 2:
+                routing.append(d + c)
+    code = pick("123456789", 3)
+    b.put("d/a.csv", "card," + one + "\ncvv=" + code + "\n")
+    b.put("d/b.log", "paid " + one + " ok\n")
+    b.put("d/swipe.log", "read ;" + two + "=" + "2912101" + pick("0123456789", 6) + "?\n")
+    b.put("d/bank.csv", "".join("routing_number," + r + "\n" for r in routing))
+    out = b.vw("dataclass", b.path("d"), ok=(1,))[1]
+    for name, what in (("a.csv", "payment card numbers (also in 1 other file)"), ("b.log", "payment card numbers (also in 1 other file)"),
+                       ("a.csv", "card security codes"), ("swipe.log", "card magnetic stripe data"), ("bank.csv", "US bank routing numbers")):
+        need(any(name in line and what in line for line in out.splitlines()), "%s: %s not reported" % (name, what))
+    need(not any(v in out for v in [one, two, "cvv=" + code] + routing), "a value was printed")
+    return "made-up repeated cards, security codes, stripe and routing data found, values hidden"
+
+
 def parity_table():
     """docs/PARITY.md, built from ROWS: written grades only, no comparison with other products"""
     lines = ["# Feature parity", "",
@@ -528,11 +578,11 @@ ROWS = [
     ("G13", "Custom rules", G, "", T("userrules starter_rules"), starter_rules),
     ("G14", "Docker, compose, nginx, systemd", G, "", ["tests/test_iacrules.py", "parity/test_parity.py"], None),
     ("G15", "Kubernetes and Terraform", G, "", T("k8sdepth yaml"), None),
-    ("G16", "CloudFormation, ARM, Bicep, Helm", B, "deeper template and chart rendering", T("iacgaps helmrender"), None),
+    ("G16", "CloudFormation, ARM, Bicep, Helm", B, "template functions, conditions, modules and full chart rendering", T("iacgaps helmrender iacresolve"), None),
     ("G17", "CI and git posture", G, "", T("trivy_pains"), None),
     ("G18", "Checksum and signature checks", G, "", T("medium"), None),
-    ("G19", "Attack paths", P, "a Linux host with real running services", T("depth"), None),
-    ("G20", "Personal data exposure", B, "more data types, repeated card numbers", T("dataclass"), None),
+    ("G19", "Attack paths", P, "root view and Docker containers not yet proven", T("depth"), None),
+    ("G20", "Personal data exposure", B, "more data types", T("dataclass"), personal_data),
     ("G21", "Passive web checks", B, "checks beyond loopback sites", T("web_real"), None),
     ("G22", "Merge gate, new findings only", G, "", T("policy"), None),
     ("G23", "SARIF and GitLab reports", G, "", T("devflow"), None),
@@ -541,7 +591,7 @@ ROWS = [
     ("G26", "MCP server, read only", G, "", T("mcp"), None),
     ("1", "Secrets in git history", G, "", T("deepsecrets packedsecrets"), history_secrets),
     ("2", "Secrets in image layers", G, "", T("deepsecrets"), image_secrets),
-    ("3", "Reachability", B, "call-level data for affected functions", T("reach reach_fn"), None),
+    ("3", "Reachability", B, "a call graph; npm and PyPI advisories rarely list functions", T("reach reach_fn"), reach_calls),
     ("4", "Go programs", G, "", T("image"), go_binary),
     ("5", "Published parity table", G, "", [], parity_doc),
     ("6", "Image package scan", G, "", T("image oci"), images),
@@ -554,11 +604,11 @@ ROWS = [
     ("13", "DNS mail records", G, "", T("cloudrules"), mail_dns),
     ("14", "Subdomains from certificate records", G, "", [], subdomains),
     ("15", "Pre-commit hook", G, "", T("devflow"), None),
-    ("16", "Model explain, scan, review", P, "a real model run", T("aiscan review"), None),
+    ("16", "Model explain, scan, review", P, "a live model check that can be rerun", T("aiscan review"), None),
     ("17", "VS Code extension", B, "marketplace publishing", [], vscode),
     ("18", "Cloudflare posture", P, "a read-only token", T("cloudapi"), None),
-    ("19", "Pull request comments", P, "a run on a real pull request", T("prcomment"), None),
-    ("20", "CI templates", P, "one hosted run of the GitHub and GitLab templates", T("ci_hosts"), None),
+    ("19", "Pull request comments", G, "", T("prcomment"), None),
+    ("20", "CI templates", G, "", T("ci_hosts"), None),
     ("21", "Image and file signatures", G, "", T("pull_sig"), signatures),
     ("22", "Live key check", P, "a throwaway key that should pass", T("keycheck"), None),
     ("23", "Ticket creation", P, "a test tracker and token", T("ticketpath"), None),
@@ -566,7 +616,7 @@ ROWS = [
     ("25", "Sign-in through a proxy", G, "", [], sso_proxy),
     ("26", "Dashboard install", P, "a published binary and an installer step", [], None),
     ("27", "Runtime detections (Tracee)", G, "", T("tracee"), tracee),
-    ("28", "renv, Podfile, cpanfile", P, "an advisory source for CocoaPods", T("cpan morelocks"), None),
+    ("28", "renv, Podfile, cpanfile", P, "CocoaPods advisories: only pods matching a Swift advisory repository", T("cpan morelocks cocoapods"), None),
     ("29", "Your own data-flow records", G, "", T("userflow userflow_langs"), custom_flows),
     ("30", "OpenVEX import", G, "", T("openvex"), None),
     ("31", "AWS, Azure, Google Cloud", P, "read-only cloud credentials", T("cloudapi"), None),

@@ -112,7 +112,7 @@ A local web dashboard shows findings, CVEs, projects, attack paths, coverage, hi
 - a GitHub workflow for line notes on pull requests
 - a small VS Code extension in `vscode/`
 
-The templates have not been run on real hosted runners, and the extension has not been run inside VS Code. See [docs/CI.md](docs/CI.md).
+The GitHub Actions and GitLab templates have run on hosted runners; the other four have not. The extension has not been run inside VS Code. See [docs/CI.md](docs/CI.md).
 
 ## Privacy and outside calls
 
@@ -156,7 +156,7 @@ It finds common signs and known problems. It will miss things. It is not a penet
 - AWS has connected, but several services were refused and are untested. Azure ran on an empty subscription only. The Google Cloud API connects, results unchecked. Hetzner and DigitalOcean not tried
 - Kubernetes: a local test cluster only
 - certificate, DNS and model endpoint checks
-- reverse-proxy sign-in, CI templates, VS Code, a running Tracee
+- reverse-proxy sign-in, the Azure, Bitbucket, Jenkins and CircleCI templates, VS Code, a running Tracee
 
 The package behaviour checks read text signs. They are not proof, and hidden variants are missed.
 

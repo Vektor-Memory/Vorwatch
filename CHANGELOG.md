@@ -21,6 +21,9 @@ All notable changes to Vörwatch are documented here.
 - `vorwatch probe` caps response headers and pages; `vorwatch-deepsecrets history` caps git memory (`VORWATCH_DEEP_GIT_MB`, not on Windows).
 - File watch hashes files in batches. `allow.txt` and `VORWATCH_URGENT_ALSO` match a file change only by full path, `folder/` or `FILE-WATCH` text.
 - More data flow: nested destructuring, `then`, `for of`, `Promise.all` and server actions in JavaScript; PHP code after a function is read on its own.
+- Fixed: model calls name the client, which some providers require.
+- Personal data: `vorwatch data` also finds card security codes, card stripe data and US routing numbers, and says when a card number is in several files; values are not printed.
+- More data flow in JavaScript, Python and PHP; `vorwatch reach` also matches Rust function names; template and IaC checks resolve more values.
 - Fixed: a quoted secret written over several lines is masked wherever text is redacted.
 - Fixed, upgrades: `vorwatch install` replaces the cron line an older copy wrote for the same data folder (else both ran every time); `install.sh` and `sudo vorwatch` keep using a `~/.vorwatch` an earlier version made, instead of a new empty folder; log rules get `VORWATCH_AUTH_LOG`, `VORWATCH_RULE_LINES` and `VORWATCH_ADDRESS_LABELS`, and `vorwatch fleet` gets `VORWATCH_FLEET` and `VORWATCH_FLEET_KEY`, from the config; file-watch lines are no longer doubled when run as a user.
 
@@ -76,7 +79,7 @@ All notable changes to Vörwatch are documented here.
 - 106 more read-only cloud posture checks for AWS, Azure and Google Cloud. Tested against mock answers only, not tried on live accounts.
 - Package behaviour checks: installed JavaScript and Python package files are read, never run, for signs such as secrets sent to a collector address.
 - Dashboard sign-in through your own reverse proxy (off by default; loopback only; active team members only). Not tried with a real proxy.
-- A reusable pull request review workflow to copy, and a "Scan workspace" command and inline notes in the VS Code extension. Neither has been run on GitHub or inside VS Code.
+- A reusable pull request review workflow to copy, and a "Scan workspace" command and inline notes in the VS Code extension. The workflow has run on a real GitHub pull request; the extension has not been run inside VS Code.
 - Cross-file tracing also follows Python star re-exports, src/lib layouts, function aliases and request values returned by a JavaScript helper.
 - Your own checks, written as data (`vorwatch checks`, docs/CHECKS.md), `vorwatch doctor`, and a Checks page in the dashboard.
 - Hardening: a scanned repository cannot run programs through its git settings or send writes through links; a config file owned by another account is not run as root. `sudo vorwatch` on an install kept in your own folder now runs as you, and `install.sh` makes root the owner of the config, readable by your group.

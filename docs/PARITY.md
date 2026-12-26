@@ -20,11 +20,11 @@ green: shipped and tested. basic: works, but narrower. partial: not fully run fo
 | G13 | Custom rules | green |  |
 | G14 | Docker, compose, nginx, systemd | green |  |
 | G15 | Kubernetes and Terraform | green |  |
-| G16 | CloudFormation, ARM, Bicep, Helm | basic | deeper template and chart rendering |
+| G16 | CloudFormation, ARM, Bicep, Helm | basic | template functions, conditions, modules and full chart rendering |
 | G17 | CI and git posture | green |  |
 | G18 | Checksum and signature checks | green |  |
-| G19 | Attack paths | partial | a Linux host with real running services |
-| G20 | Personal data exposure | basic | more data types, repeated card numbers |
+| G19 | Attack paths | partial | root view and Docker containers not yet proven |
+| G20 | Personal data exposure | basic | more data types |
 | G21 | Passive web checks | basic | checks beyond loopback sites |
 | G22 | Merge gate, new findings only | green |  |
 | G23 | SARIF and GitLab reports | green |  |
@@ -33,7 +33,7 @@ green: shipped and tested. basic: works, but narrower. partial: not fully run fo
 | G26 | MCP server, read only | green |  |
 | 1 | Secrets in git history | green |  |
 | 2 | Secrets in image layers | green |  |
-| 3 | Reachability | basic | call-level data for affected functions |
+| 3 | Reachability | basic | a call graph; npm and PyPI advisories rarely list functions |
 | 4 | Go programs | green |  |
 | 5 | Published parity table | green |  |
 | 6 | Image package scan | green |  |
@@ -46,11 +46,11 @@ green: shipped and tested. basic: works, but narrower. partial: not fully run fo
 | 13 | DNS mail records | green |  |
 | 14 | Subdomains from certificate records | green |  |
 | 15 | Pre-commit hook | green |  |
-| 16 | Model explain, scan, review | partial | a real model run |
+| 16 | Model explain, scan, review | partial | a live model check that can be rerun |
 | 17 | VS Code extension | basic | marketplace publishing |
 | 18 | Cloudflare posture | partial | a read-only token |
-| 19 | Pull request comments | partial | a run on a real pull request |
-| 20 | CI templates | partial | one hosted run of the GitHub and GitLab templates |
+| 19 | Pull request comments | green |  |
+| 20 | CI templates | green |  |
 | 21 | Image and file signatures | green |  |
 | 22 | Live key check | partial | a throwaway key that should pass |
 | 23 | Ticket creation | partial | a test tracker and token |
@@ -58,7 +58,7 @@ green: shipped and tested. basic: works, but narrower. partial: not fully run fo
 | 25 | Sign-in through a proxy | green |  |
 | 26 | Dashboard install | partial | a published binary and an installer step |
 | 27 | Runtime detections (Tracee) | green |  |
-| 28 | renv, Podfile, cpanfile | partial | an advisory source for CocoaPods |
+| 28 | renv, Podfile, cpanfile | partial | CocoaPods advisories: only pods matching a Swift advisory repository |
 | 29 | Your own data-flow records | green |  |
 | 30 | OpenVEX import | green |  |
 | 31 | AWS, Azure, Google Cloud | partial | read-only cloud credentials |

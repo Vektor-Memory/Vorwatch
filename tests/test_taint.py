@@ -65,6 +65,12 @@ CASES = [
       "app.ts": "import { Files } from './files'\nconst files = new Files()\nrouter.get('/f', (req, res) => { files.send(res, req.params.f) })\n"},
      {"files.ts": "export class Files {\n  send (res: any, name: string) {\n    res.sendFile(path.resolve('d', path.basename(name)))\n  }\n}\n",
       "app.ts": "import { Files } from './files'\nconst files = new Files()\nrouter.get('/f', (req, res) => { files.send(res, req.params.f) })\n"}),
+    ("js node http get from request", "ssrf",
+     {"app.js": "const http = require('http');\napp.get('/x', (req, res) => { http.get(req.query.u, r => r.pipe(res)); });\n"},
+     {"app.js": "const http = require('http');\napp.get('/x', (req, res) => { http.get('https://host.invalid/', r => r.pipe(res)); });\n"}),
+    ("js https request and superagent from body", "ssrf",
+     {"app.js": "const https = require('https');\nrouter.post('/x', async (req, res) => { https.request(req.body.u).end(); await superagent.get(req.body.v); });\n"},
+     {"app.js": "const https = require('https');\nrouter.post('/x', async (req, res) => { https.request('https://host.invalid/').end(); await superagent.get('https://host.invalid/'); });\n"}),
 ]
 # shapes this tool is known not to follow: counted as misses, so recall is not overstated
 HARD = [
@@ -94,7 +100,7 @@ def project(files):
 
 
 def rules_deep(folder):
-    found, problems, _ = taint.scan(folder, CODERULES)
+    found, problems, _ = taint.scan(folder, CODERULES, direct=True)
     assert not problems, problems
     return {f[2] for f in found}
 

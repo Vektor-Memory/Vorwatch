@@ -48,6 +48,15 @@ check("py none listed", run("PyPI", {"a.py": "import zorblib\n"}, []), U + "none
 check("py partial", run("PyPI", {"a.py": "import zorblib\n"}, ["boom"], [{"package": {"name": "zorblib"}}]), U)
 check("py not imported", P("import os\n"), "", "not seen")
 
+Z = lambda text, sym="zorblib::boom": run("crates.io", {"a.rs": text}, [sym])
+check("rs call", Z("use zorblib::boom;\nfn main() { boom(1); }\n"), S)
+check("rs method", Z("fn f(c: zorblib::C) { c.boom(); }\n", "zorblib::C::boom"), S)
+check("rs other", Z("use zorblib::fine;\nfn main() { fine(); }\n"), "affected functions not named")
+check("rs passed", Z("use zorblib::boom as b;\nfn main() { b(); }\n"), U)
+check("rs none listed", run("crates.io", {"a.rs": "use zorblib::x;\n"}, []), U + "none listed")
+check("rs comment only", Z("// use zorblib::boom;\n"), "no use", "unknown")
+check("rs own module", Z("fn main() { crate::zorblib::boom(); }\n"), "no use", "unknown")
+
 check("js member", J("const z = require('zorblib')\nz.boom(1)\n"), S)
 check("js named", J("import {boom as b} from 'zorblib'\nb()\n"), S)
 check("js destructure", J("const {boom} = require('zorblib')\n"), S)

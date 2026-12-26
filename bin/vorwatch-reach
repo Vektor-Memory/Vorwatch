@@ -2,13 +2,15 @@
 """vorwatch-reach: say whether the app's own code imports a vulnerable package.
 
 Usage: vorwatch-libscan | vorwatch-reach
-Every input line is passed through unchanged; no finding is removed. After each Python, JavaScript, Go, Ruby or
+Every input line is passed through unchanged; no finding is removed. After each Python, JavaScript, Go, Rust, Ruby or
 Java FIND line comes:   REACH  <ecosystem>  <name>  <version>  <advisory id>  <label>  <detail>
   imported  an import of the package is in the project's own code
   not seen  the code was read and holds no direct import (the package may still be used by another package)
   unknown   it could not be told (no project code, unread files, dynamic loading, unclear package name)
 Exit 2 when the library scan this reads says something was not checked (an ERR line), or none arrived.
 Go advisories that name affected packages and functions are checked at that level.
+Rust advisories that list functions (RustSec) are compared by function name, not by a call graph; a Rust
+crate with no import found is 'unknown', never 'not seen'.
 Python and JavaScript advisories that list functions add one of these to an 'imported' detail:
   affected function seen / affected functions not seen (in your code, not inside libraries)
   affected functions unknown (none listed, or the use cannot be followed)
@@ -28,7 +30,7 @@ libscan = importlib.util.module_from_spec(importlib.util.spec_from_loader("vw_li
 _loader.exec_module(libscan)
 
 EXT = {"PyPI": (".py",), "npm": (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".vue", ".svelte"),
-       "Go": (".go",), "RubyGems": (".rb", ".rake", ".ru"), "Maven": (".java", ".kt", ".scala", ".groovy")}
+       "Go": (".go",), "crates.io": (".rs",), "RubyGems": (".rb", ".rake", ".ru"), "Maven": (".java", ".kt", ".scala", ".groovy")}
 SKIP = libscan.SKIP_DIRS | {"vendor", "venv", ".venv", "env", "site-packages", "dist", "build", ".tox"}
 MAX_FILES, MAX_SOURCE = 5000, 2 * 1024 * 1024
 PY_NAMES = {"pyyaml": "yaml", "pillow": "pil", "beautifulsoup4": "bs4", "scikit-learn": "sklearn",
@@ -263,6 +265,8 @@ class Code:
         self.why = self.why or why
 
     def add(self, eco, text):
+        if eco == "crates.io":
+            self.texts.append(re.sub(r"(?m)//.*$", "", text))
         if eco in ("PyPI", "npm"):
             self.texts.append(text)
         if eco == "PyPI":
@@ -293,6 +297,8 @@ class Code:
                     found[path] = alias
             self.names.update(found)
             self.go.append((found, GO_BLOCK.sub("", code)))
+        elif eco == "crates.io":
+            pass  # crates are looked for in the kept text
         elif eco == "RubyGems":
             self.names.update(RB_IMPORT.findall(text))
             if "Bundler.require" in text:
@@ -330,10 +336,47 @@ def go_symbols(code, path, symbols):
     return sorted(hit)
 
 
+def rust_judge(name, code, advisory):
+    """(label, detail) for a crate; matched by written names, so a missing import proves nothing"""
+    crate = re.escape(name.replace("-", "_"))
+    imports = re.compile(r"(?<!\w)(?:use\s+(?:::)?|extern\s+crate\s+)%s\b|(?<!\w)(?<!\w::)%s::" % (crate, crate))
+    if not any(imports.search(t) for t in code.texts):
+        return "unknown", code.why or "no use of the crate name found; its library name may differ"
+    symbols, complete = listed_functions(advisory, name)
+    unknown = "affected functions unknown: "
+    if not symbols:
+        return "imported", unknown + "none listed" + fix_hint(advisory)
+
+    def anywhere(pattern):
+        return any(re.search(pattern, t) for t in code.texts)
+    hit, named = [], False
+    for symbol in sorted(symbols):
+        parts = [p for p in re.sub(r"<[^<>]*>", "", symbol).split("::") if p]
+        if not parts:
+            return "imported", unknown + "a listed name cannot be read"
+        last = re.escape(parts[-1])
+        named = named or anywhere(r"(?<!\w)%s(?!\w)" % last)
+        call = r"(?<!\w)(?<!fn )%s\s*(?:\(|::<)" % last
+        # a method is only counted when its type is written somewhere too
+        if anywhere(call) and (len(parts) < 3 or not parts[-2][:1].isupper() or anywhere(r"\b%s\b" % re.escape(parts[-2]))):
+            hit.append(symbol)
+    if hit:
+        return "imported", "affected function seen: " + ", ".join(hit[:5]) + " (by name)"
+    if code.why:
+        return "imported", unknown + code.why
+    if named:
+        return "imported", unknown + "a listed name appears where it cannot be followed"
+    if not complete:
+        return "imported", unknown + "only some affected ranges list them"
+    return "imported", "affected functions not named in your code: " + ", ".join(sorted(symbols)[:5])
+
+
 def judge(eco, name, code, advisory):
     """(label, detail) for one package in one project"""
     if not code.files:
         return "unknown", "no source code beside the manifest"
+    if eco == "crates.io":
+        return rust_judge(name, code, advisory)
     seen, detail, sure = False, "", True
     if eco == "PyPI":
         low = name.lower().replace("_", "-")

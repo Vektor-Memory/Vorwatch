@@ -208,7 +208,7 @@ vorwatch verify watch LIST.json
 None of these run in the scheduled check.
 
 - `vorwatch deep-secrets history REPO` or `image TAR` (`--all`, `--json`; `VORWATCH_DEEP_SECONDS`, `VORWATCH_DEEP_MB`). Exit 0 nothing found, 1 found, 2 error, 3 incomplete. Binary files and files over 1 MB are skipped, merge commits are compared with their first parent, commit messages are not searched.
-- `vorwatch reach` runs the library scan and adds `imported`, `not seen` or `unknown` to each finding; none is removed. Direct imports only; Java is mostly unknown. Listed affected functions are noted for Python and JavaScript; none of 486 real npm and PyPI records checked listed any, so it rarely helps yet.
+- `vorwatch reach` runs the library scan and adds `imported`, `not seen` or `unknown` to each finding; none is removed. Direct imports only; Java is mostly unknown. Go and Rust advisories that list functions are compared by name; a Rust crate with no import found is unknown. Listed affected functions are noted for Python and JavaScript; none of 486 real npm and PyPI records checked listed any, so it rarely helps yet.
 - `vorwatch-osvdb sync --dir DIR npm PyPI`, then `VORWATCH_OSV_DB=DIR`, looks libraries up offline; the full OSV download is not yet tried.
 - `vorwatch gobin [PATH...]` checks module versions built into Go programs against OSV.dev; `--list` prints them and asks nothing.
 
