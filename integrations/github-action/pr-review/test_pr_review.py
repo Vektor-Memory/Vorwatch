@@ -38,7 +38,7 @@ class Cloud:
             return list(comments)
         posted.append((method, url, body))
         if method is None:
-            comments.append({"id": len(comments) + 1, "body": body["body"]})
+            comments.append({"id": len(comments) + 1, "body": body["body"], "user": {"login": "github-actions[bot]"}})
         return {}
 
 
@@ -70,4 +70,9 @@ with tempfile.TemporaryDirectory() as tmp:
     assert len(posted) == 1
     assert "1 updated" in ci.post_annotations(None, [dict(entry, sev="LOW")], tmp, tmp)
     assert posted[-1][0] == "PATCH"
+    # a note by someone else that copies our marker is neither trusted as posted nor edited
+    comments[:] = [dict(c, user={"login": "someone"}) for c in comments]
+    n = len(posted)
+    assert "1 posted" in ci.post_annotations(None, [dict(entry, sev="LOW")], tmp, tmp)
+    assert posted[n][0] is None
 print("pr review: ok")

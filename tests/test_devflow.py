@@ -33,7 +33,7 @@ class Fake(http.server.BaseHTTPRequestHandler):
             return self.reply(NOTES)
         text = json.loads(body)["body"]
         if self.command == "POST":
-            NOTES.append({"id": len(NOTES) + 1, "body": text})
+            NOTES.append({"id": len(NOTES) + 1, "body": text, "user": {"login": "github-actions[bot]"}})
         else:
             NOTES[int(self.path.rsplit("/", 1)[1]) - 1]["body"] = text
         self.reply({"id": 1}, 201)

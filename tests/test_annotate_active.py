@@ -34,7 +34,7 @@ class Host(http.server.BaseHTTPRequestHandler):
                 out = [{"id": "d%d" % n["id"], "notes": [n]} for n in NOTES] if gitlab else NOTES
         else:
             if self.command == "POST" and path.endswith(("/discussions", "/pulls/7/comments")):
-                NOTES.append({"id": len(NOTES) + 1, "body": body["body"]})
+                NOTES.append({"id": len(NOTES) + 1, "body": body["body"], "user": {"login": "github-actions[bot]"}})
             out = {"id": 1}
         data = json.dumps(out).encode()
         self.send_response(200)
