@@ -278,6 +278,7 @@ class Val:
         self.deps, self.weak, self.prefix, self.cls = frozenset(deps), weak, prefix, cls
         self.hs = hs             # already escaped for HTML
         self.remote = False      # came back from another server
+        self.answer = False      # what code that is not read here made of input: a looked-up record, an issued token
 
     def dirty(self):
         """this value or anything it holds is request input (containers can hold themselves)"""
@@ -291,10 +292,22 @@ class Val:
                 todo.extend(v.items.values() if isinstance(v.items, dict) else v.items)
         return False
 
+    def raw(self):
+        """input itself, or a part of it: not only the answer of a function that was handed input"""
+        todo, seen = [self], set()
+        while todo:
+            v = todo.pop()
+            if v.tainted and not v.answer:
+                return True
+            if v.items and id(v.items) not in seen:
+                seen.add(id(v.items))
+                todo.extend(v.items.values() if isinstance(v.items, dict) else v.items)
+        return False
+
     def copy(self, **changes):
         new = Val(self.tainted, self.const, self.kind, None if self.items is None else self.items.copy(), self.deps, self.weak,
                   self.prefix, self.cls, self.hs)
-        new.remote = self.remote
+        new.remote, new.answer = self.remote, self.answer
         new.__dict__.update(changes)
         return new
 
@@ -308,6 +321,7 @@ def mix(vals, **changes):
     dirty = [v for v in vals if v.dirty()]
     out = Val(**dict(dict(tainted=bool(dirty), deps=deps, weak=any(v.weak for v in vals), hs=bool(dirty) and all(v.hs for v in dirty)), **changes))
     out.remote = any(v.remote for v in vals)
+    out.answer = bool(dirty) and not any(v.raw() for v in dirty)
     return out
 
 
@@ -345,6 +359,11 @@ def dotted(node):
     return ".".join(reversed(parts))
 
 
+# modules whose functions give back the input they were handed, in another form
+HAND_ON = frozenset(getattr(sys, "stdlib_module_names", None) or "base64 json urllib html codecs re string binascii copy os posixpath "
+                    "collections itertools functools textwrap unicodedata".split()) | {"orjson", "ujson", "simplejson", "markupsafe"}
+
+
 def base_name(node):
     """the variable a test is about: x, x[1:], x.netloc, str(x), x.lower()"""
     while True:
@@ -362,6 +381,12 @@ def base_name(node):
 
 # Django's own "is this address on an allowed host" check
 URL_CHECKS = ("url_has_allowed_host_and_scheme", "is_safe_url")
+# the project's own check of where a visitor may be sent: _allow_redirect(x), is_allowed_redirect_url(x), redirect_allowed(x).
+# Names that only promise a well-formed address (is_valid_url) do not count.
+OWN_URL_CHECK = re.compile(r"(?i)^_*(?:is_)?(?:allow(?:ed)?|safe|trusted|permitted)_(?:redirect|next|return)\w*$|"
+                           r"^_*(?:is_)?(?:redirect|next|return)(?:_\w+)?_(?:allowed|safe|trusted|permitted)$")
+# an address kept in the program's settings: settings.LOGIN_URL, config.API_URL, BASE_URL
+SETTING = re.compile(r"^(?:(?:\w+\.)*(?:settings|config|conf)\.)?[A-Z][A-Z0-9_]+$")
 
 
 def url_checked(call):
@@ -395,7 +420,7 @@ def validated(test):
     elif isinstance(test, ast.Call):
         func = dotted(test.func)
         last = func.rsplit(".", 1)[-1]
-        if last in URL_CHECKS:
+        if last in URL_CHECKS or OWN_URL_CHECK.match(last):
             yes = {url_checked(test)}
         elif func.startswith("re.") and last in ("match", "fullmatch") and len(test.args) > 1:
             yes = {base_name(test.args[1])}
@@ -638,16 +663,17 @@ class Flow:
         if receiver.kind == "object" and receiver.cls:
             module, cls = receiver.cls
             method = next((n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == last), None)
-            return self.run(module, method, args, kw, receiver) if method else None
+            return self.away(module, method, args, kw, receiver) if method else None
         found = self.find(name)
         if not found:
             return None
         module, node = found
+        line = self.line        # the calls inside move it on
         if isinstance(node, ast.ClassDef):
             me = Val(kind="object", items={}, cls=(module, node))
             init = next((n for n in node.body if isinstance(n, ast.FunctionDef) and n.name == "__init__"), None)
             if init:
-                self.run(module, init, args, kw, me)
+                self.away(module, init, args, kw, me)
             return me
         # a sink inside the helper that fires only because of these arguments is reported at the call
         before = set(self.hits)
@@ -656,7 +682,15 @@ class Flow:
         if new:
             self.hits = before
             if any(a.dirty() for a in args + list(kw.values())):
-                self.hits |= {(self.line, rule, detail) for _, rule, detail in new}
+                self.hits |= {(line, rule, detail) for _, rule, detail in new}
+        return out
+
+    def away(self, module, node, args, kw, me):
+        """run a method; what it hits in another file is reported at the call, where the line number is this file's"""
+        before, line = set(self.hits), self.line
+        out = self.run(module, node, args, kw, me)
+        if module[2] is not self.local and self.hits != before:
+            self.hits = before | {(line, rule, detail) for _, rule, detail in self.hits - before}
         return out
 
     def clean(self, env, names):
@@ -687,7 +721,7 @@ class Flow:
                 box[target.attr] = Val(tainted=value.dirty()) if value.items is box else value
         elif isinstance(target, ast.Subscript):
             holder, key = dotted(target.value), self.ev(target.slice, env)
-            if holder in ("session", "flask.session", "request.session") and (value.dirty() or key.dirty()):
+            if holder in ("session", "flask.session", "request.session") and (value.raw() or key.raw()):
                 self.hit("trustbound", "session", st)
             if value.weak and (SECURITYISH.search(holder) or (isinstance(key.const, str) and SECURITYISH.search(key.const))):
                 self.hit("weakrand", "random", st)
@@ -729,10 +763,12 @@ class Flow:
         if isinstance(node, ast.BinOp):
             a, b = self.ev(node.left, env), self.ev(node.right, env)
             return mix([a, b], kind="path" if "path" in (a.kind, b.kind) else None, const=self.fold(node.op, a.const, b.const),
-                       prefix=a.prefix or (a.const if isinstance(a.const, str) else None))
+                       prefix=a.prefix or (a.const if isinstance(a.const, str) else None) or self.set_host(node.left, a, b))
         if isinstance(node, ast.JoinedStr):
             parts = [self.ev(v.value if isinstance(v, ast.FormattedValue) else v, env) for v in node.values]
-            return mix(parts, prefix=parts[0].const if parts and isinstance(parts[0].const, str) else None)
+            first = node.values[0].value if parts and isinstance(node.values[0], ast.FormattedValue) else None
+            return mix(parts, prefix=parts[0].const if parts and isinstance(parts[0].const, str) else
+                       self.set_host(first, parts[0], parts[1]) if first is not None and len(parts) > 1 else None)
         if isinstance(node, ast.UnaryOp):
             v = self.ev(node.operand, env)
             if isinstance(node.op, ast.Not):
@@ -811,6 +847,14 @@ class Flow:
         return Val()
 
     @staticmethod
+    def set_host(node, start, after):
+        """the prefix of an address whose host the program's settings give: a setting, then text that ends the host"""
+        if not start.dirty() and SETTING.match(dotted(node)) and isinstance(after.const, str) and after.const[:1] in ("/", "?", "#") \
+                and after.const:
+            return "https://setting/"
+        return None
+
+    @staticmethod
     def fold(op, a, b):
         if a is UNKNOWN or b is UNKNOWN:
             return UNKNOWN
@@ -843,6 +887,10 @@ class Flow:
             answer.remote = True
             return answer
 
+        if name in ("url_for", "flask.url_for", "quart.url_for") and args and not first.dirty() and self.imports & {"flask", "quart"}:
+            return Val(prefix="/_")                             # Flask's: values are encoded into the path or the query
+        if name in ("redirect", "flask.redirect", "quart.redirect", "django.shortcuts.redirect"):
+            return Val(weak=any(v.weak for v in every))         # judged as a redirect above; its page escapes the address
         low = last.lower()
         if last in CLEANERS or ("escape" in low and "unescape" not in low and ("filter" in low or "shell" in low or "dn" in low or name == "re.escape")):
             return Val(weak=any(v.weak for v in every))
@@ -907,10 +955,16 @@ class Flow:
         out = mix(every + [receiver])
         if any(v.kind == "request" for v in every):
             out.tainted = True
+            out.answer = not any(v.raw() for v in every)
+        # str(), json.loads() and the like hand input on; code of the project or a library that is not read answers it
+        if out.tainted and not receiver.dirty() and not self.hands_on(name):
+            out.answer = True
         if any(v.prefix == "/_" for v in every):       # a helper given one of this site's own addresses gives one back
             out.prefix = "/_"
         if name.startswith("random.") and last not in ("SystemRandom", "seed", "shuffle", "Random"):
             out.weak = receiver.kind != "sysrandom"
+        if name in ("io.BytesIO", "io.StringIO", "BytesIO", "StringIO"):
+            out.kind = "buffer"                                 # content held in memory, not the name of a file
         if last == "SystemRandom":
             out.kind = "sysrandom"
         elif receiver.kind == "sysrandom":
@@ -922,6 +976,14 @@ class Flow:
         elif last in ("Path", "PurePath") or (receiver.kind == "path" and last in ("resolve", "joinpath", "absolute", "with_suffix", "expanduser")):
             out.kind = "path"
         return out
+
+    def hands_on(self, name):
+        """a builtin or a standard library function, or one this cannot tell apart from them"""
+        top = name.split(".")[0]
+        if "." not in name:
+            return name not in self.local
+        full = self.aliases.get(top, top).split(".")[0]
+        return full in HAND_ON or top not in self.aliases and top not in self.imports
 
     def sinks(self, node, env, name, last, receiver, first, args, kw):
         second = args[1] if len(args) > 1 else Val()
@@ -945,7 +1007,7 @@ class Flow:
             if not first.dirty() and any(h.const is UNKNOWN for h in holes):
                 self.hit("sqli-maybe", "text", node)
         if name in ("open", "io.open", "codecs.open", "os.open", "os.remove", "os.unlink", "os.rmdir", "shutil.rmtree",
-                    "send_file", "flask.send_file") + OS_PROBES and first.dirty():
+                    "send_file", "flask.send_file") + OS_PROBES and first.dirty() and first.kind != "buffer":
             self.hit("pathtraver", name, node)
         elif name in ("open", "io.open") and first.remote:
             self.hit("pathtraver-maybe", name, node)
@@ -1407,6 +1469,48 @@ def express_refuses(lines, line):
 PAGE_FUNCTION = re.compile(r"\.(?:evaluate|evaluateHandle|\$eval|\$\$eval|waitForFunction)\(\s*(?:['\"][^'\"\n]*['\"]\s*,\s*)?(?:async\s+)?(?:function\b|\([^()]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)")
 
 
+CHOICE = re.compile(r"(?i)insecure|(?:skip|ignore|disable|no|allow|without)_?\w*(?:tls|ssl|cert|verif)|(?:tls|ssl|cert)\w*(?:skip|ignore|disable)")
+
+
+def chosen_off(lines, line):
+    """the line is inside "if <a setting that asks for it>": a switch the operator turns, not a check left off"""
+    if not 0 < line <= len(lines):
+        return False
+    depth = len(lines[line - 1]) - len(lines[line - 1].lstrip())
+    for text in reversed(lines[max(0, line - 40):line - 1]):
+        lead = len(text) - len(text.lstrip())
+        if not text.strip() or lead >= depth:
+            continue
+        depth = lead
+        m = re.match(r"\s*(?:\}\s*else\s+)?(?:el)?if\b(.*)", text)
+        if m and CHOICE.search(m.group(1)):
+            return True
+        if re.match(r"\s*(?:func|def|class|function|public|private|protected)\b", text):
+            return False
+    return False
+
+
+KEYED = re.compile(r"(?i)bucket|throttl|rate_?limit|limiter|cache|dedup|etag")
+
+
+def only_a_key(lines, line):
+    """name = hashlib.sha1(...).hexdigest(), where all that is done with the name is to build it into the key of a
+    cache, a rate limit or the like: f"login-{name}" handed to such a call"""
+    m = re.match(r"([ \t]*)(\w+)\s*=\s*hashlib\.\w+\(.*\)\.hexdigest\(\)\s*(?:#.*)?$", lines[line - 1]) if 0 < line <= len(lines) else None
+    if not m:
+        return False
+    name, uses = re.compile(r"(?<![\w.])%s(?!\w)" % re.escape(m.group(2))), 0
+    for text in lines[line:line + 200]:
+        if text.strip() and len(text) - len(text.lstrip()) < len(m.group(1)):
+            break
+        for use in name.finditer(text.split(" #")[0]):
+            call = re.search(r"([\w.]+)\(\s*f[\"'][^\"'{}]+\{$", text[:use.start()])
+            if not call or not KEYED.search(call.group(1)) or text[use.end():use.end() + 1] != "}":
+                return False
+            uses += 1
+    return uses > 0
+
+
 def tier(path, line, what, lines):
     """"default" or "extra" for one code finding; lines is the file split into lines"""
     rule, low = rule_of(what), path.lower()
@@ -1415,6 +1519,8 @@ def tier(path, line, what, lines):
     if rule in RELIABILITY or (rule == "file" and low.endswith(C_LIKE)):   # a C program's own user names the file
         return "extra"
     near = lines[max(0, line - 6):line]
+    if rule == "tls" and chosen_off(lines, line):
+        return "extra"              # the program chooses at run time whether to check
     if rule.endswith("tls") and near and re.match(r"\s*#\s*define\s+\w*VERIFY_NONE\b", near[-1]):
         return "extra"              # the line that names the constant, not a use of it
     if rule == "tls" and near and only_loopback(near[-1]):
@@ -1435,9 +1541,11 @@ def tier(path, line, what, lines):
         for text in reversed(near[-4:]):
             if HASH_NAME.search(text) and not SENSITIVE.search(text):
                 return "extra"
-        if low.endswith(".py"):
+        if low.endswith(".py") and only_a_key(lines, line):
+            return "extra"
+        if low.endswith((".py", ".go")):
             around = lines[max(0, line - 6):line + 3]
-            names = [l for l in lines[:line] if re.match(r"\s*(class|def|async def)\s", l)]
+            names = [l for l in lines[:line] if re.match(r"\s*(class|def|async def|func)\s", l)]
             enclosing = [l for l in names if l.lstrip().startswith("class")][-1:] + names[-1:]
             if not SENSITIVE.search("\n".join(around + enclosing + [os.path.basename(path)])):
                 return "extra"

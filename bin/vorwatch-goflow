@@ -28,11 +28,95 @@ uint uint8 uint16 uint32 uint64 byte rune bool float32 float64 error any append 
 println delete close copy""".split())
 
 
+WRITTEN = re.compile(r"(?<![\w)\]])(?P<on>[\w)\]]*)\.(?P<f>[a-z]\w*)(?P<i>\[[^\]\n]*\])?\s*(?P<op>\+?=)(?!=)\s*|(?<![\w.])(?P<k>[a-z]\w*):(?!=)[ \t]*(?=\S)|&\w+\.(?P<p>[a-z]\w*)")
+OWN_FIELD = re.compile(r"\.([a-z]\w*)\b(?!\s*[.(\[])")
+NUMBERS = re.compile(r"\b(?:strconv\.(?:Itoa|Format(?:Int|Uint|Float|Bool))|len|cap|pq\.Quote(?:Identifier|Literal))\(")
+SPRINTF = re.compile(r"\bfmt\.Sprintf\(\s*(?:\"((?:[^\"\\\n]|\\.)*)\"|`([^`]*)`)\s*[,)]")
+
+
+def fixed_text(code, field):
+    """the expression is made of written-out text, numbers and the field itself, so nothing from outside is in it"""
+    code = code.strip().rstrip(",")
+    for _ in range(20):         # calls whose result is a number or a quoted name, the innermost text included
+        masked = fc.mask(code, "go")
+        m = NUMBERS.search(masked)
+        if not m:
+            m = next((x for x in SPRINTF.finditer(code) if masked[x.start()] == code[x.start()] and
+                      not re.search(r"%(?:\[\d+\])?[^d%\[]", (x.group(1) or x.group(2) or "").replace("%%", ""))), None)
+        if not m:
+            break
+        at = masked.index("(", m.start())
+        code = code[:m.start()] + "0" + code[fc.closing(masked, at) + 1:]
+    masked = re.sub(r"\"[^\"]*\"|`[^`]*`|'[^']*'", "0", fc.mask(code, "go"))
+    masked = re.sub(r"\bappend\(|\bmake\(|\[\]string\b|\b(?:nil|true|false)\b|\b\w+\.%s\b" % re.escape(field), " ", masked)
+    return not re.search(r"[A-Za-z_]", masked)
+
+
+def own_fields(folder, text):
+    """{(type, field)}: fields no other package can reach (lower case) that the package itself only ever gives fixed text or numbers:
+    conditions = append(conditions, "user_id = $" + strconv.Itoa(n))"""
+    texts = [text]
+    try:
+        for name in sorted(os.listdir(folder)) if folder else ():
+            path = os.path.join(folder, name)
+            if name.endswith(".go") and not name.endswith("_test.go") and os.path.isfile(path) and not os.path.islink(path):
+                if len(texts) > 400 or os.path.getsize(path) > fc.MAX_TEXT:
+                    return frozenset()          # not all of the package was read, so nothing is known
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    texts.append(f.read())
+    except OSError:
+        return frozenset()
+    declared, good, bad, by_place = set(), set(), set(), set()
+    for one in dict.fromkeys(texts):
+        code = fc.uncomment(one, LANG)
+        masked = fc.mask(code, "go")
+        for kind, body in re.findall(r"\btype\s+(\w+)\s+struct\s*\{([^{}]*)\}", masked):
+            declared |= {(kind, f) for f in re.findall(r"(?m)^[ \t]*([a-z]\w*)[ \t]+(?:\[\])?string\b", body)}
+        # T{a, b}: the fields are given by position, so which one gets what is not read
+        by_place |= set(re.findall(r"\b([A-Za-z]\w*)\{\s*(?![\w.]+\s*:(?!=)|\})[^\s}]", masked))
+        heads = [(m.start(), m.group(1), m.group(2)) for m in re.finditer(r"(?m)^func\b(?:\s*\(\s*(\w+)\s+\*?(\w+))?", masked)]
+        opened, upto, at_head = [], 0, -1
+        for m in WRITTEN.finditer(masked):
+            field = m.group("f") or m.group("k") or m.group("p")
+            for b in re.finditer(r"[{}]", masked[upto:m.start()]):
+                if b.group() == "{":
+                    name = re.search(r"(\w+)$", masked[max(0, upto + b.start() - 80):upto + b.start()])
+                    opened.append(name.group(1) if name else "*")
+                elif opened:
+                    opened.pop()
+            upto = m.start()
+            while at_head + 1 < len(heads) and heads[at_head + 1][0] <= m.start():
+                at_head += 1
+            # the type written to: that of the literal around "field:", or of the receiver in "receiver.field ="
+            kind = "*"
+            if m.group("k"):
+                kind = opened[-1] if opened else "*"
+            elif m.group("f") and at_head >= 0 and m.group("on") == heads[at_head][1]:
+                kind = heads[at_head][2]
+            field = (kind, field)
+            if m.group("p") or m.group("i"):
+                bad.add(field)                  # its address is handed out, or one element is set
+                continue
+            depth, end = 0, m.end()
+            while end < len(masked) and not (depth == 0 and masked[end] in "\n,;}") or \
+                    end < len(masked) and masked[end] == "\n" and masked[m.end():end].rstrip()[-1:] == "+":
+                depth += {"(": 1, "[": 1, "{": 1, ")": -1, "]": -1, "}": -1}.get(masked[end], 0)
+                end += 1
+                if end - m.end() > 4000:        # far longer than any clause: an unclosed bracket, not read to its end again and again
+                    return frozenset()
+            (good if fixed_text(code[m.end():end], field[1]) else bad).add(field)
+        # x.a, x.b = f(): what each one gets is not read
+        for names in re.findall(r"(?m)^[ \t]*((?:[\w.\[\]]+[ \t]*,[ \t]*)+[\w.\[\]]+)[ \t]*=(?!=)", masked):
+            bad |= {("*", f) for f in re.findall(r"\.([a-z]\w*)", names)}
+    return frozenset(x for x in declared & good if x not in bad and ("*", x[1]) not in bad and x[0] not in by_place)
+
+
 class Go(fc.Lang):
     name = "go"
     keywords = KEYWORDS
     packages = frozenset()
     outer_maps = True
+    fixed_fields, receivers = frozenset(), {}
     extensions = (".go",)
     defines = re.compile(r"(?m)^func\s*(?:\([^)\n]*\)\s*)?(\w+)")
     variable = re.compile(r"(?<![\w.])[A-Za-z_]\w*\b(?!\s*(?:\(|\{|:(?!=)))")
@@ -80,6 +164,16 @@ class Go(fc.Lang):
         ctx = "|".join(sorted(contexts)) or "(?!x)x"
         reader.lang.source = re.compile(SOURCE % (req, ctx, ctx))
         reader.writers |= set(re.findall(r"\b(\w+)\s+http\.ResponseWriter\b", text))
+        reader.lang.fixed_fields = frozenset()
+        if "strings.Join(" in text or "Sprintf(" in text or "+" in text:
+            folder = os.path.dirname(os.path.abspath(reader.path)) if reader.path else ""
+            kept = reader.project.__dict__.setdefault("go_fields", {})
+            if not folder or folder not in kept:
+                kept[folder] = own_fields(folder, text)
+            reader.lang.fixed_fields = kept[folder]
+        reader.lang.receivers = {}
+        for name, kind in re.findall(r"(?m)^func\s*\(\s*(\w+)\s+\*?(\w+)", text):
+            reader.lang.receivers.setdefault(name, set()).add(kind)
 
     def quiet(self, rule, text, line):
         return rule == "xss-maybe" and not_a_page(text, line)
@@ -120,6 +214,9 @@ class Go(fc.Lang):
         for m in self.variable.finditer(masked):
             name = m.group(0)
             if name in self.packages and masked[m.end():m.end() + 1] == ".":
+                continue
+            own = OWN_FIELD.match(masked, m.end()) if name in self.receivers else None
+            if own and all((kind, own.group(1)) in self.fixed_fields for kind in self.receivers[name]):
                 continue
             out.append(name)
         return out
@@ -186,6 +283,8 @@ def _query(reader, unit, code, masked, m):
     if re.search(r"(?i)(?:ssh|shell|cmd|command)\w*$", masked[:m.start()]):
         return []                # a command runner, not a database
     parts = fc._args(code, masked, m, bare=False)
+    if m.group(0).lstrip(". ").startswith("Group") and (len(parts) > 1 or parts and re.search(r"[\"`]/|/[\"`]", parts[0][0])):
+        return []                # a group of web routes, not GROUP BY
     if parts and re.match(r"(?:ctx\b|context\.|\w+\.Context\(\)|\w*[Cc]tx\b|c\b$)", parts[0][1]):
         parts = parts[1:]
     return parts[:1]
@@ -219,7 +318,7 @@ Go.sinks = (
     ("file", re.compile(r"\b(?:os\.(?:Open|OpenFile|ReadFile|WriteFile|Create|Remove|RemoveAll|ReadDir|Mkdir|MkdirAll|Rename|Truncate)|ioutil\.(?:ReadFile|WriteFile|ReadDir))\("), fc.arg(0), "user"),
     ("file", re.compile(r"\bhttp\.ServeFile\("), fc.arg(2), "user"),
     ("file", re.compile(r"\b\w+\.(?:File|FileAttachment)\("), fc.arg(0), "user"),
-    ("xss", re.compile(r"\btemplate\.(?:HTML|JS|URL|CSS|HTMLAttr|Srcset|JSStr)\("), fc.arg(0), "built"),
+    ("xss", re.compile(r"\btemplate\.(?:HTML|JS|URL|CSS|HTMLAttr|Srcset|JSStr)\("), fc.arg(0), "audit"),
     ("xss", re.compile(r"\b(?:fmt\.Fprint(?:f|ln)?|io\.WriteString)\("), _page, "audit"),
     ("xss", re.compile(r"(?<![\w.])(?P<w>\w+)\.Write(?:String)?\("), _page, "audit"),
     ("code", re.compile(r"\btemplate\.New\([^()\n]*\)(?:\.Funcs\([^()\n]*\))?\.Parse\("), fc.arg(0), "user"),
