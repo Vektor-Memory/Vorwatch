@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""vorwatch-slim: installed packages that nothing depends on and no running process uses. Suggestions only.
+
+  vorwatch slim [--all] [--json]
+
+Debian and Ubuntu (dpkg). It reads the package database and /proc; it runs nothing and removes nothing.
+Without --all, only packages you did not install by hand are listed (apt marked them automatic).
+"""
+import json
+import os
+import re
+import sys
+
+USAGE = "usage: vorwatch slim [--all] [--json]"
+# a package with one of these can start without anything running now
+STARTS = re.compile(r"^(/usr)?/(lib/systemd/(system|user)/|lib/udev/rules\.d/)|^/etc/(cron[^/]*/|init\.d/|systemd/)")
+KEEP = re.compile(r"^(linux-|grub|systemd|initramfs|openssh-server|cloud-init|vorwatch)")
+
+
+def read(path):
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
+def stanzas(text):
+    for block in text.split("\n\n"):
+        fields, last = {}, ""
+        for line in block.splitlines():
+            if line[:1] in " \t":
+                continue
+            last, _, value = line.partition(":")
+            fields[last] = value.strip()
+        if "Package" in fields:
+            yield fields
+
+
+def names(value):
+    """every package named, alternatives included: any of them may be the one in use"""
+    return [re.split(r"[\s:(\[]", x.strip())[0] for x in re.split(r"[,|]", value or "") if x.strip()]
+
+
+def plain(path):
+    """/usr/bin/x and /bin/x are one file on a merged system"""
+    return re.sub(r"^/usr/(?=(s?bin|lib[0-9]*)/)", "/", path)
+
+
+def running(root):
+    """(files in use by processes, number of processes that could not be read)"""
+    used, unread = set(), 0
+    proc = os.path.join(root, "proc")
+    pids = [p for p in os.listdir(proc) if p.isdigit()]
+    if not pids:
+        raise OSError("no processes could be listed")
+    for pid in pids:
+        base = os.path.join(proc, pid)
+        try:
+            args = read(os.path.join(base, "cmdline")).split("\0")
+            used.update(plain(a) for a in args if a.startswith("/"))     # scripts run by an interpreter
+            for line in read(os.path.join(base, "maps")).splitlines():
+                p = line.split(None, 5)
+                if len(p) == 6 and p[5].startswith("/"):
+                    used.add(plain(p[5].replace(" (deleted)", "")))
+            if os.path.islink(os.path.join(base, "exe")):
+                used.add(plain(os.readlink(os.path.join(base, "exe")).replace(" (deleted)", "")))
+        except FileNotFoundError:
+            continue     # it ended while we looked, or is a kernel thread
+        except OSError:
+            unread += 1
+    return used, unread
+
+
+def look(root="/", everything=False):
+    info = os.path.join(root, "var", "lib", "dpkg", "info")
+    packages = [s for s in stanzas(read(os.path.join(root, "var", "lib", "dpkg", "status")))
+                if s.get("Status", "").endswith(" installed")]
+    if not packages:
+        raise OSError("the package database lists nothing installed")
+    try:
+        auto = {s["Package"] for s in stanzas(read(os.path.join(root, "var", "lib", "apt", "extended_states")))
+                if s.get("Auto-Installed") == "1"}
+    except OSError:
+        auto, everything = set(), True
+    needed = {}
+    for s in packages:
+        for field in ("Depends", "Pre-Depends", "Recommends"):
+            for n in names(s.get(field)):
+                needed.setdefault(n, set()).add(s["Package"])
+    used, unread = running(root)
+    lists = {}
+    for f in os.listdir(info):
+        if f.endswith(".list"):
+            lists.setdefault(f[:-5].split(":")[0], []).append(f)
+    found, by_hand, may_start, no_list = [], 0, 0, 0
+    for s in packages:
+        name = s["Package"]
+        if (s.get("Essential") == "yes" or s.get("Protected") == "yes" or KEEP.match(name)
+                or s.get("Priority") in ("required", "important", "standard")):
+            continue
+        if any(needed.get(n, set()) - {name} for n in [name] + names(s.get("Provides"))):
+            continue
+        if name not in lists:
+            no_list += 1
+            continue
+        files = [x for f in lists[name] for x in read(os.path.join(info, f)).splitlines()]
+        if any(plain(x) in used for x in files):
+            continue
+        # a folder entry such as /etc/cron.d/ does not match: the pattern needs a name after it
+        if any(STARTS.match(x) and STARTS.sub("", x) for x in files):
+            may_start += 1
+            continue
+        if not everything and name not in auto:
+            by_hand += 1
+            continue
+        size = s.get("Installed-Size", "")
+        found.append({"package": name, "version": s.get("Version", ""), "kib": int(size) if size.isdigit() else 0,
+                      "installed": "automatically" if name in auto else "by hand or unknown"})
+    found.sort(key=lambda x: (-x["kib"], x["package"]))
+    return {"suggestions": found, "left_out_installed_by_hand": by_hand, "left_out_may_start_by_itself": may_start,
+            "packages_without_file_list": no_list, "processes_not_read": unread}
+
+
+def main(argv):
+    if set(argv) - {"--all", "--json"}:
+        print(USAGE + ". Nothing was done.", file=sys.stderr)
+        return 0 if set(argv) & {"-h", "--help"} else 2
+    try:
+        r = look(os.environ.get("VORWATCH_SYS_ROOT") or "/", "--all" in argv)
+    except OSError as e:
+        print("vorwatch: NOT CHECKED: %s (this needs dpkg: Debian or Ubuntu)" % e, file=sys.stderr)
+        return 2
+    short = r["processes_not_read"] or r["packages_without_file_list"]
+    if "--json" in argv:
+        print(json.dumps(r, indent=1))
+        return 2 if short else 0
+    print("Packages that nothing depends on and no running process uses: %d" % len(r["suggestions"]))
+    for x in r["suggestions"]:
+        print("  %-32s %-24s %8d KiB  installed %s" % (x["package"], x["version"], x["kib"], x["installed"]))
+    print("Left out: %d installed by hand (--all shows them), %d with a service, timer, cron or udev file."
+          % (r["left_out_installed_by_hand"], r["left_out_may_start_by_itself"]))
+    if short:
+        print("NOT fully checked: %d process(es) could not be read (run with sudo), %d package(s) have no file list."
+              % (r["processes_not_read"], r["packages_without_file_list"]))
+    print("Suggestions only; nothing was removed. A tool used now and then looks unused. Check each one,")
+    print("and see what else would go first: apt-get -s remove NAME")
+    return 2 if short else 0
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # names and paths may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

@@ -2,26 +2,39 @@
 # vorwatch html / fleet: one self-contained page, no scripts, nothing loaded from outside. Reads only.
 #   vorwatch html [FILE] [--range 24h]   this server's report as a web page (default ./vorwatch-report.html)
 #   vorwatch fleet [FILE]                the last 24 hours of several servers, pulled over SSH
+#   vorwatch fleet pull FOLDER           fetch each server's findings over SSH, then: vorwatch fleet view FOLDER
 # Servers: VORWATCH_FLEET (default /etc/vorwatch/fleet.conf), one per line: name  user@host  [port]
 #          VORWATCH_FLEET_KEY = SSH key to use. Keys only, never passwords. Needs python3.
+#          VORWATCH_FLEET_TIMEOUT = seconds one server may take (300)
 set -uo pipefail
 VW="$(dirname "$(readlink -f "$0")")/vorwatch"
+case " $* " in *" --help "*|*" -h "*) sed -n '2,7p' "$0"; exit 0 ;; esac
 mode="${1:-}"; shift || true
 out=""; range=24h
-while [ $# -gt 0 ]; do case "$1" in --range) range="${2:-24h}"; shift 2 || break ;; *) out="$1"; shift ;; esac; done
+if [ "$mode" = fleet ] && [ "${1:-}" = pull ]; then
+  mode=pull; shift
+  [ $# -eq 1 ] && [ "${1#-}" = "$1" ] || { echo "usage: vorwatch fleet pull FOLDER" >&2; exit 2; }
+fi
+while [ $# -gt 0 ]; do case "$1" in --range) range="${2:-24h}"; shift 2 || break ;; -*) echo "vorwatch $mode: unknown option '$1'. Nothing was done." >&2; exit 2 ;; *) out="$1"; shift ;; esac; done
+# a link planted under the output name would make root overwrite whatever it points at
+_no_link() { [ ! -L "$1" ] || { echo "vorwatch $mode: $1 is a link, so nothing was written" >&2; exit 2; }; }
 case "$range" in today|24h|7d|all) ;; *) echo "range: today, 24h, 7d or all" >&2; exit 2 ;; esac
 
-esc() { sed 's/\x1b\[[0-9;]*m//g; s/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g; s/"/\&quot;/g'; }
+# seconds one server may take in `fleet` and `fleet pull`
+limit="${VORWATCH_FLEET_TIMEOUT:-300}"; [[ "$limit" =~ ^[1-9][0-9]{0,5}$ ]] || limit=300
+
+# colour codes go, then every other control byte but tab and newline (a log line may carry terminal escapes)
+esc() { sed 's/\x1b\[[0-9;]*m//g; s/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g; s/"/\&quot;/g' | LC_ALL=C tr -d '\000-\010\013-\037\177'; }
 head_html() {
   printf '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src '\''none'\''; style-src '\''unsafe-inline'\''"><title>%s</title><style>body{font:14px/1.5 system-ui,sans-serif;margin:0 auto;max-width:900px;padding:20px;background:#f6f6f4;color:#111}section{background:#fff;border:1px solid #ddd;border-radius:12px;padding:14px 16px;margin:0 0 14px;overflow-x:auto}h1{font-size:22px}h2{font-size:13px;text-transform:uppercase;letter-spacing:.08em;margin:0 0 8px}pre{margin:0;white-space:pre-wrap;word-break:break-word;font:12px/1.6 ui-monospace,monospace}table{border-collapse:collapse;width:100%%}td,th{border-bottom:1px solid #eee;padding:5px 8px;text-align:right}td:first-child,th:first-child{text-align:left}.bad{font-weight:700;color:#a40000}@media(prefers-color-scheme:dark){body{background:#111;color:#eee}section{background:#1b1b1b;border-color:#333}td,th{border-color:#2a2a2a}.bad{color:#ff7b7b}}</style></head><body>\n' "$1"
 }
 
 case "$mode" in
   html)
-    out="${out:-vorwatch-report.html}"
-    text="$(bash "$VW" report --range "$range" | esc)" || exit 1
+    out="${out:-vorwatch-report.html}"; _no_link "$out"
+    text="$(VORWATCH_NO_FETCH=1 bash "$VW" report --range "$range" | esc)" || exit 1
     umask 077   # the report names addresses and files: only you may read it
-    { head_html "Vorwatch report"; printf '<h1>Vorwatch: %s</h1>\n' "$(hostname | esc)"
+    { head_html "Vorwatch report"; printf '<h1>Vorwatch: %s</h1>\n<p>Made without network lookups: results are the last saved ones.</p>\n' "$(hostname | esc)"
       printf '%s\n' "$text" | awk '
         /^=+$/ || /Text Report/ {next}
         /^-- .* --$/ { if (open) print "</pre></section>"; t=$0; gsub(/^-- | --$/, "", t); printf "<section><h2>%s</h2><pre>", t; open=1; next }
@@ -30,21 +43,23 @@ case "$mode" in
       echo '</body></html>'; } > "$out" || exit 1
     echo "written: $out" ;;
   fleet)
-    conf="${VORWATCH_FLEET:-/etc/vorwatch/fleet.conf}"; out="${out:-vorwatch-fleet.html}"
+    conf="${VORWATCH_FLEET:-/etc/vorwatch/fleet.conf}"; out="${out:-vorwatch-fleet.html}"; _no_link "$out"
     [ -r "$conf" ] || { echo "no server list at $conf (one per line: name user@host [port])" >&2; exit 2; }
     command -v python3 >/dev/null 2>&1 || { echo "fleet needs python3" >&2; exit 2; }
     tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT; n=0
+    cap=(); command -v timeout >/dev/null 2>&1 && cap=(timeout "$limit")
     while read -r name target port _ <&3 || [ -n "${name:-}" ]; do
       port="${port:-22}"; port="${port%$'\r'}"; target="${target%$'\r'}"
       [[ -z "$name" || "$name" == \#* ]] && continue
       [[ "$target" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*@[A-Za-z0-9][A-Za-z0-9.:-]*$ && "$port" =~ ^[0-9]+$ ]] || { echo "skipped bad line: $name" >&2; continue; }
       n=$((n+1)); printf '%s' "$name" > "$tmp/$n.name"
-      ssh -n -o BatchMode=yes -o ConnectTimeout=10 ${VORWATCH_FLEET_KEY:+-i "$VORWATCH_FLEET_KEY"} -p "$port" "$target" "vorwatch report --range 24h --json" 2>/dev/null | head -c 1000000 > "$tmp/$n.json" &
+      # a host that connects and never answers must not hold the page (or pile up cron runs)
+      ${cap[@]+"${cap[@]}"} ssh -n -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=2 ${VORWATCH_FLEET_KEY:+-i "$VORWATCH_FLEET_KEY"} -p "$port" "$target" "vorwatch report --range 24h --json" 2>/dev/null | head -c 1000000 > "$tmp/$n.json" &
       name=""
     done 3< "$conf"
     wait
     umask 077
-    { head_html "Vorwatch fleet"; echo '<h1>Vorwatch: all servers, last 24 hours</h1><section>'
+    { head_html "Vorwatch fleet"; echo '<h1>Vorwatch: all servers</h1><p>Open: still needs action. Logged: alerts sent in the last 24 hours. A dash means not checked.</p><section>'
       python3 -I - "$tmp" "$n" <<'PY'
 import html, json, sys
 d, n = sys.argv[1], int(sys.argv[2])
@@ -52,25 +67,65 @@ rows, cols = [], []
 for i in range(1, n + 1):
     name = open(f"{d}/{i}.name", encoding="utf-8", errors="replace").read()
     try:
-        s = json.load(open(f"{d}/{i}.json", encoding="utf-8"))["summary"]
-        s = {str(k): int(v) for k, v in s.items()}
+        data = json.load(open(f"{d}/{i}.json", encoding="utf-8"))
+        s = {"logged " + str(k): int(v) for k, v in data["summary"].items()}
+        now = data.get("open") or {}   # an older server sends none
+        s = dict({"open " + str(k): None if v is None else int(v) for k, v in now.items()}, **s)
     except Exception:
         s = None
     rows.append((name, s))
     for k in (s or {}):
         if k not in cols:
             cols.append(k)
+cols.sort(key=lambda c: not c.startswith("open "))   # open items first
 print("<table><tr><th>Server</th>" + "".join("<th>%s</th>" % html.escape(c.replace("_", " ")) for c in cols) + "</tr>")
 for name, s in rows:
     if s is None:
         print('<tr><td>%s</td><td class="bad" colspan="%d">did not answer</td></tr>' % (html.escape(name), max(1, len(cols))))
         print(name + ": did not answer", file=sys.stderr)
         continue
-    print("<tr><td>%s</td>" % html.escape(name) + "".join('<td class="%s">%d</td>' % ("bad" if s.get(c) else "", s.get(c, 0)) for c in cols) + "</tr>")
-    print("%s: %d alerts" % (name, s.get("total_alerts", 0)), file=sys.stderr)
+    print("<tr><td>%s</td>" % html.escape(name) + "".join('<td class="%s">%s</td>' % ("bad" if s.get(c) else "", "-" if s.get(c) is None else s[c]) for c in cols) + "</tr>")
+    now = [v for k, v in s.items() if k.startswith("open ") and k != "open libraries_critical_high" and v is not None]
+    print("%s: %s open, %d alerts logged" % (name, sum(now) if now else "unknown", s.get("logged total_alerts", 0)), file=sys.stderr)
 print("</table>")
 PY
       echo '</section></body></html>'; } > "$out"
     echo "written: $out ($n servers)" ;;
-  *) echo "usage: vorwatch html [FILE] [--range R] | vorwatch fleet [FILE]" >&2; exit 2 ;;
+  pull)
+    conf="${VORWATCH_FLEET:-/etc/vorwatch/fleet.conf}"
+    [ -r "$conf" ] || { echo "no server list at $conf (one per line: name user@host [port])" >&2; exit 2; }
+    command -v python3 >/dev/null 2>&1 || { echo "fleet needs python3" >&2; exit 2; }
+    umask 077; mkdir -p -- "$out" || exit 1
+    # run with sudo, a folder someone else controls could redirect what is written
+    # "link/.", "link//" and "link/x/.." name the link too, so the check is on the path with those folded away
+    real_out=$(realpath -s -- "$out" 2>/dev/null) || real_out="${out%/}"
+    [ ! -L "$real_out" ] && [ ! -L "${out%/}" ] && [ -O "$out" ] || { echo "vorwatch fleet pull: $out is a link or belongs to someone else, so nothing was written" >&2; exit 2; }
+    tmp="$(mktemp -d "$out/.pull.XXXXXX")" || exit 1; trap 'rm -rf "$tmp"' EXIT; n=0; bad=0; got=" "
+    # a host that connects and then says nothing must not hold the run; macOS may have no `timeout`
+    cap=(); command -v timeout >/dev/null 2>&1 && cap=(timeout "$limit")
+    while read -r name target port _ <&3 || [ -n "${name:-}" ]; do
+      port="${port:-22}"; port="${port%$'\r'}"; target="${target%$'\r'}"
+      [[ -z "$name" || "$name" == \#* ]] && { name=""; continue; }
+      # the name becomes a file name here and part of a command there, so it is held to the report's own rule
+      [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ && "$got" != *" $name "* && "$target" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*@[A-Za-z0-9][A-Za-z0-9.:-]*$ && "$port" =~ ^[0-9]+$ ]] || { echo "skipped bad line: $name" >&2; bad=1; name=""; continue; }
+      got="$got$name "; n=$((n+1))
+      # a whole limit per server: a host that connects and never answers must not hold the run (or pile up cron runs).
+      # The size limit is the one `fleet view` reads (16 MiB): a longer reply is cut, so it is not collected
+      { ${cap[@]+"${cap[@]}"} ssh -n -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=2 ${VORWATCH_FLEET_KEY:+-i "$VORWATCH_FLEET_KEY"} -p "$port" "$target" "vorwatch fleet export - --name $name" 2>/dev/null | head -c 16777216 > "$tmp/$name.json"; } &
+      name=""
+    done 3< "$conf"
+    wait
+    for name in $got; do
+      # only a whole report carrying the expected name replaces the last one; signatures are checked by `fleet view`
+      if [ ! -d "$out/$name.json" ] && python3 -I -c 'import json,sys; sys.exit(json.load(open(sys.argv[1], encoding="utf-8"))["body"]["server"] != sys.argv[2])' "$tmp/$name.json" "$name" 2>/dev/null; then
+        if mv -f -- "$tmp/$name.json" "$out/$name.json"; then rm -f -- "$out/.failed-$name"; else bad=1; fi
+      else
+        # `fleet view` shows the kept report as not current, or the server as never collected
+        why=""; [ "$(wc -c < "$tmp/$name.json" 2>/dev/null)" = 16777216 ] && why=" (its report is larger than 16 MiB)"
+        echo "$name: not collected$why, any earlier report is kept and marked as not current" >&2; bad=1
+        date +%s > "$out/.failed-$name"
+      fi
+    done
+    echo "pulled into $out ($n servers asked)"; exit "$bad" ;;
+  *) echo "usage: vorwatch html [FILE] [--range R] | vorwatch fleet [FILE] | vorwatch fleet pull FOLDER" >&2; exit 2 ;;
 esac

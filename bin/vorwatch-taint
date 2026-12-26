@@ -1,0 +1,1062 @@
+#!/usr/bin/env python3
+"""vorwatch-taint: follow request input across functions and files. Alert only, no network.
+Project files are parsed, never imported or run.
+
+  vorwatch-taint FOLDER [...] [--json] [--seconds N] [--coderules PATH]
+
+Output: tab-separated FIND / ERR / OK lines that vorwatch-sarif reads. Exit 0 clean, 1 findings, 2 incomplete.
+Python uses the value tracking of vorwatch-coderules (installed beside this file). JavaScript and TypeScript
+are read with a small scanner (no parser): relative imports, named functions and direct calls only.
+"""
+import ast
+import gc
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import sys
+import time
+import warnings
+
+sys.dont_write_bytecode = True
+TAINT = {"injection": ("HIGH", "request input reaches a command or code call"), "sqli": ("HIGH", "request input reaches a database query"),
+         "nosqli": ("HIGH", "request input reaches a $where script"), "pathtraver": ("HIGH", "request input chooses a file path"),
+         "ssti": ("HIGH", "request input is used as a template"), "deserialization": ("HIGH", "request input is unpickled or unsafely loaded"),
+         "xxe": ("HIGH", "request input is parsed as XML with external entities"), "ssrf": ("MEDIUM", "request input chooses an outgoing address"),
+         "redirect": ("MEDIUM", "request input chooses a redirect target"), "xss": ("MEDIUM", "request input is put in a page unescaped"),
+         "ldapi": ("MEDIUM", "request input is built into a directory filter"), "xpathi": ("MEDIUM", "request input is built into an XPath query"),
+         "trustbound": ("LOW", "request input is stored in the session")}
+FIX = {"injection": "pass arguments as a list without a shell; never eval input", "sqli": "use query parameters", "nosqli": "use query operators, not $where",
+       "pathtraver": "check the resolved path stays inside the folder", "ssrf": "use an allow list of hosts", "redirect": "redirect to local paths only",
+       "xss": "escape the value or render it through a template"}
+SKIP = {".git", "node_modules", "vendor", "dist", "build", "test", "tests", "__tests__", "coverage", "__pycache__", ".venv", "venv", "env",
+        "site-packages"}
+MAX_BYTES = 400000
+MAX_SOURCE = int(os.environ.get("VORWATCH_TAINT_MB") or 8) * 1000000   # parsed source kept in memory
+FILE_SECONDS = 5
+MAX_FILES = 5000
+
+
+def load_coderules(path=None):
+    here = os.path.dirname(os.path.abspath(__file__))
+    for p in [path, os.environ.get("VORWATCH_CODERULES"), os.path.join(here, "vorwatch-coderules")]:
+        if p and os.path.isfile(p):
+            loader = importlib.machinery.SourceFileLoader("vorwatch_coderules", p)
+            mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("vorwatch_coderules", loader))
+            loader.exec_module(mod)
+            return mod
+    raise SystemExit("vorwatch-taint: vorwatch-coderules not found (use --coderules PATH)")
+
+
+def read(path):
+    if os.path.getsize(path) > MAX_BYTES:
+        raise ValueError("too large")
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
+def walk(root, exts):
+    for base, dirs, names in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP)
+        for n in sorted(names):
+            p = os.path.join(base, n)
+            if n.endswith(exts) and not n.endswith((".min.js", ".d.ts")) and ".spec." not in n and ".test." not in n and not os.path.islink(p) and os.path.isfile(p):
+                yield p
+
+
+# ---------------------------------------------------------------- Python
+
+class Module:
+    def __init__(self, path, tree):
+        self.path, self.tree = path, tree
+        self.imports, self.aliases, self.local, self.globals = set(), {}, {}, {}
+        parts = os.path.abspath(path).split(os.sep)
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Import):
+                for a in n.names:
+                    self.imports.add(a.name.split(".")[0])
+                    if a.asname:
+                        self.aliases[a.asname] = a.name
+            elif isinstance(n, ast.ImportFrom):
+                base = n.module or ""
+                if n.level:                                 # relative: kept as a folder plus a dotted rest
+                    base = "@" + os.sep.join(parts[:-n.level]) + "@" + base
+                elif base:
+                    self.imports.add(base.split(".")[0])
+                for a in n.names:
+                    self.aliases[a.asname or a.name] = base + a.name if base.endswith("@") else base + "." + a.name
+        for n in tree.body:
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                self.local[n.name] = n
+            elif isinstance(n, ast.Assign) and isinstance(n.value, ast.Call) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
+                self.globals[n.targets[0].id] = n.value
+        bound = [t.id for n in tree.body if isinstance(n, ast.Assign) for t in n.targets if isinstance(t, ast.Name)]
+        for n in tree.body:                                 # go = run: only a name given a value once
+            if (isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)
+                    and isinstance(n.value, ast.Name) and bound.count(n.targets[0].id) == 1
+                    and n.targets[0].id not in self.local and n.targets[0].id not in self.aliases):
+                new, old = n.targets[0].id, n.value.id
+                if old in self.local:
+                    self.local[new] = self.local[old]
+                elif old in self.aliases:
+                    self.aliases[new] = self.aliases[old]
+
+        self.tables, self.picks = dispatch_tables(tree)
+        self.values = named_values(tree)
+        self.compared = {x.left.id for x in ast.walk(tree) if isinstance(x, ast.Compare) and isinstance(x.left, ast.Name)}
+
+    @property
+    def triple(self):
+        return self.imports, self.aliases, self.local
+
+
+MAX_DISPATCH = 64                       # functions followed for one call through a dictionary; more: partly followed
+
+
+def dispatch_tables(tree):
+    """({name: [function names by key]}, {name: (table, key)}) for names given a value exactly once"""
+    bound, dicts, gets, added = {}, {}, [], []
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+            bound[n.id] = bound.get(n.id, 0) + 1
+        elif isinstance(n, ast.arg):
+            bound[n.arg] = bound.get(n.arg, 0) + 1
+        if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
+            pairs = dict_pairs(n.value)
+            if pairs is not None:
+                dicts[n.targets[0].id] = pairs
+            else:
+                gets.append((n.targets[0].id, n.value))
+        elif isinstance(n, ast.Assign) and len(n.targets) == 1 and subscripted(n.targets[0]):     # H['k'] = f
+            added.append((n.targets[0].value.id, [(n.targets[0].slice, n.value)]))
+        elif (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name)
+              and n.func.attr in ("update", "setdefault")):                                    # H.update(k=f)
+            pairs = dict_pairs(n.args[0]) if n.func.attr == "update" and len(n.args) == 1 else None
+            if n.func.attr == "setdefault" and len(n.args) == 2:
+                pairs = [(n.args[0], n.args[1])]
+            pairs = (pairs or []) + [(ast.Constant(k.arg), k.value) for k in n.keywords if k.arg]
+            added.append((n.func.value.id, pairs))
+    for name, pairs in added:                       # a table changed after it was made keeps every value it was given
+        if name in dicts:
+            dicts[name] = dicts[name] + pairs
+    tables = {name: d for name, d in dicts.items() if bound.get(name) == 1
+              and any(isinstance(v, (ast.Name, ast.Attribute, ast.Lambda)) for _, v in d)}
+    picks = {}
+    for name, value in gets:
+        got = subscripted(value)
+        if got and got[0] in tables and bound.get(name) == 1:
+            picks[name] = got
+    return tables, picks
+
+
+def named_values(tree):
+    """{name: lambda or getattr(...)} for names given such a value exactly once"""
+    bound, out = {}, {}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+            bound[n.id] = bound.get(n.id, 0) + 1
+        elif isinstance(n, ast.arg):
+            bound[n.arg] = bound.get(n.arg, 0) + 1
+        if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name) \
+                and (isinstance(n.value, ast.Lambda) or is_getattr(n.value)):
+            out[n.targets[0].id] = n.value
+    return {k: v for k, v in out.items() if bound.get(k) == 1}
+
+
+def is_getattr(node):
+    return (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr"
+            and len(node.args) in (2, 3))
+
+
+def fixed_start(node):
+    """the fixed text a worked-out attribute name begins with:  "do_" + x,  f"do_{x}" """
+    while isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        node = node.left
+    if isinstance(node, ast.JoinedStr) and node.values:
+        node = node.values[0]
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else ""
+
+
+def dict_pairs(node):
+    """[(key node, value node)] of  {k: f}  or  dict(k=f), else None"""
+    if isinstance(node, ast.Dict):
+        return [(k, v) for k, v in zip(node.keys, node.values) if k is not None]
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "dict" and not node.args
+            and node.keywords and all(k.arg for k in node.keywords)):
+        return [(ast.Constant(k.arg), k.value) for k in node.keywords]
+    return None
+
+
+def subscripted(node):
+    """(name, key node) of  name[key]  or  name.get(key)"""
+    if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+        return node.value.id, node.slice
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get"
+            and isinstance(node.func.value, ast.Name) and len(node.args) == 1):
+        return node.func.value.id, node.args[0]
+    return None
+
+
+class Project:
+    def __init__(self, root):
+        self.root, self.cache, self.failed = os.path.abspath(root), {}, []
+        self.memo, self.reads = {}, set()      # shared call results; files that mention a request
+        self.until, self.held, self.over = None, 0, set()
+        self.located, self.there = {}, {}      # answers kept: the tree does not change while it is read
+
+    def inside(self, path):
+        return os.path.abspath(path).startswith(self.root.rstrip(os.sep) + os.sep)
+
+    def module(self, path):
+        if path not in self.cache:
+            self.cache[path] = None
+            try:
+                text = read(path)
+                if self.held + len(text) > MAX_SOURCE:
+                    self.over.add(path)
+                    raise ValueError("memory limit")
+                self.held += len(text)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    self.cache[path] = Module(path, ast.parse(text))
+                if "request" in text:
+                    self.reads.add(path)
+            except (OSError, SyntaxError, ValueError, RecursionError, MemoryError) as e:
+                self.failed.append((path, type(e).__name__))
+        return self.cache[path]
+
+    def locate(self, name, importer):
+        """(module, [remaining names]) for a dotted name as this file imports it"""
+        key = name if name.startswith("@") else (name, os.path.dirname(importer))
+        if key not in self.located:
+            self.located[key] = self._locate(name, importer)
+        return self.located[key]
+
+    def _locate(self, name, importer):
+        if name.startswith("@"):
+            _, folder, rest = name.split("@", 2)
+            folders, parts = [folder], rest.split(".") if rest else []
+        else:
+            parts, folders, folder = name.split("."), [], os.path.dirname(os.path.abspath(importer))
+            while folder == self.root or self.inside(folder):     # never outside the scanned folder
+                folders.append(folder)
+                if folder == self.root:
+                    break
+                folder = os.path.dirname(folder)
+        # an absolute name must match at least its first part as a file or folder: the importing folder's own
+        # __init__.py is not "pkg" for "pkg.utils.x", so the search goes on to the folders above
+        lowest = 0 if name.startswith("@") else 1
+        for folder in folders:
+            for cut in range(len(parts), lowest - 1, -1):
+                stem = os.path.join(folder, *parts[:cut])
+                for path in ([stem + ".py"] if cut else []) + [os.path.join(stem, "__init__.py")]:
+                    ok = self.there.get(path)
+                    if ok is None:
+                        ok = self.there[path] = os.path.isfile(path) and self.inside(path)
+                    if ok:
+                        mod = self.module(os.path.abspath(path))
+                        if mod:
+                            return mod, parts[cut:]
+        return None
+
+    def symbol(self, name, importer, seen=0):
+        """(module, definition, method name or None); follows re-exports"""
+        found = self.locate(name, importer)
+        if not found or not found[1] or seen > 4:
+            return None
+        mod, rest = found
+        if rest[0] in mod.local and len(rest) <= 2:
+            return mod, mod.local[rest[0]], rest[1] if len(rest) == 2 else None
+        if rest[0] in mod.aliases:
+            return self.symbol(".".join([mod.aliases[rest[0]]] + rest[1:]), mod.path, seen + 1)
+        return None
+
+
+def make_flow(cr, project):
+    class Deep(cr.Flow):
+        def __init__(self, mod, found):
+            self.found, self.mod, self.chain, self.stack = found, mod, [], []
+            self.hits, self.depth, self.following, self.path, self.line = set(), 0, 0, mod.path, 0
+            self.imports, self.aliases, self.local = mod.triple
+            self.steps, self.loops, self.spent, self.klass = 0, 0, False, None
+            try:
+                self.block(mod.tree.body, {})
+            except (cr.Spent, RecursionError):
+                self.spent = True
+
+        def hit(self, rule, detail, node):
+            if rule not in TAINT:
+                return
+            key = (self.mod.path, node.lineno, rule)
+            if key not in self.found or len(self.chain) < len(self.found[key]):
+                self.found[key] = tuple(self.chain)
+
+        def stmt(self, st, env):
+            if isinstance(st, ast.ClassDef) and not self.following:
+                saved, self.klass = self.klass, st
+                try:
+                    return super().stmt(st, env)
+                finally:
+                    self.klass = saved
+            return super().stmt(st, env)
+
+        def function(self, node, outer):
+            # a method walked on its own still knows its class, so self.helper() is followed
+            args = node.args.posonlyargs + node.args.args
+            if self.klass is not None and node in self.klass.body and args and args[0].arg == "self":
+                a = node.args
+                rest = ast.arguments(posonlyargs=[], args=args[1:], vararg=a.vararg, kwonlyargs=a.kwonlyargs, kw_defaults=a.kw_defaults,
+                                     kwarg=a.kwarg, defaults=a.defaults)
+                clone = type(node)(name=node.name, args=rest, body=node.body, decorator_list=node.decorator_list, returns=None)
+                outer = dict(outer, self=cr.Val(kind="object", items={}, cls=(self.mod, self.klass)))
+                return super().function(clone, outer)
+            return super().function(node, outer)
+
+        def call(self, node, env):
+            func = node.func
+            if isinstance(func, ast.Name) and func.id in self.mod.values:
+                value = self.mod.values[func.id]
+                if isinstance(value, ast.Lambda):
+                    return self.pick([(self.mod, value)], node, env)
+                func = value
+            if is_getattr(func):
+                chosen = self.attributes(func, env)
+                return super().call(node, env) if not chosen else self.pick(chosen, node, env)
+            if isinstance(func, ast.Lambda):
+                return self.pick([(self.mod, func)], node, env)
+            got = subscripted(func)
+            if not got and isinstance(func, ast.Name):
+                got = self.mod.picks.get(func.id)
+            mod, table = self.mod, None
+            if got:
+                table = mod.tables.get(got[0])
+                name = self.aliases.get(got[0])
+                if table is None and name and got[0] not in env:           # a table imported from another file
+                    found = project.locate(name, self.path)
+                    if found and len(found[1]) == 1:
+                        mod, table = found[0], found[0].tables.get(found[1][0])
+            elif isinstance(func, ast.Subscript) and isinstance(func.value, ast.Dict):
+                got, table = (None, func.slice), dict_pairs(func.value)
+            if table is None:
+                return super().call(node, env)
+            fixed = isinstance(got[1], ast.Constant)
+            chosen = [(mod, v) for k, v in table if isinstance(v, (ast.Name, ast.Attribute, ast.Lambda))
+                      and (not fixed or (isinstance(k, ast.Constant) and k.value == got[1].value))]
+            return super().call(node, env) if not chosen else self.pick(chosen, node, env)
+
+        def attributes(self, func, env):
+            """[(module, expression)] that getattr(owner, name) can stand for"""
+            owner, name = func.args[0], func.args[1]
+            made = lambda attr: (self.mod, ast.copy_location(ast.Attribute(value=owner, attr=attr, ctx=ast.Load()), func))
+            if isinstance(name, ast.Constant):
+                return [made(name.value)] if isinstance(name.value, str) else []
+            if isinstance(name, ast.Name) and name.id in self.mod.compared:       # the name is tested first
+                return []
+            value, names = self.ev(owner, env), []
+            if value.kind == "object" and value.cls:
+                names = [n.name for n in value.cls[1].body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+            elif isinstance(owner, ast.Name) and owner.id not in env and (owner.id in self.aliases or owner.id in self.imports):
+                found = project.locate(self.aliases.get(owner.id, owner.id), self.path)
+                if found and not found[1]:
+                    names = [k for k, v in found[0].local.items() if isinstance(v, (ast.FunctionDef, ast.AsyncFunctionDef))]
+            start = fixed_start(name)
+            return [made(n) for n in names if n.startswith(start) and not n.startswith("_")]
+
+        def pick(self, chosen, node, env):
+            """the call made to each function it can be"""
+            out = None
+            if len(chosen) > MAX_DISPATCH:     # said as "only partly followed", never a silent miss
+                self.spent = True
+            for mod, func in chosen[:MAX_DISPATCH]:
+                if isinstance(func, ast.Lambda):
+                    made = self.apply(mod, func, node, env)
+                else:
+                    saved = self.mod, self.imports, self.aliases, self.local, self.path
+                    self.mod, self.path = mod, mod.path
+                    self.imports, self.aliases, self.local = mod.triple
+                    try:
+                        made = cr.Flow.call(self, ast.copy_location(ast.Call(func=func, args=node.args, keywords=node.keywords), node), env)
+                    finally:
+                        self.mod, self.imports, self.aliases, self.local, self.path = saved
+                out = made if out is None else cr.merge(out, made)
+            return out
+
+        def apply(self, mod, func, node, env):
+            if func in self.stack or len(self.stack) >= 5:
+                return cr.Val()
+            args = [self.ev(a, env) for a in node.args]
+            inside = dict(env) if mod is self.mod else {}
+            params = [a.arg for a in func.args.posonlyargs + func.args.args]
+            for i, p in enumerate(params):
+                inside[p] = args[i] if i < len(args) else cr.Val()
+            saved = self.mod, self.imports, self.aliases, self.local, self.path
+            self.chain.append((self.path, node.lineno))
+            self.stack.append(func)
+            self.mod, self.path = mod, mod.path
+            self.imports, self.aliases, self.local = mod.triple
+            try:
+                return self.ev(func.body, inside)
+            finally:
+                self.stack.pop()
+                self.chain.pop()
+                self.mod, self.imports, self.aliases, self.local, self.path = saved
+
+        def ev(self, node, env):
+            if isinstance(node, ast.Name) and node.id not in env and node.id in self.aliases and self.following < 3:
+                value = self.instance(self.aliases[node.id])
+                if value is not None:
+                    return value
+            return super().ev(node, env)
+
+        def instance(self, name):
+            """a module-level object of a project class, imported by name"""
+            found = project.locate(name, self.path)
+            if not found or len(found[1]) != 1 or found[1][0] not in found[0].globals:
+                return None
+            mod, call = found[0], found[0].globals[found[1][0]]
+            made = cr.dotted(call.func)
+            target = project.symbol(mod.aliases[made], mod.path) if made in mod.aliases else \
+                (mod, mod.local[made], None) if made in mod.local else None
+            if not target or not isinstance(target[1], ast.ClassDef):
+                return None
+            return cr.Val(kind="object", items={}, cls=(target[0], target[1]))
+
+        def method(self, mod, klass, name, seen=0):
+            for n in klass.body:
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == name:
+                    return mod, n
+            for base in klass.bases if seen < 4 else []:
+                label = cr.dotted(base)
+                if label in mod.local and isinstance(mod.local[label], ast.ClassDef):
+                    target = (mod, mod.local[label], None)
+                else:
+                    target = project.symbol(mod.aliases.get(label, label), mod.path)
+                if target and isinstance(target[1], ast.ClassDef):
+                    out = self.method(target[0], target[1], name, seen + 1)
+                    if out:
+                        return out
+            return None
+
+        def run(self, mod, node, args, kw, me=None):
+            spec = node.args
+            params = [a.arg for a in spec.posonlyargs + spec.args]
+            every = args + list(kw.values())
+            static = any(cr.dotted(d) == "staticmethod" for d in node.decorator_list)
+            env = {"<returns>": [], "<function>": node.name}
+            if me is not None and params and not static:
+                env[params.pop(0)] = me
+            for i, p in enumerate(params):
+                env[p] = args[i] if i < len(args) else kw.get(p, cr.Val())
+            for a in spec.kwonlyargs:
+                env[a.arg] = kw.get(a.arg, cr.Val())
+            if spec.vararg:
+                env[spec.vararg.arg] = cr.mix(args[len(params):])
+            if spec.kwarg:
+                env[spec.kwarg.arg] = cr.mix(kw.values())
+            saved = self.mod, self.imports, self.aliases, self.local, self.path, self.line
+            self.chain.append((self.path, self.line))
+            self.stack.append(node)
+            self.mod, self.path = mod, mod.path
+            self.imports, self.aliases, self.local = mod.triple
+            self.following += 1
+            try:
+                self.block(node.body, env)
+            finally:
+                self.following -= 1
+                self.stack.pop()
+                self.chain.pop()
+                self.mod, self.imports, self.aliases, self.local, self.path, self.line = saved
+            returns = env["<returns>"]
+            out = returns[0] if returns else cr.Val()
+            for other in returns[1:]:
+                out = cr.merge(out, other)
+            return out.copy(deps=frozenset().union(*[a.deps for a in every]) if out.dirty() else frozenset())
+
+        def follow(self, name, last, receiver, args, kw):
+            if self.following >= 5:
+                return None
+            if project.until and time.time() > project.until:
+                self.spent = True
+                return None
+            every = args + list(kw.values())
+            me = None
+            if receiver.kind == "object" and receiver.cls:
+                target = self.method(receiver.cls[0], receiver.cls[1], last)
+                me = receiver
+            else:
+                head, _, rest = name.partition(".")
+                if rest and head in self.aliases:
+                    name = self.aliases[head] + "." + rest
+                if name in self.local:
+                    found = (self.mod, self.local[name], None)
+                elif "." in name and name.split(".")[0] in self.local:
+                    found = (self.mod, self.local[name.split(".")[0]], name.split(".", 1)[1])
+                elif "." in name or "@" in name:
+                    found = project.symbol(name, self.path)
+                else:
+                    found = None
+                if not found:
+                    return None
+                mod, node, attr = found
+                if isinstance(node, ast.ClassDef):
+                    me = cr.Val(kind="object", items={}, cls=(mod, node))
+                    if attr:                                  # Class.static_method(x)
+                        target = self.method(mod, node, attr)
+                    else:
+                        init = self.method(mod, node, "__init__")
+                        if init and init[1] not in self.stack and (any(a.dirty() for a in every) or init[0].path in project.reads):
+                            self.run(init[0], init[1], args, kw, me)
+                        return me
+                else:
+                    target = None if attr else (mod, node)
+            if not target or target[1] in self.stack:          # recursion: fall back to "output depends on input"
+                return None
+            mod, node = target
+            # clean input into a file that never reads a request cannot produce a finding
+            if mod.path not in project.reads and not any(a.dirty() for a in every) and not (me and me.dirty()):
+                return None
+            if not (all(a.items is None and a.cls is None for a in every) and (me is None or not me.items)):
+                return self.run(mod, node, args, kw, me)
+            key = (id(node), id(me.cls[1]) if me else 0, tuple(
+                (n, a.tainted, None if a.const is cr.UNKNOWN else repr(a.const)[:80], a.kind, a.hs)
+                for n, a in list(enumerate(args)) + sorted(kw.items(), key=lambda x: str(x[0]))))
+            depth = len(self.chain)
+            if key not in project.memo:
+                outer, self.found = self.found, {}
+                try:
+                    out = self.run(mod, node, args, kw, me)
+                finally:
+                    inner, self.found = self.found, outer
+                    for k, chain in inner.items():
+                        if k not in outer or len(chain) < len(outer[k]):
+                            outer[k] = chain
+                project.memo[key] = (out, [(k, chain[depth + 1:]) for k, chain in inner.items()])
+                return out
+            out, hits = project.memo[key]
+            for k, rest in hits:                   # replay what this call reached, from the new call site
+                chain = tuple(self.chain) + ((self.path, self.line),) + rest
+                if k not in self.found or len(chain) < len(self.found[k]):
+                    self.found[k] = chain
+            return out.copy(deps=frozenset().union(*[a.deps for a in every]) if out.dirty() else frozenset())
+
+    return Deep
+
+
+def priority(paths):
+    """files that read a request first, then files that import one of them: a time limit then drops the least likely"""
+    texts = {}
+    for p in paths:
+        try:
+            with open(p, "rb") as f:
+                head = f.read(MAX_BYTES)
+        except OSError:
+            head = b""
+        texts[p] = (b"request" in head, set(re.findall(rb"(?m)^[ \t]*(?:from|import)[ \t]+\.*([\w.]+)", head)))
+    names = {os.path.splitext(os.path.basename(p))[0].encode() for p, t in texts.items() if t[0]}
+    return sorted(paths, key=lambda p: (0 if texts[p][0] else 1 if any(set(i.split(b".")) & names for i in texts[p][1]) else 2, p))
+
+
+def scan_python(cr, root, deadline, problems, stats):
+    project = Project(root)
+    Deep = make_flow(cr, project)
+    found, partly = {}, 0
+    paths = priority(list(walk(root, (".py",))))
+    done = 0
+    for path in paths:
+        if done >= MAX_FILES or time.time() > deadline:
+            break
+        done += 1
+        mod = project.module(os.path.abspath(path))
+        if not mod:
+            continue
+        stats["py"] += 1
+        local = {}
+        project.until = min(deadline, time.time() + FILE_SECONDS)
+        try:
+            if Deep(mod, local).spent:
+                partly += 1
+        except Exception as e:                      # a shape the walker does not know
+            problems.append("%s: not analysed (%s)" % (path, type(e).__name__))
+        for key, chain in local.items():
+            if key not in found or len(chain) < len(found[key]):
+                found[key] = chain
+    if done < len(paths):
+        problems.insert(0, "Python: %d of %d files skipped at the time or file limit" % (len(paths) - done, len(paths)))
+    if partly:
+        problems.insert(0, "Python: %d file(s) only partly followed (time or step limit)" % partly)
+    full = [p for p, why in project.failed if p in project.over]
+    if full:
+        problems.insert(0, "Python: %d file(s) skipped at the memory limit (VORWATCH_TAINT_MB)" % len(full))
+    for path, why in project.failed:
+        if path in project.over:
+            continue
+        problems.append("%s: not parsed (%s; Python %d.%d)" % ((path, why) + sys.version_info[:2]))
+    return [(p, line, rule, chain) for (p, line, rule), chain in found.items()]
+
+
+# ---------------------------------------------------------------- JavaScript and TypeScript
+
+def mask(text):
+    """same length; comments, strings and regex literals blanked, ${...} inside templates kept"""
+    out, i, n, stack, last = list(text), 0, len(text), [], ""
+
+    def blank(a, b):
+        for k in range(a, min(b, n)):
+            if out[k] != "\n":
+                out[k] = " "
+
+    def template(j):
+        """from inside a template; returns (next position, opened an expression)"""
+        start = j
+        while j < n:
+            if text[j] == "\\":
+                j += 2
+                continue
+            if text[j] == "`":
+                blank(start, j)
+                return j + 1, False
+            if text.startswith("${", j):
+                blank(start, j)
+                return j + 2, True
+            j += 1
+        blank(start, n)
+        return n, False
+
+    while i < n:
+        c = text[i]
+        if c in "'\"":
+            j = i + 1
+            while j < n and text[j] not in (c, "\n"):
+                j += 2 if text[j] == "\\" else 1
+            blank(i + 1, j)
+            i, last = j + 1, "a"
+        elif c == "`":
+            i, opened = template(i + 1)
+            if opened:
+                stack.append(0)
+            last = "(" if opened else "a"
+        elif text.startswith("//", i):
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            blank(i, j)
+            i = j
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            blank(i, j)
+            i = j
+        elif c == "/" and (not last or last in "(,=:[!&|?{};+-*%<>~^"):
+            j, cls = i + 1, False
+            while j < n and text[j] != "\n" and (cls or text[j] != "/"):
+                if text[j] == "\\":
+                    j += 1
+                elif text[j] in "[]":
+                    cls = text[j] == "["
+                j += 1
+            blank(i + 1, j)
+            i, last = j + 1, "a"
+        else:
+            if stack and c == "{":
+                stack[-1] += 1
+            elif stack and c == "}":
+                if stack[-1] == 0:
+                    stack.pop()
+                    i, opened = template(i + 1)
+                    if opened:
+                        stack.append(0)
+                    last = "(" if opened else "a"
+                    continue
+                stack[-1] -= 1
+            if not c.isspace():
+                last = c
+            i += 1
+    return "".join(out)
+
+
+_BRACKETS = {}
+BRACKET = re.compile(r"[()\[\]{},]")
+
+
+def _brackets(code):
+    """(closing position of each bracket, top-level comma positions inside each bracket), read once per text:
+    reading on from every bracket of a long unclosed run took minutes for a small file"""
+    got = _BRACKETS.get(code)
+    if got is None:
+        if len(_BRACKETS) > 16:
+            _BRACKETS.clear()
+        close, commas, stack = {}, {}, []
+        for m in BRACKET.finditer(code):
+            c, j = m.group(), m.start()
+            if c in "([{":
+                stack.append(j)
+            elif c == ",":
+                if stack:
+                    commas.setdefault(stack[-1], []).append(j)
+            elif stack:
+                close[stack.pop()] = j
+        got = _BRACKETS[code] = (close, commas)
+    return got
+
+
+def close_of(code, i):
+    """position of the bracket closing the one at i"""
+    if code[i:i + 1] in ("(", "[", "{"):
+        return _brackets(code)[0].get(i, len(code) - 1)
+    depth = 0
+    for j in range(i, len(code)):
+        if code[j] in "([{":
+            depth += 1
+        elif code[j] in ")]}":
+            depth -= 1
+            if not depth:
+                return j
+    return len(code) - 1
+
+
+def split_top(code, a, b):
+    """spans of the comma separated parts of code[a:b]"""
+    if a > 0 and code[a - 1:a] in ("(", "[", "{") and b == close_of(code, a - 1):
+        parts, start = [], a
+        for j in _brackets(code)[1].get(a - 1, ()):
+            if j >= b:
+                break
+            parts.append((start, j))
+            start = j + 1
+        if code[start:b].strip():
+            parts.append((start, b))
+        return parts
+    parts, depth, start = [], 0, a
+    for j in range(a, b):
+        if code[j] in "([{":
+            depth += 1
+        elif code[j] in ")]}":
+            depth -= 1
+        elif code[j] == "," and depth <= 0:
+            parts.append((start, j))
+            start = j + 1
+    if code[start:b].strip():
+        parts.append((start, b))
+    return parts
+
+
+ID = r"[A-Za-z_$][\w$]*"
+HEADS = re.compile(
+    r"(?:\bfunction\s*\*?\s*(?P<fn>%(i)s)\s*(?=\())"
+    r"|(?:(?:\b(?:const|let|var)\s+|\b(?:this|exports|module\.exports)\.)(?P<va>%(i)s)\s*(?::[^=\n]+)?=\s*(?:async\s+)?(?:function\b\s*(?:%(i)s\s*)?)?(?=\(|%(i)s\s*=>))"
+    r"|(?:\bmodule\.exports\s*=\s*(?:async\s+)?(?:function\b\s*)?(?=\())"
+    r"|(?:^[ \t]*(?:(?:public|private|protected|static|async)\s+)*(?P<me>(?!(?:if|for|while|switch|catch|function)\b)%(i)s)\s*(?=\([^()]*\)\s*(?::\s*[\w<>\[\]|][\w<>\[\] |]*)?\{))" % {"i": ID},
+    re.M)
+
+
+def functions(code):
+    """[(name, [names bound by each parameter], body start, body end)]"""
+    out, spent = [], 0
+    for m in HEADS.finditer(code):
+        name = m.group("fn") or m.group("va") or m.group("me") or "<exports>"
+        i = m.end()
+        if code[i:i + 1] == "(":
+            end = close_of(code, i)
+            spent += end - i
+            if spent > 4 * len(code) + 100000:
+                raise ValueError("limit on nested or unclosed parameter lists reached")   # "limit": a merge gate fails on it
+            params = [set(re.findall(ID, code[a:b].split("}")[0] if "{" in code[a:b] else re.split(r"=|:", code[a:b])[0]))
+                      for a, b in split_top(code, i + 1, end)]
+            i = end + 1
+        else:
+            one = re.match(ID, code[i:])
+            params, i = [{one.group(0)}], i + one.end()
+        head = re.compile(r"\s*(?::\s*[^={]+)?(=>)?\s*").match(code, i)
+        i = head.end()
+        if code[i:i + 1] == "{":
+            out.append((name, params, i + 1, close_of(code, i)))
+        elif head.group(1):
+            j = code.find("\n", i)
+            out.append((name, params, i, len(code) if j < 0 else j))
+    return out
+
+
+class Script:
+    def __init__(self, path, text, known):
+        self.path, self.text, self.code = path, text, mask(text)
+        self.funcs = {}
+        spans = functions(self.code)
+        for name, params, a, b in spans:
+            self.funcs.setdefault(name, (params, a, b))
+        self.inner = [(a, b, set().union(*params)) for _, params, a, b in spans]
+        self.binds = {}                                  # local name -> (module path, symbol or None)
+        for m in re.finditer(r"\b(?:const|let|var)\s+(%s|\{[^}=]*\})\s*=\s*require\(\s*['\"](\.[^'\"]*)['\"]\s*\)(?:\.(%s))?" % (ID, ID), text):
+            self.bind(m.group(1), m.group(2), m.group(3), known)
+        for m in re.finditer(r"\bimport\s+(?:\*\s+as\s+)?(%s)?\s*,?\s*(\{[^}]*\})?\s*from\s*['\"](\.[^'\"]*)['\"]" % ID, text):
+            for names in (m.group(1), m.group(2)):
+                if names:
+                    self.bind(names, m.group(3), None, known)
+        for m in re.finditer(r"\b(?:const|let|var)\s+(%s)\s*=\s*(?:new\s+)?(%s)\(" % (ID, ID), self.code):
+            if m.group(2) in self.binds:                  # an object made by an imported constructor
+                self.binds.setdefault(m.group(1), (self.binds[m.group(2)][0], None))
+
+    def bind(self, names, spec, attr, known):
+        base = os.path.normpath(os.path.join(os.path.dirname(self.path), spec))
+        tries = [base] + [base + e for e in (".js", ".ts", ".mjs", ".cjs")] + [os.path.join(base, "index" + e) for e in (".js", ".ts")]
+        if base.endswith(".js"):
+            tries.append(base[:-3] + ".ts")
+        path = next((t for t in tries if t in known), None)
+        if not path:
+            return
+        if names.startswith("{"):
+            for part in names.strip("{}").split(","):
+                m = re.match(r"\s*(%s)(?:\s*(?::|\bas\b)\s*(%s))?" % (ID, ID), part)
+                if m:
+                    self.binds[m.group(2) or m.group(1)] = (path, m.group(1))
+        else:
+            self.binds[names] = (path, attr)
+
+
+REQ = r"\b(?:req|request|ctx\.request|ctx)\.(?:query|body|params|headers|cookies)\b"
+SAFE_CALL = re.compile(r"(?<![\w$])(?:parseInt|parseFloat|Number|Boolean|encodeURIComponent|path\.basename|basename|Math\.\w+)\(")
+JS_SINKS = (("injection", r"(?<![\w$.])(?:eval|new\s+Function)\(", "any"),
+            ("injection", r"(?<![\w$.])(?:(?:child_process|cp)\.)?exec(?:Sync)?\(", "shell"),
+            ("sqli", r"\b(?:sequelize|db|connection|conn|pool|client|knex|mysql|pg)(?:\.sequelize)?\.(?:query|execute|raw)\(", "built"),
+            ("nosqli", r"\$where['\"]?\s*:", "where"),
+            ("redirect", r"\b(?:res|response)\.redirect\(", "first"),
+            ("ssrf", r"(?<![\w$.])(?:fetch|got|axios|needle|request|superagent|ky|undici)(?:\.(?:get|post|put|head|request|delete|patch))?\(|(?<![\w$.])https?\.(?:get|request)\(", "url"),
+            ("pathtraver", r"\b(?:res\.sendFile|res\.download|fs(?:\.promises)?\.(?:readFile|readFileSync|createReadStream|unlink|writeFile))\(", "first"))
+
+
+def clean_expr(expr):
+    """blank out calls whose result cannot carry an attack"""
+    while True:
+        m = SAFE_CALL.search(expr)
+        if not m:
+            return expr
+        expr = expr[:m.start()] + "0" + expr[close_of(expr, m.end() - 1) + 1:]
+
+
+def mentions(expr, names, request):
+    expr = clean_expr(expr)
+    if request and re.search(REQ, expr):
+        return True
+    return any(re.search(r"(?<![\w$.])%s(?![\w$])(?!\s*:(?!:))" % re.escape(n), expr) for n in names)
+
+
+def body_of(script, a, b, names=()):
+    """this function's code; inner functions that reuse one of these names as a parameter are blanked"""
+    code = list(script.code[a:b])
+    for x, y, params in script.inner:
+        if a < x and y < b and params & set(names):
+            code[x - a:y - a] = [c if c == "\n" else " " for c in code[x - a:y - a]]
+    return "".join(code)
+
+
+ASSIGN = re.compile(r"(?:\b(?:const|let|var)\s+)?(\{[^{}=;]*\}|\[[^\[\]=;]*\]|(?<![\w$.])%s)\s*(?::\s*[\w<>\[\]|][\w<>\[\] |]*)?(?<![=!<>+\-*/])\+?=(?![=>])\s*([^\n;]*)" % ID)   # type starts with no space: a long run of spaces was quadratic
+
+
+def tainted_in(code, start, request):
+    names = set(start)
+    assigns = [(set(re.findall(ID, re.sub(r"%s\s*:" % ID, "", m.group(1)))), m.group(2)) for m in ASSIGN.finditer(code)]
+    for _ in range(4):
+        grown = False
+        for targets, rhs in assigns:
+            if not targets <= names and not re.match(r"\s*(?:async\s+)?(?:\(|function\b)", rhs) and mentions(rhs, names, request):
+                names |= targets
+                grown = True
+        if not grown:
+            break
+    checked = {n for n in names if re.search(r"(?:\.test|\.includes)\(\s*%s\s*\)|(?<![\w$.])%s\.match\(" % ((re.escape(n),) * 2), code)}
+    return names - checked
+
+
+def direct_sinks(script, a, code, names, request):
+    """(position, rule) for sinks in this body reached by these names"""
+    for rule, rx, how in JS_SINKS:
+        if how == "shell" and "child_process" not in script.text:
+            continue
+        for m in re.finditer(rx, code if how != "where" else script.text[a:a + len(code)]):
+            if how == "where":
+                raw = script.text[a + m.end():].split("\n", 1)[0]
+                inside = re.findall(r"\$\{([^}]*)\}", raw) + re.findall(r"\+\s*([\w$.\[\]]+)", raw)
+                if code[m.start():m.start() + 6] == "$where" and any(mentions(x, names, request) for x in inside):
+                    yield a + m.start(), rule
+                continue
+            open_at = m.end() - 1
+            parts = split_top(code, open_at + 1, close_of(code, open_at))
+            if not parts:
+                continue
+            x, y = parts[0]
+            y = min(y, x + 6000)     # an argument longer than this is read in part
+            first, raw = code[x:y], script.text[a + x:a + y]
+            if rule == "redirect" and re.fullmatch(r"\s*\d{3}\s*", first) and len(parts) > 1:
+                x, y = parts[1]                                   # res.redirect(301, url): the status comes first
+                y = min(y, x + 6000)
+                first, raw = code[x:y], script.text[a + x:a + y]
+            if how == "built" and not re.search(r"\$\{|['\"`]\s*\+|\+\s*['\"`]", raw) and not re.fullmatch(r"\s*%s\s*" % ID, first):
+                continue
+            if how == "url" and re.match(r"\s*['\"`](?:https?://[^/$'\"`]+)?/", raw):
+                continue
+            if rule == "redirect" and re.match(r"\s*['\"`]/[^/$\\]", raw):
+                continue
+            if mentions(first, names, request):
+                yield a + m.start(), rule
+
+
+def calls_in(script, code, scripts):
+    """(position, target key, argument spans) for calls to project functions"""
+    for m in re.finditer(r"(?<![\w$.])(?:(%s)\s*\.\s*)?(%s)\s*\(" % (ID, ID), code):
+        obj, name = m.group(1), m.group(2)
+        if re.search(r"\bfunction\s*\*?\s*$", code[max(0, m.start() - 20):m.start()]):
+            continue
+        target = None
+        if obj in (None, "this"):
+            if obj is None and name in script.binds:
+                path, symbol = script.binds[name]
+                funcs = scripts[path].funcs
+                target = (path, symbol if symbol in funcs else "<exports>" if "<exports>" in funcs else name)
+            else:
+                target = (script.path, name)
+        elif obj in script.binds:
+            target = (script.binds[obj][0], name)
+        if target and target[1] in scripts[target[0]].funcs:
+            yield m.start(), target, split_top(code, m.end(), close_of(code, m.end() - 1))
+
+
+def scan_js(root, deadline, problems, stats, direct=False):
+    paths = []
+    for path in walk(root, (".js", ".ts", ".mjs", ".cjs")):
+        if len(paths) >= MAX_FILES:
+            problems.append("script files: stopped at the file limit")
+            break
+        paths.append(os.path.normpath(os.path.abspath(path)))
+    known, scripts, held = set(paths), {}, 0
+    for n, path in enumerate(paths):
+        if time.time() > deadline or held > MAX_SOURCE:
+            problems.insert(0, "script files: %d of %d skipped at the time or memory limit" % (len(paths) - n, len(paths)))
+            break
+        try:
+            text = read(path)
+            held += len(text)
+            scripts[path] = Script(path, text, known)
+        except (OSError, ValueError, RecursionError) as e:
+            problems.append("%s: not read (%s)" % (path, e))
+    for s in scripts.values():                        # drop imports of files that could not be read
+        s.binds = {k: v for k, v in s.binds.items() if v[0] in scripts}
+    stats["js"] = len(scripts)
+    summaries, active = {}, set()                     # (path, function, parameter) -> {(sink path, line, rule): chain}
+
+    def line(script, pos):
+        return script.text.count("\n", 0, pos) + 1
+
+    def flows(script, a, code, names, request, depth):
+        out = {}
+        for pos, rule in direct_sinks(script, a, code, names, request):
+            out[(script.path, line(script, pos), rule)] = ()
+        for pos, target, parts in calls_in(script, code, scripts):
+            for index, (x, y) in enumerate(parts):
+                if mentions(code[x:y], names, request):
+                    # an argument that already starts with a fixed host or local path cannot choose the address
+                    fixed = re.match(r"\s*['\"`](?:https?://[^/$'\"`]+)?/(?![/$])", script.text[a + x:a + y])
+                    for key, chain in summary(target, index, depth + 1).items():
+                        if fixed and key[2] in ("ssrf", "redirect"):
+                            continue
+                        out.setdefault(key, ((script.path, line(script, a + pos)),) + chain)
+        return out
+
+    def summary(target, index, depth):
+        key = target + (index,)
+        if key in summaries:
+            return summaries[key]
+        if key in active or depth > 6 or time.time() > deadline:
+            return {}
+        script = scripts[target[0]]
+        params, a, b = script.funcs[target[1]]
+        if index >= len(params):
+            return {}
+        active.add(key)
+        code = body_of(script, a, b, params[index])
+        summaries[key] = flows(script, a, code, tainted_in(code, params[index], False), False, depth)
+        active.discard(key)
+        return summaries[key]
+
+    found = {}
+    for script in scripts.values():
+        if time.time() > deadline:
+            problems.append("script files: stopped early, time limit")
+            break
+        if not re.search(REQ, script.code):
+            continue
+        # each place that reads the request: named functions, else the whole file (inline handlers)
+        regions = [(a, b) for _, a, b in script.funcs.values() if re.search(REQ, body_of(script, a, b))]
+        regions.append((0, len(script.code)))
+        for a, b in regions:
+            code = body_of(script, a, b)
+            for key, chain in flows(script, a, code, tainted_in(code, (), True), True, 0).items():
+                # only flows that cross a call: the single-function ones belong to vorwatch-coderules
+                if (chain or direct) and (key not in found or len(chain) < len(found[key])):
+                    found[key] = chain
+    return [(p, ln, rule, chain) for (p, ln, rule), chain in found.items()]
+
+
+# ---------------------------------------------------------------- report
+
+def scan(root, coderules=None, seconds=120, direct=False):
+    """(findings [(sink path, line, rule, chain of (path, line) call sites)], problems, stats)"""
+    problems, stats = [], {"py": 0, "js": 0}
+    deadline = time.time() + seconds
+    found = scan_python(load_coderules(coderules), root, deadline, problems, stats)
+    found += scan_js(os.path.abspath(root), deadline, problems, stats, direct)
+    return sorted(found), problems, stats
+
+
+def main(argv):
+    gc.set_threshold(50000, 20, 20)   # large syntax trees: the default passes cost more than they free
+    opts = {"--seconds": "120", "--coderules": None}
+    folders, as_json = [], False
+    it = iter(argv)
+    for a in it:
+        if a == "--json":
+            as_json = True
+        elif a in opts:
+            opts[a] = next(it, None)
+        elif a.startswith("-"):
+            sys.stderr.write(__doc__)
+            return 2
+        else:
+            folders.append(a)
+    if not folders:
+        sys.stderr.write(__doc__)
+        return 2
+    if not re.fullmatch(r"\d+(\.\d+)?", str(opts["--seconds"])):
+        sys.stderr.write("--seconds needs a number\n")
+        return 2
+    total, bad, report = 0, 0, []
+    end = time.time() + float(opts["--seconds"])
+    clip = lambda s: re.sub(r"[\x00-\x1f]", " ", s)
+    for folder in folders:
+        if not os.path.isdir(folder):
+            report.append(("ERR", "taint", clip("%s is not a folder" % folder)))
+            bad += 1
+            continue
+        found, problems, stats = scan(folder, opts["--coderules"], max(end - time.time(), 0), direct=True)
+        rel = lambda p: os.path.relpath(p, folder).replace("\\", "/")
+        for path, ln, rule, chain in found:
+            sev, what = TAINT[rule]
+            route = " <- ".join("%s:%d" % (rel(p), n) for p, n in reversed(chain))
+            report.append(("FIND", "taint", sev, clip("%s:%d" % (path, ln)), what,
+                           clip("called from " + route) if chain else "same function", FIX.get(rule, "validate the value first")))
+            total += 1
+        for p in problems[:20]:
+            report.append(("ERR", "taint", clip(p)))
+        bad += bool(problems)
+        report.append(("OK", "taint", "%d Python and %d script files read in %s" % (stats["py"], stats["js"], clip(folder))))
+    if as_json:
+        print(json.dumps(report, indent=1))
+    else:
+        for row in report:
+            print("\t".join(row))
+    return 2 if bad else 1 if total else 0
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # file, advisory and model text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

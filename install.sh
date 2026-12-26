@@ -20,6 +20,11 @@ set -uo pipefail
 # resolve links first: npm runs this as "vorwatch-install", a link to this file
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 MODE="${1:-wizard}"
+case "$MODE" in
+  --defaults|wizard) ;;
+  --help|-h) echo "usage: sudo bash install.sh [--defaults]   (--defaults asks nothing and keeps an existing config)"; exit 0 ;;
+  *) echo "install.sh: unknown option '$MODE'. Nothing was installed." >&2; exit 2 ;;
+esac
 # home folder of the person who ran sudo (or of root when run directly); never relies on $USER being set
 if [ -n "${SUDO_USER:-}" ]; then RUN_HOME="$(getent passwd "$SUDO_USER" | cut -d: -f6)"; fi
 RUN_HOME="${RUN_HOME:-${HOME:-/root}}"
@@ -29,7 +34,35 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
-for f in vorwatch vorwatch-probe vorwatch-rules vorwatch-web vorwatch-libscan vorwatch-eolscan; do
+# root must not write through a link someone planted in the shared folder
+_no_linked_share() {   # <share folder>
+  local p
+  for p in "$1" "$1/ci-templates" "$1/checks-examples" "$1/rules"; do
+    [ ! -L "$p" ] || { echo "[FAIL] $p is a link, so nothing was installed. Remove the link and run again." >&2; return 1; }
+  done
+}
+_no_linked_share /usr/local/share/vorwatch || exit 1
+# root writes, chmods and later deletes inside these: a folder another user owns or can write could hold their links
+_root_only_dir() {   # <folder>
+  [ ! -L "$1" ] || { echo "[FAIL] $1 is a link, so nothing was installed. Remove the link and run again." >&2; return 1; }
+  [ -e "$1" ] || return 0
+  if [ "$(stat -c %u "$1")" != 0 ] || [ $(( 8#$(stat -c %a "$1") & 022 )) -ne 0 ]; then
+    echo "[FAIL] $1 belongs to another user or others can write to it, so nothing was installed. Check what it holds and remove anything you did not put there (links above all), then: sudo chown root:root $1; sudo chmod go-w $1" >&2
+    return 1
+  fi
+}
+for _d in /etc/vorwatch /usr/local/share/vorwatch /usr/local/share/vorwatch/ci-templates /usr/local/share/vorwatch/checks-examples /usr/local/share/vorwatch/rules; do
+  _root_only_dir "$_d" || exit 1
+done
+
+# said first, before any question: the baseline taken at the end records no ports without ss, and nothing is
+# scheduled without crontab. Install them, then run this again.
+command -v ss >/dev/null 2>&1 || echo "[WARN] ss is missing, so ports and connections are not checked and the baseline will hold no ports. Install the iproute2 package first, then run this again."
+command -v crontab >/dev/null 2>&1 || echo "[WARN] crontab is missing, so checks cannot be scheduled. Install cron (cronie on Fedora and Alpine-like systems) first, then run this again."
+command -v python3 >/dev/null 2>&1 || echo "[WARN] python3 is missing, so most checks cannot run. Install python3 first, then run this again."
+
+FILES="vorwatch vorwatch-apicheck vorwatch-hostaudit vorwatch-exclude vorwatch-explain vorwatch-malware vorwatch-newthings vorwatch-agentaudit vorwatch-aiscan vorwatch-appscan vorwatch-artifactscan vorwatch-attackpath vorwatch-ci vorwatch-cicheck vorwatch-cloud vorwatch-cloudapi vorwatch-cloudposture vorwatch-cvehistory vorwatch-cflow vorwatch-coderules vorwatch-coderules-more vorwatch-confscan vorwatch-csflow vorwatch-context vorwatch-dataclass vorwatch-deprisk vorwatch-dkim vorwatch-engines vorwatch-eolscan vorwatch-export vorwatch-firewall vorwatch-fleetview vorwatch-flowcore vorwatch-gcommon vorwatch-goflow vorwatch-phpflow vorwatch-rbflow vorwatch-iacrules vorwatch-tplrules vorwatch-iam vorwatch-imagescan vorwatch-inventory vorwatch-javaflow vorwatch-jsflow vorwatch-ktflow vorwatch-k8s vorwatch-langrules vorwatch-libscan vorwatch-markup vorwatch-mcp vorwatch-notify vorwatch-notify-more vorwatch-nxcommon vorwatch-ociscan vorwatch-onboard vorwatch-pcommon vorwatch-policy vorwatch-prcomment vorwatch-projects vorwatch-probe vorwatch-pull vorwatch-sigverify vorwatch-quantum vorwatch-review vorwatch-rules vorwatch-runtime vorwatch-sarif vorwatch-sbom vorwatch-schedule vorwatch-secrets2 vorwatch-taint vorwatch-tracee vorwatch-triage vorwatch-verify vorwatch-web vorwatch-webprobe vorwatch-notify-chat vorwatch-exporter vorwatch-check vorwatch_state.py vorwatch-keycheck vorwatch-bundle vorwatch-attest vorwatch-slim vorwatch-checks vorwatch-doctor vorwatch-patterns vorwatch-cloudrules vorwatch-cloudrules.json vorwatch-behave vorwatch-xfile vorwatch-deepsecrets vorwatch-reach vorwatch-gobin vorwatch-ticketclose vorwatch-morelocks vorwatch-openvex vorwatch-userflow vorwatch-ignore vorwatch-osvdb vorwatch-fixplan"
+for f in $FILES; do
   src="$SCRIPT_DIR/bin/$f"; dst="/usr/local/bin/$f"
   if [ "$src" -ef "$dst" ]; then
     chmod 755 "$src"   # npm already linked it here
@@ -38,12 +71,66 @@ for f in vorwatch vorwatch-probe vorwatch-rules vorwatch-web vorwatch-libscan vo
   fi
   echo "[OK] Installed $dst"
 done
+# library calls the JavaScript follower reads (data, not a program)
+install -m 644 "$SCRIPT_DIR/bin/vorwatch-jsspecs.json" /usr/local/bin/vorwatch-jsspecs.json || { echo "[FAIL] could not install the JavaScript call list" >&2; exit 1; }
+install -D -m 644 "$SCRIPT_DIR/SPEC-ATTRIBUTION.txt" /usr/local/share/vorwatch/SPEC-ATTRIBUTION.txt || { echo "[FAIL] could not install the credit for that list" >&2; exit 1; }
+
+# the CI job templates, for: vorwatch ci --setup github|gitlab
+mkdir -p /usr/local/share/vorwatch/ci-templates
+install -m 644 "$SCRIPT_DIR"/ci-templates/*.yml /usr/local/share/vorwatch/ci-templates/
+# example add-on checks; none is active until you add it: vorwatch checks add FILE
+mkdir -p /usr/local/share/vorwatch/checks-examples
+install -m 644 "$SCRIPT_DIR"/checks-examples/*.json /usr/local/share/vorwatch/checks-examples/
+# starter code rules; none is used until you name it: VORWATCH_CUSTOM_RULES
+mkdir -p /usr/local/share/vorwatch/rules
+install -m 644 "$SCRIPT_DIR"/rules/*.json /usr/local/share/vorwatch/rules/
+# read by: vorwatch uninstall
+{ for f in $FILES; do echo "/usr/local/bin/$f"; done
+  echo /usr/local/bin/vorwatch-jsspecs.json
+  # the shared files too, so uninstall removes these and keeps anything else put in that folder
+  echo /usr/local/share/vorwatch/SPEC-ATTRIBUTION.txt
+  for f in "$SCRIPT_DIR"/ci-templates/*.yml; do echo "/usr/local/share/vorwatch/ci-templates/${f##*/}"; done
+  for f in "$SCRIPT_DIR"/checks-examples/*.json; do echo "/usr/local/share/vorwatch/checks-examples/${f##*/}"; done
+  for f in "$SCRIPT_DIR"/rules/*.json; do echo "/usr/local/share/vorwatch/rules/${f##*/}"; done
+} > /usr/local/share/vorwatch/installed-files
+chmod 644 /usr/local/share/vorwatch/installed-files
+
+# the dashboard, only when a built program sits next to this installer (none is shipped yet: see ui/README.md)
+if [ -f "$SCRIPT_DIR/vorwatch-ui" ]; then
+  install -m 755 "$SCRIPT_DIR/vorwatch-ui" /usr/local/bin/vorwatch-ui || { echo "[FAIL] could not install the dashboard" >&2; exit 1; }
+  echo /usr/local/bin/vorwatch-ui >> /usr/local/share/vorwatch/installed-files
+  echo "[OK] Installed /usr/local/bin/vorwatch-ui (start it yourself; it listens on this machine only)"
+fi
 
 mkdir -p /etc/vorwatch
+# the switch file holds no secrets; an earlier version could leave it unreadable to the user who runs the checks
+if [ -f /etc/vorwatch/cloud.conf ]; then chmod 755 /etc/vorwatch; chmod 644 /etc/vorwatch/cloud.conf; fi
+
+# root owns the config, so root can trust it; the person who ran sudo can still read it (their cron needs to),
+# through their own group. Where they have no group of their own it stays theirs, so no one else can read the keys.
+own_config() {
+  local f=/etc/vorwatch/vorwatch.conf u="${SUDO_USER:-root}"
+  if [ "$u" = root ]; then chown root:root "$f"; chmod 600 "$f"
+  elif [ "$(id -gn "$u" 2>/dev/null)" = "$u" ]; then chown "root:$u" "$f"; chmod 640 "$f"
+  else chown "$u" "$f"; chmod 600 "$f"; fi
+}
 
 if [ -f /etc/vorwatch/vorwatch.conf ]; then
   echo "[OK] /etc/vorwatch/vorwatch.conf already exists."
-  read -rp "    Overwrite it with a fresh setup? [y/N] " overwrite
+  # an earlier version left it owned by that person
+  if [ -n "${SUDO_USER:-}" ] && [ "$(stat -c %U /etc/vorwatch/vorwatch.conf)" = "$SUDO_USER" ]; then own_config; fi
+  # versions before 0.17 wrote it readable by everyone, keys included (an earlier --defaults install copied the example as 644)
+  if [ ! -L /etc/vorwatch/vorwatch.conf ] && [ $(( 8#$(stat -c %a /etc/vorwatch/vorwatch.conf) & 07 )) -ne 0 ]; then
+    # made private only when the user whose cron reads it is known here: otherwise that cron would lose the file
+    if [ "${SUDO_USER:-root}" = root ] || id "$SUDO_USER" >/dev/null 2>&1; then own_config; fi
+    if [ $(( 8#$(stat -c %a /etc/vorwatch/vorwatch.conf) & 4 )) -ne 0 ]; then
+      echo "[WARN] Every user on this server can read /etc/vorwatch/vorwatch.conf, keys in it too. Make it readable by root and the user whose cron runs vorwatch only (for example: sudo chgrp THEIR-GROUP /etc/vorwatch/vorwatch.conf; sudo chmod 640 /etc/vorwatch/vorwatch.conf)"
+    else
+      echo "[OK] Made /etc/vorwatch/vorwatch.conf private: $(stat -c '%a %U:%G' /etc/vorwatch/vorwatch.conf) (it was readable by every user)"
+    fi
+  fi
+  overwrite=""
+  [ "$MODE" = "--defaults" ] || read -rp "    Overwrite it with a fresh setup? [y/N] " overwrite
   if [[ ! "$overwrite" =~ ^[Yy]$ ]]; then
     echo "[OK] Leaving existing config untouched."
     MODE="skip-conf"
@@ -51,16 +138,18 @@ if [ -f /etc/vorwatch/vorwatch.conf ]; then
 fi
 
 if [ "$MODE" = "--defaults" ]; then
-  cp "$SCRIPT_DIR/vorwatch.conf.example" /etc/vorwatch/vorwatch.conf
-  echo "[OK] Wrote /etc/vorwatch/vorwatch.conf from the example template (edit it by hand to change anything)"
+  # 600 before any key is added to it
+  ( umask 077; cp "$SCRIPT_DIR/vorwatch.conf.example" /etc/vorwatch/vorwatch.conf )
+  own_config
+  echo "[OK] Wrote /etc/vorwatch/vorwatch.conf from the example template, private (edit it by hand to change anything)"
 elif [ "$MODE" != "skip-conf" ]; then
   echo
   echo "── Vorwatch setup ──────────────────────────────────────────"
   echo "Press Enter on any question to accept the default shown."
   echo
 
-  read -rp "Data directory for baseline/alerts/state [${RUN_HOME}/vorwatch]: " ans
-  VORWATCH_DIR="${ans:-${RUN_HOME}/vorwatch}"
+  read -rp "Data directory for baseline/alerts/state [/var/lib/vorwatch]: " ans
+  VORWATCH_DIR="${ans:-/var/lib/vorwatch}"
 
   read -rp "Check interval, cron syntax [*/15 * * * *]: " ans
   VORWATCH_CRON_SCHEDULE="${ans:-*/15 * * * *}"
@@ -120,31 +209,50 @@ elif [ "$MODE" != "skip-conf" ]; then
       echo "VORWATCH_EMAIL_FREQUENCY=\"$VORWATCH_EMAIL_FREQUENCY\""
       echo "VORWATCH_EMAIL_URGENT_COOLDOWN_HOURS=$VORWATCH_EMAIL_URGENT_COOLDOWN_HOURS"
     fi
-  } > /etc/vorwatch/vorwatch.conf
+  } | ( umask 077; cat > /etc/vorwatch/vorwatch.conf )
 
-  chown "${SUDO_USER:-root}:${SUDO_USER:-root}" /etc/vorwatch/vorwatch.conf 2>/dev/null || true
-  chmod 600 /etc/vorwatch/vorwatch.conf
+  own_config
   echo
-  echo "[OK] Wrote /etc/vorwatch/vorwatch.conf (permissions 600, owner ${SUDO_USER:-root})"
+  echo "[OK] Wrote /etc/vorwatch/vorwatch.conf (private: $(stat -c '%a %U:%G' /etc/vorwatch/vorwatch.conf))"
 fi
 
 # Logrotate path must match whatever VORWATCH_DIR ended up in the conf
 # file (default, wizard-chosen, or an existing conf we left untouched) --
 # never assume any specific user's home directory.
+# A config with no VORWATCH_DIR on a new install would leave root's data in /root/.vorwatch while the steps
+# below say /var/lib/vorwatch: choose once, here, so rotation and runs agree. Existing data is never moved.
+if [ -f /etc/vorwatch/vorwatch.conf ] && ! grep -q '^VORWATCH_DIR=' /etc/vorwatch/vorwatch.conf \
+   && [ "$(stat -c %u "$RUN_HOME" 2>/dev/null)" = 0 ] && [ ! -e "$RUN_HOME/.vorwatch" ]; then
+  echo 'VORWATCH_DIR="/var/lib/vorwatch"' >> /etc/vorwatch/vorwatch.conf
+fi
 LOGROTATE_DIR="${VORWATCH_DIR:-}"
 if [ -z "$LOGROTATE_DIR" ] && [ -f /etc/vorwatch/vorwatch.conf ]; then
-  LOGROTATE_DIR=$(grep '^VORWATCH_DIR=' /etc/vorwatch/vorwatch.conf | sed -E 's/^VORWATCH_DIR="?([^"]*)"?$/\1/')
+  LOGROTATE_DIR=$(grep '^VORWATCH_DIR=' /etc/vorwatch/vorwatch.conf | sed -E 's/^VORWATCH_DIR="?([^"]*)"?$/\1/' | tail -n 1)
 fi
-LOGROTATE_DIR="${LOGROTATE_DIR:-${RUN_HOME}/.vorwatch}"
+# with no VORWATCH_DIR, root's cron uses root's own home and "sudo vorwatch" may use /var/lib/vorwatch (when sudo
+# keeps the caller's HOME): rotate both, since the person who ran sudo does not decide which one root uses
+ROOT_HOME="$(getent passwd root | cut -d: -f6)"; ROOT_HOME="${ROOT_HOME:-/root}"
+if [ -z "$LOGROTATE_DIR" ]; then
+  # an upgrade: an earlier version kept the data of whoever ran it in ~/.vorwatch. That folder stays in use (its
+  # baseline too), so rotation and the steps below must not point at a new, empty /var/lib/vorwatch.
+  if [ -f "$RUN_HOME/.vorwatch/baseline.txt" ] && [ "$RUN_HOME/.vorwatch" != "$ROOT_HOME/.vorwatch" ]; then
+    LOGROTATE_DIR="$RUN_HOME/.vorwatch"; LOGROTATE_DIRS=("$RUN_HOME/.vorwatch" "$ROOT_HOME/.vorwatch" /var/lib/vorwatch)
+  else LOGROTATE_DIRS=("$ROOT_HOME/.vorwatch" /var/lib/vorwatch); fi
+else LOGROTATE_DIRS=("$LOGROTATE_DIR"); fi
 
-cat > /etc/logrotate.d/vorwatch << ROTATE_EOF
+# a rotation file changed by hand is kept: it is replaced only while it is still the one this installer wrote
+ROTATE_FILE=/etc/logrotate.d/vorwatch
+ROTATE_RECORD=/etc/vorwatch/logrotate.sha256
+ROTATE_NEW="$(mktemp)"
+[ -n "${LOGROTATE_DIRS+x}" ] || LOGROTATE_DIRS=("$LOGROTATE_DIR")
+ROTATE_PATHS="$(for d in "${LOGROTATE_DIRS[@]}"; do echo "$d/alerts.log"; echo "$d/cron.log"; done)"
+cat > "$ROTATE_NEW" << ROTATE_EOF
 # /etc/logrotate.d/vorwatch
 # Rotates vorwatch's growing log files. seen-outbound-ips.txt and
 # baseline.txt are deliberately NOT here -- they're state, not logs;
 # seen-outbound-ips.txt self-prunes via TTL inside \`vorwatch check\`
 # instead of being truncated on a schedule.
-$LOGROTATE_DIR/alerts.log
-$LOGROTATE_DIR/cron.log
+$ROTATE_PATHS
 {
     weekly
     rotate 8
@@ -154,24 +262,65 @@ $LOGROTATE_DIR/cron.log
     copytruncate
 }
 ROTATE_EOF
-chmod 644 /etc/logrotate.d/vorwatch
-echo "[OK] Installed /etc/logrotate.d/vorwatch -> $LOGROTATE_DIR (weekly rotation, 8 weeks retained)"
+# a file an earlier installer wrote has the same body, only other paths (and it has no record)
+_rotate_body() { grep -v -e '^#' -e '/alerts\.log$' -e '/cron\.log$' "$1"; }
+if [ ! -f "$ROTATE_FILE" ] || cmp -s "$ROTATE_FILE" "$ROTATE_NEW" \
+   || [ "$(sha256sum < "$ROTATE_FILE")" = "$(cat "$ROTATE_RECORD" 2>/dev/null)" ] \
+   || { [ ! -e "$ROTATE_RECORD" ] && head -n 1 "$ROTATE_FILE" | grep -qx '# /etc/logrotate.d/vorwatch' \
+        && [ "$(_rotate_body "$ROTATE_FILE")" = "$(_rotate_body "$ROTATE_NEW")" ]; }; then
+  install -m 644 "$ROTATE_NEW" "$ROTATE_FILE"
+  sha256sum < "$ROTATE_FILE" > "$ROTATE_RECORD"
+  echo "[OK] Installed $ROTATE_FILE -> ${LOGROTATE_DIRS[*]} (weekly rotation, 8 weeks retained)"
+else
+  install -m 644 "$ROTATE_NEW" /etc/vorwatch/logrotate.suggested
+  echo "[OK] Kept your changed $ROTATE_FILE (the standard one is in /etc/vorwatch/logrotate.suggested)"
+fi
+rm -f "$ROTATE_NEW"
+
+# what was installed, so the file watch does not report Vorwatch's own upgrade as tampering
+OWN="$(for f in $FILES; do echo "/usr/local/bin/$f"; done) /usr/local/bin/vorwatch-jsspecs.json /etc/logrotate.d/vorwatch"
+for f in "$ROTATE_RECORD" /etc/vorwatch/logrotate.suggested; do
+  if [ -f "$f" ]; then chmod 644 "$f"; OWN="$OWN $f"; fi
+done
+( sha256sum $OWN ) > /etc/vorwatch/installed.sha256
+chmod 644 /etc/vorwatch/installed.sha256
 
 if [ "$MODE" != "--defaults" ] && [ "$MODE" != "skip-conf" ]; then
   echo
   read -rp "Run 'vorwatch baseline' and 'vorwatch install' now? [Y/n] " finish
   if [[ ! "$finish" =~ ^[Nn]$ ]]; then
-    su - "${SUDO_USER:-root}" -c "vorwatch baseline"
-    su - "${SUDO_USER:-root}" -c "vorwatch install"
+    # root runs the checks, so root owns the config (root's cron skips one owned by someone else)
+    chown root:root /etc/vorwatch/vorwatch.conf
+    /usr/local/bin/vorwatch baseline
+    if ! /usr/local/bin/vorwatch install; then
+      echo "[FAIL] Setup is not complete: no checks are scheduled (see above). Fix that, then run: sudo vorwatch install" >&2
+      exit 1
+    fi
     echo
-    echo "[OK] Setup complete. Try: vorwatch status"
+    echo "[OK] Setup complete. Next: sudo vorwatch check, then sudo vorwatch report"
     exit 0
   fi
 fi
 
+
 echo
-echo "Next steps:"
-echo "  vorwatch baseline     # capture known-good state"
-echo "  vorwatch check        # run one detection pass"
-echo "  vorwatch install      # wire up the cron job(s)"
-echo "  vorwatch status       # confirm everything's live"
+# an upgrade: a new baseline would accept every change made since the last good one
+_old_baseline=""
+for d in "${LOGROTATE_DIRS[@]}"; do [ -f "$d/baseline.txt" ] && _old_baseline=1; done
+if [ "$MODE" = "skip-conf" ] && [ -n "$_old_baseline" ]; then
+  echo "Upgrade done. Keep your baseline. Next:"
+  echo "  sudo vorwatch check       # compare this server with what was recorded"
+  echo "  sudo vorwatch report      # read what it found"
+  echo "  sudo vorwatch status      # confirm the schedule is still set"
+  exit 0
+fi
+echo "Next steps, as root so your runs and cron share one data folder:"
+if ! grep -q '^VORWATCH_DIR=' /etc/vorwatch/vorwatch.conf 2>/dev/null; then
+  echo "  echo 'VORWATCH_DIR=\"/var/lib/vorwatch\"' | sudo tee -a /etc/vorwatch/vorwatch.conf"
+fi
+echo "  sudo chown root:root /etc/vorwatch/vorwatch.conf"
+echo "  sudo vorwatch baseline    # record what is normal now"
+echo "  sudo vorwatch check       # run all checks once (a few minutes, silent until done)"
+echo "  sudo vorwatch report      # read what it found"
+echo "  sudo vorwatch install     # run the checks every 15 minutes"
+echo "  sudo vorwatch status      # confirm it is set up"

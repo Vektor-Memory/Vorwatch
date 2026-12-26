@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""vorwatch-cloudposture: read-only checks of AWS, Azure and Google Cloud, through the CLI you installed and signed in to.
+
+  vorwatch-cloudposture aws|azure|gcp      run the checks (off until turned on)
+  vorwatch-cloudposture commands           every command that can be run; none of them changes anything
+
+This does NOT sign requests itself and never handles your keys: aws, az or gcloud does the sign-in.
+The CLI may also contact its own vendor (sign-in, token refresh); only the commands listed are recorded.
+Use an identity that only has read access (AWS SecurityAudit, Azure Reader, GCP Viewer + Security Reviewer).
+
+Settings: VORWATCH_AWS_REGIONS, VORWATCH_AZURE_SUBSCRIPTION, VORWATCH_GCP_PROJECT, VORWATCH_AWS_CLI,
+VORWATCH_AZURE_CLI, VORWATCH_GCP_CLI (another program path), VORWATCH_PAR_TIMEOUT (default 300 here).
+"""
+import datetime
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+_l = importlib.machinery.SourceFileLoader("nx", os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-nxcommon"))
+nx = importlib.util.module_from_spec(importlib.util.spec_from_loader("nx", _l))
+_l.exec_module(nx)
+vwp, cloud = nx.vwp, nx.cloud
+
+CLIS = {"aws": ("aws", "VORWATCH_AWS_CLI"), "azure": ("az", "VORWATCH_AZURE_CLI"), "gcp": ("gcloud", "VORWATCH_GCP_CLI")}
+COMMANDS = {
+    "aws": ["sts get-caller-identity", "s3control get-public-access-block", "s3api list-buckets", "s3api get-bucket-policy-status",
+            "ec2 describe-security-groups", "iam get-account-summary", "iam list-users", "iam list-access-keys",
+            "rds describe-db-instances", "cloudtrail describe-trails"],
+    "azure": ["network nsg list", "storage account list", "sql server list"],
+    "gcp": ["compute firewall-rules list", "storage buckets list", "projects get-iam-policy", "sql instances list"],
+}
+PORTS = {22: "SSH", 23: "Telnet", 3389: "Remote Desktop", 3306: "MySQL", 5432: "PostgreSQL", 1433: "SQL Server", 6379: "Redis",
+         27017: "MongoDB", 9200: "Elasticsearch", 11211: "memcached", 2375: "Docker API", 5900: "VNC"}
+
+
+def exposed(lo, hi):
+    return [n for p, n in sorted(PORTS.items()) if lo <= p <= hi]
+
+
+def port_find(run, where, names, all_ports):
+    if all_ports:
+        run.find("cloud", "HIGH", where, "every port is open to the whole internet", "any service on these machines can be attacked",
+                 "allow only the ports you serve, and only from known addresses")
+    elif names:
+        run.find("cloud", "HIGH", where, "%s open to the whole internet" % ", ".join(names), "these are attacked constantly",
+                 "limit the source to your own addresses or a VPN")
+
+
+class Cli:
+    def __init__(self, provider, run):
+        self.provider, self.run = provider, run
+        name, variable = CLIS[provider]
+        self.path = shutil.which(os.environ.get(variable) or name)
+
+    def get(self, command, extra=(), label="", absent=()):
+        """parsed JSON, or None with an ERR line. An error naming one of `absent` returns {} (nothing is configured)."""
+        if command not in COMMANDS[self.provider]:
+            raise ValueError("command is not on the read-only list: " + command)
+        if self.run.late("cloud"):
+            return None
+        service = self.provider + "-posture"
+        if not cloud.allowed(service)[0]:
+            self.run.err("cloud", cloud.allowed(service)[1])
+            return None
+        flags = {"aws": ["--output", "json"], "azure": ["-o", "json"], "gcp": ["--format=json", "--quiet"]}[self.provider]
+        argv = [self.path] + command.split() + list(extra) + flags
+        if self.path.endswith(".py"):
+            argv.insert(0, sys.executable)
+        env = dict(os.environ, AWS_PAGER="", AZURE_CORE_COLLECT_TELEMETRY="0", CLOUDSDK_CORE_DISABLE_USAGE_REPORTING="1",
+                   CLOUDSDK_CORE_DISABLE_PROMPTS="1", AZURE_CORE_ONLY_SHOW_ERRORS="1")
+        what = label or command
+        cloud.record(service, cloud.SERVICES[service][2], "read-only: " + command)
+        try:
+            r = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=90, env=env,
+                               stdin=subprocess.DEVNULL, cwd=os.path.abspath(os.sep))
+        except (OSError, subprocess.TimeoutExpired) as e:
+            self.run.err("cloud", "%s could not be read (%s)" % (what, type(e).__name__))
+            return None
+        if r.returncode:
+            if any(a in r.stderr for a in absent):
+                return {}
+            # the CLI's own message can name accounts or tokens, so only its error code is repeated
+            code = re.search(r"\(([A-Za-z]+)\)|\b(AccessDenied\w*|PERMISSION_DENIED|AuthorizationFailed|UnauthorizedOperation)\b", r.stderr)
+            self.run.err("cloud", "%s could not be read (%s)" % (what, (code.group(1) or code.group(2)) if code else "exit %d" % r.returncode))
+            return None
+        if not r.stdout.strip() and self.provider == "aws":
+            return {}   # aws prints nothing for a setting that was never made; az and gcloud always answer
+        try:
+            answer = json.loads(r.stdout)
+            if answer is not None:
+                return answer
+        except ValueError:
+            pass
+        self.run.err("cloud", "%s did not answer with JSON" % what)
+        return None
+
+
+def listed(cli, run, command, key, extra=(), label="", absent=()):
+    """the list in an answer; [] with an ERR line when the answer holds none, so it never reads as clean"""
+    answer = cli.get(command, extra, label, absent)
+    if answer is None:
+        return []
+    found = (answer.get(key) if isinstance(answer, dict) else None) if key else answer
+    if isinstance(found, list):
+        return found
+    run.err("cloud", "%s answered in a shape that was not expected" % (label or command))
+    return []
+
+
+def check_aws(cli, run):
+    who = cli.get("sts get-caller-identity")
+    if who is None:
+        return
+    account = str(who.get("Account", "")) if isinstance(who, dict) else ""
+    if not re.match(r"^\d{12}$", account):
+        run.err("cloud", "the account id could not be read, so the account-wide S3 block was not checked")
+    if re.match(r"^\d{12}$", account):
+        r = cli.get("s3control get-public-access-block", ["--account-id", account], absent=("NoSuchPublicAccessBlockConfiguration",))
+        if r is not None:
+            c = r.get("PublicAccessBlockConfiguration") or {}
+            if not all(c.get(k) for k in ("BlockPublicAcls", "IgnorePublicAcls", "BlockPublicPolicy", "RestrictPublicBuckets")):
+                run.find("cloud", "MEDIUM", "aws account", "S3 public access is not blocked for the whole account",
+                         "one wrong bucket setting can publish your files", "turn on all four S3 Block Public Access settings")
+    buckets = listed(cli, run, "s3api list-buckets", "Buckets")
+    for b in buckets[:200]:
+        name = str(b.get("Name", ""))
+        if not re.match(r"^[a-z0-9][a-z0-9.\-]{1,61}[a-z0-9]$", name):
+            continue
+        r = cli.get("s3api get-bucket-policy-status", ["--bucket", name], "policy of bucket " + name, absent=("NoSuchBucketPolicy",))
+        if r and (r.get("PolicyStatus") or {}).get("IsPublic"):
+            run.find("cloud", "HIGH", "s3 bucket " + name, "the bucket policy makes it public", "anyone can reach it",
+                     "remove the public statement unless the bucket is meant to be a website")
+    if len(buckets) > 200:
+        run.err("cloud", "only the first 200 buckets were checked")
+    summary = (cli.get("iam get-account-summary") or {}).get("SummaryMap")
+    if not isinstance(summary, dict):
+        run.err("cloud", "iam get-account-summary could not be checked")
+    else:
+        if not summary.get("AccountMFAEnabled"):
+            run.find("cloud", "HIGH", "aws root user", "no multi-factor sign-in", "one stolen password takes the account", "turn on MFA for root")
+        if summary.get("AccountAccessKeysPresent"):
+            run.find("cloud", "HIGH", "aws root user", "an access key exists", "it cannot be limited", "delete the root access key")
+    now = datetime.datetime.now(datetime.timezone.utc)
+    users = listed(cli, run, "iam list-users", "Users")
+    for u in users[:200]:
+        name = str(u.get("UserName", ""))
+        if not re.match(r"^[\w+=,.@][\w+=,.@\-]{0,63}$", name):
+            continue
+        for k in listed(cli, run, "iam list-access-keys", "AccessKeyMetadata", ["--user-name", name], "keys of " + name):
+            try:
+                made = datetime.datetime.fromisoformat(str(k.get("CreateDate")).replace("Z", "+00:00"))
+                age = (now - made).days
+            except (ValueError, TypeError):
+                run.err("cloud", "the age of a key of %s could not be read" % name)
+                continue
+            if k.get("Status") == "Active" and age > 90:
+                run.find("cloud", "LOW", "iam user " + name, "an access key is %d days old" % age,
+                         "old keys leak and stay useful", "rotate the key, or remove it if unused")
+    if len(users) > 200:
+        run.err("cloud", "only the first 200 users were checked")
+    regions = os.environ.get("VORWATCH_AWS_REGIONS", "").replace(",", " ").split() or [""]
+    for region in regions:
+        if region and not re.match(r"^[a-z]{2}(-[a-z]+)+-\d$", region):
+            run.err("cloud", "a region name in VORWATCH_AWS_REGIONS is not valid")
+            continue
+        at, label = (["--region", region] if region else []), (region or "default region")
+        for g in listed(cli, run, "ec2 describe-security-groups", "SecurityGroups", at, "security groups, " + label):
+            where = "security group %s (%s)" % (g.get("GroupId"), label)
+            for p in g.get("IpPermissions") or []:
+                if not (any(x.get("CidrIp") == "0.0.0.0/0" for x in p.get("IpRanges") or []) or
+                        any(x.get("CidrIpv6") == "::/0" for x in p.get("Ipv6Ranges") or [])):
+                    continue
+                proto = p.get("IpProtocol")
+                if proto == "-1":
+                    port_find(run, where, [], True)
+                elif proto in ("tcp", "6", "udp", "17"):
+                    lo, hi = p.get("FromPort", 0), p.get("ToPort", 65535)
+                    port_find(run, where, exposed(lo, hi), lo <= 1 and hi >= 65535)
+        for d in listed(cli, run, "rds describe-db-instances", "DBInstances", at, "databases, " + label):
+            if d.get("PubliclyAccessible"):
+                run.find("cloud", "MEDIUM", "database %s (%s)" % (d.get("DBInstanceIdentifier"), label), "it has a public address",
+                         "databases should not be reachable from the internet", "turn off public accessibility")
+        trails = cli.get("cloudtrail describe-trails", at, "audit trails, " + label)
+        if trails is not None and not isinstance(trails.get("trailList") if isinstance(trails, dict) else None, list):
+            run.err("cloud", "audit trails, %s answered in a shape that was not expected" % label)
+        elif trails is not None and not trails["trailList"]:
+            run.find("cloud", "MEDIUM", "aws " + label, "no CloudTrail trail", "there is no lasting record of who did what", "create a trail")
+    run.stats.append("AWS: account, %d bucket(s), %d user(s), %d region(s); bucket ACLs and IAM policies were not read"
+                     % (len(buckets), len(users), len(regions)))
+
+
+def check_azure(cli, run):
+    value = os.environ.get("VORWATCH_AZURE_SUBSCRIPTION", "")
+    if value and not re.match(r"^\w[\w\-. ]{1,80}$", value):
+        run.err("cloud", "VORWATCH_AZURE_SUBSCRIPTION is not valid")
+        return
+    sub = ["--subscription", value] if value else []
+    groups = listed(cli, run, "network nsg list", "", sub, "network security groups")
+    for g in groups or []:
+        for r in g.get("securityRules") or []:
+            if str(r.get("direction")).lower() != "inbound" or str(r.get("access")).lower() != "allow":
+                continue
+            sources = [r.get("sourceAddressPrefix")] + list(r.get("sourceAddressPrefixes") or [])
+            if not any(str(s).lower() in ("*", "internet", "0.0.0.0/0", "::/0", "any") for s in sources):
+                continue
+            names, everything = set(), False
+            for rng in [r.get("destinationPortRange")] + list(r.get("destinationPortRanges") or []):
+                if rng == "*":
+                    everything = True
+                m = re.match(r"^(\d+)(?:-(\d+))?$", str(rng))
+                if m:
+                    names.update(exposed(int(m.group(1)), int(m.group(2) or m.group(1))))
+            port_find(run, "nsg %s rule %s" % (g.get("name"), r.get("name")), sorted(names), everything)
+    accounts = listed(cli, run, "storage account list", "", sub, "storage accounts")
+    for a in accounts or []:
+        where = "storage account %s" % a.get("name")
+        if a.get("allowBlobPublicAccess") is not False:
+            run.find("cloud", "MEDIUM", where, "public blob access is not disabled", "a container can be made public",
+                     "set allow blob public access to false")
+        if a.get("enableHttpsTrafficOnly") is False:
+            run.find("cloud", "MEDIUM", where, "plain HTTP is accepted", "data can be read on the way", "require secure transfer")
+        if a.get("minimumTlsVersion") in ("TLS1_0", "TLS1_1"):
+            run.find("cloud", "LOW", where, "old TLS versions are accepted", "they have known weaknesses", "set the minimum to TLS 1.2")
+    servers = listed(cli, run, "sql server list", "", sub, "SQL servers")
+    for s in servers or []:
+        if str(s.get("publicNetworkAccess")).lower() == "enabled":
+            run.find("cloud", "LOW", "sql server %s" % s.get("name"), "public network access is on",
+                     "only its firewall rules stand between it and the internet", "use a private endpoint; firewall rules were not read")
+    run.stats.append("Azure: %d security group(s), %d storage account(s), %d SQL server(s)"
+                     % (len(groups or []), len(accounts or []), len(servers or [])))
+
+
+def check_gcp(cli, run):
+    project = os.environ.get("VORWATCH_GCP_PROJECT", "")
+    if not re.match(r"^[a-z][a-z0-9\-]{4,61}[a-z0-9]$", project):
+        run.err("cloud", "set VORWATCH_GCP_PROJECT to your project id")
+        return
+    at = ["--project", project]
+    rules = listed(cli, run, "compute firewall-rules list", "", at, "firewall rules")
+    for r in rules or []:
+        if r.get("disabled") or r.get("direction", "INGRESS") != "INGRESS" or \
+                not set(r.get("sourceRanges") or []) & {"0.0.0.0/0", "::/0"}:
+            continue
+        names, everything = set(), False
+        for a in r.get("allowed") or []:
+            proto = a.get("IPProtocol")
+            if proto == "all" or (proto in ("tcp", "udp") and not a.get("ports")):
+                everything = True
+            for rng in a.get("ports") or []:
+                m = re.match(r"^(\d+)(?:-(\d+))?$", str(rng))
+                if m and proto in ("tcp", "udp"):
+                    names.update(exposed(int(m.group(1)), int(m.group(2) or m.group(1))))
+        port_find(run, "firewall rule %s" % r.get("name"), sorted(names), everything)
+    buckets = listed(cli, run, "storage buckets list", "", at, "storage buckets")
+    for b in buckets or []:
+        if b.get("public_access_prevention") != "enforced":
+            run.find("cloud", "LOW", "bucket %s" % b.get("name"), "public access prevention is not enforced",
+                     "the bucket can be made public", "enforce public access prevention")
+    policy = cli.get("projects get-iam-policy", [project], "project access policy")
+    if policy is not None and not (isinstance(policy, dict) and ("bindings" in policy or "etag" in policy)):
+        run.err("cloud", "project access policy answered in a shape that was not expected")
+        policy = None
+    for binding in (policy or {}).get("bindings") or []:
+        if set(binding.get("members") or []) & {"allUsers", "allAuthenticatedUsers"}:
+            run.find("cloud", "HIGH", "project " + project, "%s is granted to everyone" % binding.get("role"),
+                     "strangers have rights in your project", "remove allUsers and allAuthenticatedUsers")
+    dbs = listed(cli, run, "sql instances list", "", at, "SQL instances")
+    for d in dbs or []:
+        nets = ((d.get("settings") or {}).get("ipConfiguration") or {}).get("authorizedNetworks") or []
+        if any(n.get("value") in ("0.0.0.0/0", "::/0") for n in nets):
+            run.find("cloud", "HIGH", "sql instance %s" % d.get("name"), "the database accepts the whole internet",
+                     "only the password protects it", "remove 0.0.0.0/0 from authorized networks")
+    run.stats.append("GCP: %d firewall rule(s), %d bucket(s), %d database(s); bucket access lists were not read"
+                     % (len(rules or []), len(buckets or []), len(dbs or [])))
+
+
+CHECKS = {"aws": check_aws, "azure": check_azure, "gcp": check_gcp}
+
+
+def self_test():
+    if exposed(20, 25) != ["SSH", "Telnet"]:
+        return "the open port rule did not work"
+    for command in sum(COMMANDS.values(), []):
+        if command.split()[-1].split("-")[0] not in ("get", "list", "describe"):
+            return "a command on the list could change something: " + command
+
+
+def main(argv):
+    os.environ.setdefault("VORWATCH_PAR_TIMEOUT", "300")
+    if argv[:1] == ["commands"]:
+        for p, commands in COMMANDS.items():
+            for c in commands:
+                print(CLIS[p][0], c)
+    elif len(argv) == 1 and argv[0] in CHECKS:
+        def scan(run):
+            ok, why = cloud.allowed(argv[0] + "-posture")
+            if not ok:
+                run.stats.append("not run: " + why)
+                return
+            cli = Cli(argv[0], run)
+            if not cli.path:
+                run.err("cloud", "the %s command is not installed, so nothing was checked" % CLIS[argv[0]][0])
+                return
+            CHECKS[argv[0]](cli, run)
+        vwp.main("cloud", self_test, scan)
+    else:
+        sys.stderr.write(__doc__)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # file, advisory and model text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

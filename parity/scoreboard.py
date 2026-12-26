@@ -1,0 +1,732 @@
+#!/usr/bin/env python3
+"""python3 parity/scoreboard.py [--only ID,ID | --write-doc]  - one grade for every parity row, from checks run now.
+
+green    shipped, tested, and the command ran here today
+basic    works, but narrower than the row's full meaning
+partial  something in the row has not been run for real, or a check failed
+missing  not built
+
+A row never ranks above the grade written for it below. A check that fails or cannot run lowers it to partial.
+Meant for a throwaway CI runner: it starts containers and uses sudo. Test keys are made at run time, never stored.
+Exit: 1 when a test file fails, else 0.
+"""
+import base64
+import io
+import json
+import os
+import random
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import zipfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BIN = os.path.join(ROOT, "bin")
+CLI = os.path.join(BIN, "vorwatch")
+TRACEE = "aquasec/tracee@sha256:cfbbfee972e64a644f6b1bac74ee26998e6e12442697be4c797ae563553a2a5b"
+
+
+class Failed(Exception):
+    pass
+
+
+def need(cond, why):
+    if not cond:
+        raise Failed(why)
+
+
+def no_crash(name, rc_out):
+    """a Python helper that crashes ends with 1, the same code as "found": a crash must never grade as a find"""
+    if "Traceback (most recent call last)" in rc_out[1]:
+        print(rc_out[1][-3000:])
+        raise Failed("%s crashed" % name)
+    return rc_out
+
+
+def sh(args, env=None, timeout=600, cwd=None, stdin=None, ok=None):
+    """(exit code, output). ok: exit codes that are not a failure."""
+    try:
+        r = subprocess.run(args, env=env, timeout=timeout, cwd=cwd, input=stdin, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, text=True, errors="replace",
+                           stdin=subprocess.DEVNULL if stdin is None else None)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Failed("%s could not run (%s)" % (os.path.basename(args[0]), type(e).__name__))
+    if ok is not None and r.returncode not in ok:
+        print("--- %s\n%s" % (" ".join(map(str, args[:6])), r.stdout[-3000:]))
+        raise Failed("%s ended with %d" % (" ".join(os.path.basename(str(a)) for a in args[:3]), r.returncode))
+    return r.returncode, r.stdout
+
+
+class Narrow(Exception):
+    """it ran, but with a fault that keeps the row at basic"""
+
+
+class Box:
+    """a private folder with its own data, settings and switches"""
+
+    def __init__(self):
+        self.dir = tempfile.mkdtemp(prefix="vw-score-")
+        os.chmod(self.dir, 0o755)
+        self.env = dict(os.environ, VORWATCH_DIR=self.path("data"), VORWATCH_CONFIG=self.path("none.conf"),
+                        VORWATCH_CLOUD_CONF=self.path("cloud.conf"))
+        os.makedirs(self.env["VORWATCH_DIR"], exist_ok=True)
+
+    def path(self, *names):
+        return os.path.join(self.dir, *names)
+
+    def put(self, name, data):
+        full = self.path(name)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "wb") as f:
+            f.write(data if isinstance(data, bytes) else data.encode())
+        return full
+
+    def vw(self, *args, ok=(0,), env=None, **kw):
+        return no_crash("vorwatch " + " ".join(map(str, args[:1])),
+                        sh(["bash", CLI, *args], env=dict(self.env, **(env or {})), ok=ok, **kw))
+
+    def on(self, service):
+        self.vw("cloud", "on", service)
+
+
+def pick(alphabet, n):
+    return "".join(secrets.choice(alphabet) for _ in range(n))
+
+
+def fake_key():
+    return "AKIA" + pick("BCDFGHJKLMNPQRSTVWXZ23456789", 16)
+
+
+# ---------------------------------------------------------------- live checks: return a short note
+
+def library_scan(b):
+    bom = {"bomFormat": "CycloneDX", "specVersion": "1.5",
+           "components": [{"type": "library", "name": "django", "version": "2.0.0", "purl": "pkg:pypi/django@2.0.0"}]}
+    out = b.vw("libs", "--sbom", b.put("bom.json", json.dumps(bom)), ok=(0, 1))[1]
+    found = sum(int(n) for n in re.findall(r"(?m)^total \S+: (\d+)", out))
+    need(found, "no advisory came back for an old django")
+    return "%d advisories for an old django, live" % found
+
+
+def licence_online(b):
+    lock = {"name": "d", "lockfileVersion": 3, "packages": {"": {"name": "d"}, "node_modules/lodash": {"version": "4.17.21"}}}
+    b.put("app/package-lock.json", json.dumps(lock))
+    # a small clean container, so the runner's own few thousand packages are not looked up as well
+    said = sh(["docker", "run", "--rm", "-v", ROOT + ":/vw:ro", "-v", b.dir + ":/w", "-e", "VORWATCH_LIB_ROOTS=/w/app",
+               "-e", "VORWATCH_CLOUD_CONF=/tmp/cloud.conf", "-e", "VORWATCH_DIR=/tmp/data", "python:3.13-slim", "bash", "-c",
+               "bash /vw/bin/vorwatch cloud on licences && bash /vw/bin/vorwatch sbom --online --out /tmp/bom.json; cp /tmp/bom.json /w/bom.json && chmod a+r /w/bom.json"])[1]
+    parts = []
+    if os.path.exists(b.path("bom.json")):
+        with open(b.path("bom.json")) as f:
+            parts = [c for c in json.load(f).get("components", []) if c.get("name") == "lodash"]
+    if not (parts and "MIT" in json.dumps(parts[0].get("licenses", []))):
+        print(said[-3000:])
+        raise Failed("the real licence service gave no licence")
+    return "real licence service answered"
+
+
+def packed_secrets(b):
+    key = fake_key()
+    line = "aws_access_key_id = %s\n" % key
+    z, t = io.BytesIO(), io.BytesIO()
+    with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED) as f:
+        f.writestr("settings.ini", line)
+    with tarfile.open(fileobj=t, mode="w:gz") as f:
+        info = tarfile.TarInfo("settings.ini")
+        info.size = len(line)
+        f.addfile(info, io.BytesIO(line.encode()))
+    cases = {"zip": ("a.zip", z.getvalue(), "src/a.zip!settings.ini"), "tar": ("a.tar.gz", t.getvalue(), "src/a.tar.gz!settings.ini"),
+             "base64": ("conf.txt", "blob=%s\n" % base64.b64encode(line.encode()).decode(), "src/conf.txt")}
+    for label, (name, data, where) in cases.items():
+        b.put("%s/src/%s" % (label, name), data)
+        rc, out = b.vw("ci", b.path(label), "--fail-on", "HIGH", "--out", b.path("out-" + label), ok=(0, 1, 2, 3))
+        need(rc == 1, "a key inside %s did not fail a HIGH gate" % label)
+        need(key not in out, "a key value was printed")
+        found = report(b.path("out-" + label, "vorwatch-triage.json"), "findings")
+        need(("HIGH", where) in [(e.get("sev"), e.get("path")) for e in found if e.get("category") == "secret"],
+             "the HIGH gate for %s did not fail on the planted key" % label)
+        gl = report(b.path("out-" + label, "gl-secret-detection-report.json"), "vulnerabilities")
+        need([v.get("location", {}).get("file") for v in gl] == [where], "the GitLab report for %s does not hold the key" % label)
+    return "zip, tar and base64 each failed a HIGH gate"
+
+
+def report(path, key):
+    """a list from a JSON report; a missing or damaged report is a failed check"""
+    try:
+        with open(path, encoding="utf-8") as f:
+            got = json.load(f)[key]
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise Failed("%s could not be read (%s)" % (os.path.basename(path), type(e).__name__))
+    need(isinstance(got, list), "%s has no %s list" % (os.path.basename(path), key))
+    return got
+
+
+def find_lines(out):
+    return [line.split("\t") for line in out.splitlines() if line.startswith("FIND\t")]
+
+
+def starter_rules(b):
+    rules = os.path.join(ROOT, "rules", "starter.json")
+    b.vw("rules", "test", rules)
+    b.put("app/a.py", "import requests\nrequests.get('https://example.com', verify=False)\n")
+    b.put("clean/a.py", "import requests\nrequests.get('https://example.com', timeout=5)\n")
+    out = b.vw("rules", "run", rules, b.path("app"), ok=(0, 1))[1]
+    hits = [f for f in find_lines(out) if f[3:4] == [b.path("app", "a.py") + ":2"] and "[rule py-requests-unverified]" in f[4]]
+    need(hits, "the starter rules did not find the planted line")
+    need(not find_lines(b.vw("rules", "run", rules, b.path("clean"), ok=(0,))[1]), "the starter rules flagged a clean file")
+    return "starter rules test themselves and find a planted line"
+
+
+def history_secrets(b):
+    key = fake_key()
+    repo = b.path("repo")
+    b.put("repo/c.txt", base64.b64encode(("aws_access_key_id = %s\n" % key).encode()).decode() + "\n")
+    git = ["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    sh(git + ["init", "-q"], ok=(0,))
+    sh(git + ["add", "."], ok=(0,))
+    sh(git + ["commit", "-qm", "a"], ok=(0,))
+    sh(git + ["rm", "-q", "c.txt"], ok=(0,))
+    sh(git + ["commit", "-qm", "b"], ok=(0,))
+    rc, out = b.vw("deep-secrets", "history", repo, ok=(0, 1, 3))
+    need(rc == 1 and re.search(r"(?m)^SECRET\t.*\tc\.txt:1\t.*base64", out), "a deleted base64 key was not found in history")
+    need(key not in out, "a key value was printed")
+    return "deleted base64 key found in real history"
+
+
+def image_secrets(b):
+    key = fake_key()
+    b.put("img/key.txt", "aws_access_key_id = %s\n" % key)
+    b.put("img/Dockerfile", "FROM alpine:3.20\nCOPY key.txt /app/key.txt\nRUN rm /app/key.txt\n")
+    sh(["docker", "build", "-q", "-t", "vw-score-secret", b.path("img")], ok=(0,))
+    tar = b.path("img.tar")
+    sh(["docker", "save", "vw-score-secret", "-o", tar], ok=(0,))
+    rc, out = b.vw("deep-secrets", "image", tar, ok=(0, 1, 3))
+    need(rc == 1 and re.search(r"(?m)^SECRET\t.*key\.txt:1\t", out), "a key removed in a later layer was not found")
+    need(key not in out, "a key value was printed")
+    return "real docker save tar, key removed in a later layer, found"
+
+
+def go_binary(b):
+    exe = "/usr/libexec/docker/cli-plugins/docker-buildx"
+    out = b.vw("gobin", "--list", exe)[1]
+    mods = [l.split("\t") for l in out.splitlines() if l.startswith("MOD\t")]
+    good = [m for m in mods if len(m) == 5 and m[1] == "Go" and ("/" in m[2] or m[2] == "stdlib") and re.match(r"^v?\d+\.\d+\.\d+", m[3]) and m[4] == exe]
+    need(len(good) > 10 and len(good) == len(mods), "the modules of a real Go program were not read with their versions")
+    return "%d modules with versions from a real Go program" % len(good)
+
+
+def reach_calls(b):
+    """invented records in the public OSV shape, run through the real command"""
+    def rec(eco, extra):
+        return {"affected": [{"package": {"name": "zorblib", "ecosystem": eco}, "ecosystem_specific": extra}]}
+    records = {"R1": rec("crates.io", {"affects": {"functions": ["zorblib::boom"]}}), "R2": rec("crates.io", {}),
+               "G1": rec("Go", {"imports": [{"path": "zorblib", "symbols": ["Boom"]}]})}
+    b.put("cache.json", json.dumps(records))
+    b.put("rs/Cargo.lock", '[[package]]\nname = "zorblib"\nversion = "1.0.0"\n')
+    b.put("rs/a.rs", "fn main() { zorblib::boom(); }\n")
+    b.put("go/go.mod", "module d\nrequire zorblib v1.0.0\n")
+    b.put("go/a.go", 'package d\nimport "zorblib"\nfunc f() { zorblib.Boom() }\n')
+    finds = "".join("FIND\t%s\tzorblib\t1.0.0\t%s\tHIGH\t-\t%s\n" % (eco, vid, b.path(*where)) for eco, vid, where in (
+        ("crates.io", "R1", ("rs", "Cargo.lock")), ("crates.io", "R2", ("rs", "Cargo.lock")), ("Go", "G1", ("go", "go.mod"))))
+    env = dict(b.env, VORWATCH_LIB_CACHE=b.path("cache.json"), VORWATCH_LIB_ROOTS=b.dir, VORWATCH_OSV_DB="")
+    out = subprocess.run([sys.executable, os.path.join(BIN, "vorwatch-reach")], input=finds, env=env,
+                         capture_output=True, text=True, timeout=120).stdout
+    got = {f[4]: f[6] for f in (l.split("\t") for l in out.splitlines()) if f[0] == "REACH" and len(f) > 6}
+    need("seen" in got.get("R1", "") and "seen: Boom" in got.get("G1", ""), "a called affected function was not reported")
+    need("unknown" in got.get("R2", ""), "a record with no function list was not reported unknown")
+    return "Go and Rust calls found on invented records"
+
+
+def images(b):
+    notes = []
+    for image in ("debian:11", "ubuntu:20.04", "rockylinux:9"):
+        sh(["docker", "pull", "-q", image], ok=(0,))
+        tar = b.path(re.sub(r"\W", "-", image) + ".tar")
+        sh(["docker", "save", image, "-o", tar], ok=(0,))
+        listed = b.vw("image", tar, "--list")[1]
+        need(len(listed.splitlines()) > 20 and not re.search(r"(?m)^(ERR|NOT CHECKED|ERROR)", listed), "%s: no package list" % image)
+        out = b.vw("image", tar, ok=(0, 1, 2))[1]
+        need(not re.search(r"(?m)^ERR", out), "%s: the scan reported an error" % image)
+        notes.append("%s %d" % (image, len(re.findall(r"(?m)^FIND", out))))
+    need(any(not n.endswith(" 0") for n in notes), "no finding in any of three old images")
+    return "real images, findings: " + ", ".join(notes)
+
+
+def registry_pull(b):
+    b.on("registry-pull")
+    rc, out = b.vw("image", "--pull", "alpine:3.19", "--list", ok=(0, 2))
+    need("musl" in out and not re.search(r"(?m)^ERR", out), "the pulled image gave no clean package list")
+    if rc:
+        raise Narrow("real pull works, but the command ends with 2 (not checked) even on success")
+    return "real pull of a public image"
+
+
+def docker_audit(b):
+    env = {"VORWATCH_OFFLINE": "true", "VORWATCH_SW_SCAN": "false", "VORWATCH_ROOTKIT_SCAN": "false",
+           "VORWATCH_PKGVERIFY": "false", "VORWATCH_PERMS": "false", "VORWATCH_APP_DIRS": b.dir, "VORWATCH_LIB_ROOTS": b.dir}
+    b.vw("baseline", ok=(0, 1), env=env)
+    b.vw("check", ok=(0, 1), env=env)
+    name = "vw-score-risky"
+    sh(["docker", "run", "-d", "--name", name, "--privileged", "-p", "0.0.0.0:18099:80",
+        "-v", "/var/run/docker.sock:/var/run/docker.sock", "alpine:3.20", "sleep", "900"], ok=(0,))
+    try:
+        b.vw("check", "--now", ok=(0, 1), env=env)
+        with open(os.path.join(b.env["VORWATCH_DIR"], "alerts.log")) as f:
+            log = f.read()
+        for words in (name + " runs privileged", name + " can control Docker", "to the whole network"):
+            need(words in log, "no alert for: " + words.replace(name, "a container that"))
+    finally:
+        sh(["docker", "rm", "-f", name])
+    return "privileged, socket and open port alerts on a real container"
+
+
+def server_checks(b):
+    work = tempfile.mkdtemp(prefix="vw-e2e-", dir="/tmp")
+    os.rmdir(work)
+    out = sh(["sudo", "bash", os.path.join(ROOT, "tests", "linux-e2e.sh"), "--sandbox", work, "--new", ROOT],
+             ok=(0,), timeout=1200)[1]
+    tail = re.findall(r"passed (\d+), failed (\d+), skipped (\d+)", out)
+    need(tail and tail[-1][1] == "0" and int(tail[-1][0]) > 0, "the end-to-end run did not report zero failures")
+    return "root end-to-end run: %s passed, %s failed, %s skipped" % tail[-1]
+
+
+def end_of_life(b):
+    out = no_crash("vorwatch-eolscan", sh([sys.executable, os.path.join(BIN, "vorwatch-eolscan")], env=b.env, ok=(0,)))[1]
+    errors = re.findall(r"(?m)^ERR\t(.*)$", out)
+    need(not errors, "the live end-of-life lookup had an error: " + "; ".join(errors)[:300])
+    need(re.search(r"(?m)^STAT\t[1-9]", out), "the end-of-life scan detected no tool")
+    return "live end-of-life lookup"
+
+
+def mail_dns(b):
+    b.on("dns-mail")
+    out = b.vw("cloud", "dns", ok=(0, 1), env={"VORWATCH_MAIL_DOMAINS": "github.com"})[1]
+    need(not re.search(r"(?m)^ERR", out) and "mail records of github.com" in out, "the live DNS check had an error")
+    return "live SPF and DMARC lookup"
+
+
+def subdomains(b):
+    b.on("ct")
+    out = b.vw("cloud", "ct", ok=(0, 1, 2), env={"VORWATCH_DOMAINS": "example.com"})[1]
+    need(re.search(r"certificates for example\.com: [1-9]\d* name", out), "neither certificate source gave a name")
+    return "live certificate record lookup"
+
+
+def custom_flows(b):
+    def records(lang, source, sink, package=None):
+        rows = [{"lang": lang, "role": "source", "call": source},
+                {"lang": lang, "role": "sink", "call": sink, "class": "command", "arg": 0}]
+        return json.dumps({"records": [dict(r, package=package) if package else r for r in rows]})
+
+    cases = {"js": (records("js", "readTicket", "runJob", "corp"), "a.js", 3,
+                    "const corp = require('corp');\nfunction f() {\n  corp.runJob(corp.readTicket());\n}\n", "corp.readTicket()"),
+             "go": (records("go", "corp.ReadTicket", "corp.RunJob"), "a.go", 4,
+                    "package a\nimport \"corp\"\nfunc f() {\n\tcorp.RunJob(corp.ReadTicket())\n}\n", "corp.ReadTicket()"),
+             "ruby": (records("ruby", "Corp.read_ticket", "Corp.run_job"), "a.rb", 2,
+                      "def f\n  Corp.run_job(Corp.read_ticket)\nend\n", "Corp.read_ticket"),
+             "php": (records("php", "read_ticket", "run_job"), "a.php", 3, "<?php\nfunction f() {\n  run_job(read_ticket());\n}\n",
+                     "read_ticket()")}
+    for lang, (rec, name, line, code, source) in cases.items():
+        recs = b.put(lang + ".json", rec)
+        b.put("%s/%s" % (lang, name), code)
+        rc, out = b.vw("userflow", recs, b.path(lang), ok=(0, 1, 2))
+        need(rc == 1 and [f[2] for f in find_lines(out)] == ["%s:%d" % (name, line)], "the %s flow was not found" % lang)
+        b.put("%s-clean/%s" % (lang, name), code.replace(source, "'job'" if lang != "go" else '"job"'))
+        rc, out = b.vw("userflow", recs, b.path(lang + "-clean"), ok=(0, 1, 2))
+        need(rc == 0 and not find_lines(out), "a %s call with no source was reported" % lang)
+    return "JavaScript, Go, Ruby and PHP flows found"
+
+
+def dashboard(b):
+    sh(["cargo", "test", "--locked"], cwd=os.path.join(ROOT, "ui"), ok=(0,), timeout=1500)
+    return "dashboard tests pass"
+
+
+def build_ui():
+    sh(["cargo", "build", "--release", "--locked"], cwd=os.path.join(ROOT, "ui"), ok=(0,), timeout=1500)
+    return os.path.join(ROOT, "ui", "target", "release", "vorwatch-ui")
+
+
+def http(url, headers=None):
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
+                urllib.request.Request(url, headers=headers or {}), timeout=10) as r:
+            return r.status, r.read().decode(errors="replace")
+    except urllib.error.HTTPError as e:
+        return e.code, ""
+    except OSError:
+        return 0, ""
+
+
+def sso_proxy(b):
+    ui = build_ui()
+    if not shutil.which("nginx"):
+        sh(["sudo", "apt-get", "install", "-y", "-q", "nginx"], ok=(0,))
+    data = b.env["VORWATCH_DIR"]
+    viewer = "u" + secrets.token_hex(6)   # a name no page holds by chance ("ada" is inside "metadata")
+    for name, role in (("root-admin", "admin"), (viewer, "viewer")):   # the first user must be an admin
+        sh([ui, "user", "add", name, "--role", role, "--data", data], stdin=secrets.token_hex(16) + "\n", ok=(0,))
+    shared = secrets.token_hex(20)
+    app = subprocess.Popen([ui, "--data", data, "--port", "7878", "--allow-host", "localhost:8088"],
+                           env=dict(b.env, VORWATCH_UI_PROXY_HEADER="X-Remote-User", VORWATCH_UI_PROXY_SECRET=shared),
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    conf = b.put("nginx.conf", """pid %s;
+error_log %s;
+events {}
+http { access_log off;
+  server { listen 127.0.0.1:8088; location / {
+    proxy_pass http://127.0.0.1:7878;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Remote-User %s;
+    proxy_set_header X-Vorwatch-Proxy-Secret %s;
+  } } }
+""" % (b.path("nginx.pid"), b.path("nginx.err"), viewer, shared))
+    try:
+        sh(["sudo", "nginx", "-c", conf], ok=(0,))
+        time.sleep(2)
+        code, page = http("http://localhost:8088/")
+        need(code == 200 and viewer in page, "the signed-in page did not come through the proxy (HTTP %d)" % code)
+        direct = http("http://127.0.0.1:7878/", {"X-Remote-User": viewer})[1]
+        need(viewer not in direct, "a request that skipped the proxy was signed in")
+    finally:
+        app.terminate()
+        sh(["sudo", "nginx", "-c", conf, "-s", "stop"])
+    return "real nginx signs a user in; a direct request is not signed in"
+
+
+def public_files(b):
+    """a real nginx serving a site folder: the files it hands out are proven, guarded addresses are not reported"""
+    if not shutil.which("nginx"):
+        sh(["sudo", "apt-get", "install", "-y", "-q", "nginx"], ok=(0,))
+    planted = [".env", "wp-config.php.bak", "assets/js/app.js.map", "uploads/2026/export.sql", "uploads/site.zip", "logs/error.log"]
+    value = secrets.token_hex(12)
+    for name in ["index.html", "assets/css/site.css", "uploads/2026/photo.jpg", "admin/index.html"]:
+        b.put("srv/shop/public/" + name, "page\n")
+    for name in planted + [".git/config"]:
+        b.put("srv/shop/public/" + name, "DB_PASSWORD=%s\n" % value)
+    b.put("srv/shop/.env", "DB_PASSWORD=%s\n" % value)   # beside the web folder, not in it
+    base = "http://127.0.0.1:8089"
+    b.put("etc/nginx/sites-enabled/shop", "server {\n  listen 8089;\n  root /srv/shop/public;\n}\n")
+    conf = b.put("shop.conf", """pid %s;
+error_log %s;
+events {}
+http { access_log off;
+  server { listen 127.0.0.1:8089; root %s;
+    location /.git { return 403; }
+    location = /wp-admin/ { return 302 /wp-login.php; }
+    location = /staff/ { return 401; }
+    location = /phpmyadmin/ { return 403; }
+  } }
+""" % (b.path("shop.pid"), b.path("shop.err"), b.path("srv", "shop", "public")))
+    sh(["sudo", "nginx", "-c", conf], ok=(0,))
+    try:
+        time.sleep(2)
+        need(http(base + "/index.html")[0] == 200, "nginx did not serve the site")
+        env = dict(b.env, VORWATCH_SYS_ROOT=b.dir, VORWATCH_APP_DIRS=b.path("srv"), VORWATCH_WEB_ROOTS="",
+                   VORWATCH_APP_EXTERNAL="false", VORWATCH_APP_LOGS="false",
+                   VORWATCH_ADMIN_URLS=" ".join(base + p for p in ("/admin/", "/wp-admin/", "/staff/", "/phpmyadmin/")))
+        out = no_crash("vorwatch-appscan", sh([sys.executable, os.path.join(BIN, "vorwatch-appscan")], env=env, ok=(0, 1, 2)))[1]
+    finally:
+        sh(["sudo", "nginx", "-c", conf, "-s", "stop"])
+    finds = [line.split("\t") for line in out.splitlines() if line.startswith("FIND\t")]
+    files = {f[3].replace(os.sep, "/").split("/srv/shop/", 1)[-1]: f for f in finds if f[1] == "files"}
+    need(sorted(files) == sorted("public/" + n for n in planted + [".git"]), "the public files found are not the planted ones")
+    need(all("PROVEN" in files["public/" + n][7] for n in planted), "a served file was not proven")
+    need("PROVEN" not in files["public/.git"][7], "a refused address was reported as served")
+    need([f[3] for f in finds if f[1] == "admin"] == [base + "/admin/"], "the open admin address was not the only one reported")
+    need(value not in out, "a planted value was printed")
+    return "real nginx serving a site folder: served files proven, one open admin address found"
+
+
+def signatures(b):
+    need(shutil.which("cosign"), "cosign is not installed")
+    env = dict(b.env, COSIGN_PASSWORD="")
+    sh(["cosign", "generate-key-pair"], cwd=b.dir, env=env, ok=(0,))
+    key, pub = b.path("cosign.key"), b.path("cosign.pub")
+    release, sig = b.put("release.bin", "release\n"), b.path("release.sig")
+    sh(["cosign", "sign-blob", "--yes", "--key", key, "--tlog-upload=false", "--output-signature", sig, release], env=env, ok=(0,))
+    b.on("signature-verify")
+    check = ["verify", "release", release, "--signature", sig, "--key", pub, "--no-tlog"]
+    b.vw(*check)
+    b.put("release.bin", "changed\n")
+    need(b.vw(*check, ok=(1, 2))[0] == 1, "a changed file still verified")
+    sh(["docker", "run", "-d", "--name", "vw-score-reg", "-p", "127.0.0.1:5000:5000", "registry:2"], ok=(0,))
+    try:
+        time.sleep(3)
+        ref = "localhost:5000/demo:1"
+        sh(["docker", "pull", "-q", "alpine:3.20"], ok=(0,))
+        sh(["docker", "tag", "alpine:3.20", ref], ok=(0,))
+        sh(["docker", "push", "-q", ref], ok=(0,))
+        image = ["verify", "image", ref, "--key", pub, "--no-tlog"]
+        need(b.vw(*image, ok=(1, 2))[0] != 0, "an unsigned image verified")
+        sh(["cosign", "sign", "--yes", "--key", key, "--tlog-upload=false", ref], env=env, ok=(0,))
+        b.vw(*image)
+    finally:
+        sh(["docker", "rm", "-f", "vw-score-reg"])
+    return "real cosign: signed file and image pass, changed and unsigned do not"
+
+
+def tracee(b):
+    if not shutil.which("strace"):
+        sh(["sudo", "apt-get", "install", "-y", "-q", "strace"], ok=(0,))
+    out_dir = b.path("tracee")
+    os.makedirs(out_dir)
+    log = os.path.join(out_dir, "events.json")
+    sh(["docker", "run", "-d", "--name", "vw-score-tracee", "--privileged", "--pid=host", "--cgroupns=host",
+        "-v", "/etc/os-release:/etc/os-release-host:ro", "-e", "LIBBPFGO_OSRELEASE_FILE=/etc/os-release-host",
+        "-v", out_dir + ":/out", TRACEE, "--events", "anti_debugging", "--output", "json:/out/events.json"], ok=(0,))
+    try:
+        for _ in range(12):
+            time.sleep(5)
+            sh(["strace", "-f", "-o", os.devnull, "true"])
+            if os.path.exists(log) and os.path.getsize(log):
+                break
+        if not (os.path.exists(log) and os.path.getsize(log)):
+            print(sh(["docker", "logs", "vw-score-tracee"])[1][-3000:])
+        need(os.path.exists(log) and os.path.getsize(log), "Tracee wrote no events on this runner")
+        sh(["sudo", "chmod", "-R", "a+rX", out_dir])
+        out = b.vw("tracee", log, ok=(0, 1), env={"VORWATCH_TRACEE_LOG": log, "VORWATCH_TRACEE_MIN": "low"})[1]
+        need(re.search(r"(?im)^FIND\ttracee\t.*debug", out), "the detection was not reported")
+    finally:
+        sh(["docker", "rm", "-f", "vw-score-tracee"])
+    return "a capture from a running Tracee was read"
+
+
+def personal_data(b):
+    def luhn_card(prefix):
+        body = prefix + pick("0123456789", 15 - len(prefix))
+        for c in "0123456789":
+            d = [int(x) for x in body + c]
+            if sum(x if i % 2 == 0 else x * 2 - 9 * (x > 4) for i, x in enumerate(reversed(d))) % 10 == 0:
+                return body + c
+
+    one, two = luhn_card("4539"), luhn_card("52")
+    routing = []
+    while len(routing) < 3:
+        d = "0" + str(1 + len(routing)) + pick("0123456789", 6)
+        for c in "0123456789":
+            if sum(int(x) * w for x, w in zip(d + c, (3, 7, 1) * 3)) % 10 == 0 and len(set(d + c)) > 2:
+                routing.append(d + c)
+    code = pick("123456789", 3)
+    b.put("d/a.csv", "card," + one + "\ncvv=" + code + "\n")
+    b.put("d/b.log", "paid " + one + " ok\n")
+    b.put("d/swipe.log", "read ;" + two + "=" + "2912101" + pick("0123456789", 6) + "?\n")
+    b.put("d/bank.csv", "".join("routing_number," + r + "\n" for r in routing))
+    out = b.vw("dataclass", b.path("d"), ok=(1,))[1]
+    for name, what in (("a.csv", "payment card numbers (also in 1 other file)"), ("b.log", "payment card numbers (also in 1 other file)"),
+                       ("a.csv", "card security codes"), ("swipe.log", "card magnetic stripe data"), ("bank.csv", "US bank routing numbers")):
+        need(any(name in line and what in line for line in out.splitlines()), "%s: %s not reported" % (name, what))
+    need(not any(v in out for v in [one, two, "cvv=" + code] + routing), "a value was printed")
+    return "made-up repeated cards, security codes, stripe and routing data found, values hidden"
+
+
+def parity_table():
+    """docs/PARITY.md, built from ROWS: written grades only, no comparison with other products"""
+    lines = ["# Feature parity", "",
+             "The best grade each row can get. A run of `parity/scoreboard.py` can lower a grade, never raise it.",
+             "green: shipped and tested. basic: works, but narrower. partial: not fully run for real. missing: not built.",
+             "", "| Row | Feature | Grade | Still needed |", "|--|--|--|--|"]
+    lines += ["| %s | %s | %s | %s |" % r[:4] for r in ROWS]
+    return "\n".join(lines) + "\n"
+
+
+def parity_doc(b):
+    try:
+        with open(os.path.join(ROOT, "docs", "PARITY.md"), encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        raise Failed("docs/PARITY.md is missing")
+    need(text == parity_table(), "docs/PARITY.md does not match the rows; run scoreboard.py --write-doc")
+    return "docs/PARITY.md matches the rows"
+
+
+def vscode(b):
+    for name in ("test_vscode.js", "test_vscode_run.js"):
+        sh(["node", os.path.join(ROOT, "tests", name)], cwd=ROOT, ok=(0,))
+    return "extension tests pass"
+
+
+# ---------------------------------------------------------------- rows: id, title, best grade, what is still needed, tests, live check
+
+G, B, P, M = "green", "basic", "partial", "missing"
+
+
+def T(names):
+    return ["tests/test_%s.py" % n for n in names.split()]
+
+
+ROWS = [
+    ("G1", "Library advisories (OSV)", G, "", T("trivygap"), library_scan),
+    ("G2", "Lockfile readers", G, "", T("trivygap morelocks cheapup lockreaders"), None),
+    ("G3", "SBOM, CycloneDX and SPDX", G, "", T("trivygap devflow"), None),
+    ("G4", "VEX import, CycloneDX", G, "", T("devflow"), None),
+    ("G5", "Licence report and gate", G, "", T("policy"), licence_online),
+    ("G6", "Malware packages", G, "", T("malware"), None),
+    ("G7", "Package install behaviour", G, "", T("behave"), None),
+    ("G8", "Secrets in files, packed and encoded", G, "", T("packedsecrets secrets2 redact"), packed_secrets),
+    ("G9", "Public files and admin addresses", G, "", T("web_real"), public_files),
+    ("G10", "Code scan, request to sink", B, "better recall on unseen code", T("taint code"), None),
+    ("G11", "Cross-file flow", B, "whole-project type resolution", T("xfile"), None),
+    ("G12", "More languages", B, "deeper Kotlin, Rust, Swift and Scala flow", T("langrules ktflow"), None),
+    ("G13", "Custom rules", G, "", T("userrules starter_rules"), starter_rules),
+    ("G14", "Docker, compose, nginx, systemd", G, "", ["tests/test_iacrules.py", "parity/test_parity.py"], None),
+    ("G15", "Kubernetes and Terraform", G, "", T("k8sdepth yaml"), None),
+    ("G16", "CloudFormation, ARM, Bicep, Helm", B, "template functions, conditions, modules and full chart rendering", T("iacgaps helmrender iacresolve"), None),
+    ("G17", "CI and git posture", G, "", T("trivy_pains"), None),
+    ("G18", "Checksum and signature checks", G, "", T("medium"), None),
+    ("G19", "Attack paths", P, "root view and Docker containers not yet proven", T("depth"), None),
+    ("G20", "Personal data exposure", B, "more data types", T("dataclass"), personal_data),
+    ("G21", "Passive web checks", B, "checks beyond loopback sites", T("web_real"), None),
+    ("G22", "Merge gate, new findings only", G, "", T("policy"), None),
+    ("G23", "SARIF and GitLab reports", G, "", T("devflow"), None),
+    ("G24", "Triage and ignore", G, "", T("devflow falsealarm"), None),
+    ("G25", "Many servers", B, "live collection from real servers", T("next"), None),
+    ("G26", "MCP server, read only", G, "", T("mcp"), None),
+    ("1", "Secrets in git history", G, "", T("deepsecrets packedsecrets"), history_secrets),
+    ("2", "Secrets in image layers", G, "", T("deepsecrets"), image_secrets),
+    ("3", "Reachability", B, "a call graph; npm and PyPI advisories rarely list functions", T("reach reach_fn"), reach_calls),
+    ("4", "Go programs", G, "", T("image"), go_binary),
+    ("5", "Published parity table", G, "", [], parity_doc),
+    ("6", "Image package scan", G, "", T("image oci"), images),
+    ("7", "Registry pull", G, "", T("pull_sig"), registry_pull),
+    ("8", "Docker runtime audit", G, "", T("opsfix"), docker_audit),
+    ("9", "Server checks", G, "", T("hostchecks"), server_checks),
+    ("10", "Alert delivery", P, "a real mail or chat destination", T("notify_more"), None),
+    ("11", "End of life", G, "", T("watchmore"), end_of_life),
+    ("12", "Dashboard and roles", G, "", [], dashboard),
+    ("13", "DNS mail records", G, "", T("cloudrules"), mail_dns),
+    ("14", "Subdomains from certificate records", G, "", [], subdomains),
+    ("15", "Pre-commit hook", G, "", T("devflow"), None),
+    ("16", "Model explain, scan, review", P, "a live model check that can be rerun", T("aiscan review"), None),
+    ("17", "VS Code extension", B, "marketplace publishing", [], vscode),
+    ("18", "Cloudflare posture", G, "nothing; run for real on 2026-12-26 with read requests only (the token used also had write access)", T("cloudapi"), None),
+    ("19", "Pull request comments", G, "", T("prcomment"), None),
+    ("20", "CI templates", G, "", T("ci_hosts"), None),
+    ("21", "Image and file signatures", G, "", T("pull_sig"), signatures),
+    ("22", "Live key check", P, "a throwaway key that should pass", T("keycheck"), None),
+    ("23", "Ticket creation", G, "nothing; run live on GitHub Issues, and on Jira Cloud with made-up scan data (Jira Data Center not tried)", T("ticketpath"), None),
+    ("24", "Ticket closing", G, "nothing; run live on GitHub Issues, and on Jira Cloud with made-up scan data (Jira Data Center not tried)", T("ticketclose"), None),
+    ("25", "Sign-in through a proxy", G, "", [], sso_proxy),
+    ("26", "Dashboard install", P, "a published binary and an installer step", [], None),
+    ("27", "Runtime detections (Tracee)", G, "", T("tracee"), tracee),
+    ("28", "renv, Podfile, cpanfile", P, "CocoaPods advisories: only pods matching a Swift advisory repository", T("cpan morelocks cocoapods"), None),
+    ("29", "Your own data-flow records", G, "", T("userflow userflow_langs"), custom_flows),
+    ("30", "OpenVEX import", G, "", T("openvex"), None),
+    ("31", "AWS, Azure, Google Cloud", P, "read-only cloud credentials", T("cloudapi"), None),
+    ("32", "Hetzner and DigitalOcean", P, "read-only tokens", T("cloudapi"), None),
+    ("33", "Independent accuracy", P, "better recall on unseen test sets", [], None),
+    ("34", "Active web attack testing", M, "not built by choice", [], None),
+    ("35", "Runtime blocking", M, "not built by choice", [], None),
+    ("36", "Automated penetration agents", M, "not built by choice", [], None),
+    ("37", "Automatic fix pull requests", M, "not built by choice (a fix plan is printed)", [], None),
+]
+
+
+SKIPPED = re.compile(r"(?m)^skipped: (?!nothing\s*$)(.+)$|^skip (\S.*)$|^OK \(skipped=(\d+)\)")
+
+
+def skipped_in(out):
+    """what a test file said it left out: a part that did not run is not a pass (a missing tool must not look green)"""
+    notes = []
+    for m in SKIPPED.finditer(out):
+        notes.append(m.group(1) or m.group(2) or "%s test(s)" % m.group(3))
+    return "; ".join(n.strip() for n in notes)
+
+
+SKIPS = {}   # test file: what it said it did not run
+# what says "this is a pull request or a side branch": a test's own repositories must not be read that way
+CI_NAMES = ("GITHUB_BASE_REF", "GITHUB_EVENT_NAME", "GITHUB_EVENT_PATH", "GITHUB_REF_NAME", "GITHUB_REF_TYPE", "VORWATCH_BASE_BRANCH")
+
+
+def run_test(path, done={}):
+    """same conditions as tests/run_all.sh: nothing may call out, no CI branch names"""
+    if path not in done:
+        env = {k: v for k, v in os.environ.items() if k not in CI_NAMES and not k.startswith("CI_")}
+        for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
+            env[k] = "http://127.0.0.1:9"
+        env["no_proxy"] = env["NO_PROXY"] = "localhost,127.0.0.1,::1"
+        try:
+            rc, out = sh([sys.executable, os.path.join(ROOT, path)], env=env, cwd=ROOT, timeout=900)
+        except Failed as e:
+            rc, out = 1, str(e)
+        if rc:
+            print("--- %s\n%s" % (path, out[-4000:]))
+        done[path] = rc == 0
+        SKIPS[path] = skipped_in(out) if rc == 0 else ""
+    return done[path]
+
+
+def check_rows(rows):
+    """a row may only be graded green from something that runs: tests, a live check, or both"""
+    problems = []
+    for rid, title, best, wanted, tests, live in rows:
+        if best == G and not tests and not live:
+            problems.append("%s is written as green with nothing to run" % rid)
+        if best != G and best != M and not wanted:
+            problems.append("%s is below green but says nothing about what is still needed" % rid)
+    ids = [r[0] for r in rows]
+    problems += ["%s is listed twice" % i for i in sorted(set(i for i in ids if ids.count(i) > 1))]
+    return problems
+
+
+def main():
+    if sys.argv[1:] == ["--write-doc"]:
+        with open(os.path.join(ROOT, "docs", "PARITY.md"), "w", encoding="utf-8", newline="\n") as f:
+            f.write(parity_table())
+        return 0
+    only = sys.argv[2].split(",") if sys.argv[1:2] == ["--only"] else None
+    problems = check_rows(ROWS) + ["--only names no row: %s" % i for i in only or [] if i not in [r[0] for r in ROWS]]
+    if problems:
+        print("\n".join(problems))
+        return 1
+    for name in os.listdir(BIN):
+        os.chmod(os.path.join(BIN, name), 0o755)
+    os.chmod(os.path.join(ROOT, "tests", "fake_cli.py"), 0o755)
+    results, broken = [], False
+    for rid, title, best, wanted, tests, live in ROWS:
+        if only and rid not in only:
+            continue
+        grade, why, start = best, wanted, time.time()
+        bad = [t for t in tests if not run_test(t)]
+        left = ["%s skipped %s" % (t, SKIPS[t]) for t in tests if SKIPS.get(t)]
+        if bad:
+            broken = True
+            grade, why = P, "test failed: " + ", ".join(bad)
+        elif left:
+            grade, why = P, "not run here: " + ", ".join(left)
+        elif live:
+            try:
+                note = live(Box())
+                why = wanted + ("; " if wanted else "") + note
+            except Narrow as e:
+                grade, why = B, str(e)
+            except Exception as e:   # anything unexpected is a row that did not pass, never a pass
+                grade = P if best != M else M
+                why = "live check failed: %s" % (e if isinstance(e, Failed) else type(e).__name__)
+        elif grade == G:
+            why = "tests run here"
+        results.append((rid, title, grade, why))
+        print("%-4s %-8s %s - %s (%ds)" % (rid, grade, title, why, time.time() - start), flush=True)
+    count = {g: sum(1 for r in results if r[2] == g) for g in (G, B, P, M)}
+    lines = ["## Parity scoreboard", "",
+             "| Rows | Green | Basic | Partial | Missing |", "|--|--|--|--|--|",
+             "| %d | %d | %d | %d | %d |" % (len(results), count[G], count[B], count[P], count[M]), "",
+             "| Row | Feature | Grade | Reason or need |", "|--|--|--|--|"]
+    lines += ["| %s | %s | %s | %s |" % (r[0], r[1], r[2], r[3].replace("|", "/")) for r in results]
+    text = "\n".join(lines) + "\n"
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+            f.write(text)
+    print(text)
+    return 1 if broken else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

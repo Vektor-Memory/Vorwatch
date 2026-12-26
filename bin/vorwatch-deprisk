@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""vorwatch-deprisk: signs that a dependency may be malicious.
+
+  vorwatch-deprisk [--osv libs-findings.txt]
+
+Install scripts that fetch or decode code, names one slip away from a popular package, packages from outside the
+registry, and OSV MAL- entries already reported by vorwatch-libscan (--osv). No network. Scripts are read, never run.
+"""
+import json
+import importlib.machinery
+import importlib.util
+import os
+import re
+import sys
+
+sys.dont_write_bytecode = True
+_p = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-pcommon")
+_l = importlib.machinery.SourceFileLoader("vwp", _p)
+vwp = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwp", _l))
+_l.exec_module(vwp)
+
+POPULAR = {
+    "npm": "express lodash react react-dom axios chalk commander debug moment request webpack typescript eslint "
+           "prettier jsonwebtoken mongoose dotenv body-parser cors nodemon socket.io bcrypt bcryptjs passport "
+           "sequelize puppeteer cross-env rimraf uuid yargs inquirer node-fetch next discord.js mysql2 redis nodemailer".split(),
+    "PyPI": "requests urllib3 numpy pandas flask django boto3 setuptools cryptography pyyaml certifi python-dateutil "
+            "pillow scipy matplotlib sqlalchemy fastapi pydantic beautifulsoup4 selenium paramiko psycopg2 colorama "
+            "tensorflow scikit-learn httpx aiohttp".split(),
+}
+# real packages that sit one slip from a popular name
+LEGIT = {"preact", "vuex", "expres", "chai", "nest", "nuxt", "ioredis", "boto", "httpx", "request", "requests", "color", "colors",
+         "crypt", "enquirer", "gaxios", "psycopg"}
+FETCHES = re.compile(r"(?i)\b(curl|wget|nc|powershell|invoke-webrequest)\b|base64\s+(-d|--decode)|https?://\d{1,3}(\.\d{1,3}){3}|"
+                     r"\beval\b|node\s+-e\b|\|\s*(ba)?sh\b|/dev/tcp/|\.ssh/|\.npmrc")
+SCRIPT_BAD = re.compile(r"(?is)child_process.{0,400}\b(curl|wget|powershell)\b|\b(curl|wget)\b[^\n]*\|\s*(ba)?sh|/dev/tcp/|\.ssh/id_|\.npmrc")
+HOOKS = ("preinstall", "install", "postinstall")
+
+
+def slip(a, b):
+    """one missing, extra or changed letter, or two neighbours swapped"""
+    if a == b or abs(len(a) - len(b)) > 1:
+        return False
+    i = 0
+    while i < min(len(a), len(b)) and a[i] == b[i]:
+        i += 1
+    if len(a) == len(b):
+        return a[i + 1:] == b[i + 1:] or (a[i:i + 2] == b[i:i + 2][::-1] and a[i + 2:] == b[i + 2:])
+    short, long_ = sorted((a, b), key=len)
+    return short[i:] == long_[i + 1:]
+
+
+def squat(eco, name):
+    low = name.lower()
+    if low in LEGIT or low in POPULAR[eco] or low.startswith("@"):
+        return None
+    if eco == "PyPI" and re.sub(r"[-_.]+", "-", low) in {re.sub(r"[-_.]+", "-", p) for p in POPULAR[eco]}:
+        return None          # pip treats -, _ and . as the same name
+    for p in POPULAR[eco]:
+        if len(p) >= 5 and (slip(low, p) or re.sub(r"[-_.]", "", low) == re.sub(r"[-_.]", "", p)):
+            return p
+    return None
+
+
+def add_name(run, eco, name, where):
+    like = squat(eco, name)
+    if like:
+        run.find("deps", "MEDIUM", where, "%s package %s is one slip away from the popular %s" % (eco, name, like),
+                 "attackers publish look-alike names that steal secrets", "check it is the package you meant; if not remove it and rotate secrets")
+
+
+def manifest(run, path):
+    text = run.read(path, "deps")
+    if text is None:
+        return
+    if os.path.basename(path) == "requirements.txt":
+        for m in re.finditer(r"(?m)^[ \t]*([A-Za-z0-9][\w.\-]*)[ \t]*(?:[=<>~!\[;#]|$)", text):
+            add_name(run, "PyPI", m.group(1), path)
+        return
+    try:
+        d = json.loads(text)
+        for sec in ("dependencies", "devDependencies", "optionalDependencies"):
+            for name, spec in (d.get(sec) or {}).items():
+                add_name(run, "npm", name, path)
+                if re.match(r"(?i)(git\+)?(https?|git|ssh):|github:", str(spec)):
+                    run.find("deps", "LOW", path, "%s is installed straight from a web or git address" % name,
+                             "it skips the registry and can change without notice", "use a registry version or pin a commit")
+    except (ValueError, AttributeError):
+        run.err("deps", "%s could not be read as a package file" % path)
+
+
+def installed(run, path):
+    """a package.json inside node_modules"""
+    try:
+        d = json.loads(run.read(path, "deps") or "{}")
+        scripts = d.get("scripts") or {}
+        hooks = {h: str(scripts[h]) for h in HOOKS if scripts.get(h)}
+    except (ValueError, AttributeError, TypeError):
+        run.err("deps", "%s could not be read as a package file" % path)
+        return
+    folder = os.path.dirname(path)
+    for hook, command in hooks.items():
+        bad = bool(FETCHES.search(command))
+        m = re.match(r"^\s*(?:node|sh|bash)\s+([\w./\-]+)\s*$", command)
+        if m:
+            target = os.path.normpath(os.path.join(folder, m.group(1)))
+            if target.startswith(os.path.normpath(folder) + os.sep):
+                # inside a script file only download-and-run or credential reads count: eval and URLs are common in real installers
+                bad = bad or bool(SCRIPT_BAD.search(run.read(target, "deps") or ""))
+        if bad:
+            run.find("deps", "HIGH", path, "%s runs a %s script that downloads or decodes code" % (d.get("name"), hook),
+                     "this is how most malicious packages act, and it runs at install", "read the script; if unexpected, remove the package and rotate secrets")
+        else:
+            run.find("deps", "LOW", path, "%s runs a %s script at install" % (d.get("name"), hook),
+                     "install scripts run with your rights", "check it is expected, or install with --ignore-scripts")
+
+
+def osv_file(run, path):
+    text = run.read(path, "deps")
+    if text is None:
+        run.err("deps", "the library findings in %s could not be read, so known-malware entries were not checked" % path)
+        return
+    for line in text.split("\n"):
+        f = line.split("\t")
+        if f[0] == "ERR":
+            run.err("deps", "the library scan was incomplete, so known malware may be missed")
+        if len(f) >= 8 and f[0] == "FIND" and f[4].startswith("MAL-"):
+            run.find("deps", "HIGH", f[7], "%s %s is listed as malware (%s)" % (f[2], f[3], f[4]),
+                     "it was built to attack whoever installs it", "remove it, then rotate every secret on this server")
+
+
+def scan(run):
+    if "--osv" in sys.argv[:-1]:
+        osv_file(run, sys.argv[sys.argv.index("--osv") + 1])
+    else:
+        run.stats.append("not run: known-malware entries, as there are no library scan results yet")
+    seen = pk = 0
+    for root in run.roots("deps"):
+        for d, _, files in run.walk(root, "deps", skip={".git", ".cache", "backups"}):
+            inside = "node_modules" in d.split(os.sep)
+            for f in files:
+                if f == "package.json" and inside:
+                    installed(run, os.path.join(d, f))
+                    pk += 1
+                elif f in ("package.json", "requirements.txt") and not inside and "site-packages" not in d:
+                    manifest(run, os.path.join(d, f))
+                    seen += 1
+    run.stats.append("%d manifest(s), %d installed package(s)" % (seen, pk))
+
+
+def self_test():
+    if squat("npm", "expresss") != "express" or squat("PyPI", "reqeusts") != "requests":
+        return "a planted look-alike name was missed"
+    if squat("npm", "express") or squat("npm", "preact") or squat("npm", "left-pad"):
+        return "a real package name was flagged"
+    if not FETCHES.search("curl http://x | sh") or FETCHES.search("node-gyp rebuild"):
+        return "the install script rule is wrong"
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # file, advisory and model text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    vwp.main("deps", self_test, scan)

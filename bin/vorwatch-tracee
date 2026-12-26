@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""vorwatch-tracee: plain alerts from the event log of Aqua Tracee, a runtime detector you install yourself.
+
+  vorwatch-tracee [LOG]            what the log holds: each detection once, with a count
+  vorwatch-tracee --alerts [LOG]   only what is new since the last run, one ALERT line each
+
+LOG defaults to VORWATCH_TRACEE_LOG. Off until that is set. Vorwatch never installs, starts, stops or configures
+Tracee, and never blocks anything: it only reads the JSON lines Tracee wrote (both the trace.Event form of the
+0.2x releases and the newer v1beta1.Event form). Only detections (events with a severity) are reported; plain
+traced events are counted and ignored.
+
+Settings: VORWATCH_TRACEE_MIN (low, medium or high; default medium), VORWATCH_TRACEE_MAX_ALERTS (10 a run),
+VORWATCH_TRACEE_REPEAT_HOURS (24), VORWATCH_DIR (where the read position is kept).
+"""
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import sys
+import time
+
+sys.dont_write_bytecode = True
+_p = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-gcommon")
+_l = importlib.machinery.SourceFileLoader("vwg", _p)
+vwg = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwg", _l))
+_l.exec_module(vwg)
+vwp = vwg.vwp
+
+MAX_BYTES = 32 * 1024 * 1024
+MAX_LINE = 256 * 1024
+MAX_SEEN = 5000
+RANK = {"INFO": 0, "LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
+NAMES = ("INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL")
+
+# command lines carry secrets in more shapes than other tools' messages do
+SECRET_ARGS = (
+    (re.compile(r"(?i)(authorization\s*:\s*(?:bearer|basic|token)?\s*)[^\s\"']+"), r"\1[redacted]"),
+    (re.compile(r"(?i)((?:x-api-key|cookie|x-auth-token)\s*:\s*)[^\"']+"), r"\1[redacted]"),
+    (re.compile(r"(?i)(--?[\w-]*(?:pass(?:word|wd|phrase)?|secret|token|api-?key|access-?key|credential)[\w-]*(?:=|\s+))(?!-)[^\s]+"), r"\1[redacted]"),
+    (re.compile(r"(?i)\b([A-Z0-9_]*(?:PASS|PWD|SECRET|TOKEN|KEY|CREDENTIAL|AUTH)[A-Z0-9_]*=)[^\s]+"), r"\1[redacted]"),
+    (re.compile(r"((?:^|\s)(?:-u|--user)(?:=|\s+)[^\s:]+:)[^\s]+"), r"\1[redacted]"),
+    (re.compile(r"(\b(?:mysql|mysqldump|mariadb|sshpass)\b.*?\s-p\s*)(?!-)[^\s]+"), r"\1[redacted]"),
+    (re.compile(r"(://)[^/\s@]+@"), r"\1[redacted]@"),
+    (re.compile(r"\b[A-Za-z0-9+/_\-]{40,}={0,2}(?![A-Za-z0-9/])"), "[redacted]"),
+)
+
+
+def scrub(text, limit=160):
+    text = vwp.clean(text)[:4000]
+    text = vwg.vwc.redact_more(text)
+    for pattern, repl in SECRET_ARGS:
+        text = pattern.sub(repl, text)
+    text = vwg.redact(text)
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def get(obj, *path):
+    """a nested value, in snake_case or lowerCamelCase; None when any step is missing"""
+    for key in path:
+        if not isinstance(obj, dict):
+            return None
+        head, *rest = key.split("_")
+        obj = obj.get(key, obj.get(head + "".join(w.title() for w in rest)))
+    return obj
+
+
+def values(event):
+    """name -> value of the event's arguments, from either form"""
+    out = {}
+    for holder, key in ((event, "args"), (event, "data"), (get(event, "detected_from"), "data")):
+        for item in (get(holder, key) or []) if isinstance(holder, dict) else []:
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                continue
+            value = item.get("value")
+            if value is None:
+                value = next((v for k, v in item.items() if k not in ("name", "type")), None)
+            if isinstance(value, dict) and "value" in value:   # str_array
+                value = value["value"]
+            out.setdefault(item["name"], value)
+    return out
+
+
+def severity(event):
+    """a detection's severity name, or None for a plain traced event"""
+    threat = event.get("threat")
+    if isinstance(threat, dict):
+        s = threat.get("severity", 0)                          # a zero (INFO) is left out of the JSON
+    else:
+        props = get(event, "metadata", "Properties")
+        if not isinstance(props, dict) or "Severity" not in props:
+            return None
+        s = props["Severity"]
+    if isinstance(s, str):
+        s = RANK.get(s.upper().replace("SEVERITY_", ""), RANK["MEDIUM"])
+    return NAMES[max(0, min(4, int(s)))] if isinstance(s, (int, float)) else "MEDIUM"
+
+
+def detection(event):
+    """one plain record, or None when the event is not a detection"""
+    sev = severity(event)
+    if sev is None:
+        return None
+    props = get(event, "threat", "properties") or get(event, "metadata", "Properties") or {}
+    title = get(event, "threat", "name") or props.get("signatureName") or event.get("name") or event.get("eventName")
+    title = scrub(title or "unnamed detection", 90)
+    rule = scrub(props.get("signatureID") or props.get("id") or event.get("name") or event.get("eventName") or title, 60)
+    args = values(event)
+    exe = get(event, "workload", "process", "executable", "path") or get(event, "executable", "path") or ""
+    comm = get(event, "workload", "process", "thread", "name") or event.get("processName") or ""
+    pid = get(event, "workload", "process", "host_pid") or event.get("hostProcessId")
+    pid = pid.get("value") if isinstance(pid, dict) else pid
+    container = get(event, "workload", "container", "name") or get(event, "container", "name") \
+        or str(get(event, "workload", "container", "id") or event.get("containerId") or "")[:12]
+    argv = args.get("argv")
+    command = " ".join(str(a) for a in argv) if isinstance(argv, list) else ""
+    target = next((args[k] for k in ("pathname", "file_path", "path") if isinstance(args.get(k), str)), "")
+    where = scrub(exe or comm or "unknown program")
+    detail = "command: " + scrub(command) if command else "file: " + scrub(target) if target and target != exe else ""
+    # not the pid, time or arguments: a loop or an attacker varying them must still count as one
+    key = hashlib.sha256("\0".join((rule, where, str(container))).encode("utf-8", "replace")).hexdigest()[:24]
+    what = "%s: %s%s%s%s" % (title, scrub(comm or os.path.basename(exe) or "a program", 40),
+                             " (pid %s)" % pid if isinstance(pid, int) else "",
+                             " in container %s" % scrub(container, 60) if container else "",
+                             "; " + detail if detail else "")
+    return {"key": key, "sev": sev, "where": where, "what": what, "count": 1}
+
+
+def parse(lines):
+    """(detections by key, plain events, unreadable lines)"""
+    found, plain, bad = {}, 0, 0
+    for raw in lines:
+        if not raw.strip():
+            continue
+        try:
+            if len(raw) > MAX_LINE:
+                raise ValueError("too long")
+            event = json.loads(raw.decode("utf-8", "replace"))
+            if not isinstance(event, dict) or not (event.get("name") or event.get("eventName")):
+                raise ValueError("not an event")
+            d = detection(event)
+        except (ValueError, TypeError, AttributeError, OverflowError, RecursionError):
+            bad += 1
+            continue
+        if d is None:
+            plain += 1
+        elif d["key"] in found:
+            found[d["key"]]["count"] += 1
+        else:
+            found[d["key"]] = d
+    return found, plain, bad
+
+
+def minimum(run):
+    name = (os.environ.get("VORWATCH_TRACEE_MIN") or "medium").upper()
+    if name not in ("LOW", "MEDIUM", "HIGH"):
+        run.err("tracee", "VORWATCH_TRACEE_MIN must be low, medium or high; medium was used")
+        name = "MEDIUM"
+    return RANK[name]
+
+
+def number(name, default):
+    value = os.environ.get(name, "")
+    return int(value) if value.isdigit() and int(value) > 0 else default
+
+
+def ordered(found, floor):
+    return sorted((d for d in found.values() if RANK[d["sev"]] >= floor), key=lambda d: (-RANK[d["sev"]], -d["count"], d["what"]))
+
+
+def read_from(path, start):
+    """(complete lines, the position after them, skipped bytes). start None: the newest MAX_BYTES."""
+    with open(path, "rb") as f:
+        size = os.fstat(f.fileno()).st_size
+        tail = start is None and size > MAX_BYTES
+        start = size - MAX_BYTES if tail else start or 0
+        f.seek(start)
+        data = f.read(MAX_BYTES)
+    skipped = start if tail else 0
+    if tail:
+        cut = data.find(b"\n") + 1
+        data, start = data[cut:], start + cut
+    end = data.rfind(b"\n") + 1
+    if not end and len(data) == MAX_BYTES:      # one endless line must not stop all later reading
+        return [data], start + len(data), skipped
+    return data[:end].split(b"\n"), start + end, skipped   # a half-written last line waits for the next run
+
+
+def state_path():
+    folder = os.environ.get("VORWATCH_DIR") or os.path.join(os.path.expanduser("~"), ".vorwatch")
+    os.makedirs(folder, exist_ok=True)
+    return os.path.join(folder, "tracee-state.json")
+
+
+def head(path, offset):
+    """a mark of the file's start, to tell a rewritten log from a grown one"""
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read(min(offset, 512))).hexdigest()[:16]
+
+
+def new_alerts(run, path, now):
+    """ALERT lines for what is new. The position and what was said are saved before anything is printed."""
+    store = state_path()
+    try:
+        with open(store, encoding="utf-8") as f:
+            state = json.load(f)
+        seen = {k: float(v) for k, v in state["seen"].items()}
+        inode, offset = state["inode"], int(state["offset"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        seen, inode, offset = {}, None, 0
+        state = {}
+    info = os.stat(path)
+    if info.st_ino != inode or info.st_size < offset or state.get("head") != head(path, offset):
+        offset = 0                                          # rotated, emptied or rewritten: start again
+    lines, offset, _ = read_from(path, offset)
+    found, plain, bad = parse(lines)
+    quiet = number("VORWATCH_TRACEE_REPEAT_HOURS", 24) * 3600
+    seen = {k: t for k, t in seen.items() if now - t < quiet}
+    fresh = [d for d in ordered(found, minimum(run)) if d["key"] not in seen]
+    cap = number("VORWATCH_TRACEE_MAX_ALERTS", 10)
+    for d in fresh[:cap]:
+        seen[d["key"]] = now
+    seen = dict(sorted(seen.items(), key=lambda kv: kv[1])[-MAX_SEEN:])
+    with open(store + ".new", "w", encoding="utf-8") as f:
+        json.dump({"inode": info.st_ino, "offset": offset, "head": head(path, offset), "seen": seen}, f)
+    os.replace(store + ".new", store)
+    for d in fresh[:cap]:
+        print("ALERT\t%s\t%s%s" % (d["sev"], d["what"], " (%d times)" % d["count"] if d["count"] > 1 else ""))
+    if len(fresh) > cap:
+        worst = fresh[cap]["sev"]
+        print("ALERT\t%s\t%d more new detection(s) not listed: run 'vorwatch tracee'" % (worst, len(fresh) - cap))
+    if info.st_size - offset > MAX_LINE:
+        run.err("tracee", "the event log is growing faster than it is read; narrow Tracee's policy")
+    return plain, bad
+
+
+def self_test():
+    found, plain, bad = parse([b'{"name":"x","threat":{"severity":"HIGH","name":"planted"},"data":[{"name":"argv",'
+                               b'"str_array":{"value":["curl","--token","abc12345"]}}]}', b'{"name":"open"}', b"{"])
+    if len(found) != 1 or plain != 1 or bad != 1:
+        return "a planted detection was missed"
+    if "abc12345" in next(iter(found.values()))["what"]:
+        return "a planted token was not redacted"
+
+
+def scan(run):
+    args = [a for a in sys.argv[1:] if a != "--alerts"]
+    alerts = "--alerts" in sys.argv[1:]
+    path = args[0] if args else os.environ.get("VORWATCH_TRACEE_LOG", "")
+    installed = "found" if shutil.which("tracee") else "not found on this PATH"
+    if not path:
+        run.stats.append("not run: no event log set (VORWATCH_TRACEE_LOG). The tracee program was %s." % installed)
+        return
+    try:
+        if not os.path.isfile(path):
+            raise OSError(0, "not a plain file, or not there")
+        if alerts:
+            plain, bad = new_alerts(run, path, time.time())
+        else:
+            lines, _, skipped = read_from(path, None)
+            found, plain, bad = parse(lines)
+            for d in ordered(found, minimum(run)):
+                run.find("tracee", "HIGH" if d["sev"] == "CRITICAL" else d["sev"], d["where"],
+                         "%s%s (seen %d time(s))" % ("critical: " if d["sev"] == "CRITICAL" else "", d["what"], d["count"]),
+                         "Tracee saw this happen while the server was running",
+                         "check that you expect it; if not, find what started the program before you stop it")
+            if skipped:
+                run.err("tracee", "the log is large, so only its newest part was read")
+        age = int((time.time() - os.path.getmtime(path)) / 60)
+    except OSError as e:
+        run.err("tracee", "the event log could not be read (%s)" % (e.strerror or "error"))
+        return
+    if bad:
+        run.err("tracee", "%d line(s) of the log were not Tracee JSON events" % bad)
+    run.stats.append("event log last written %d minute(s) ago, %d plain event(s) ignored, tracee program %s" % (age, plain, installed))
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # file, advisory and model text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    vwp.main("tracee", self_test, scan)

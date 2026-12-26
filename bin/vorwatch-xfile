@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""vorwatch-xfile: cross-file data-flow cases that vorwatch-taint and vorwatch-jsflow miss. Alert only, no network.
+Project files are parsed, never imported or run.
+
+  vorwatch-xfile FOLDER [...] [--seconds N]
+
+Python: star re-exports, src/ and lib/ layouts, module-level function aliases.
+JavaScript/TypeScript: request values returned by a helper in another file, and calls through imports.
+Output: FIND / ERR / OK lines like vorwatch-taint. Exit 0 clean, 1 findings, 2 incomplete (a limit was reached).
+"""
+import ast
+import importlib.machinery
+import importlib.util
+import os
+import re
+import sys
+import time
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.realpath(__file__))
+ROOTS = ("src", "lib")
+STAR_DEPTH = 4
+
+
+def load(name):
+    """a private copy of a helper beside this file, so patching it touches nothing else"""
+    loader = importlib.machinery.SourceFileLoader("xfile_" + name.replace("-", "_"), os.path.join(HERE, name))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(mod)
+    return mod
+
+
+# ---------------------------------------------------------------- Python
+
+def python_project(taint):
+    class Wide(taint.Project):
+        def module(self, path):
+            new = path not in self.cache
+            mod = super().module(path)
+            if mod and new:
+                for n in mod.tree.body:                  # f = lib.run
+                    if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
+                        parts, v = [], n.value
+                        while isinstance(v, ast.Attribute):
+                            parts.insert(0, v.attr)
+                            v = v.value
+                        if isinstance(v, ast.Name) and (v.id in mod.aliases or v.id in mod.imports):
+                            mod.aliases.setdefault(n.targets[0].id, ".".join([mod.aliases.get(v.id, v.id)] + parts))
+            return mod
+
+        def _locate(self, name, importer):
+            found = super()._locate(name, importer)
+            if found or name.startswith("@"):
+                return found
+            for top in ROOTS:
+                folder = os.path.join(self.root, top)
+                if os.path.isdir(folder):
+                    found = super()._locate(name, os.path.join(folder, "_"))
+                    if found:
+                        return found
+            return None
+
+        def symbol(self, name, importer, seen=0):
+            out = super().symbol(name, importer, seen)
+            if out or seen >= STAR_DEPTH:
+                return out
+            found = self.locate(name, importer)
+            if not found or not found[1]:
+                return None
+            mod, rest = found
+            for n in mod.tree.body:                      # from x import *
+                if isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names):
+                    if n.level:
+                        parts = os.path.abspath(mod.path).split(os.sep)
+                        base = "@" + os.sep.join(parts[:-n.level]) + "@" + (n.module + "." if n.module else "")
+                    else:
+                        base = (n.module or "") + "."
+                    out = self.symbol(base + ".".join(rest), mod.path, seen + 1)
+                    if out:
+                        return out
+            return None
+
+    return Wide
+
+
+def scan_python(root, deadline, problems, stats):
+    taint = load("vorwatch-taint")
+    taint.Project = python_project(taint)
+    found = taint.scan_python(taint.load_coderules(), root, deadline, problems, stats)
+    return [(p, line, rule, chain) for p, line, rule, chain in found if any(c != p for c, _ in chain)]
+
+
+# ---------------------------------------------------------------- JavaScript and TypeScript
+
+def scan_js(root, deadline, problems, stats):
+    taint, js = load("vorwatch-taint"), load("vorwatch-jsflow")
+    limits = set()
+
+    class Linked(js.Linked):
+        def flow(self, path):
+            out = super().flow(path)
+            if out is None:
+                limits.add("an imported file was not read (size, parse or %d file limit)" % js.MAX_LINKED)
+            return out
+
+    class Wide(js.Flow):
+        helped = False
+
+        def run_imported(self, far, args):
+            other, f = far
+            if self.linked.depth >= js.MAX_LINK_DEPTH:
+                limits.add("calls followed %d files deep only" % js.MAX_LINK_DEPTH)
+            out = super().run_imported(far, args)
+            names = {n for p in f.params for n in p[0]}
+            if out.level == js.REMOTE or not names & set(js.REQ_NAMES) or self.linked.depth >= js.MAX_LINK_DEPTH:
+                return out
+            # a helper handed the request object: what it returns is request input
+            kept = other.hits, other.memo, other.depth
+            other.hits, other.memo, other.depth = {}, {}, 0
+            self.linked.depth += 1
+            try:
+                got = other.body(f.start, f.end, other.open(f, {}), f)
+            finally:
+                self.linked.depth -= 1
+                other.hits, other.memo, other.depth = kept
+            if got.level != js.REMOTE:
+                return out
+            self.helped = True
+            return got
+
+    js.Flow = Wide
+    done = 0
+    paths = list(taint.walk(root, js.EXTS))
+    for path in paths:
+        if done >= taint.MAX_FILES or time.time() > deadline:
+            problems.append("script files: %d of %d skipped at the time or file limit" % (len(paths) - done, len(paths)))
+            break
+        done += 1
+        path = os.path.abspath(path)
+        try:
+            text = taint.read(path)
+        except (OSError, ValueError) as e:
+            problems.append("%s: not read (%s)" % (path, e))
+            continue
+        stats["js"] += 1
+        if not js.IMPORT.search(text) or not js.worth_reading(path, text):
+            continue
+        linked = Linked(path, root)
+        try:
+            flow = Wide(text, path, linked)
+            try:
+                flow.analyse()
+            except (js.Spent, RecursionError):
+                limits.add("a file was only partly followed (step limit)")
+        except (js.Spent, RecursionError):
+            problems.append("%s: not analysed (step limit)" % path)
+            continue
+        for (rule, where, line), detail in linked.found.items():
+            yield where, line, rule, ((path, 0),)
+        if flow.helped:
+            for (rule, line), detail in flow.hits.items():
+                if not detail.endswith("?"):
+                    yield path, line, rule, ((path, 0),)
+    problems.extend("script files: " + x for x in sorted(limits))
+
+
+# ---------------------------------------------------------------- report
+
+def scan(root, seconds=120):
+    """(findings [(sink path, line, rule, chain)], problems, stats)"""
+    root, problems, stats = os.path.abspath(root), [], {"py": 0, "js": 0}
+    deadline = time.time() + seconds
+    found = scan_python(root, deadline, problems, stats)
+    found += list(scan_js(root, deadline, problems, stats))
+    once = {}
+    for p, line, rule, chain in found:
+        once.setdefault((p, line, rule), chain)
+    return sorted(k + (v,) for k, v in once.items()), problems, stats
+
+
+def main(argv):
+    seconds, folders, it = 120.0, [], iter(argv)
+    for a in it:
+        value = next(it, "") if a == "--seconds" else None
+        if value is not None and re.fullmatch(r"\d+(\.\d+)?", value):
+            seconds = float(value)
+        elif a.startswith("-"):
+            sys.stderr.write(__doc__)
+            return 2
+        else:
+            folders.append(a)
+    if not folders:
+        sys.stderr.write(__doc__)
+        return 2
+    taint = load("vorwatch-taint")
+    clip = lambda s: re.sub(r"[\x00-\x1f]", " ", s)
+    total, bad, end = 0, False, time.time() + seconds
+    for folder in folders:
+        if not os.path.isdir(folder):
+            print("ERR\txfile\t" + clip("%s is not a folder" % folder))
+            bad = True
+            continue
+        found, problems, stats = scan(folder, max(end - time.time(), 0))
+        rel = lambda p: os.path.relpath(p, os.path.abspath(folder)).replace("\\", "/")
+        for path, line, rule, chain in found:
+            sev, what = taint.TAINT.get(rule, ("MEDIUM", "input reaches a risky call (%s)" % rule))
+            route = " <- ".join("%s:%d" % (rel(p), n) if n else rel(p) for p, n in reversed(chain))
+            print("\t".join(("FIND", "taint", sev, clip("%s:%d" % (path, line)), what, clip("across files: " + route),
+                             taint.FIX.get(rule, "validate the value first"))))
+        total += len(found)
+        for p in problems[:20]:
+            print("ERR\txfile\t" + clip(p))
+        bad = bad or bool(problems)
+        print("OK\txfile\t" + clip("%d Python and %d script files read in %s" % (stats["py"], stats["js"], folder)))
+    return 2 if bad else 1 if total else 0
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

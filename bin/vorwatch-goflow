@@ -1,0 +1,382 @@
+#!/usr/bin/env python3
+"""vorwatch-goflow: follows values through Go code (net/http, gin, echo, chi, gorilla), with vorwatch-flowcore."""
+import importlib.machinery
+import importlib.util
+import os
+import re
+import sys
+
+sys.dont_write_bytecode = True
+_l = importlib.machinery.SourceFileLoader("flowcore", os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-flowcore"))
+fc = importlib.util.module_from_spec(importlib.util.spec_from_loader("flowcore", _l))
+_l.exec_module(fc)
+
+COVERS = fc.RULES
+INFO = fc.INFO
+
+REQUEST = (r"(?:URL\b|FormValue\(|PostFormValue\(|Form\b|PostForm\b|Header\.Get\(|PathValue\(|Cookie\(|Cookies\(|Body\b|RequestURI\b|"
+           r"Referer\(|UserAgent\(|MultipartReader\(|FormFile\(|Host\b)")
+FRAMEWORK = (r"(?:Query|Param|PostForm|DefaultQuery|DefaultPostForm|QueryParam|FormValue|QueryArray|PostFormArray|GetQuery|GetPostForm|"
+             r"GetHeader|Cookie|FormFile|GetRawData)\(")
+SOURCE = (r"\b(?:r|req|request|%s)\." + REQUEST + r"|\b(?:%s)\." + FRAMEWORK + r"|\b(?:%s)\.(?:Request)\b|"
+          r"\bmux\.Vars\(|\bchi\.URLParam\(|\bps\.ByName\(")
+
+ALL = fc.RULES
+KEYWORDS = frozenset("""break case chan const continue default defer else fallthrough for func go goto if import
+interface map package range return select struct switch type var nil true false iota string int int8 int16 int32 int64
+uint uint8 uint16 uint32 uint64 byte rune bool float32 float64 error any append len cap make new panic recover print
+println delete close copy""".split())
+
+
+WRITTEN = re.compile(r"(?<![\w)\]])(?P<on>[\w)\]]*)\.(?P<f>[a-z]\w*)(?P<i>\[[^\]\n]*\])?\s*(?P<op>\+?=)(?!=)\s*|(?<![\w.])(?P<k>[a-z]\w*):(?!=)[ \t]*(?=\S)|&\w+\.(?P<p>[a-z]\w*)")
+OWN_FIELD = re.compile(r"\.([a-z]\w*)\b(?!\s*[.(\[])")
+NUMBERS = re.compile(r"\b(?:strconv\.(?:Itoa|Format(?:Int|Uint|Float|Bool))|len|cap|pq\.Quote(?:Identifier|Literal))\(")
+SPRINTF = re.compile(r"\bfmt\.Sprintf\(\s*(?:\"((?:[^\"\\\n]|\\.)*)\"|`([^`]*)`)\s*[,)]")
+
+
+def fixed_text(code, field):
+    """the expression is made of written-out text, numbers and the field itself, so nothing from outside is in it"""
+    code = code.strip().rstrip(",")
+    for _ in range(20):         # calls whose result is a number or a quoted name, the innermost text included
+        masked = fc.mask(code, "go")
+        m = NUMBERS.search(masked)
+        if not m:
+            m = next((x for x in SPRINTF.finditer(code) if masked[x.start()] == code[x.start()] and
+                      not re.search(r"%(?:\[\d+\])?[^d%\[]", (x.group(1) or x.group(2) or "").replace("%%", ""))), None)
+        if not m:
+            break
+        at = masked.index("(", m.start())
+        code = code[:m.start()] + "0" + code[fc.closing(masked, at) + 1:]
+    masked = re.sub(r"\"[^\"]*\"|`[^`]*`|'[^']*'", "0", fc.mask(code, "go"))
+    masked = re.sub(r"\bappend\(|\bmake\(|\[\]string\b|\b(?:nil|true|false)\b|\b\w+\.%s\b" % re.escape(field), " ", masked)
+    return not re.search(r"[A-Za-z_]", masked)
+
+
+def own_fields(folder, text):
+    """{(type, field)}: fields no other package can reach (lower case) that the package itself only ever gives fixed text or numbers:
+    conditions = append(conditions, "user_id = $" + strconv.Itoa(n))"""
+    texts = [text]
+    try:
+        for name in sorted(os.listdir(folder)) if folder else ():
+            path = os.path.join(folder, name)
+            if name.endswith(".go") and not name.endswith("_test.go") and os.path.isfile(path) and not os.path.islink(path):
+                if len(texts) > 400 or os.path.getsize(path) > fc.MAX_TEXT:
+                    return frozenset()          # not all of the package was read, so nothing is known
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    texts.append(f.read())
+    except OSError:
+        return frozenset()
+    declared, good, bad, by_place = set(), set(), set(), set()
+    for one in dict.fromkeys(texts):
+        code = fc.uncomment(one, LANG)
+        masked = fc.mask(code, "go")
+        for kind, body in re.findall(r"\btype\s+(\w+)\s+struct\s*\{([^{}]*)\}", masked):
+            declared |= {(kind, f) for f in re.findall(r"(?m)^[ \t]*([a-z]\w*)[ \t]+(?:\[\])?string\b", body)}
+        # T{a, b}: the fields are given by position, so which one gets what is not read
+        by_place |= set(re.findall(r"\b([A-Za-z]\w*)\{\s*(?![\w.]+\s*:(?!=)|\})[^\s}]", masked))
+        heads = [(m.start(), m.group(1), m.group(2)) for m in re.finditer(r"(?m)^func\b(?:\s*\(\s*(\w+)\s+\*?(\w+))?", masked)]
+        opened, upto, at_head = [], 0, -1
+        for m in WRITTEN.finditer(masked):
+            field = m.group("f") or m.group("k") or m.group("p")
+            for b in re.finditer(r"[{}]", masked[upto:m.start()]):
+                if b.group() == "{":
+                    name = re.search(r"(\w+)$", masked[max(0, upto + b.start() - 80):upto + b.start()])
+                    opened.append(name.group(1) if name else "*")
+                elif opened:
+                    opened.pop()
+            upto = m.start()
+            while at_head + 1 < len(heads) and heads[at_head + 1][0] <= m.start():
+                at_head += 1
+            # the type written to: that of the literal around "field:", or of the receiver in "receiver.field ="
+            kind = "*"
+            if m.group("k"):
+                kind = opened[-1] if opened else "*"
+            elif m.group("f") and at_head >= 0 and m.group("on") == heads[at_head][1]:
+                kind = heads[at_head][2]
+            field = (kind, field)
+            if m.group("p") or m.group("i"):
+                bad.add(field)                  # its address is handed out, or one element is set
+                continue
+            depth, end = 0, m.end()
+            while end < len(masked) and not (depth == 0 and masked[end] in "\n,;}") or \
+                    end < len(masked) and masked[end] == "\n" and masked[m.end():end].rstrip()[-1:] == "+":
+                depth += {"(": 1, "[": 1, "{": 1, ")": -1, "]": -1, "}": -1}.get(masked[end], 0)
+                end += 1
+                if end - m.end() > 4000:        # far longer than any clause: an unclosed bracket, not read to its end again and again
+                    return frozenset()
+            (good if fixed_text(code[m.end():end], field[1]) else bad).add(field)
+        # x.a, x.b = f(): what each one gets is not read
+        for names in re.findall(r"(?m)^[ \t]*((?:[\w.\[\]]+[ \t]*,[ \t]*)+[\w.\[\]]+)[ \t]*=(?!=)", masked):
+            bad |= {("*", f) for f in re.findall(r"\.([a-z]\w*)", names)}
+    return frozenset(x for x in declared & good if x not in bad and ("*", x[1]) not in bad and x[0] not in by_place)
+
+
+class Go(fc.Lang):
+    name = "go"
+    keywords = KEYWORDS
+    packages = frozenset()
+    outer_maps = True
+    fixed_fields, receivers = frozenset(), {}
+    extensions = (".go",)
+    defines = re.compile(r"(?m)^func\s*(?:\([^)\n]*\)\s*)?(\w+)")
+    variable = re.compile(r"(?<![\w.])[A-Za-z_]\w*\b(?!\s*(?:\(|\{|:(?!=)))")
+    concat = re.compile(r"\+|\bSprint(?:f|ln)?\b|\bJoin\(|\bReplace(?:All)?\(")
+    # a composite literal that opens a line (Q{, []Q{) goes on over the lines of its fields
+    continues = re.compile(r"(?:\.|\+|,|&&|\|\||(?<![:=<>!+])=|:=|\+=|(?:\b[A-Z]\w*|\])\w*\{)$")
+    leads = re.compile(r"\.[A-Za-z]|\+(?!\+)")
+    cleaners = (
+        (re.compile(r"\b(?:strconv\.(?:Atoi|Parse\w+|Itoa|Format(?:Int|Uint|Float|Bool))|uuid\.(?:Parse|MustParse)|len|cap|"
+                    r"int|int32|int64|uint|uint32|uint64)\("), ALL),
+        (re.compile(r"\b(?:filepath\.Base|path\.Base)\("), frozenset(("file", "include"))),
+        (re.compile(r"\b(?:html\.EscapeString|template\.HTMLEscapeString|template\.JSEscapeString|bluemonday\.\w+)\("), frozenset(("xss",))),
+        (re.compile(r"\burl\.(?:QueryEscape|PathEscape)\("), frozenset(("redirect", "ssrf", "xss", "file"))),
+        # data encoded as JSON, XML, YAML or a binary format is not markup a browser runs (the response type says so)
+        (re.compile(r"\b(?:json|xml|yaml|toml|proto|protojson|msgpack|bson|cbor)\.(?:API\.)?Marshal(?:Indent)?\("), frozenset(("xss",))),
+        (re.compile(r"\b(?:pq\.QuoteIdentifier|pq\.QuoteLiteral)\("), frozenset(("sql",))),
+    )
+
+    def prepare(self, reader, text):
+        self_imports = set()
+        for block in re.findall(r"(?ms)^import\s*\((.*?)^\)", text) + re.findall(r"(?m)^import\s+(.*)$", text):
+            for alias, path in re.findall(r"(?m)^\s*(\w+)?\s*\"([^\"]+)\"", block):
+                parts = [p for p in path.split("/") if not re.match(r"v\d+$", p)]
+                self_imports.add(alias or re.split(r"[.-]", parts[-1])[0])
+        reader.lang.packages = self_imports | {"http", "fmt", "os", "exec", "strings", "filepath", "path", "url", "html", "template",
+                                          "context", "strconv", "io", "ioutil", "log", "time", "errors", "bytes", "sql"}
+        literal = r"""[`"]\^[^`"\n]*\$[`"]"""
+        anchored = "|".join(sorted(set(re.findall(r"\b(\w+)\s*:?=\s*regexp\.MustCompile\(\s*" + literal + r"\s*\)", text)))) or "(?!x)x"
+        reader.lang.guards = (
+            (re.compile(r"(?:\b(?:%s)|regexp\.MustCompile\(\s*%s\s*\))\.MatchString\(\s*(?P<x>\w+)\s*\)" % (anchored, literal)), ALL),
+            (re.compile(r"\bslices\.Contains\([\w.]+\s*,\s*(?P<x>\w+)\s*\)"), ALL),
+            (re.compile(r"_\s*,\s*(?P<ok>\w+)\s*:?=\s*[\w.]+\[(?P<x>\w+)\]"), ALL),
+            (re.compile(r"\b\w*(?:[Aa]llow|[Vv]alid|[Ww]hitelist|[Pp]ermitted)\w*\[(?P<x>\w+)\]"), ALL),
+            (re.compile(r"\bstrings\.HasPrefix\(\s*(?P<x>\w+)\s*,"), frozenset(("file", "include"))),
+        )
+        scrubbers = "|".join(sorted(set(re.findall(
+            r"\b(\w+)\s*:?=\s*regexp\.MustCompile\(\s*[`\"]\[\^(?:a-z|A-Z|0-9|\\w|\\d|_|\\-|-)+\]\+?[`\"]", text)))) or "(?!x)x"
+        reader.lang.scrub = re.compile(r"\b(?:%s)\.ReplaceAllString\([^()]*(?:\([^()]*\))?[^()]*,\s*\"\"\s*\)" % scrubbers)
+        reader.writers, reader.zip = {"w", "rw"}, bool(re.search(r"\b(?:archive/zip|archive/tar)\b|\b(?:zip|tar)\.\w+Reader\b|zip\.OpenReader", text))
+        requests = set(re.findall(r"\b(\w+)\s+\*http\.Request\b", text))
+        contexts = set(re.findall(r"\b(\w+)\s+(?:\*gin\.Context|echo\.Context|\*fiber\.Ctx)\b", text))
+        if re.search(r"gin-gonic|labstack/echo|gofiber/fiber", text):
+            contexts |= {"c", "ctx"}
+        req = "|".join(sorted(requests)) or "r"
+        ctx = "|".join(sorted(contexts)) or "(?!x)x"
+        reader.lang.source = re.compile(SOURCE % (req, ctx, ctx))
+        reader.writers |= set(re.findall(r"\b(\w+)\s+http\.ResponseWriter\b", text))
+        reader.lang.fixed_fields = frozenset()
+        if "strings.Join(" in text or "Sprintf(" in text or "+" in text:
+            folder = os.path.dirname(os.path.abspath(reader.path)) if reader.path else ""
+            kept = reader.project.__dict__.setdefault("go_fields", {})
+            if not folder or folder not in kept:
+                kept[folder] = own_fields(folder, text)
+            reader.lang.fixed_fields = kept[folder]
+        reader.lang.receivers = {}
+        for name, kind in re.findall(r"(?m)^func\s*\(\s*(\w+)\s+\*?(\w+)", text):
+            reader.lang.receivers.setdefault(name, set()).add(kind)
+
+    def quiet(self, rule, text, line):
+        return rule == "xss-maybe" and not_a_page(text, line)
+
+    def parameters(self, reader, code, masked):
+        m = re.match(r"func\s*(?:\([^)]*\)\s*)?(\w+)\s*(?:\[[^\]]*\])?\(", masked)
+        if not m:
+            return None
+        end = fc.closing(masked, m.end() - 1)
+        names = []
+        for part, _ in fc.split_args(code[m.end():end], masked[m.end():end]):
+            w = re.match(r"(\w+)\s*(.*)", part, re.S)
+            if w:
+                kind = w.group(2)
+                safe = re.match(r"(?:u?int\d*|bool|float\d*|context\.Context|\*?sql\.|\*?testing\.)", kind)
+                names.append((w.group(1), fc.FIXED_VALUE if safe else fc.UNKNOWN))
+        return m.group(1), names
+
+    def assignment(self, code, masked):
+        sent = re.match(r"\s*(?:case\s+)?([A-Za-z_]\w*)(?:\.\w+)*\s*<-\s*", masked)
+        if sent and sent.group(1) not in KEYWORDS:      # a value sent on a channel is kept with the channel
+            return [sent.group(1)], (code[sent.end():], masked[sent.end():]), True
+        m = re.match(r"\s*(?:(?:if|for|switch)\s+)?(?:(?:var|const)\s+)?([\w.]+(?:\s*,\s*[\w.]+)*)(\s+[\w.\[\]*]+)?\s*(:=|\+=|(?<![=!<>:])=(?!=))\s*", masked)
+        if not m or m.group(1) in KEYWORDS:
+            return None
+        names = [n.strip().split(".")[0] for n in m.group(1).split(",")]
+        names = [n for n in names if n not in ("_", "err", "ok")]
+        rest, rmask = code[m.end():], masked[m.end():]
+        stop = re.search(r";|\s\{\s*$", rmask)
+        if stop:
+            rest, rmask = rest[:stop.start()], rmask[:stop.start()]
+        if masked.lstrip().startswith("const"):
+            rest = rmask = '""'
+        return names, (rest, rmask), m.group(3) == "+="
+
+    def names(self, masked):
+        out = []
+        for m in self.variable.finditer(masked):
+            name = m.group(0)
+            if name in self.packages and masked[m.end():m.end() + 1] == ".":
+                continue
+            own = OWN_FIELD.match(masked, m.end()) if name in self.receivers else None
+            if own and all((kind, own.group(1)) in self.fixed_fields for kind in self.receivers[name]):
+                continue
+            out.append(name)
+        return out
+
+    def creation(self, value):
+        m = re.match(r"\s*&?(?:\w+\.)?([A-Z]\w*)\{", value)
+        return (m.group(1), 0) if m else None
+
+    def container(self, masked):
+        return None
+
+    def extra(self, reader, unit, line, indent, code, masked):
+        # a body decoded into a variable fills it
+        for m in re.finditer(r"(?:\.Decode|\b(?:ShouldBind\w*|BindJSON|Bind|BodyParser))\(\s*&(\w+)", masked):
+            unit.env[m.group(1)] = reader.value(unit, code[:m.start()], masked[:m.start()]) if ".Decode" in m.group(0) else fc.USER
+        for m in re.finditer(r"\bjson\.Unmarshal\(\s*(\w+)\s*,\s*&(\w+)", masked):
+            unit.env[m.group(2)] = reader.value(unit, m.group(1), m.group(1))
+        # text written into a builder or buffer
+        m = re.match(r"\s*(\w+)\.Write(?:String)?\(", masked)
+        if m and m.group(1) not in reader.writers and m.group(1) not in self.packages:
+            end = fc.closing(masked, m.end() - 1)
+            joined = unit.env.get(m.group(1), fc.FIXED_VALUE) | reader.value(unit, code[m.end():end], masked[m.end():end])
+            unit.env[m.group(1)] = joined | fc.Value(built=joined.dyn)
+        # fmt.Fprint* into a builder or buffer writes its arguments into it, like WriteString does
+        for m in re.finditer(r"\bfmt\.Fprint(?:f|ln)?\(\s*&?(\w+)\s*,", masked):
+            name = m.group(1)
+            if name in reader.writers or name in self.packages:
+                continue
+            end = fc.closing(masked, masked.index("(", m.start()))
+            joined = unit.env.get(name, fc.FIXED_VALUE) | reader.value(unit, code[m.end():end], masked[m.end():end])
+            unit.env[name] = joined | fc.Value(built=joined.dyn)
+        # a value stored under a key or index is kept with the whole map or slice
+        m = re.match(r"\s*([A-Za-z_]\w*)\[[^\[\]]*\]\s*\+?=(?!=)\s*", masked)
+        if m:
+            got = reader.value(unit, code[m.end():], masked[m.end():])
+            if got != fc.FIXED_VALUE:
+                unit.tables.discard(m.group(1))     # no longer only the program's own values
+            unit.env[m.group(1)] = unit.env.get(m.group(1), fc.FIXED_VALUE) | got
+        # query and form values copied into a map or slice keep where they came from
+        m = re.match(r"\s*(\w+)\s*,\s*(?:\w+)\s*(?::=|=)\s*(\w+)\[", masked)
+        if m and m.group(2) in unit.env:
+            unit.env[m.group(1)] = unit.env[m.group(2)]
+        # a bare return hands back the named results of the function, with what they hold at that point
+        if re.match(r"\s*return\s*$", masked) and unit.body:
+            head = unit.body[0][3]
+            m = re.match(r"func\s*(?:\([^)]*\)\s*)?\w+\s*(?:\[[^\[\]]*\])?\(", head)
+            res = re.match(r"\s*\(([^()]*)\)", head[fc.closing(head, m.end() - 1) + 1:]) if m else None
+            if res:
+                for name in re.findall(r"(?:^|,)\s*([A-Za-z_]\w*)\s+[^,]+", res.group(1)):
+                    if name != "_":
+                        unit.returns = unit.returns | unit.env.get(name, fc.FIXED_VALUE)
+        # archive entry names joined to a folder with no check that the result stays inside it
+        if reader.zip:
+            for m in re.finditer(r"\bfilepath\.Join\([^()]*?\b\w+\.(?:Name|Linkname)\b", masked):
+                body = "\n".join(s[3] for s in unit.body)
+                if not re.search(r"\b(?:HasPrefix|filepath\.Rel|filepath\.IsLocal|IsLocal|SecureJoin)\(|\.Contains\(", body):
+                    reader.found.add(("file", line + masked.count("\n", 0, m.start())))
+
+
+LANG = Go()
+
+
+def _query(reader, unit, code, masked, m):
+    if re.search(r"(?i)(?:ssh|shell|cmd|command)\w*$", masked[:m.start()]):
+        return []                # a command runner, not a database
+    parts = fc._args(code, masked, m, bare=False)
+    if m.group(0).lstrip(". ").startswith("Group") and (len(parts) > 1 or parts and re.search(r"[\"`]/|/[\"`]", parts[0][0])):
+        return []                # a group of web routes, not GROUP BY
+    if parts and re.match(r"(?:ctx\b|context\.|\w+\.Context\(\)|\w*[Cc]tx\b|c\b$)", parts[0][1]):
+        parts = parts[1:]
+    return parts[:1]
+
+
+def _program(reader, unit, code, masked, m):
+    parts = fc._args(code, masked, m, bare=False)
+    if "CommandContext" in m.group(0):
+        parts = parts[1:]
+    if parts and re.match(r"\"(?:/(?:usr/)?bin/)?(?:ba|z)?sh\"|\"cmd(?:\.exe)?\"|\"powershell", parts[0][0]):
+        return parts[1:]
+    return parts[:1]
+
+
+def _page(reader, unit, code, masked, m):
+    parts = fc._args(code, masked, m, bare=False)
+    writer = m.group("w") if "w" in m.re.groupindex else None
+    if writer is not None:
+        return parts if writer in reader.writers else []
+    if not parts or parts[0][1] not in reader.writers:
+        return []
+    return parts[1:]
+
+
+Go.sinks = (
+    ("command", re.compile(r"\bexec\.Command(?:Context)?\("), _program, "audit"),
+    ("command", re.compile(r"\bsyscall\.(?:Exec|ForkExec)\("), fc.arg(0, 1), "audit"),
+    ("sql", re.compile(r"\.\s*(?:Query|QueryRow|Exec|Prepare|Raw|QueryEx|QueryRowEx|ExecEx)(?:Context)?\("), _query, "built"),
+    ("sql", re.compile(r"\.\s*(?:Where|Having|Order|Group|Select|Joins|ColumnExpr|WhereOr|OrderExpr|GroupExpr|Filter)\("), _query, "built"),
+    ("sql", re.compile(r"\bsqlx?\.(?:Select|Get|MustExec|NamedExec|Queryx|QueryRowx)\("), _query, "built"),
+    ("file", re.compile(r"\b(?:os\.(?:Open|OpenFile|ReadFile|WriteFile|Create|Remove|RemoveAll|ReadDir|Mkdir|MkdirAll|Rename|Truncate)|ioutil\.(?:ReadFile|WriteFile|ReadDir))\("), fc.arg(0), "user"),
+    ("file", re.compile(r"\bhttp\.ServeFile\("), fc.arg(2), "user"),
+    ("file", re.compile(r"\b\w+\.(?:File|FileAttachment)\("), fc.arg(0), "user"),
+    ("xss", re.compile(r"\btemplate\.(?:HTML|JS|URL|CSS|HTMLAttr|Srcset|JSStr)\("), fc.arg(0), "audit"),
+    ("xss", re.compile(r"\b(?:fmt\.Fprint(?:f|ln)?|io\.WriteString)\("), _page, "audit"),
+    ("xss", re.compile(r"(?<![\w.])(?P<w>\w+)\.Write(?:String)?\("), _page, "audit"),
+    ("code", re.compile(r"\btemplate\.New\([^()\n]*\)(?:\.Funcs\([^()\n]*\))?\.Parse\("), fc.arg(0), "user"),
+    ("redirect", re.compile(r"\bhttp\.Redirect\("), fc.arg(2), "user"),
+    ("redirect", re.compile(r"(?<![\w.])(?:c|ctx)\.Redirect\("), fc.arg(1), "user"),
+    ("ssrf", re.compile(r"\b(?:http|client|httpClient|DefaultClient)\.(?:Get|Post|Head|PostForm)\("), fc.arg(0), "user"),
+    ("ssrf", re.compile(r"\bhttp\.NewRequest\("), fc.arg(1), "user"),
+    ("ssrf", re.compile(r"\bhttp\.NewRequestWithContext\("), fc.arg(2), "user"),
+    ("ssrf", re.compile(r"\bnet\.(?:Dial|DialTimeout)\("), fc.arg(1), "user"),
+)
+
+
+HTTP_IMPORT = re.compile(r"\"(?:net/http|github\.com/(?:gin-gonic/gin|labstack/echo|gofiber/fiber|go-chi/chi|gorilla/mux|julienschmidt/httprouter)[^\"]*)\"")
+NOT_HTML = re.compile(r"\bjson\.Marshal(?:Indent)?\(|\bjson\w*ContentType\b|[\"'](?:application/(?:json|javascript|xml|octet-stream|x-)|text/plain)")
+
+
+HTML_TEXT = re.compile(r"[\"`]</?(?:a|p|b|i|br|div|span|html|body|head|h[1-6]|ul|ol|li|table|tr|td|img|pre|code|em|strong|script|input|form)\b[^\"`\n]*>?")
+
+
+def not_a_page(text, line):
+    """the write is in a program with no web server, or in a function that sends something other than HTML"""
+    if re.search(r"(?m)^package\s", text) and not HTTP_IMPORT.search(text) and not HTML_TEXT.search(text):
+        return True
+    lines = text.split("\n")
+    start = next((i for i in range(min(line, len(lines)) - 1, -1, -1) if lines[i].startswith("func")), 0)
+    end = next((i for i in range(line - 1, len(lines)) if lines[i].startswith("}")), len(lines))
+    body = "\n".join(lines[start:end + 1])
+    return bool(NOT_HTML.search("\n".join(lines[start:line]))) and "text/html" not in body
+
+
+class Flow(fc.Flow):
+    def __init__(self, project):
+        fc.Flow.__init__(self, project, LANG)
+
+
+Project = fc.Project
+
+
+def scan_text(text):
+    return fc.scan_text(text, LANG)
+
+
+_H = "func h(w http.ResponseWriter, r *http.Request) {\n"
+SAMPLES = (
+    ("sql", _H + "q := \"select \" + r.FormValue(\"a\")\ndb.Query(q)\n}", _H + "db.Query(\"select ?\", r.FormValue(\"a\"))\n}", "sql"),
+    ("command", _H + "exec.Command(\"sh\", \"-c\", r.URL.Query().Get(\"c\"))\n}", _H + "exec.Command(\"ping\", r.FormValue(\"h\"))\n}", "command"),
+    ("page", _H + "n := r.FormValue(\"n\")\nfmt.Fprintf(w, \"<b>%s\", n)\n}", _H + "n := html.EscapeString(r.FormValue(\"n\"))\nfmt.Fprintf(w, \"<b>%s\", n)\n}", "xss"),
+    ("gin", "import \"github.com/gin-gonic/gin\"\nfunc h(c *gin.Context) {\nopen(c.Param(\"f\"))\n}\nfunc open(p string) {\nos.Open(p)\n}",
+     "import \"github.com/gin-gonic/gin\"\nfunc h(c *gin.Context) {\nos.Open(filepath.Base(c.Param(\"f\")))\n}", "file"),
+)
+
+
+def self_test():
+    return fc.check(LANG, SAMPLES)
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # file, advisory and model text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(fc.main(sys.modules[__name__], ".go"))

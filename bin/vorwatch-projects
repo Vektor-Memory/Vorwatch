@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""vorwatch-projects: results, grade and merge gate for each project folder (monorepos included).
+
+  vorwatch projects            show each project folder
+  vorwatch projects record     save projects.json and add one trend point ('vorwatch check' does this)
+
+A project folder is the nearest folder above a finding that has a manifest (package.json, go.mod, ...) or .git.
+Grade and gate follow vorwatch-policy (VORWATCH_POLICY). It reads findings; it writes only its own two files.
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import sys
+import time
+
+sys.dont_write_bytecode = True
+
+
+def _load(name):
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), name)
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), path)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+policy = _load("vorwatch-policy")
+MARKERS = ("package.json", "requirements.txt", "pyproject.toml", "setup.py", "Pipfile", "composer.json", "Gemfile",
+           "go.mod", "Cargo.toml", "pom.xml", "build.gradle", ".git")
+RANKS = {"LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
+KEEP = 400   # trend points kept
+
+
+def project_of(path, stop="", cache=None):
+    """the nearest folder at or above path with a manifest; never above stop"""
+    d = path if os.path.isdir(path) else os.path.dirname(path)
+    start, seen = d, []
+    cache = {} if cache is None else cache
+    while d and d != os.path.dirname(d):
+        if d in cache:
+            found = cache[d]
+            break
+        seen.append(d)
+        if any(os.path.exists(os.path.join(d, m)) for m in MARKERS) or (stop and d == stop):
+            found = d
+            break
+        d = os.path.dirname(d)
+    else:
+        found, seen = start, [start]
+    for s in seen:
+        cache[s] = found
+    return found
+
+
+def summarise(entries, gate, not_run):
+    """one project's row. entries: {sev, ignored, ranked}"""
+    open_now = [e for e in entries if not e["ignored"]]
+    letter, why = policy.grade(entries, not_run)
+    bad = policy.breaches(gate, entries)
+    return {"critical": sum(e["sev"] == "CRITICAL" for e in open_now), "high": sum(e["sev"] == "HIGH" for e in open_now),
+            "medium": sum(e["sev"] == "MEDIUM" for e in open_now), "low": sum(e["sev"] == "LOW" for e in open_now),
+            "grade": letter or "", "grade_why": why, "gate": "failed" if bad else "not complete" if not_run else "passed",
+            "gate_why": "; ".join(bad) or not_run}
+
+
+def by_project(entries, gate, not_run, folder=""):
+    """for vorwatch ci: rows for each project folder under the scanned folder"""
+    root, groups, cache = os.path.abspath(folder or "."), {}, {}
+    for e in entries:
+        found = project_of(os.path.join(root, e["path"]), root, cache)
+        groups.setdefault(os.path.relpath(found, root).replace(os.sep, "/"), []).append(e)
+    return [dict(summarise(got, gate, not_run), folder=name) for name, got in sorted(groups.items())]
+
+
+def table(rows):
+    return ["project %s: grade %s, gate %s (%d critical, %d high, %d medium, %d low)"
+            % (r["folder"], r["grade"] or "none", r["gate"], r["critical"], r["high"], r["medium"], r["low"]) for r in rows]
+
+
+def owner_gate():
+    """(gate, problem) from VORWATCH_POLICY, else the default: fail on high"""
+    path, owner, problem = os.environ.get("VORWATCH_POLICY"), None, ""
+    if path:
+        owner, problem = policy.read(path)
+    return policy.base_gate(owner or None, "HIGH", False, RANKS, False), problem or ""
+
+
+def collect():
+    rv = _load("vorwatch-review")
+    paths, finds, problems = rv.load_findings([])
+    if rv.vwg.own_results(paths, rv.state_dir()):
+        problems = problems + rv.vwg.state_gaps(rv.state_dir())
+    finds, _ = rv.set_aside(finds, problems)
+    if not rv.vwg.show_extra():
+        finds = [f for f in finds if not rv.vwg.is_extra(f)]
+    try:
+        with open(os.path.join(rv.state_dir(), "kev-cache.txt"), encoding="utf-8", errors="replace") as f:
+            kev = set(re.findall(r"CVE-\d{4}-\d{4,}", f.read()))
+    except OSError:
+        kev = set()
+    gate, problem = owner_gate()
+    not_run = problem or ("%d check(s) did not run" % len(problems) if problems else "")
+    groups, cache = {}, {}
+    for f in finds:
+        ids = set(re.findall(r"CVE-\d{4}-\d{4,}", "%s %s" % (f["what"], " ".join(f.get("ids") or []))))
+        e = {"sev": f["sev"], "ignored": False, "ranked": "known exploited" if ids & kev else ""}
+        groups.setdefault(project_of(f["path"], "", cache), []).append(e)
+    rows = [dict(summarise(got, gate, not_run), folder=rv.plain(name, 400)) for name, got in sorted(groups.items())]
+    return rv, {"time": int(time.time()), "gate": policy.describe(gate), "grade_rule": policy.GRADE_RULE, "projects": rows}
+
+
+def write(path, text):
+    tmp = path + ".new"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def record(state, data, every=6 * 3600):
+    """projects.json is the latest; a trend point is added when counts change, or after six hours"""
+    os.makedirs(state, exist_ok=True)
+    write(os.path.join(state, "projects.json"), json.dumps(data, indent=1))
+    path = os.path.join(state, "projects-history.jsonl")
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = [x for x in f.read().split("\n") if x.strip()]
+    except FileNotFoundError:
+        lines = []
+    point = {"time": data["time"], "projects": {r["folder"]: [r["critical"], r["high"], r["medium"], r["low"]]
+                                                 for r in data["projects"]}}
+    try:
+        last = json.loads(lines[-1])
+        if last["projects"] == point["projects"] and point["time"] - last["time"] < every:
+            return False
+    except (IndexError, ValueError, KeyError, TypeError):
+        pass
+    write(path, "\n".join((lines + [json.dumps(point, separators=(",", ":"))])[-KEEP:]) + "\n")
+    return True
+
+
+def main(argv):
+    if argv not in ([], ["record"]):
+        sys.stderr.write(__doc__)
+        return 2
+    try:
+        rv, data = collect()
+        if argv:
+            record(rv.state_dir(), data)
+            return 0
+    except (OSError, ValueError, KeyError) as e:
+        sys.stderr.write("vorwatch: project results could not be worked out: %s\n" % str(e)[:200])
+        return 1
+    print("\n".join(table(data["projects"])) or "no open findings in any project folder")
+    print("gate: %s" % data["gate"])
+    return 0
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

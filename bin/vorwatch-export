@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""vorwatch-export: alerts and findings as JSON lines or syslog, for a SIEM.
+
+  vorwatch-export json   [FILE...]    print one JSON object per line
+  vorwatch-export syslog [FILE...]    send as RFC 5424 to VORWATCH_SYSLOG_ADDR
+
+FILE is alerts.log or the output of a check (FIND lines); without FILE, standard input.
+--plain-alerts: input is bare alert text, one per line (what the engine holds during a run).
+VORWATCH_SYSLOG_ADDR: unix:/dev/log (default), udp://host:514, tcp://host:601 or tls://host:6514.
+An address on another machine needs: vorwatch-cloud on syslog. udp and tcp are not encrypted.
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import socket
+import ssl
+import sys
+import time
+import urllib.parse
+
+sys.dont_write_bytecode = True
+_l = importlib.machinery.SourceFileLoader("vwc", os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-cloud"))
+vwc = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwc", _l))
+_l.exec_module(vwc)
+
+PRIORITY = {"HIGH": 2, "MEDIUM": 4, "LOW": 5, "ALERT": 4, "ERROR": 3}   # syslog severity
+FACILITY = 13 * 8                                                       # log audit
+
+
+def clean(s):
+    return re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", " ", vwc.redact_secrets(str(s)))[:2000]
+
+
+def events(lines, plain):
+    host = socket.gethostname()
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    for line in lines:
+        line = line.rstrip("\r\n")
+        base = {"time": now, "host": host, "source": "vorwatch"}
+        cols = line.split("\t")
+        logged = re.match(r"^\[([^\]]*)\] ALERT: (.*)$", line)
+        if cols[0] == "FIND" and len(cols) >= 7:
+            base.update(kind="finding", severity=cols[2] if cols[2] in ("HIGH", "MEDIUM", "LOW") else "ERROR", check=clean(cols[1]),
+                        where=clean(cols[3]), message=clean(cols[4]), why=clean(cols[5]), fix=clean(cols[6]),
+                        tier="extra" if len(cols) > 7 and cols[7].startswith("extra tier") else "default")
+        elif cols[0] == "ERR" and len(cols) >= 3:
+            base.update(kind="check-error", severity="ERROR", check=clean(cols[1]), message=clean(cols[2]))
+        elif logged:
+            base.update(kind="alert", severity="ALERT", logged=clean(logged.group(1)), message=clean(logged.group(2)))
+        elif plain and line.strip():
+            base.update(kind="alert", severity="ALERT", message=clean(line))
+        else:
+            continue
+        yield base
+
+
+def frame(event):
+    data = json.dumps(event, ensure_ascii=True)
+    host = re.sub(r"[^!-~]", "", event["host"])[:255] or "-"
+    return ("<%d>1 %s %s vorwatch - %s - %s" % (FACILITY + PRIORITY[event["severity"]], event["time"], host,
+                                                 event["kind"], data)).encode("ascii", "replace")
+
+
+def send(items):
+    addr = os.environ.get("VORWATCH_SYSLOG_ADDR") or "unix:/dev/log"
+    if addr.startswith("unix:"):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.connect(addr[5:])
+            for e in items:
+                s.send(frame(e))
+        return
+    u = urllib.parse.urlsplit(addr)
+    if u.scheme not in ("udp", "tcp", "tls") or not u.hostname:
+        raise ValueError("VORWATCH_SYSLOG_ADDR must be unix:/path, udp://, tcp:// or tls://host:port")
+    port = u.port or {"udp": 514, "tcp": 601, "tls": 6514}[u.scheme]
+    if u.hostname not in vwc.LOOPBACK:
+        ok, why = vwc.allowed("syslog")
+        if not ok:
+            raise PermissionError(why)
+        vwc.record("syslog", u.hostname, "%d alert or finding record(s) over %s" % (len(items), u.scheme))
+    if u.scheme == "udp":
+        family, _, _, _, target = socket.getaddrinfo(u.hostname, port, type=socket.SOCK_DGRAM)[0]
+        with socket.socket(family, socket.SOCK_DGRAM) as s:
+            for e in items:
+                s.sendto(frame(e)[:8000], target)
+        return
+    with socket.create_connection((u.hostname, port), timeout=15) as raw:
+        s = raw
+        if u.scheme == "tls":
+            context = ssl.create_default_context()
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            s = context.wrap_socket(raw, server_hostname=u.hostname)
+        with s:
+            for e in items:
+                f = frame(e)
+                s.sendall(b"%d %s" % (len(f), f))   # RFC 6587 octet counting
+
+
+def main(argv):
+    plain = "--plain-alerts" in argv
+    argv = [a for a in argv if a != "--plain-alerts"]
+    if not argv or argv[0] not in ("json", "syslog"):
+        sys.stderr.write(__doc__)
+        return 2
+    try:
+        lines = []
+        for path in argv[1:]:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                lines += f.read().split("\n")
+        if len(argv) == 1:
+            lines = sys.stdin.buffer.read().decode("utf-8", "replace").split("\n")
+        items = list(events(lines, plain))
+        if not items and len(argv) > 1 and not any(l.startswith(("OK\t", "STAT\t")) for l in lines):
+            sys.stderr.write("vorwatch-export: the file holds no findings or alerts\n")
+            return 1
+        if argv[0] == "json":
+            for e in items:
+                print(json.dumps(e, ensure_ascii=True))
+        elif items:
+            try:
+                send(items)
+            except (OSError, ValueError) as e:
+                vwc.note("syslog", vwc.failure(e))
+                raise
+            vwc.note("syslog", None)
+    except (OSError, ValueError, AttributeError) as e:
+        sys.stderr.write("vorwatch-export: %s\n" % str(e)[:200])
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # file, advisory and model text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

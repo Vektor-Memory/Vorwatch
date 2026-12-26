@@ -1,0 +1,1933 @@
+#!/usr/bin/env python3
+"""vorwatch-coderules: a few code mistakes that are very likely real, in JavaScript/TypeScript and Python.
+Used by vorwatch-appscan. Other scanners are run by vorwatch-engines.
+
+Rules favour silence over noise: each one needs the mistake and the absence of the usual protection.
+"""
+import ast
+import ast
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import warnings
+import warnings
+
+SECRET_NAME = re.compile(r"(SECRET|TOKEN|PASSWORD|PASSWD|(^|_)KEY($|_)|APIKEY|CREDENTIAL)")
+AUTHISH = re.compile(r"(?i)auth|login|logged|session|\buser\b|\.user\b|current_user|token|secret|password|api[-_]?key|admin(?:only|_required|required)|"
+                     r"isadmin|is_admin|verify|protect|guard|passport|jwt|permission|restrict|allowlist|whitelist|\b40[13]\b|unauthori|forbidden|remoteaddr|remote_addr")
+SIGNED = re.compile(r"(?i)signature|constructevent|construct_event|hmac|verify|timingsafeequal|compare_digest|x-hub|svix|secret|token|authorization|auth")
+
+# ---------------------------------------------------------------- helpers
+
+JS_REQ = r"\b(?:req|request|ctx\.request|ctx)\.(?:query|body|params|headers|cookies)\b"
+PY_REQ = r"\brequest\.(?:args|form|json|values|data|headers|cookies|COOKIES|GET|POST|FILES|body|query_params|get_json)\b"
+
+
+def strip_comments(text, py):
+    if py:
+        return re.sub(r"(?m)^([ \t]*)#.*$", r"\1", text)
+    if re.search(r"(?m)^\s*/\*", text):
+        text = re.sub(r"(?sm)^[ \t]*/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), text)
+    return re.sub(r"(?m)^([ \t]*)//.*$", r"\1", text)
+
+
+def line_of(text, pos):
+    return text.count("\n", 0, pos) + 1
+
+
+def call_text(text, open_pos, limit=6000):
+    """the text between the ( at open_pos and its ), skipping strings and comments"""
+    depth, i, end = 0, open_pos, min(len(text), open_pos + limit)
+    while i < end:
+        c = text[i]
+        if c in "\"'`":
+            i += 1
+            while i < end and text[i] != c and (c == "`" or text[i] != "\n"):
+                i += 2 if text[i] == "\\" else 1
+        elif text.startswith("//", i):
+            while i < end and text[i] != "\n":
+                i += 1
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if not depth:
+                return text[open_pos + 1:i]
+        i += 1
+    return text[open_pos + 1:end]
+
+
+# ---------------------------------------------------------------- rule 1: secret compared with a possibly unset value
+
+JS_ENVREF = r"process\.env(?:\.([A-Za-z_]\w*)|\[\s*['\"]([A-Za-z_]\w*)['\"]\s*\])"
+PY_ENVREF = r"os\.(?:getenv|environ\.get)\(\s*['\"]([A-Za-z_]\w*)['\"]\s*\)"
+NOT_LITERAL = r"(?!=|\s*(?:['\"`\d]|undefined\b|null\b|None\b|true\b|false\b))"
+
+
+def env_compares(text, py):
+    """yield (name, line) where a secret is compared straight against the environment and no guard exists"""
+    if py:
+        forms = (r"(?:==|!=)\s*" + PY_ENVREF, PY_ENVREF + r"\s*(?:==|!=)" + NOT_LITERAL)
+    else:
+        forms = (r"(?:===|!==|==|!=)\s*" + JS_ENVREF + r"(?!\s*(?:\|\||\?\?|\w))", r"(?<!typeof )" + JS_ENVREF + r"\s*(?:===|!==|==|!=)" + NOT_LITERAL)
+    seen = set()
+    for rx in forms:
+        for m in re.finditer(rx, text):
+            name = next(g for g in m.groups() if g)
+            if name in seen or not SECRET_NAME.search(name):
+                continue
+            ref = (r"os\.(?:getenv|environ\.get)\(\s*['\"]%s['\"]\s*\)" % name) if py else \
+                  (r"process\.env(?:\.%s\b|\[\s*['\"]%s['\"]\s*\])" % (name, name))
+            not_ = r"\bnot\s+" if py else r"!\s*"
+            # a guard rejects the unset case somewhere in the file
+            if re.search(not_ + ref + r"|if\s*\(?\s*" + ref + r"\s*(?:\)|:|&&|\band\b)|" + ref + r"\s*&&", text):
+                continue
+            seen.add(name)
+            yield name, line_of(text, m.start())
+
+
+# ---------------------------------------------------------------- rule 2: request input in a shell command or script text
+
+NEUTRAL = re.compile(r"(?<![\w$])(?:parseInt|parseFloat|Number|encodeURIComponent|basename)\([^()]*(?:\([^()]*\))?[^()]*\)")
+
+
+def neutral(expr):
+    """JavaScript: blank the calls whose result cannot carry an attack"""
+    return NEUTRAL.sub("0", expr)
+
+
+def tainted_names(text, py):
+    req = PY_REQ if py else JS_REQ
+    names = set()
+    assign = r"(?m)^\s*([A-Za-z_]\w*)\s*=\s*([^\n]*)" if py else r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::\s*[^=;\n]{1,120}?)?=(?![=>])\s*([^\n;]*)"
+    for m in re.finditer(assign, text):
+        rhs = m.group(2)
+        if re.search(req, rhs if py else neutral(rhs)) and not re.match(r"\s*(?:Number|parseInt|parseFloat|Boolean|int|float|bool|shlex\.quote|Math\.)\b", rhs):
+            names.add(m.group(1))
+    if not py:
+        for m in re.finditer(r"\b(?:const|let|var)\s*\{([^{}]*)\}\s*(?::\s*[^=;\n]{1,160}?)?=\s*" + JS_REQ, text):
+            for part in m.group(1).split(","):
+                n = re.match(r"\s*(?:[\w$]+\s*:\s*)?([A-Za-z_$][\w$]*)", part)
+                if n:
+                    names.add(n.group(1))
+    # a value the code checks against a pattern or a fixed list is not reported
+    return {n for n in names if not re.search(r"\.test\(\s*%s\b|\b%s\.match\(|includes\(\s*%s\b|re\.(?:full)?match\([^)]*\b%s\b|\b%s\s+(?:not\s+)?in\s" % ((re.escape(n),) * 5), text)}
+
+
+def first_argument(args):
+    depth, quote = 0, ""
+    for i, c in enumerate(args):
+        if quote:
+            if c == quote and args[i - 1] != "\\":
+                quote = ""
+        elif c in "\"'`":
+            quote = c
+        elif c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+        elif c == "," and not depth:
+            return args[:i]
+    return args
+
+
+def uses_input(expr, names, py):
+    """request input is built into the text (not merely passed as a list item)"""
+    expr = re.sub(r"(?:shlex\.quote|parseInt|Number|int|float|encodeURIComponent)\([^()]*(?:\([^()]*\))?[^()]*\)", "0", expr)
+    req = PY_REQ if py else JS_REQ
+    names = "|".join(re.escape(n) for n in names)
+    value = "(?:%s%s)" % (req, "|\\b(?:%s)\\b" % names if names else "")
+    if py:
+        built = [r"\b[rb]?f['\"].*\{[^}]*" + value, r"['\"]\s*\+\s*" + value, value + r"[^,]*\+\s*['\"]", r"['\"]\s*%\s*\(?[^)]*" + value, r"\.format\([^)]*" + value]
+    else:
+        built = [r"\$\{[^}]*" + value, r"['\"`]\s*\+\s*" + value, value + r"[\w.\[\]'\"]*\s*\+\s*['\"`]"]
+    return bool(re.match(r"\s*" + value + r"[\w.\[\]'\"()]*\s*$", expr)) or any(re.search(b, expr) for b in built)
+
+
+def injections(text, py):
+    names = tainted_names(text, py)
+    if py:
+        sinks = r"\b(os\.system|os\.popen|subprocess\.(?:run|call|Popen|check_output|check_call|getoutput)|eval|exec)\("
+    else:
+        shells = "child_process" in text
+        sinks = r"(?<![\w.$])(eval|new Function%s)\(|\b((?:child_process|cp)\.exec(?:Sync)?)\(" % ("|exec|execSync|spawn|spawnSync|execFile|execFileSync" if shells else "")
+    spent = 0     # after 400,000 characters of arguments, read 300 per call: a file of "exec(exec(..." took minutes
+    for m in re.finditer(sinks, text):
+        sink = next(g for g in m.groups() if g)
+        args = call_text(text, m.end() - 1, 6000 if spent < 400000 else 300)
+        spent += len(args) + 1
+        # a shell started through an argument list (['sh', '-c', x]) runs x as a command line, so the whole list is the target
+        shell_argv = re.search(r"""[\[,]\s*['"](?:/bin/)?(?:sh|bash|zsh)['"]\s*,\s*['"]-c['"]|['"](?:/bin/)?(?:sh|bash|zsh)['"]\s*,\s*\[\s*['"]-c['"]""", args) is not None
+        if py and sink.startswith("subprocess.") and not sink.endswith("getoutput") and not shell_argv and not re.search(r"shell\s*=\s*True", args):
+            continue
+        if not py and (sink.startswith("spawn") or sink.startswith("execFile")) and not shell_argv and not re.search(r"shell\s*:\s*true", args):
+            continue
+        target = args if sink == "new Function" or shell_argv else first_argument(args)
+        if uses_input(target, names, py):
+            yield sink, line_of(text, m.start())
+
+
+# ---------------------------------------------------------------- rules 3 and 4: admin and webhook routes
+
+JS_ROUTE = re.compile(r"\b(?:app|router|server|fastify|api)\.(get|post|put|patch|delete|all)\(\s*(['\"`])(/[^'\"`]*)\2")
+PY_ROUTE = re.compile(r"(?m)^([ \t]*)@\w+\.(route|get|post|put|patch|delete)\(\s*['\"](/[^'\"]*)['\"]([^\n]*)\n")
+
+
+def py_handler(text, start):
+    """decorators around the route and the whole function body"""
+    lines = text[:start].rstrip("\n").split("\n")
+    above = []
+    for line in reversed(lines):
+        if not line.strip().startswith("@"):
+            break
+        above.append(line)
+    out, indent, started = [], None, False
+    for line in text[start:].split("\n")[1:]:
+        lead = len(line) - len(line.lstrip())
+        if not started:
+            out.append(line)
+            if re.match(r"\s*(async\s+)?def\s", line):
+                indent, started = lead, True
+        elif line.strip() and lead <= indent and not line.lstrip().startswith(")"):
+            break
+        else:
+            out.append(line)
+    return "\n".join(above + out)
+
+
+def routes(text, py):
+    """yield (method, path, code guarding and handling it, line, handler visible)"""
+    if py:
+        for m in PY_ROUTE.finditer(text):
+            code = py_handler(text, m.start()) + m.group(4)
+            yield m.group(2), m.group(3), re.sub(r"(?m)def\s+\w+", "def _", code), line_of(text, m.start()), True
+        return
+    for m in JS_ROUTE.finditer(text):
+        args = call_text(text, text.index("(", m.start()))
+        rest = args.split(m.group(3), 1)[-1][1:]
+        inline = bool(re.search(r"=>|\bfunction\b", rest))
+        yield m.group(1), m.group(3), rest, line_of(text, m.start()), inline
+
+
+def route_at(path, text, line):
+    """the route whose handler most likely holds this line, or None"""
+    best = None
+    for _, route, _, at, _ in routes(strip_comments(text, path.endswith(".py")), path.endswith(".py")):
+        if at <= line:
+            best = route
+    return best
+
+
+def guarded_globally(text, py):
+    """authentication applied to everything, in this file"""
+    if py:
+        return bool(re.search(r"before_request|before_first_request|AuthMiddleware|AuthenticationMiddleware|dependencies\s*=\s*\[", text))
+    return any(AUTHISH.search(m.group(1)) and not re.search(r"session\s*\(|cookie|passport\.(?:initialize|session)", m.group(1))
+               for m in re.finditer(r"\b(?:app|router|server)\.(?:use|addHook)\(([^\n]*)", text))
+
+
+def open_routes(text, py, app_guarded):
+    """yield ('admin'|'webhook', path, line)"""
+    signed_file = re.search(r"createHmac|constructEvent|construct_event|timingSafeEqual|compare_digest|hmac\.new|svix|verify_?[Ss]ignature", text)
+    guarded = app_guarded or guarded_globally(text, py)
+    for method, path, code, line, visible in routes(text, py):
+        low = path.lower()
+        if re.search(r"(^|/)(webhooks?|hooks?)($|[/_\-])|webhook", low):
+            if method in ("post", "put", "all", "route") and visible and not signed_file and not SIGNED.search(code):
+                yield "webhook", path, line
+        elif re.search(r"(^|/)(admin|administrator)($|[/_\-])", low) and not re.search(r"log[-_]?in|sign[-_]?in|\.(css|js|png|svg)$", low):
+            # a named handler with nothing in front of it cannot be judged from here
+            if visible and not guarded and not AUTHISH.search(code):
+                yield "admin", path, line
+
+
+# ---------------------------------------------------------------- Python: data flow
+# Follows request input through assignments, containers, string building and calls into functions of the same
+# project, folds constants so that dead branches are skipped, and reports only where the value reaches a
+# dangerous call unchanged. Project files are parsed, never imported or run.
+
+UNKNOWN = object()
+REQUEST_PARTS = {"args", "form", "values", "json", "data", "cookies", "headers", "files", "query_string", "path", "full_path", "url",
+                 "body", "GET", "POST", "COOKIES", "query_params", "path_params", "view_args", "referrer", "stream", "environ",
+                 "get_json", "get_data"}
+CLEANERS = {"int", "float", "bool", "len", "quote", "quote_plus", "secure_filename", "basename", "literal_eval", "safe_load",
+            "jsonify", "send_file", "send_from_directory", "render_template", "url_for", "uuid4", "isinstance", "ord", "hexdigest"}
+SHELLS = {"sh", "bash", "zsh", "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "/bin/sh", "/bin/bash"}
+SECURITYISH = re.compile(r"(?i)session|token|passw|secret|cookie|remember|otp\b|nonce|csrf|reset|api_?key|salt")
+NOT_SECURITY = re.compile(r"(?i)cache|etag|checksum|fingerprint|dedup|content_?hash")
+HELPERS = {}          # parsed project files, by path
+TEXT_HTML = re.compile(r"(?i)html|xml|svg")   # a response type a browser may run script in
+BUDGET = 60000        # most statements followed in one file, so that no file can stall a scan
+FIXED_PATH = True     # request.path is not input on a route with no variable part
+JS_LEVEL = 3          # 1 direct request use only, 2 plus assigned variables, 3 plus typed and destructured ones
+OS_PROBES = ("os.path.exists", "os.path.isfile", "os.path.isdir", "os.path.getsize", "os.listdir", "os.stat")
+WEB = {"flask", "django", "fastapi", "starlette", "bottle", "pyramid", "sanic", "aiohttp", "tornado", "falcon", "quart", "werkzeug", "rest_framework"}
+FASTAPI_SAFE = {"int", "float", "bool", "UUID", "date", "datetime", "Decimal", "Enum", "Literal"}   # a number, id or fixed choice: no text to inject
+FASTAPI_SERVICE = {"Request", "Response", "BackgroundTasks", "WebSocket", "Session", "Settings"}  # the framework or the app, not the client
+WEB_ONLY = {"args", "form", "values", "cookies", "GET", "POST", "COOKIES", "query_params"}      # no other "request" object has these
+PATH_PROBES = ("exists", "is_file", "is_dir", "stat", "iterdir")
+
+
+class Val:
+    def __init__(self, tainted=False, const=UNKNOWN, kind=None, items=None, deps=(), weak=False, prefix=None, cls=None, hs=False):
+        self.tainted, self.const, self.kind, self.items = tainted, const, kind, items
+        self.deps, self.weak, self.prefix, self.cls = frozenset(deps), weak, prefix, cls
+        self.hs = hs             # already escaped for HTML
+        self.remote = False      # came back from another server
+        self.answer = False      # what code that is not read here made of input: a looked-up record, an issued token
+
+    def dirty(self):
+        """this value or anything it holds is request input (containers can hold themselves)"""
+        todo, seen = [self], set()
+        while todo:
+            v = todo.pop()
+            if v.tainted:
+                return True
+            if v.items and id(v.items) not in seen:
+                seen.add(id(v.items))
+                todo.extend(v.items.values() if isinstance(v.items, dict) else v.items)
+        return False
+
+    def raw(self):
+        """input itself, or a part of it: not only the answer of a function that was handed input"""
+        todo, seen = [self], set()
+        while todo:
+            v = todo.pop()
+            if v.tainted and not v.answer:
+                return True
+            if v.items and id(v.items) not in seen:
+                seen.add(id(v.items))
+                todo.extend(v.items.values() if isinstance(v.items, dict) else v.items)
+        return False
+
+    def copy(self, **changes):
+        new = Val(self.tainted, self.const, self.kind, None if self.items is None else self.items.copy(), self.deps, self.weak,
+                  self.prefix, self.cls, self.hs)
+        new.remote, new.answer = self.remote, self.answer
+        new.__dict__.update(changes)
+        return new
+
+
+def mix(vals, **changes):
+    """a value built from others"""
+    vals = list(vals)
+    deps = set()
+    for v in vals:
+        deps |= v.deps
+    dirty = [v for v in vals if v.dirty()]
+    out = Val(**dict(dict(tainted=bool(dirty), deps=deps, weak=any(v.weak for v in vals), hs=bool(dirty) and all(v.hs for v in dirty)), **changes))
+    out.remote = any(v.remote for v in vals)
+    out.answer = bool(dirty) and not any(v.raw() for v in dirty)
+    return out
+
+
+def merge(a, b, depth=0):
+    if a is b or depth > 5:
+        return a if a.dirty() or not b.dirty() else b
+    out = mix([a, b])
+    out.kind, out.cls = a.kind or b.kind, a.cls or b.cls
+    if a.const is not UNKNOWN and type(a.const) is type(b.const) and a.const == b.const:
+        out.const = a.const
+    if isinstance(a.items, dict) and isinstance(b.items, dict):
+        out.items = dict(a.items)
+        for k, v in b.items.items():
+            out.items[k] = merge(out.items[k], v, depth + 1) if k in out.items else v
+    elif isinstance(a.items, list) and isinstance(b.items, list):
+        long, short = sorted((a.items, b.items), key=len, reverse=True)
+        out.items = [merge(v, short[i], depth + 1) if i < len(short) else v for i, v in enumerate(long)]
+    return out
+
+
+def join(envs):
+    out = {}
+    for env in envs:
+        for k, v in env.items():
+            out[k] = merge(out[k], v) if k in out and isinstance(v, Val) else v
+    return out
+
+
+def dotted(node):
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    parts.append(node.id if isinstance(node, ast.Name) else "?")
+    return ".".join(reversed(parts))
+
+
+# modules whose functions give back the input they were handed, in another form
+HAND_ON = frozenset(getattr(sys, "stdlib_module_names", None) or "base64 json urllib html codecs re string binascii copy os posixpath "
+                    "collections itertools functools textwrap unicodedata".split()) | {"orjson", "ujson", "simplejson", "markupsafe"}
+
+
+def base_name(node):
+    """the variable a test is about: x, x[1:], x.netloc, str(x), x.lower()"""
+    while True:
+        if isinstance(node, ast.Name):
+            return node.id
+        if isinstance(node, (ast.Attribute, ast.Subscript)):
+            node = node.value
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.args:
+            node = node.args[0]
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            node = node.func.value
+        else:
+            return None
+
+
+# Django's own "is this address on an allowed host" check
+URL_CHECKS = ("url_has_allowed_host_and_scheme", "is_safe_url")
+# the project's own check of where a visitor may be sent: _allow_redirect(x), is_allowed_redirect_url(x), redirect_allowed(x).
+# Names that only promise a well-formed address (is_valid_url) do not count.
+OWN_URL_CHECK = re.compile(r"(?i)^_*(?:is_)?(?:allow(?:ed)?|safe|trusted|permitted)_(?:redirect|next|return)\w*$|"
+                           r"^_*(?:is_)?(?:redirect|next|return)(?:_\w+)?_(?:allowed|safe|trusted|permitted)$")
+# an address kept in the program's settings: settings.LOGIN_URL, config.API_URL, BASE_URL
+SETTING = re.compile(r"^(?:(?:\w+\.)*(?:settings|config|conf)\.)?[A-Z][A-Z0-9_]+$")
+
+
+def url_checked(call):
+    url = next((k.value for k in call.keywords if k.arg == "url"), call.args[0] if call.args else None)
+    return None if url is None else base_name(url)
+
+
+def validated(test):
+    """(names that are safe when the test is true, names that are safe when it is false)"""
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        a, b = validated(test.operand)
+        return b, a
+    if isinstance(test, ast.BoolOp):
+        pairs = [validated(v) for v in test.values]
+        every = lambda i: set.intersection(*[p[i] for p in pairs])
+        some = lambda i: set.union(*[p[i] for p in pairs])
+        return (some(0), every(1)) if isinstance(test.op, ast.And) else (every(0), some(1))
+    yes, no = set(), set()
+    if isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], (ast.In, ast.NotIn)):
+        left, right = test.left, test.comparators[0]
+        if isinstance(left, ast.Constant):                                    # '../' in x : a block list
+            name, safe_in = base_name(right), False
+        else:                                                                 # x in ['a', 'b'] : an allow list
+            literal = isinstance(right, (ast.List, ast.Tuple, ast.Set)) or (isinstance(right, ast.Name) and right.id.isupper())
+            name, safe_in = (base_name(left) if literal else None), True
+        if name:
+            if safe_in == isinstance(test.ops[0], ast.In):
+                yes = {name}
+            else:
+                no = {name}
+    elif isinstance(test, ast.Call):
+        func = dotted(test.func)
+        last = func.rsplit(".", 1)[-1]
+        if last in URL_CHECKS or OWN_URL_CHECK.match(last):
+            yes = {url_checked(test)}
+        elif func.startswith("re.") and last in ("match", "fullmatch") and len(test.args) > 1:
+            yes = {base_name(test.args[1])}
+        elif last in ("startswith", "isalnum", "isalpha", "isdigit", "isdecimal", "isidentifier", "match", "fullmatch", "is_relative_to"):
+            yes = {base_name(test.args[0] if last in ("match", "fullmatch") and test.args else getattr(test.func, "value", test))}
+    return yes - {None}, no - {None}
+
+
+def module_of(tree):
+    """(imported top names, from-import aliases, functions and classes defined at top level)"""
+    imports, aliases, local = set(), {}, {}
+    # "try: from secrets import randbits / except ImportError: from random import getrandbits as randbits":
+    # the name is the first one; the fallback in the handler does not replace it
+    fallback = {id(x) for t in ast.walk(tree) if isinstance(t, ast.Try) for h in t.handlers for x in ast.walk(h)}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            imports.update(a.name.split(".")[0] for a in n.names)
+        elif isinstance(n, ast.ImportFrom) and n.module:
+            imports.add(n.module.split(".")[0])
+            for a in n.names:
+                if id(n) in fallback and (a.asname or a.name) in aliases:
+                    continue
+                aliases[a.asname or a.name] = n.module + "." + a.name
+    for n in tree.body:
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            local[n.name] = n
+    return imports, aliases, local
+
+
+def load_module(path):
+    if path not in HELPERS:
+        HELPERS[path] = None
+        try:
+            if os.path.getsize(path) <= 300000:
+                with open(path, encoding="utf-8", errors="replace") as f, warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    HELPERS[path] = module_of(ast.parse(f.read()))
+        except (OSError, SyntaxError, ValueError, RecursionError, MemoryError):
+            pass
+    return HELPERS[path]
+
+
+def method_of(node):
+    return isinstance(node.func, ast.Attribute)
+
+
+class Spent(Exception):
+    pass
+
+
+class Flow:
+    def __init__(self, tree, path=""):
+        self.hits, self.depth, self.following, self.path = set(), 0, 0, path
+        self.imports, self.aliases, self.local = module_of(tree)
+        self.steps, self.loops = 0, 0
+        try:
+            self.block(tree.body, {})
+        except Spent:
+            pass
+
+    def hit(self, rule, detail, node):
+        self.hits.add((node.lineno, rule, detail))
+
+    # ---- statements: each returns the environment afterwards, or None when the path ends
+
+    def block(self, body, env):
+        for st in body:
+            env = self.stmt(st, env)
+            if env is None:
+                return None
+        return env
+
+    def stmt(self, st, env):
+        self.steps += 1
+        if self.steps > BUDGET:
+            raise Spent()
+        if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if not self.following:
+                self.function(st, env)
+        elif isinstance(st, ast.ClassDef):
+            self.block(st.body, dict(env))
+        elif isinstance(st, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            if st.value is None:
+                return env
+            value = self.ev(st.value, env)
+            if isinstance(st, ast.AugAssign):
+                before = self.ev(st.target, env)
+                value = mix([before, value], kind=before.kind, prefix=before.prefix)
+            for target in (st.targets if isinstance(st, ast.Assign) else [st.target]):
+                self.assign(target, value, env, st)
+        elif isinstance(st, ast.Expr):
+            self.ev(st.value, env)
+        elif isinstance(st, ast.Return):
+            value = self.ev(st.value, env)
+            if isinstance(st.value, ast.Tuple) and value.items and env.get("<route>"):
+                value = value.items[0]
+            if "<returns>" in env:
+                env["<returns>"].append(value)
+            if st.value is not None and env.get("<route>") and "flask" in self.imports and value.dirty() and not value.hs and not isinstance(value.items, dict):
+                self.hit("xss", "response", st)
+            return None
+        elif isinstance(st, ast.Raise):
+            return None
+        elif isinstance(st, ast.If):
+            test = self.ev(st.test, env)
+            if test.const is not UNKNOWN:
+                return self.block(st.body if test.const else st.orelse, env)
+            yes, no = validated(st.test)
+            # "if ... and not url_has_allowed_host_and_scheme(x): x = '/'" leaves x checked on both paths
+            refused = {url_checked(n.operand) for n in ast.walk(st.test) if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.Not)
+                       and isinstance(n.operand, ast.Call) and dotted(n.operand.func).rsplit(".", 1)[-1] in URL_CHECKS} - {None}
+            a = self.block(st.body, self.clean(dict(env), yes))
+            b = self.block(st.orelse, self.clean(dict(env), no | refused))
+            left = [e for e in (a, b) if e is not None]
+            return join(left) if left else None
+        elif isinstance(st, (ast.For, ast.AsyncFor, ast.While)):
+            if isinstance(st, ast.While):
+                self.ev(st.test, env)
+            for _ in range(2 if self.loops < 2 else 1):          # deeply nested loops are walked once
+                inner = dict(env)
+                if not isinstance(st, ast.While):
+                    self.assign(st.target, mix([self.ev(st.iter, env)]), inner, st)
+                self.loops += 1
+                after = self.block(st.body, inner)
+                self.loops -= 1
+                if after is not None:
+                    env = join([env, after])
+            return self.block(st.orelse, env)
+        elif isinstance(st, (ast.With, ast.AsyncWith)):
+            for item in st.items:
+                value = self.ev(item.context_expr, env)
+                if item.optional_vars is not None:
+                    self.assign(item.optional_vars, value, env, st)
+            return self.block(st.body, env)
+        elif isinstance(st, ast.Try):
+            body = self.block(st.body, dict(env))
+            ends = [None if body is None else self.block(st.orelse, body)]
+            start = env if body is None else join([env, body])
+            ends += [self.block(h.body, dict(start)) for h in st.handlers]
+            left = [e for e in ends if e is not None]
+            out = self.block(st.finalbody, join(left) if left else dict(start))
+            return out if left else None
+        elif type(st).__name__ == "Match":
+            subject = self.ev(st.subject, env)
+            ends, matched = [], False
+            for case in st.cases:
+                options = case.pattern.patterns if type(case.pattern).__name__ == "MatchOr" else [case.pattern]
+                anything = any(type(p).__name__ == "MatchAs" and p.pattern is None for p in options)
+                if subject.const is not UNKNOWN:
+                    if anything or any(type(p).__name__ == "MatchValue" and self.ev(p.value, env).const == subject.const for p in options):
+                        return self.block(case.body, env)
+                    continue
+                matched = matched or anything
+                ends.append(self.block(case.body, dict(env)))
+            if subject.const is not UNKNOWN:
+                return env
+            left = [e for e in ends if e is not None] + ([] if matched else [env])
+            return join(left) if left else None
+        return env
+
+    def function(self, node, outer):
+        if self.depth > 6:
+            return
+        env = dict(outer)
+        env.pop("<returns>", None)
+        route = None
+        for d in node.decorator_list:
+            if isinstance(d, ast.Call) and dotted(d.func).rsplit(".", 1)[-1] in ("route", "get", "post", "put", "patch", "delete") \
+                    and d.args and isinstance(d.args[0], ast.Constant) and str(d.args[0].value).startswith("/"):
+                route = str(d.args[0].value)
+        a = node.args
+        positional = a.posonlyargs + a.args
+        defaults = dict(zip([x.arg for x in positional][len(positional) - len(a.defaults):], a.defaults))
+        defaults.update({x.arg: d for x, d in zip(a.kwonlyargs, a.kw_defaults) if d is not None})
+        fastapi = route is not None and "fastapi" in self.imports
+        for arg in a.posonlyargs + a.args + a.kwonlyargs:
+            name = re.escape(arg.arg)
+            in_url = route and re.search(r"[<{:]%s[>}]" % name, route) and not re.search(r"<(?:int|float|uuid):%s>" % name, route)
+            ann = ast.unparse(arg.annotation) if arg.annotation is not None else ""
+            base = re.match(r"\s*(?:Annotated\[\s*)?([\w.]+)", ann)
+            base = base.group(1).rsplit(".", 1)[-1] if base else ""
+            # FastAPI: a parameter that is not in the path comes from the client (query, body, header or cookie)
+            sent = fastapi and not in_url and arg.arg not in ("self", "cls") and base not in FASTAPI_SERVICE \
+                and not re.search(r"Depends|Security", ast.unparse(defaults[arg.arg]) if arg.arg in defaults else "") \
+                and "Depends" not in ann and base not in FASTAPI_SAFE
+            kind = "request" if arg.arg == "request" or base == "Request" else None
+            env[arg.arg] = Val(tainted=bool(in_url) or sent, kind=kind)
+        env["<route>"] = route
+        env["<function>"] = node.name
+        self.depth += 1
+        self.block(node.body, env)
+        self.depth -= 1
+
+    # ---- following a call into the project's own code
+
+    def find(self, name):
+        """(module, definition) for a function or class of this file or of a file it imports"""
+        if "." not in name:
+            here = (self.imports, self.aliases, self.local)
+            return (here, self.local[name]) if name in self.local else None
+        module, attr = name.rsplit(".", 1)
+        if not self.path or not re.match(r"[A-Za-z_][\w.]*$", module):
+            return None
+        folder = os.path.dirname(os.path.abspath(self.path))
+        for _ in range(3):
+            path = os.path.join(folder, *module.split(".")) + ".py"
+            if os.path.isfile(path):
+                found = load_module(path)
+                return (found, found[2][attr]) if found and attr in found[2] else None
+            folder = os.path.dirname(folder)
+        return None
+
+    def run(self, module, node, args, kw, me=None):
+        """the value a project function returns for these arguments"""
+        spec = node.args
+        params = [a.arg for a in spec.posonlyargs + spec.args]
+        env = {"<returns>": [], "<function>": node.name}
+        if me is not None and params:
+            env[params.pop(0)] = me
+        for i, p in enumerate(params):
+            env[p] = args[i] if i < len(args) else kw.get(p, Val())
+        saved = self.imports, self.aliases, self.local
+        self.imports, self.aliases, self.local = module
+        self.following += 1
+        try:
+            self.block(node.body, env)
+        finally:
+            self.following -= 1
+            self.imports, self.aliases, self.local = saved
+        returns = env["<returns>"]
+        out = returns[0] if returns else Val()
+        for other in returns[1:]:
+            out = merge(out, other)
+        return out.copy(deps=frozenset().union(*[a.deps for a in args + list(kw.values())]) if out.dirty() else frozenset())
+
+    def follow(self, name, last, receiver, args, kw):
+        """the result of calling project code, or None when the call cannot be followed"""
+        if self.following >= 3:
+            return None
+        if receiver.kind == "object" and receiver.cls:
+            module, cls = receiver.cls
+            method = next((n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == last), None)
+            return self.away(module, method, args, kw, receiver) if method else None
+        found = self.find(name)
+        if not found:
+            return None
+        module, node = found
+        line = self.line        # the calls inside move it on
+        if isinstance(node, ast.ClassDef):
+            me = Val(kind="object", items={}, cls=(module, node))
+            init = next((n for n in node.body if isinstance(n, ast.FunctionDef) and n.name == "__init__"), None)
+            if init:
+                self.away(module, init, args, kw, me)
+            return me
+        # a sink inside the helper that fires only because of these arguments is reported at the call
+        before = set(self.hits)
+        out = self.run(module, node, args, kw)
+        new = self.hits - before
+        if new:
+            self.hits = before
+            if any(a.dirty() for a in args + list(kw.values())):
+                self.hits |= {(line, rule, detail) for _, rule, detail in new}
+        return out
+
+    def away(self, module, node, args, kw, me):
+        """run a method; what it hits in another file is reported at the call, where the line number is this file's"""
+        before, line = set(self.hits), self.line
+        out = self.run(module, node, args, kw, me)
+        if module[2] is not self.local and self.hits != before:
+            self.hits = before | {(line, rule, detail) for _, rule, detail in self.hits - before}
+        return out
+
+    def clean(self, env, names):
+        todo = set(names)
+        for n in names:
+            if n in env:
+                todo |= env[n].deps
+        for n in todo:
+            if n in env:
+                env[n] = env[n].copy(tainted=False, items=env[n].items if env[n].kind == "object" else None)
+        return env
+
+    def assign(self, target, value, env, st):
+        if isinstance(target, ast.Name):
+            env[target.id] = value.copy(deps=value.deps - {target.id}, items=value.items)
+            if value.weak and SECURITYISH.search(target.id):
+                self.hit("weakrand", "random", st)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for element in target.elts:
+                self.assign(element, mix([value]), env, st)
+        elif isinstance(target, ast.Starred):
+            self.assign(target.value, value, env, st)
+        elif isinstance(target, ast.Attribute):
+            if value.weak and SECURITYISH.search(target.attr):
+                self.hit("weakrand", "random", st)
+            if isinstance(target.value, ast.Name) and target.value.id in env and env[target.value.id].kind == "object" and isinstance(env[target.value.id].items, dict):
+                box = env[target.value.id].items
+                box[target.attr] = Val(tainted=value.dirty()) if value.items is box else value
+        elif isinstance(target, ast.Subscript):
+            holder, key = dotted(target.value), self.ev(target.slice, env)
+            if holder in ("session", "flask.session", "request.session") and (value.raw() or key.raw()):
+                self.hit("trustbound", "session", st)
+            if value.weak and (SECURITYISH.search(holder) or (isinstance(key.const, str) and SECURITYISH.search(key.const))):
+                self.hit("weakrand", "random", st)
+            if isinstance(target.value, ast.Name) and target.value.id in env:
+                box = env[target.value.id].copy()
+                if isinstance(box.items, dict) and key.const is not UNKNOWN:
+                    box.items[key.const] = value
+                else:
+                    box.tainted = box.tainted or value.dirty()
+                env[target.value.id] = box
+
+    # ---- expressions
+
+    def ev(self, node, env):
+        if node is None:
+            return Val()
+        if isinstance(node, ast.Constant):
+            return Val(const=node.value)
+        if isinstance(node, ast.Name):
+            if node.id in env:
+                return env[node.id].copy(deps=env[node.id].deps | {node.id}, items=env[node.id].items)
+            return Val(kind="request" if node.id == "request" else None)
+        if isinstance(node, ast.Attribute):
+            value = self.ev(node.value, env)
+            if value.kind == "request":
+                route = env.get("<route>")
+                fixed = FIXED_PATH and node.attr == "path" and route and not re.search(r"[<{]", route)
+                part = node.attr in REQUEST_PARTS and not fixed and (node.attr in WEB_ONLY or bool(self.imports & WEB))
+                # in Django request.path is a path on this site, so sending the visitor there stays here
+                own = "/_" if node.attr == "path" and "django" in self.imports else None
+                return Val(tainted=part, kind="request" if part else None, prefix=own)
+            if value.kind == "object" and isinstance(value.items, dict) and node.attr in value.items:
+                return value.items[node.attr]
+            if dotted(node) == "flask.request":
+                return Val(kind="request")
+            return mix([value], kind=None if value.kind == "object" else value.kind)
+        if isinstance(node, ast.Call):
+            return self.call(node, env)
+        if isinstance(node, ast.BinOp):
+            a, b = self.ev(node.left, env), self.ev(node.right, env)
+            return mix([a, b], kind="path" if "path" in (a.kind, b.kind) else None, const=self.fold(node.op, a.const, b.const),
+                       prefix=a.prefix or (a.const if isinstance(a.const, str) else None) or self.set_host(node.left, a, b))
+        if isinstance(node, ast.JoinedStr):
+            parts = [self.ev(v.value if isinstance(v, ast.FormattedValue) else v, env) for v in node.values]
+            first = node.values[0].value if parts and isinstance(node.values[0], ast.FormattedValue) else None
+            return mix(parts, prefix=parts[0].const if parts and isinstance(parts[0].const, str) else
+                       self.set_host(first, parts[0], parts[1]) if first is not None and len(parts) > 1 else None)
+        if isinstance(node, ast.UnaryOp):
+            v = self.ev(node.operand, env)
+            if isinstance(node.op, ast.Not):
+                return Val(const=UNKNOWN if v.const is UNKNOWN else not v.const)
+            return Val(const=-v.const if isinstance(node.op, ast.USub) and isinstance(v.const, (int, float)) else UNKNOWN)
+        if isinstance(node, ast.BoolOp):
+            vals = [self.ev(v, env) for v in node.values]
+            out = mix(vals)
+            if all(v.const is not UNKNOWN for v in vals):
+                result = vals[0].const
+                for v in vals[1:]:
+                    result = (result and v.const) if isinstance(node.op, ast.And) else (result or v.const)
+                out.const = result
+            return out
+        if isinstance(node, ast.Compare):
+            a = self.ev(node.left, env)
+            others = [self.ev(c, env) for c in node.comparators]
+            if len(others) == 1 and a.const is not UNKNOWN and others[0].const is not UNKNOWN:
+                return Val(const=self.fold(node.ops[0], a.const, others[0].const))
+            return Val()
+        if isinstance(node, ast.IfExp):
+            test = self.ev(node.test, env)
+            if test.const is not UNKNOWN:
+                return self.ev(node.body if test.const else node.orelse, env)
+            yes, no = validated(node.test)
+            return merge(self.ev(node.body, self.clean(dict(env), yes)), self.ev(node.orelse, self.clean(dict(env), no)))
+        if isinstance(node, ast.Subscript):
+            box, key = self.ev(node.value, env), self.ev(node.slice, env)
+            try:
+                if isinstance(box.items, dict) and key.const is not UNKNOWN:
+                    return box.items.get(key.const, Val(tainted=box.tainted))
+                if isinstance(box.items, list) and isinstance(key.const, int):
+                    return box.items[key.const]
+            except (IndexError, TypeError):
+                pass
+            out = mix([box], kind="request" if box.kind == "request" else None)
+            if isinstance(box.const, str) and isinstance(key.const, int) and -len(box.const) <= key.const < len(box.const):
+                out.const = box.const[key.const]
+            return out
+        if isinstance(node, ast.Dict):
+            items = {}
+            for k, v in zip(node.keys, node.values):
+                key = self.ev(k, env).const if k is not None else UNKNOWN
+                value = self.ev(v, env)
+                items[key if key is not UNKNOWN else ("?", len(items))] = value
+            return Val(items=items)
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            items = [self.ev(e, env) for e in node.elts]
+            dirty = [i for i in items if i.dirty()]
+            return Val(items=items, kind="shellargv" if any(str(i.const) in SHELLS for i in items) else None,
+                       hs=bool(dirty) and all(i.hs for i in dirty))
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            inner = dict(env)
+            for gen in node.generators:
+                self.assign(gen.target, mix([self.ev(gen.iter, inner)]), inner, node)
+                for cond in gen.ifs:
+                    self.ev(cond, inner)
+            if isinstance(node, ast.DictComp):
+                out = mix([self.ev(node.key, inner), self.ev(node.value, inner)])
+            else:
+                out = mix([self.ev(node.elt, inner)])
+            # a walrus inside a comprehension binds in the enclosing scope
+            for sub in ast.walk(node):
+                if type(sub).__name__ == "NamedExpr" and isinstance(sub.target, ast.Name) and sub.target.id in inner:
+                    env[sub.target.id] = inner[sub.target.id]
+            return out
+        if isinstance(node, (ast.Await, ast.Starred, ast.YieldFrom, ast.Yield)):
+            return self.ev(node.value, env)
+        if type(node).__name__ == "NamedExpr":
+            value = self.ev(node.value, env)
+            self.assign(node.target, value, env, node)
+            return value
+        if isinstance(node, ast.Slice):
+            for part in (node.lower, node.upper, node.step):
+                self.ev(part, env)
+        return Val()
+
+    @staticmethod
+    def set_host(node, start, after):
+        """the prefix of an address whose host the program's settings give: a setting, then text that ends the host"""
+        if not start.dirty() and SETTING.match(dotted(node)) and isinstance(after.const, str) and after.const[:1] in ("/", "?", "#") \
+                and after.const:
+            return "https://setting/"
+        return None
+
+    @staticmethod
+    def fold(op, a, b):
+        if a is UNKNOWN or b is UNKNOWN:
+            return UNKNOWN
+        numbers = isinstance(a, (int, float)) and isinstance(b, (int, float)) and abs(a) < 1e9 and abs(b) < 1e9
+        if isinstance(op, ast.Add) and isinstance(a, str) and isinstance(b, str):
+            return a + b if len(a) + len(b) < 1000 else UNKNOWN
+        maths = {ast.Add: lambda: a + b, ast.Sub: lambda: a - b, ast.Mult: lambda: a * b, ast.Div: lambda: a / b,
+                 ast.FloorDiv: lambda: a // b, ast.Mod: lambda: a % b}
+        tests = {ast.Eq: lambda: a == b, ast.NotEq: lambda: a != b, ast.Lt: lambda: a < b, ast.LtE: lambda: a <= b,
+                 ast.Gt: lambda: a > b, ast.GtE: lambda: a >= b, ast.In: lambda: a in b, ast.NotIn: lambda: a not in b}
+        try:
+            if type(op) in maths:
+                return maths[type(op)]() if numbers else UNKNOWN
+            return tests[type(op)]() if type(op) in tests else UNKNOWN
+        except (TypeError, ValueError, ZeroDivisionError):
+            return UNKNOWN
+
+    def call(self, node, env):
+        args = [self.ev(a, env) for a in node.args]
+        kw = {k.arg: self.ev(k.value, env) for k in node.keywords}
+        receiver = self.ev(node.func.value, env) if isinstance(node.func, ast.Attribute) else Val()
+        name = dotted(node.func)
+        name = self.aliases.get(name, name)
+        last = node.func.attr if isinstance(node.func, ast.Attribute) else name.rsplit(".", 1)[-1]
+        first = args[0] if args else Val()
+        every = args + list(kw.values())
+        self.sinks(node, env, name, last, receiver, first, args, kw)
+        if re.match(r"(?:requests|httpx)\.(?:get|post|put|patch|request)$|urllib\.request\.urlopen$", name):
+            answer = Val()
+            answer.remote = True
+            return answer
+
+        if name in ("url_for", "flask.url_for", "quart.url_for") and args and not first.dirty() and self.imports & {"flask", "quart"}:
+            return Val(prefix="/_")                             # Flask's: values are encoded into the path or the query
+        if name in ("redirect", "flask.redirect", "quart.redirect", "django.shortcuts.redirect"):
+            return Val(weak=any(v.weak for v in every))         # judged as a redirect above; its page escapes the address
+        low = last.lower()
+        if last in CLEANERS or ("escape" in low and "unescape" not in low and ("filter" in low or "shell" in low or "dn" in low or name == "re.escape")):
+            return Val(weak=any(v.weak for v in every))
+        if "escape" in low and "unescape" not in low:          # HTML escaping: safe on a page, not elsewhere
+            source = first if args else receiver
+            return mix([source], hs=True)
+        if last == "replace" and method_of(node) and len(args) > 1 and args[0].const in ("'", '"'):
+            return Val()                                        # quotes are being encoded
+        if receiver.kind == "request":
+            return Val(tainted=True, prefix="/_" if last == "get_full_path" else None)
+        if last in ("reverse", "reverse_lazy") and name != "reversed" and "django" in self.imports and (args or kw) and not (
+                isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id in env):
+            return Val(prefix="/_")                             # an address built from the site's own routes
+        if last in ("Response", "make_response", "HttpResponse", "StreamingResponse", "PlainTextResponse") and not TEXT_HTML.search(
+                str(next((v.const for k, v in kw.items() if k in ("mimetype", "content_type", "media_type") and isinstance(v.const, str)), "html"))):
+            return Val(weak=any(v.weak for v in every))         # a JSON or plain-text body is not read as a page
+        self.line = node.lineno
+        followed = self.follow(name, last, receiver, args, kw)
+        if followed is not None:
+            return followed
+        # containers and builders
+        if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id in env:
+            holder = node.func.value.id
+            box = env[holder].copy()
+            if box.kind == "config" and last == "set" and len(args) == 3:
+                box.items[(args[0].const, args[1].const)] = args[2]
+                env[holder] = box
+                return Val()
+            if isinstance(box.items, dict) and box.kind != "object" and last == "get" and args:
+                if box.kind == "config":
+                    return box.items.get((first.const, args[1].const if len(args) > 1 else None), Val(tainted=box.tainted))
+                return box.items.get(first.const, args[1] if len(args) > 1 else Val(tainted=box.tainted))
+            if box.kind != "object" and last in ("append", "add", "insert", "extend", "update", "write", "setdefault") and every:
+                if last == "append" and isinstance(box.items, list):
+                    box.items.append(first)
+                    if str(first.const) in SHELLS:
+                        box.kind = "shellargv"
+                else:
+                    box.tainted = box.tainted or any(v.dirty() for v in every)
+                env[holder] = box
+                return Val()
+            if last == "pop" and isinstance(box.items, list) and box.items:
+                index = first.const if args and isinstance(first.const, int) else -1
+                if -len(box.items) <= index < len(box.items):
+                    out = box.items.pop(index)
+                    env[holder] = box
+                    return out
+            if last == "setFeature" and len(args) == 2 and "external_ges" in dotted(node.args[0]) and args[1].const is True:
+                box.kind = "xxe"
+                env[holder] = box
+                return Val()
+        if last in ("ConfigParser", "RawConfigParser", "SafeConfigParser"):
+            return Val(items={}, kind="config")
+        if last == "XMLParser" and kw.get("resolve_entities", Val()).const is True:
+            return Val(kind="xxe")
+        if last in ("make_response", "Response", "HTMLResponse"):
+            body = first.items[0] if isinstance(first.items, list) and first.items else first
+            return body.copy()
+        if name in ("str", "repr") and args:
+            return first.copy(kind=None)
+
+        out = mix(every + [receiver])
+        if any(v.kind == "request" for v in every):
+            out.tainted = True
+            out.answer = not any(v.raw() for v in every)
+        # str(), json.loads() and the like hand input on; code of the project or a library that is not read answers it
+        if out.tainted and not receiver.dirty() and not self.hands_on(name):
+            out.answer = True
+        if any(v.prefix == "/_" for v in every):       # a helper given one of this site's own addresses gives one back
+            out.prefix = "/_"
+        if name.startswith("random.") and last not in ("SystemRandom", "seed", "shuffle", "Random"):
+            out.weak = receiver.kind != "sysrandom"
+        if name in ("io.BytesIO", "io.StringIO", "BytesIO", "StringIO"):
+            out.kind = "buffer"                                 # content held in memory, not the name of a file
+        if last == "SystemRandom":
+            out.kind = "sysrandom"
+        elif receiver.kind == "sysrandom":
+            out.weak, out.kind = False, None
+        elif name == "random.Random":
+            out.kind = "random"
+        elif receiver.kind == "random":
+            out.weak = True
+        elif last in ("Path", "PurePath") or (receiver.kind == "path" and last in ("resolve", "joinpath", "absolute", "with_suffix", "expanduser")):
+            out.kind = "path"
+        return out
+
+    def hands_on(self, name):
+        """a builtin or a standard library function, or one this cannot tell apart from them"""
+        top = name.split(".")[0]
+        if "." not in name:
+            return name not in self.local
+        full = self.aliases.get(top, top).split(".")[0]
+        return full in HAND_ON or top not in self.aliases and top not in self.imports
+
+    def sinks(self, node, env, name, last, receiver, first, args, kw):
+        second = args[1] if len(args) > 1 else Val()
+        method = isinstance(node.func, ast.Attribute)
+        flag = lambda key: kw.get(key, Val()).const
+        if name in ("eval", "exec", "os.system", "os.popen", "subprocess.getoutput", "subprocess.getstatusoutput") and first.dirty():
+            self.hit("injection", name, node)
+        elif name in ("subprocess.run", "subprocess.call", "subprocess.Popen", "subprocess.check_output", "subprocess.check_call"):
+            command = args[0] if args else kw.get("args", Val())
+            program = command.items[0] if isinstance(command.items, list) and command.items else Val()
+            if command.dirty() and (flag("shell") is True or command.kind == "shellargv" or program.tainted):
+                self.hit("injection", name, node)
+        if method and last in ("execute", "executemany", "executescript", "raw") and first.dirty() and first.kind != "request":
+            self.hit("sqli", last, node)
+        if method and last == "extra" and any(kw.get(k, Val()).dirty() for k in ("where", "select", "order_by", "tables")):
+            self.hit("sqli", "extra", node)
+        if name.split(".")[-1] == "RawSQL" and first.dirty():
+            self.hit("sqli", "RawSQL", node)
+        if re.match(r"sqlalchemy(?:\.sql)?(?:\.expression)?\.text$", name) and node.args and isinstance(node.args[0], ast.JoinedStr):
+            holes = [self.ev(v.value, env) for v in node.args[0].values if isinstance(v, ast.FormattedValue)]
+            if not first.dirty() and any(h.const is UNKNOWN for h in holes):
+                self.hit("sqli-maybe", "text", node)
+        if name in ("open", "io.open", "codecs.open", "os.open", "os.remove", "os.unlink", "os.rmdir", "shutil.rmtree",
+                    "send_file", "flask.send_file") + OS_PROBES and first.dirty() and first.kind != "buffer":
+            self.hit("pathtraver", name, node)
+        elif name in ("open", "io.open") and first.remote:
+            self.hit("pathtraver-maybe", name, node)
+        if name in ("FileResponse", "fastapi.responses.FileResponse", "starlette.responses.FileResponse", "aiofiles.open") and (first.dirty() or kw.get("path", Val()).dirty()):
+            self.hit("pathtraver", name, node)
+        if receiver.kind == "path" and receiver.dirty() and last in ("open", "read_text", "read_bytes", "write_text", "write_bytes", "unlink") + PATH_PROBES:
+            self.hit("pathtraver", last, node)
+        if (last in ("xpath", "XPath") and first.dirty()) or (name.startswith("elementpath.") and last in ("select", "iter_select") and second.dirty()):
+            self.hit("xpathi", last, node)
+        if method and last in ("search", "search_s", "search_ext_s") and self.imports & {"ldap", "ldap3"} and dotted(node.func.value) != "re":
+            where = [kw.get("search_filter"), kw.get("filterstr"), second] + (args[2:3] if last != "search" else [])
+            if any(v is not None and v.dirty() for v in where):
+                self.hit("ldapi", last, node)
+        if name in ("redirect", "flask.redirect") or last in ("RedirectResponse", "HttpResponseRedirect") or name == "django.shortcuts.redirect":
+            if first.dirty() and not (first.prefix and re.match(r"/[^/\\]|https?://[^/]+/", first.prefix)):
+                self.hit("redirect", last, node)
+        if re.match(r"(?:requests|httpx)\.(?:get|post|put|patch|delete|head)$|urllib\.request\.urlopen$", name) and first.dirty():
+            if not (first.prefix and re.match(r"https?://[^/]+/", first.prefix)):
+                self.hit("ssrf", name, node)
+        if name in ("render_template_string", "flask.render_template_string") and first.dirty():
+            self.hit("ssti", name, node)
+        if re.match(r"(?:c?[Pp]ickle|_pickle|dill|marshal)\.loads?$|jsonpickle\.decode$|yaml\.unsafe_load(?:_all)?$", name) and first.dirty():
+            self.hit("deserialization", name, node)
+        if name in ("yaml.load", "yaml.load_all") and first.dirty():
+            loader = [k.value for k in node.keywords if k.arg == "Loader"] + node.args[1:2]
+            if not loader or "Safe" not in dotted(loader[0]):
+                self.hit("deserialization", name, node)
+        if last in ("parse", "parseString", "fromstring", "XML") and first.dirty():
+            if any(p.kind == "xxe" for p in (receiver, second, kw.get("parser", Val()))):
+                self.hit("xxe", last, node)
+        if name in ("hashlib.md5", "hashlib.sha1") or (name == "hashlib.new" and str(first.const).lower() in ("md5", "sha1", "sha-1")):
+            function = env.get("<function>")
+            if flag("usedforsecurity") is not False and not (function and NOT_SECURITY.search(function)):
+                self.hit("hash", name, node)
+        if last == "set_cookie":
+            if flag("secure") is False:
+                self.hit("securecookie", "set_cookie", node)
+            if kw.get("value", second).weak:
+                self.hit("weakrand", "random", node)
+        # settings that switch a protection off
+        if re.match(r"(?:requests|httpx)\.", name) and flag("verify") is False:
+            self.hit("tls", "verify=False", node)
+        if name == "ssl._create_unverified_context":
+            self.hit("tls", name, node)
+        if name == "jwt.decode":
+            options = kw.get("options")
+            off = options is not None and isinstance(options.items, dict) and \
+                options.items.get("verify_signature", Val()).const is False
+            if flag("verify") is False or off:
+                self.hit("jwt", "no signature check", node)
+        if method and last == "run" and flag("debug") is True and "flask" in self.imports and str(flag("host")) == "0.0.0.0":
+            self.hit("debug", "debug=True", node)
+        if last == "AutoAddPolicy" and "paramiko" in self.imports:
+            self.hit("sshkey", last, node)
+        if name == "tempfile.mktemp":
+            self.hit("tempfile", name, node)
+
+
+# every Python rule needs request input, a route, or one of these words: other files are not walked
+PY_GATE = re.compile(r"request|@[\w.]+\.(?:route|get|post|put|patch|delete)\(|hashlib|random|set_cookie|verify|unverified|jwt|debug|AutoAddPolicy|mktemp|\btext\(\s*f[\"']")
+
+
+def py_flows(text, path=""):
+    """[(rule, detail, line)], or None when this Python cannot parse the file"""
+    if not PY_GATE.search(text):
+        return []
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tree = ast.parse(text)
+        return [(rule, detail, line) for line, rule, detail in sorted(Flow(tree, path).hits)]
+    except Exception:          # newer syntax than this Python, or a shape the walker does not know: use the simple rules
+        return None
+
+
+# ---------------------------------------------------------------- JavaScript and TypeScript: further rules
+
+def js_input(expr, names):
+    """request input appears anywhere in this expression, outside a call that neutralises it"""
+    expr = re.sub(r"(?:parseInt|parseFloat|Number|encodeURIComponent|basename)\([^()]*(?:\([^()]*\))?[^()]*\)", "0", expr)
+    expr = re.sub(r"'[^'\n]*'|\"[^\"\n]*\"", "''", expr)
+    return bool(re.search(JS_REQ, expr)) or any(re.search(r"(?<![\w$.])%s(?![\w$])(?!\s*:)" % re.escape(n), expr) for n in names)
+
+
+def is_number(expr, text):
+    """the expression is a number made with Number, parseInt or parseFloat, directly or in every assignment of the name"""
+    made = r"(?:Number\.parseInt|Number\.parseFloat|Number|parseInt|parseFloat)\("
+    if re.match(made, expr):
+        return True
+    if not re.fullmatch(r"[A-Za-z_$][\w$]*", expr):
+        return False
+    given = re.findall(r"(?<![\w$.])%s\s*(?::\s*number\s*)?=(?!=)\s*([^\n;]*)" % re.escape(expr), text)
+    return bool(given) and all(re.match(made + r"[^()]*(?:\([^()]*\))?[^()]*\)\s*$", g.strip()) for g in given)
+
+
+def js_flows(text):
+    """yield (rule, detail, line)"""
+    typed = r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::\s*[\w$\[\]<>| ]+)?=\s*([^\n;]*)"
+    destructured = r"\(\s*\{[^}()]*\b(?:params|query|body)\b[^}()]*\}\s*:"      # ({ params, query }: Request, ...)
+    source = JS_REQ + (r"|(?<![\w$.])(?:params|query|body)\.\w" if JS_LEVEL > 2 and re.search(destructured, text) else "")
+    names = tainted_names(text, False) if JS_LEVEL > 1 else set()
+    for m in re.finditer(typed, text) if JS_LEVEL > 2 else ():
+        if re.search(source, neutral(m.group(2))) and not re.match(r"\s*(?:Number|parseInt|parseFloat|Boolean)\b", m.group(2)):
+            names.add(m.group(1))
+    # a choice between two fixed words is not input, whatever chose it
+    fixed = r"(?:'[^'\\\n]*'|\"[^\"\\\n]*\")"
+    for m in re.finditer(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=[^\n;?]*\?\s*%s\s*:\s*%s\s*(?=;|\n)" % (fixed, fixed), text):
+        if len(re.findall(r"(?<![\w$.])%s\s*\+?=(?!=)" % re.escape(m.group(1)), text)) == 1:
+            names.discard(m.group(1))
+
+    def calls(rx):
+        for m in re.finditer(rx, text):
+            yield m, call_text(text, m.end() - 1)
+
+    for m, args in calls(r"\b(?:sequelize|db|connection|conn|pool|client|knex|mysql|pg)\.(?:query|execute|raw)\("):
+        if uses_input(first_argument(args), names, False):
+            yield "sqli", "query", line_of(text, m.start())
+    for m in re.finditer(r"\$where['\"]?\s*:\s*(?:`[^`]*\$\{|['\"][^'\"\n]*['\"]\s*\+)", text):
+        end = text.find("\n", m.end())
+        rest = text[m.end() - 1:len(text) if end < 0 else end]
+        parts = re.findall(r"\$\{\s*([^}]*?)\s*\}", text[m.start():len(text) if end < 0 else end]) if "`" in m.group(0) else \
+            re.findall(r"\+\s*([A-Za-z_$][\w$.]*(?:\([^()]*\))?)", rest)
+        if parts and all(is_number(p, text) for p in parts):
+            continue                                            # only numbers are joined in: they cannot carry script
+        yield "nosqli", "$where", line_of(text, m.start())
+    for m, args in calls(r"\b(?:res|response)\.(?:redirect|location)\("):
+        target = first_argument(args)
+        if re.fullmatch(r"\s*\d{3}\s*", target) and m.group(0).endswith("redirect("):
+            target = first_argument(args[len(target) + 1:])     # res.redirect(301, url): the status comes first
+        fixed = r"""(?:'[^'\\\n]*'|"[^"\\\n]*")"""          # a choice between two written-out addresses
+        if re.fullmatch(r"[^?]*\?\s*%s\s*:\s*%s\s*" % (fixed, fixed), target):
+            continue
+        if js_input(target, names) and not re.match(r"\s*['\"`]/[^/$\\]", target):
+            yield "redirect", "redirect", line_of(text, m.start())
+    for m, args in calls(r"(?<![\w$.])(?:fetch|got|axios|needle|request|superagent|ky|undici)(?:\.(?:get|post|put|head|request|delete|patch))?\(|(?<![\w$.])https?\.(?:get|request)\("):
+        target = first_argument(args)
+        if js_input(target, names) and not re.match(r"\s*['\"`](?:https?://[^/$'\"`]+)?/", target):
+            yield "ssrf", "request", line_of(text, m.start())
+    for m, args in calls(r"\b(?:res\.sendFile|res\.download|(?:fs(?:\.promises)?|fsp|fsPromises|require\(\s*['\"](?:node:)?fs(?:/promises)?['\"]\s*\)(?:\.promises)?)\.(?:readFile|readFileSync|createReadStream|open|unlink|writeFile))\("):
+        if js_input(first_argument(args), names):
+            yield "pathtraver", "file", line_of(text, m.start())
+    for rule, detail, rx in (("xxe", "noent", r"\bnoent\s*:\s*true\b"),
+                             ("xss", "autoescape off", r"\bautoescape\s*:\s*false\b"),
+                             ("tls", "rejectUnauthorized false", r"\brejectUnauthorized\s*:\s*false\b|NODE_TLS_REJECT_UNAUTHORIZED['\"\]]*\s*=\s*['\"]?0"),
+                             ("jwt", "none algorithm", r"\balgorithms?\s*:\s*\[?\s*['\"]none['\"]"),
+                             ("weakrand", "Math.random", r"\b\w*(?i:token|secret|password|session|(?<![a-z])otp|nonce|csrf|salt)\w*\s*(?::|=(?!=))[^;\n]*Math\.random\("),
+                             ("crypto", "ECB mode", ECB_MODE.pattern)):
+        for m in re.finditer(rx, text):
+            yield rule, detail, line_of(text, m.start())
+    for m, args in calls(r"\.bypassSecurityTrust(?:Html|Script)\("):
+        if not re.match(r"\s*(?:'[^']*'|\"[^\"]*\")\s*$", args):
+            yield "xss", "bypassSecurityTrust", line_of(text, m.start())
+    for m in re.finditer(r"createHash\(\s*['\"](md5|sha1)['\"]\s*\)", text):
+        end = text.find("\n", m.end())
+        if not NOT_SECURITY.search(text[text.rfind("\n", 0, m.start()) + 1:end if end >= 0 else len(text)]):
+            yield "hash", m.group(1), line_of(text, m.start())
+
+
+# ---------------------------------------------------------------- weak checks on a file path (any language)
+# A folder check made by comparing text prefixes lets a sibling folder through ("/srv/app-old" starts with "/srv/app");
+# a single replace of "../" leaves "....//" behind as "../". Neither needs input to be traced, so both are "-maybe".
+
+PREFIX_CALL = {
+    "py": r"\.startswith\(\s*(?P<a>[A-Za-z_][\w.]*(?:\(\))?)\s*\)",
+    "js": r"\.startsWith\(\s*(?P<a>[A-Za-z_$][\w$.]*(?:\(\))?)\s*\)",
+    "ruby": r"\.start_with\?\(?\s*(?P<a>@?[A-Za-z_][\w.]*)\s*\)?",
+    "go": r"\bstrings\.HasPrefix\(\s*[^,()]+(?:\([^()]*\))?\s*,\s*(?P<a>[A-Za-z_][\w.]*(?:\(\))?)\s*\)",
+    "java": r"\.startsWith\(\s*(?P<a>[A-Za-z_][\w.]*(?:\(\))?)\s*\)",
+    "php": r"\b(?:str_starts_with\(\s*[^,()]+\s*,\s*(?P<a>\$[\w>-]+)\s*\)|strpos\(\s*[^,()]+\s*,\s*(?P<b>\$[\w>-]+)\s*\)\s*(?:===|!==|==|!=)\s*0\b)",
+}
+# the compared text came from resolving a path, so the prefix test is a containment check
+RESOLVED = {
+    "py": r"\b(?:os\.path\.(?:realpath|abspath|normpath)|\.resolve)\(",
+    "js": r"\bpath\.(?:resolve|normalize|join)\(|\brealpath(?:Sync)?\(",
+    "ruby": r"\bFile\.(?:expand_path|absolute_path|realpath|join)\b|\bPathname\b",
+    "go": r"\bfilepath\.(?:Abs|Clean|Join|EvalSymlinks)\(",
+    "java": r"\.getCanonicalPath\(\)|\.getAbsolutePath\(\)",
+    "php": r"\brealpath\(",
+}
+FOLDERISH = re.compile(r"(?i)dir|root|base|folder|path|home|dest|target|upload|storage|parent|cwd|prefix|allowed|safe|work")
+SEPARATOR = re.compile(r"""os\.sep\b|path\.sep\b|File::SEPARATOR|File\.separator|filepath\.Separator|DIRECTORY_SEPARATOR|['"`][^'"`\n]*[/\\]['"`]|\bseparator\b|\bSEP\b""")
+FILTER_CALL = {
+    "py": r"\.replace\(\s*['\"]\.\.[/\\]{1,2}['\"]\s*,\s*['\"]{2}\s*\)",
+    "js": r"\.replace(?:All)?\(\s*(?:['\"`]\.\.[/\\]{1,2}['\"`]|/\\\.\\\.(?:\\/|\[\\\\/\]|\\\\)/[a-z]*)\s*,\s*['\"`]{2}\s*\)",
+    "ruby": r"\.(?:gsub|sub|delete)\(\s*(?:['\"]\.\.[/\\]{1,2}['\"]|%r\{\\\.\\\./\}|/\\\.\\\.\\?/[a-z]*)\s*(?:,\s*['\"]{2}\s*)?\)",
+    "go": r"\bstrings\.(?:Replace|ReplaceAll)\(\s*[^,()]+\s*,\s*\"\.\.[/\\]{1,2}\"\s*,\s*\"\"",
+    "java": r"\.replace(?:All)?\(\s*\"(?:\.\.[/\\]{1,2}|\\\\\.\\\\\.[/\\]{1,4})\"\s*,\s*\"\"\s*\)",
+    "php": r"\bstr_i?replace\(\s*(?:['\"]\.\.[/\\]{1,2}['\"]|\[\s*['\"]\.\.[/\\]{1,2}['\"][^\]]*\])\s*,\s*(?:''|\"\")",
+}
+
+
+def weak_path_checks(text, lang):
+    """[(rule, line)]: "path-prefix" and "path-filter". text has comments removed."""
+    out = []
+    lines = text.split("\n")
+    rx, resolved = PREFIX_CALL.get(lang), RESOLVED.get(lang)
+    for m in re.finditer(rx, text) if rx else ():
+        arg = m.group("a") or (m.groupdict().get("b") or "")
+        if not arg or not FOLDERISH.search(arg):
+            continue
+        line = line_of(text, m.start())
+        here = lines[line - 1]
+        before = "\n".join(lines[max(0, line - 25):line - 1])
+        if SEPARATOR.search(here[here.find(arg) + len(arg):][:60]) or SEPARATOR.search(here[max(0, here.find(arg) - 40):here.find(arg)]):
+            continue
+        name = re.escape(arg.split("(")[0])
+        # the folder already ends in a separator where it was made
+        if re.search(r"(?i)sep(?:arator)?\b|_sep|slash|trailing", arg):
+            continue                    # the name says the folder already ends in a separator
+        made = re.findall(r"(?m)^\s*(?:(?:const|let|var|final|String|val|my)\s+)?%s\s*(?::=|=|\|\|=)(?![=>])\s*([^\n]*)" % name, text)
+        if any(SEPARATOR.search(v) or re.search(r"""os\.path\.join\([^()]*,\s*['"]{2}\s*\)""", v) for v in made):
+            continue
+        if not re.search(resolved, before + "\n" + here):
+            continue
+        if lang == "java" and re.search(r"\b(?:Path|toPath\(\)|normalize\(\))", here):
+            continue                    # java.nio Path.startsWith compares whole names
+        if lang == "js" and re.search(r"\.relative\(", before + here):
+            continue
+        out.append(("path-prefix", line))
+    rx = FILTER_CALL.get(lang)
+    for m in re.finditer(rx, text) if rx else ():
+        here = lines[line_of(text, m.start()) - 1]
+        if re.search(r"\bwhile\b|\bdo\b|\bloop\b|\bfor\b|\brecursive", here):
+            continue                    # repeated until nothing changes
+        out.append(("path-filter", line_of(text, m.start())))
+    if lang == "py" and re.search(r"\btarfile\b|\bTarFile\b", text):
+        # tarfile writes "../" and absolute member names as they are unless a filter is given (default only from 3.14)
+        for m in re.finditer(r"\.extract(?:all)?\(", text):
+            args = call_text(text, m.end() - 1)
+            if re.search(r"\bfilter\s*=|\bmembers\s*=\s*(?!\w+\.getmembers\(\))", args) or re.search(r"\b(?:zipfile|ZipFile|zf|zip)\b", text[max(0, m.start() - 40):m.start()]):
+                continue
+            out.append(("path-archive", line_of(text, m.start())))
+    return out
+
+
+# a file without any of these words cannot match a rule, so it is not parsed
+WORDS = re.compile(r"tarfile|startsWith|startswith|\.\./|env|exec|eval|system|popen|subprocess|Function|admin|hook|use\(|before_request|request|query|\$where|redirect|fetch|axios|needle|"
+                   r"sendFile|download|fs\.|noent|autoescape|bypassSecurity|createHash|hashlib|set_cookie|random|verify|jwt|debug|AutoAddPolicy|"
+                   r"mktemp|unverified|rejectUnauthorized|REJECT_UNAUTHORIZED|algorithm")
+
+
+def worth_reading(path, text):
+    return bool(WORDS.search(text))
+
+
+# ---------------------------------------------------------------- all rules on one file
+
+# ECB encrypts equal blocks to equal output, so patterns in the data show; the mode is named in the call
+ECB_MODE = re.compile(r"\bMODE_ECB\b|\bcreateCipheriv\(\s*['\"][\w-]*-ecb['\"]")
+
+
+def check_file(path, text, app_guarded=False):
+    """yield (rule, detail, line)"""
+    py = path.endswith(".py")
+    flows = py_flows(text, path) if py else None
+    text = strip_comments(text, py)
+    for name, line in env_compares(text, py):
+        yield "env-compare", name, line
+    if flows is None:          # JavaScript, or Python that this interpreter cannot parse
+        for sink, line in injections(text, py):
+            yield "injection", sink, line
+    yield from flows or []
+    if not py:
+        yield from js_flows(text)
+    else:
+        for m in ECB_MODE.finditer(text):
+            yield "crypto", "ECB mode", line_of(text, m.start())
+    for rule, line in weak_path_checks(text, "py" if py else "js"):
+        yield rule, rule, line
+    for kind, route, line in open_routes(text, py, app_guarded):
+        yield kind, route, line
+
+
+# canaries: (file name, vulnerable code, clean code). Assembled so that this file never matches its own rules.
+def canaries():
+    env, rq = "process.env.", "req.query."
+    fl = "from flask import request\n"
+    py = lambda body: fl + "def f():\n    v = request.args.get('v')\n    " + body + "\n"
+    js = lambda body: "const v = " + rq + "v;\n" + body + ";\n"
+    web = lambda body: fl + "@app.route('/a')\ndef f():\n    return 'hi ' + " + body + "\n"
+    pairs = {
+        "sqli": (py("cur.execute('select ' + v)"), py("cur.execute('select ?', (v,))")),
+        "pathtraver": (py("open('/d/' + v)"), py("open('/d/' + secure_filename(v))")),
+        "xpathi": (py("root.xpath('//a[@n=' + v + ']')"), py("root.xpath('//a[@n=$n]', n=v)")),
+        "ldapi": ("import ldap3\n" + py("conn.search('o=x', '(uid=' + v + ')')"), "import ldap3\n" + py("conn.search('o=x', '(uid=' + escape_filter_chars(v) + ')')")),
+        "xss": (web("request.args.get('v')"), web("escape(request.args.get('v'))")),
+        "redirect": (py("return redirect(v)"), py("return redirect('/next/' + v)")),
+        "ssrf": (py("requests.get(v)"), py("requests.get('https://host.invalid/' + v)")),
+        "ssti": (py("render_template_string(v)"), py("render_template_string('{{ v }}', v=v)")),
+        "deserialization": (py("pickle.loads(v)"), py("json.loads(v)")),
+        "xxe": (py("p = etree.XMLParser(resolve_entities=True)\n    etree.fromstring(v, p)"), py("p = etree.XMLParser(resolve_entities=False)\n    etree.fromstring(v, p)")),
+        "trustbound": (py("session['u'] = v"), py("session['u'] = 'guest'")),
+        "weakrand": (py("token = str(random.random())"), py("token = str(random.SystemRandom().random())")),
+        "hash": (py("hashlib.md5(v)"), py("hashlib.sha256(v)")),
+        "securecookie": (py("r.set_cookie('a', 'b', secure=False)"), py("r.set_cookie('a', 'b', secure=True)")),
+        "tls": (py("requests.get('https://host.invalid/', verify=False)"), py("requests.get('https://host.invalid/', verify=True)")),
+        "jwt": (py("jwt.decode(v, options={'verify_signature': False})"), py("jwt.decode(v, key, algorithms=['HS256'])")),
+        "debug": (py("app.run(host='0.0.0.0', debug=True)"), py("app.run(host='127.0.0.1', debug=True)")),
+        "sshkey": ("import paramiko\nc.set_missing_host_key_policy(paramiko.AutoAddPolicy())\n", "import paramiko\nc.load_system_host_keys()\n"),
+        "tempfile": (py("tempfile.mktemp()"), py("tempfile.mkstemp()")),
+    }
+    more = {rule: [(rule + ".py", bad, good)] for rule, (bad, good) in pairs.items()}
+    scripts = {
+        "sqli": (js("db.query(`select ${v}`)"), js("db.query('select ?', [v])")),
+        "nosqli": ("c.find({ $where: `this.a > ${v}` });\n", "c.find({ a: { $gt: v } });\n"),
+        "redirect": (js("res.redirect(v)"), js("res.redirect('/home')")),
+        "ssrf": (js("fetch(v)"), js("fetch('https://host.invalid/' + v)")),
+        "pathtraver": (js("res.sendFile(path.resolve('d', v))"), js("res.sendFile(path.resolve('d', path.basename(v)))")),
+        "xxe": ("libxml.parseXml(x, { noent: true });\n", "libxml.parseXml(x, { noent: false });\n"),
+        "xss": ("swig.setDefaults({ autoescape: false });\n", "swig.setDefaults({ autoescape: true });\n"),
+        "hash": ("crypto.createHash('md5');\n", "crypto.createHash('sha256');\n"),
+        "tls": ("https.get(u, { rejectUnauthorized: false });\n", "https.get(u, { rejectUnauthorized: true });\n"),
+        "jwt": ("jwt.verify(t, k, { algorithms: ['none'] });\n", "jwt.verify(t, k, { algorithms: ['RS256'] });\n"),
+    }
+    for rule, (bad, good) in scripts.items():
+        more.setdefault(rule, []).append((rule + ".js", bad, good))
+    return dict(more, **{
+        "env-compare": [("a.js", "if (k !== " + env + "ADMIN_KEY) no();\n", "if (!" + env + "ADMIN_KEY) stop();\nif (k !== " + env + "ADMIN_KEY) no();\n"),
+                        ("a.py", "if k != os.getenv('API_TOKEN'):\n    no()\n", "if k != os.environ['API_TOKEN']:\n    no()\n")],
+        "injection": [("b.js", "const { exec } = require('child_process');\nexec(`ping ${" + rq + "h}`);\n",
+                       "const { execFile } = require('child_process');\nexecFile('ping', [" + rq + "h]);\n"),
+                      ("b.py", "os.system('ping ' + request.args['h'])\n", "subprocess.run(['ping', request.args['h']])\n"),
+                      ("b2.py", "from fastapi import FastAPI\napp = FastAPI()\n@app.get('/p')\ndef p(host: str):\n    os.system('ping ' + host)\n",
+                       "from fastapi import FastAPI\napp = FastAPI()\n@app.get('/p')\ndef p(host: int):\n    subprocess.run(['ping', str(host)])\n"),
+                      ("b3.py", "from django.http import HttpResponse\ndef v(request):\n    os.system('ping ' + request.COOKIES['h'])\n",
+                       "from django.http import HttpResponse\ndef v(request):\n    subprocess.run(['ping', request.COOKIES['h']])\n")],
+        "admin": [("c.js", "app.get('/admin/users', (req, res) => { res.json(all()) });\n", "app.get('/admin/users', requireAuth, (req, res) => { res.json(all()) });\n"),
+                  ("c.py", "@app.route('/admin')\ndef panel():\n    return all()\n", "@app.route('/admin')\n@login_required\ndef panel():\n    return all()\n")],
+        "webhook": [("d.js", "app.post('/webhook', (req, res) => { pay(req.body); res.end() });\n",
+                     "app.post('/webhook', (req, res) => { stripe.webhooks.constructEvent(req.body, sig, s); res.end() });\n"),
+                    ("d.py", "@app.post('/webhook')\ndef hook():\n    pay(request.json)\n", "@app.post('/webhook')\ndef hook():\n    check_signature(request)\n    pay(request.json)\n")],
+    })
+
+
+# Two tiers: "default" is shown, "extra" is lower precision, kept and shown on request. Nothing is dropped.
+# Measured in _dev/bench-owasp/PRECISION.md (variant V6). Ideas only: CodeQL suites and threat models, barrier guards.
+EXTRA_NOTE = "extra tier (lower precision)"
+RELIABILITY = {"intoverflow", "divzero", "null", "nullderef"}   # nullderef is the Java name
+C_LIKE = (".c", ".h", ".cpp", ".cc", ".cxx", ".hpp")
+HASH_NAME = re.compile(r"(?i)\b(?:def|function|static\s+\w+)\s+\w*(md5|sha1)\w*\s*\(")
+SLASH_GUARD = re.compile(r"!\s*([A-Za-z_$][\w$]*)\.includes\(\s*['\"]/['\"]\s*\)")
+# a hash near any of these may protect a password, a signature or a token, so it stays in the default tier
+SENSITIVE = re.compile(r"(?i)pass|pwd|secret|token|credential|auth|sign|hmac|salt|digest_?login|session|cookie|otp|pin_?code|api_?key")
+
+
+def rule_of(what):
+    m = re.search(r"\[[\w+#]+-([\w-]+)\]$", what)
+    if m:
+        return m.group(1)
+    if what.startswith("weak hash"):
+        return "hash"
+    return "pathtraver" if "file path" in what else ""
+
+
+URL_HOST = re.compile(r"\b(?:https?|ftps?)://(?:[^/\s'\"@]*@)?(\[[^\]\s]*\]|[^/:\s'\"?#|;&)]*)")
+LOOPBACK = {"localhost", "127.0.0.1", "[::1]"}
+SEND = re.compile(r"\bres\.(?:sendFile|download)\(\s*")
+LITERAL = r"(?:'[^'\n]*'|\"[^\"\n]*\"|`[^`\n]*`)"
+
+
+def only_loopback(text):
+    """the line names at least one address and all of them are this machine"""
+    hosts = URL_HOST.findall(text)
+    return bool(hosts) and all(h.lower() in LOOPBACK for h in hosts)
+
+
+def fixed_start(expr, before):
+    """text joined onto a fixed folder: a literal, or a name only ever given a literal, and no call that could fold '..' away"""
+    expr = expr.strip()
+    if "(" in re.sub(LITERAL, "''", expr):
+        return False
+    if re.match(r"['\"`](?:[A-Za-z]:)?[^'\"`$]*/", expr):
+        return True
+    m = re.match(r"(?:\$\{\s*([A-Za-z_$][\w$]*)\s*\}|`\$\{\s*([A-Za-z_$][\w$]*)\s*\}|([A-Za-z_$][\w$]*)\s*\+)", expr)
+    if not m:
+        return False
+    name = re.escape(next(g for g in m.groups() if g))
+    given = re.findall(r"(?<![\w$.])%s\s*\+?=(?!=)\s*([^\n;]*)" % name, before)
+    return bool(given) and all(re.match(r"['\"`][^'\"`$]*/[^'\"`$]*['\"`]\s*$", g.strip()) for g in given)
+
+
+def since_declared(before, name):
+    """the text from the last declaration of this name: a same-named variable of an earlier handler is another one"""
+    found = list(re.finditer(r"\b(?:const|let|var)\s+%s(?![\w$])" % name, before))
+    return before[found[-1].start():] if found else before
+
+
+FILE_SINK = re.compile(r"(?:\bres\.(?:sendFile|download)|\bfs\.(?:readFileSync|readFile|createReadStream))\(\s*")
+LITERAL_CHOICE = re.compile(r"^(?:[^?;\n]+\?\s*%s\s*:\s*)*%s\s*;?$" % (LITERAL, LITERAL))
+
+
+def own_expression(expr, before, depth=0):
+    """True when a path is made only of the program's own values: literals, the environment, capital-letter
+    constants, a choice between literals, or a database row's column inside fixed text"""
+    expr = expr.strip().rstrip(";")
+    if LITERAL_CHOICE.match(expr) and "${" not in expr:
+        return True
+
+    def column(m):
+        row = since_declared(before, re.escape(m.group(2)))
+        looked_up = re.match(r"(?:const|let|var)\s+[\w$]+\s*=\s*[^;\n]*\.prepare\(", row)
+        return m.group(1) + "x" + m.group(3) if looked_up else m.group(0)
+
+    # only with fixed text on both sides: a stored whole name or path stays
+    expr = re.sub(r"([\w.\-/])\$\{\s*([A-Za-z_]\w*)\.\w+\s*\}([\w.\-/])", column, expr)
+    inner = " ".join(re.findall(r"\$\{([^{}]*)\}", expr))
+    rest = re.sub(LITERAL, " ", expr) + " " + inner
+    rest = re.sub(r"\bprocess\.env\.\w+|\bpath\.(?:join|resolve)\b|\b__dirname\b|\b[A-Z][A-Z0-9_]+\b", " ", rest)
+    for name in re.findall(r"(?<![\w$])[A-Za-z_$][\w$.]*", rest):
+        if depth > 2 or "." in name:
+            return False
+        scope = since_declared(before, re.escape(name))
+        m = re.match(r"(?:const|let|var)\s+%s\s*=\s*([^\n]*)" % re.escape(name), scope)
+        if not m or re.search(r"(?<![\w$.])%s\s*\+?=(?!=)" % re.escape(name), scope[m.end():]) \
+                or not own_expression(m.group(1), before, depth + 1):
+            return False
+    return True
+
+
+def own_path(lines, line):
+    """every file sent or read on this line has a path made only of the program's own values"""
+    if not 0 < line <= len(lines):
+        return False
+    text, before = lines[line - 1], "\n".join(lines[:line])
+    calls = list(FILE_SINK.finditer(text))
+    for m in calls:
+        depth, end = 0, m.end()
+        while end < len(text) and not (depth == 0 and text[end] in ",)"):
+            depth += {"(": 1, "[": 1, ")": -1, "]": -1}.get(text[end], 0)
+            end += 1
+        if not own_expression(text[m.end():end], before):
+            return False
+    return bool(calls)
+
+
+def express_refuses(lines, line):
+    """res.sendFile(fixed + input) with no root option: Express itself answers 403 to any '..' in that path"""
+    if not 0 < line <= len(lines) or not any("express" in l for l in lines):
+        return False
+    text, before = lines[line - 1], "\n".join(lines[:line])
+    calls = list(SEND.finditer(text))
+    if not calls or re.search(r"\broot\b", text):
+        return False
+    for m in calls:
+        arg = re.split(r"\)\s*(?:;|$)|,", text[m.end():])[0].strip()
+        if re.fullmatch(r"[A-Za-z_$][\w$]*", arg):
+            name = re.escape(arg)
+            scope = since_declared(before, name)
+            if re.search(r"(?<![\w$.])%s\s*\+=" % name, scope):
+                return False
+            given = re.findall(r"(?<![\w$.])%s\s*=(?!=)\s*([^\n;]*)" % name, scope)
+            if not given or not all(fixed_start(g, before) for g in given):
+                return False
+        elif not fixed_start(arg, before):
+            return False
+    return True
+
+
+PAGE_FUNCTION = re.compile(r"\.(?:evaluate|evaluateHandle|\$eval|\$\$eval|waitForFunction)\(\s*(?:['\"][^'\"\n]*['\"]\s*,\s*)?(?:async\s+)?(?:function\b|\([^()]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)")
+
+
+CHOICE = re.compile(r"(?i)insecure|(?:skip|ignore|disable|no|allow|without)_?\w*(?:tls|ssl|cert|verif)|(?:tls|ssl|cert)\w*(?:skip|ignore|disable)")
+
+
+def chosen_off(lines, line):
+    """the line is inside "if <a setting that asks for it>": a switch the operator turns, not a check left off"""
+    if not 0 < line <= len(lines):
+        return False
+    depth = len(lines[line - 1]) - len(lines[line - 1].lstrip())
+    for text in reversed(lines[max(0, line - 40):line - 1]):
+        lead = len(text) - len(text.lstrip())
+        if not text.strip() or lead >= depth:
+            continue
+        depth = lead
+        m = re.match(r"\s*(?:\}\s*else\s+)?(?:el)?if\b(.*)", text)
+        if m and CHOICE.search(m.group(1)):
+            return True
+        if re.match(r"\s*(?:func|def|class|function|public|private|protected)\b", text):
+            return False
+    return False
+
+
+KEYED = re.compile(r"(?i)bucket|throttl|rate_?limit|limiter|cache|dedup|etag")
+
+
+def only_a_key(lines, line):
+    """name = hashlib.sha1(...).hexdigest(), where all that is done with the name is to build it into the key of a
+    cache, a rate limit or the like: f"login-{name}" handed to such a call"""
+    m = re.match(r"([ \t]*)(\w+)\s*=\s*hashlib\.\w+\(.*\)\.hexdigest\(\)\s*(?:#.*)?$", lines[line - 1]) if 0 < line <= len(lines) else None
+    if not m:
+        return False
+    name, uses = re.compile(r"(?<![\w.])%s(?!\w)" % re.escape(m.group(2))), 0
+    for text in lines[line:line + 200]:
+        if text.strip() and len(text) - len(text.lstrip()) < len(m.group(1)):
+            break
+        for use in name.finditer(text.split(" #")[0]):
+            call = re.search(r"([\w.]+)\(\s*f[\"'][^\"'{}]+\{$", text[:use.start()])
+            if not call or not KEYED.search(call.group(1)) or text[use.end():use.end() + 1] != "}":
+                return False
+            uses += 1
+    return uses > 0
+
+
+def tier(path, line, what, lines):
+    """"default" or "extra" for one code finding; lines is the file split into lines"""
+    rule, low = rule_of(what), path.lower()
+    if rule.endswith("-maybe"):     # vorwatch-goflow, -phpflow, -rbflow: input not traced
+        return "extra"
+    if rule in RELIABILITY or (rule == "file" and low.endswith(C_LIKE)):   # a C program's own user names the file
+        return "extra"
+    near = lines[max(0, line - 6):line]
+    if rule == "tls" and chosen_off(lines, line):
+        return "extra"              # the program chooses at run time whether to check
+    if rule.endswith("tls") and near and re.match(r"\s*#\s*define\s+\w*VERIFY_NONE\b", near[-1]):
+        return "extra"              # the line that names the constant, not a use of it
+    if rule == "tls" and near and only_loopback(near[-1]):
+        return "extra"              # a check skipped only when this machine calls itself
+    if rule == "pathtraver" and path.lower().endswith((".js", ".cjs", ".mjs", ".ts")) and express_refuses(lines, line):
+        return "extra"
+    if rule == "pathtraver" and path.lower().endswith((".js", ".cjs", ".mjs", ".ts")) and own_path(lines, line):
+        return "extra"
+    if what.endswith("[headless browser]") and near and PAGE_FUNCTION.search(near[-1]):
+        return "extra"              # a function written here runs in the page; its arguments are passed as data
+    if rule == "tls" and near and "SSL_VERIFY_NONE" in near[-1] and "SSL_VERIFY_PEER" in near[-1]:
+        return "extra"              # the program chooses at run time whether to check
+    if rule in ("pathtraver", "file") and near:
+        for name in SLASH_GUARD.findall("\n".join(near)):
+            if re.search(r"\b%s\b" % re.escape(name), near[-1]):
+                return "extra"
+    if rule == "hash":
+        for text in reversed(near[-4:]):
+            if HASH_NAME.search(text) and not SENSITIVE.search(text):
+                return "extra"
+        if low.endswith(".py") and only_a_key(lines, line):
+            return "extra"
+        if low.endswith((".py", ".go")):
+            around = lines[max(0, line - 6):line + 3]
+            names = [l for l in lines[:line] if re.match(r"\s*(class|def|async def|func)\s", l)]
+            enclosing = [l for l in names if l.lstrip().startswith("class")][-1:] + names[-1:]
+            if not SENSITIVE.search("\n".join(around + enclosing + [os.path.basename(path)])):
+                return "extra"
+    return "default"
+
+
+def self_test():
+    for rule, cases in canaries().items():
+        for name, bad, good in cases:
+            if not any(r == rule for r, _, _ in check_file(name, bad)):
+                return "the %s rule missed its planted problem (%s)" % (rule, name)
+            if any(r == rule for r, _, _ in check_file(name, good)):
+                return "the %s rule flagged a clean example (%s)" % (rule, name)
+    return None
+
+
+# ---------------------------------------------------------------- your own rules
+# Token patterns, described in docs/RULES.md. They are run only by "rules run" and "rules test", not by scans.
+
+LANGS = {"py": (".py",), "js": (".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx"), "go": (".go",),
+         "java": (".java",), "php": (".php",), "ruby": (".rb",), "c": (".c", ".h", ".cc", ".cpp", ".hpp"), "cs": (".cs",)}
+HASH_COMMENTS = ("py", "ruby", "php")
+SEVERITIES = ("HIGH", "MEDIUM", "LOW")
+RULE_KEYS = {"id", "message", "severity", "languages", "pattern", "patterns", "not", "where", "why", "fix", "tests"}
+# an unclosed string or comment runs to the end of its line (or file): failing there made every quote inside it
+# start a new read, minutes for a small crafted file
+STRING = r"""(?P<str>[rRbBuUfF]{0,2}(?:\'\'\'[\s\S]*?(?:\'\'\'|\Z)|\"\"\"[\s\S]*?(?:\"\"\"|\Z)|'(?:\\[\s\S]|[^'\\\n])*'?|"(?:\\[\s\S]|[^"\\\n])*"?)|`(?:\\[\s\S]|[^`\\])*`?)"""
+REST = r"""(?P<name>[A-Za-z_$\x80-\uffff][\w$]*)|(?P<num>\d[\w.]*)|(?P<op>\.\.\.|===|!==|\*\*=|//=|<<=|>>=|==|!=|<=|>=|=>|->|::|&&|\|\||\?\?|\?\.|\+\+|--|\+=|-=|\*=|/=|:=|\*\*|<<|>>|\S)"""
+METAVAR = re.compile(r"\$[A-Z_][A-Z0-9_]*$")
+OPEN, CLOSE = "([{", ")]}"
+MAX_CAPTURE = 200          # tokens one metavariable or ... may stand for
+MATCH_BUDGET = 400000      # steps for one rule on one file
+
+
+def tokens(text, lang):
+    """[(kind, text, line)] without comments"""
+    comment = [r"#[^\n]*"] if lang in HASH_COMMENTS else []
+    if lang not in ("py", "ruby"):
+        comment += [r"//[^\n]*", r"/\*[\s\S]*?(?:\*/|\Z)"]
+    rx = re.compile("%s|(?P<comment>%s)|%s" % (STRING, "|".join(comment), REST))
+    out, line, last = [], 1, 0
+    for m in rx.finditer(text):
+        line += text.count("\n", last, m.start())
+        last = m.start()
+        if m.lastgroup != "comment":
+            out.append((m.lastgroup, m.group(), line))
+    return out
+
+
+def closers(toks):
+    """{position of an opening bracket: position of its closing one}"""
+    out, stack = {}, []
+    for i, (kind, t, _) in enumerate(toks):
+        if kind == "op" and t in OPEN:
+            stack.append(i)
+        elif kind == "op" and t in CLOSE and stack:
+            out[stack.pop()] = i
+    return out
+
+
+def unquoted(t):
+    t = t.lstrip("rRbBuUfF")
+    q = 3 if t[:3] in ('"""', "\'\'\'") else 1
+    return t[q:-q]
+
+
+class Pattern:
+    def __init__(self, source, lang):
+        self.toks = tokens(source, lang)
+        if not self.toks or all(t == "..." or METAVAR.match(t) for _, t, _ in self.toks):
+            raise ValueError("a pattern needs some fixed text: %r" % source)
+        stack, self.depth = [], []
+        for _, t, _ in self.toks:
+            if t in CLOSE and (not stack or stack.pop() != OPEN[CLOSE.index(t)]):
+                raise ValueError("brackets do not balance: %r" % source)
+            self.depth.append(len(stack))
+            if t in OPEN:
+                stack.append(t)
+        if stack:
+            raise ValueError("brackets do not balance: %r" % source)
+
+    def match(self, code, pairs, at, binds, budget):
+        """(end, bindings) of a match starting at token "at", or None"""
+        return self._from(0, code, pairs, at, binds, budget)
+
+    def _from(self, p, code, pairs, i, binds, budget):
+        pat = self.toks
+        while p < len(pat):
+            budget[0] -= 1
+            if budget[0] < 0:
+                raise Spent()
+            kind, t, _ = pat[p]
+            # ", ..." before a closing bracket may stand for nothing at all
+            if t == "," and p + 1 < len(pat) and pat[p + 1][1] == "..." and i < len(code) and code[i][1] in CLOSE:
+                p += 2
+                continue
+            if t == "..." or METAVAR.match(t):
+                return self._capture(p, code, pairs, i, binds, budget)
+            if i >= len(code):
+                return None
+            k, c, _ = code[i]
+            if kind == "str":
+                if k != "str" or (unquoted(t) != "..." and unquoted(t) != unquoted(c)):
+                    return None
+            elif t != c:
+                return None
+            p, i = p + 1, i + 1
+        return i, binds
+
+    def _capture(self, p, code, pairs, i, binds, budget):
+        """take whole tokens or bracket groups, shortest first, until the rest of the pattern fits"""
+        pat = self.toks
+        name = None if pat[p][1] == "..." else pat[p][1]
+        nxt = pat[p + 1][1] if p + 1 < len(pat) else None
+        if name is None and nxt == "," and p + 2 < len(pat):       # "..., x" also matches just "x"
+            found = self._from(p + 2, code, pairs, i, binds, budget)
+            if found:
+                return found
+        j = i
+        while True:
+            if j > i or name is None:
+                taken = tuple(c for _, c, _ in code[i:j])
+                if name is None or binds.get(name, taken) == taken:
+                    found = self._from(p + 1, code, pairs, j, dict(binds, **{name: taken}) if name else binds, budget)
+                    if found:
+                        return found
+            budget[0] -= 1
+            if budget[0] < 0:
+                raise Spent()
+            if j >= len(code) or j - i >= MAX_CAPTURE:
+                if j < len(code) and code[j][1] not in CLOSE:
+                    budget.append(True)   # cut off here: the caller says so
+                break
+            t, line = code[j][1], code[j][2]
+            if t in CLOSE or (name is not None and t in (",", ";")):
+                break
+            # outside brackets, one capture stays on the line it started to follow
+            if self.depth[p] == 0 and j and (p or j > i) and line != code[j - 1][2]:
+                break
+            if t in OPEN:
+                if j not in pairs:
+                    break
+                j = pairs[j] + 1
+            else:
+                j += 1
+        return None
+
+
+class Rule:
+    def __init__(self, data):
+        if not isinstance(data, dict):
+            raise ValueError("a rule must be an object")
+        self.id = str(data.get("id") or "")
+        unknown = set(data) - RULE_KEYS
+        if not re.match(r"[\w.-]+$", self.id):
+            raise ValueError("a rule needs an id made of letters, digits, dot, dash or underscore")
+        if unknown:
+            raise ValueError("rule %s: unknown key %s" % (self.id, ", ".join(sorted(unknown))))
+        self.message = str(data.get("message") or "")
+        self.severity = data.get("severity", "MEDIUM")
+        self.languages = data.get("languages") or []
+        if not self.message or self.severity not in SEVERITIES:
+            raise ValueError("rule %s: needs a message, and a severity of HIGH, MEDIUM or LOW" % self.id)
+        if not isinstance(self.languages, list) or not self.languages or set(self.languages) - set(LANGS):
+            raise ValueError("rule %s: languages must list some of %s" % (self.id, ", ".join(LANGS)))
+        sources = ([data["pattern"]] if "pattern" in data else []) + list(data.get("patterns") or [])
+        if not sources:
+            raise ValueError("rule %s: needs pattern or patterns" % self.id)
+        self.why = str(data.get("why") or "it matches a rule you wrote")
+        self.fix = str(data.get("fix") or "change the code, or change the rule")
+        self.tests = data.get("tests") or {}
+        try:
+            self.where = {k: re.compile(v) for k, v in (data.get("where") or {}).items()}
+            self.compiled = {l: ([Pattern(x, l) for x in sources], [Pattern(x, l) for x in data.get("not") or []]) for l in self.languages}
+        except (re.error, TypeError, AttributeError) as e:
+            raise ValueError("rule %s: %s" % (self.id, e))
+        named = {t for pos, _ in self.compiled.values() for x in pos for _, t, _ in x.toks}
+        if set(self.where) - named:
+            raise ValueError("rule %s: where names a metavariable that no pattern has" % self.id)
+
+    def lines(self, text, lang):
+        """the lines where this rule matches; raises Spent when the file costs too much"""
+        code, found, budget = tokens(text, lang), set(), [MATCH_BUDGET]
+        pairs = closers(code)
+        positive, negative = self.compiled[lang]
+        for pattern in positive:
+            first = pattern.toks[0][1]
+            word = pattern.toks[0][0] == "name"
+            for i in range(len(code)):
+                # "eval(" is not "x.eval(": write $X.eval( for a method
+                if word and i and code[i - 1][1] in (".", "?."):
+                    continue
+                if not METAVAR.match(first) and first != "..." and pattern.toks[0][0] != "str" and code[i][1] != first:
+                    continue
+                got = pattern.match(code, pairs, i, {}, budget)
+                if not got or any(n in got[1] and not rx.search(" ".join(got[1][n])) for n, rx in self.where.items()):
+                    continue
+                if not any(n.match(code, pairs, i, got[1], budget) for n in negative):
+                    found.add(code[i][2])
+        self.cut = len(budget) > 1
+        return sorted(found)
+
+
+def rule_class():
+    """your own rules with the added syntax of vorwatch-patterns"""
+    import importlib.machinery
+    import importlib.util
+    sys.dont_write_bytecode = True
+    source = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-patterns")
+    loader = importlib.machinery.SourceFileLoader("vwpat", source)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwpat", loader))
+    loader.exec_module(module)
+    return module.build(globals())
+
+
+def load_rules(path):
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            data = json.load(f)
+        items = data["rules"]
+        if not isinstance(items, list) or not items:
+            raise ValueError("\"rules\" must be a list with at least one rule")
+    except (OSError, KeyError, TypeError, ValueError, RecursionError) as e:
+        raise ValueError("%s: not a rule file (%s)" % (path, e))
+    cls = rule_class()
+    rules = [cls(x) for x in items]
+    if len({r.id for r in rules}) != len(rules):
+        raise ValueError("%s: two rules have the same id" % path)
+    return rules
+
+
+def sibling(name):
+    import importlib.machinery
+    import importlib.util
+    sys.dont_write_bytecode = True
+    loader = importlib.machinery.SourceFileLoader("vw_" + name.replace("-", ""), os.path.join(os.path.dirname(os.path.realpath(__file__)), name))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+ANNOTATION = re.compile(r"(?:#|//|--|/\*)\s*vorwatch:(expect|clean|known-miss)(?![\w-])")
+
+
+def score(code, hits):
+    """compare the found lines with the marks on them: (problems, expected and found, known misses)"""
+    marks = {}
+    for n, line in enumerate(code.split("\n"), 1):
+        m = ANNOTATION.search(line)
+        if m:
+            marks[n] = m.group(1)
+    problems, good, missed = [], 0, 0
+    if not marks:
+        problems.append("has no vorwatch:expect, clean or known-miss mark")
+    for n in sorted(set(marks) | set(hits)):
+        mark, hit = marks.get(n), n in hits
+        if mark == "expect":
+            good += hit
+            if not hit:
+                problems.append("line %d was not found" % n)
+        elif mark == "known-miss":
+            missed += not hit
+            if hit:
+                problems.append("line %d is now found: change known-miss to expect" % n)
+        elif hit:
+            problems.append("line %d was flagged" % n)
+    return problems, good, missed
+
+
+def test_rules(rules, out):
+    """run each rule on its own examples; the number of failures"""
+    failed = 0
+    for rule in rules:
+        problems = []
+        match, clean = rule.tests.get("match") or [], rule.tests.get("clean") or []
+        annotated, good, missed = rule.tests.get("annotated") or [], 0, 0
+        for n, example in enumerate(annotated, 1):
+            code = example.get("code", "") if isinstance(example, dict) else str(example)
+            lang = example.get("language") if isinstance(example, dict) else None
+            try:
+                wrong, g, m = score(code, rule.lines(code, lang if lang in rule.compiled else rule.languages[0]))
+            except (Spent, RecursionError):
+                problems.append("annotated example %d is too costly to check" % n)
+                continue
+            problems += ["annotated example %d: %s" % (n, w) for w in wrong]
+            good, missed = good + g, missed + m
+        if not match and not good:
+            problems.append("has no \"match\" example, so it is not known to find anything")
+        for lang_key, examples, wanted in (("match", match, True), ("clean", clean, False)):
+            for n, example in enumerate(examples, 1):
+                code = example.get("code", "") if isinstance(example, dict) else str(example)
+                lang = example.get("language") if isinstance(example, dict) else None
+                try:
+                    hit = bool(rule.lines(code, lang if lang in rule.compiled else rule.languages[0]))
+                except (Spent, RecursionError):
+                    problems.append("%s example %d is too costly to check" % (lang_key, n))
+                    continue
+                if hit != wanted:
+                    problems.append("%s example %d was %s" % (lang_key, n, "not found" if wanted else "flagged"))
+        if annotated:
+            problems.append("marked lines: %d found, %d known miss(es)" % (good, missed))
+        bad = [p for p in problems if not p.startswith("marked lines:")]
+        failed += bool(bad)
+        out.write("%s  %s%s\n" % ("FAIL" if bad else "pass", rule.id, ": " + "; ".join(problems) if problems else ""))
+    return failed
+
+
+def run_rules(rules, folders):
+    """print findings in the form the other checks use"""
+    import importlib.machinery
+    sys.dont_write_bytecode = True
+    import importlib.util
+    source = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-pcommon")
+    loader = importlib.machinery.SourceFileLoader("vwp", source)
+    vwp = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwp", loader))
+    loader.exec_module(vwp)
+    run, count = vwp.Run(), 0
+    ignores = sibling("vorwatch-ignore").Ignores()
+    for root in folders:
+        if os.path.isfile(root):
+            walk = [(os.path.dirname(root) or ".", [], [os.path.basename(root)])]
+        elif os.path.isdir(root):
+            walk = run.walk(root, "rules")
+        else:
+            run.err("rules", "%s was not found" % root)
+            continue
+        for folder, _, names in walk:
+            for name in names:
+                lang = next((l for l, ends in LANGS.items() if name.lower().endswith(ends)), None)
+                wanted = [r for r in rules if lang in r.compiled]
+                if not wanted or run.late("rules"):
+                    continue
+                path = os.path.join(folder, name)
+                text = run.read(path, "rules")
+                if text is None:
+                    continue
+                text = vwp.source_text(path, text)
+                count += 1
+                for rule in wanted:
+                    try:
+                        for line in rule.lines(text, lang):
+                            where, what = "%s:%d" % (path, line), "%s [rule %s]" % (rule.message, rule.id)
+                            if not ignores.covers(where, what, rule.id):
+                                run.find("code", rule.severity, where, what, rule.why, rule.fix)
+                        if rule.cut:
+                            run.err("rules", "%s has a line too long for rule %s, so part of it was not checked" % (path, rule.id))
+                    except (Spent, RecursionError):
+                        run.err("rules", "%s was too costly for rule %s, so it was not checked" % (path, rule.id))
+    run.stats.append("%d file(s) checked with %d of your rule(s)" % (count, len(rules)))
+    run.stats += ignores.notes()
+    run.emit()
+    return 1 if run.errors else 0
+
+
+USAGE = """usage: vorwatch-coderules rules test RULES.json...
+       vorwatch-coderules rules run RULES.json FOLDER..."""
+
+
+def cli(argv):
+    if argv[:2] == ["rules", "test"] and len(argv) > 2:
+        try:
+            loaded = [load_rules(p) for p in argv[2:]]
+        except ValueError as e:
+            sys.stderr.write("%s\n" % e)
+            return 2
+        failed = sum(test_rules(r, sys.stdout) for r in loaded)
+        print("%d rule(s), %d failed" % (sum(map(len, loaded)), failed))
+        return 1 if failed else 0
+    if argv[:2] == ["rules", "run"] and len(argv) > 3:
+        try:
+            rules = load_rules(argv[2])
+        except ValueError as e:
+            sys.stderr.write("%s\n" % e)
+            return 2
+        return run_rules(rules, argv[3:])
+    help_asked = bool(set(argv) & {"-h", "--help"})
+    (sys.stdout if help_asked else sys.stderr).write(USAGE + "\n")
+    return 0 if help_asked else 2
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(cli(sys.argv[1:]))

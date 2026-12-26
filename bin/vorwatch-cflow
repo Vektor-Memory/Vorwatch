@@ -1,0 +1,2196 @@
+#!/usr/bin/env python3
+"""vorwatch-cflow: follows values through C and C++ code.
+
+A tolerant reader and evaluator, standard library only, sharing its statement walker with vorwatch-javaflow. It
+knows buffer sizes and string lengths, what was freed or set to NULL, number ranges, and where outside data goes.
+Nothing is compiled, preprocessed by a tool, or run. A statement it cannot read is skipped.
+"""
+import importlib.machinery
+import importlib.util
+import os
+import re
+import sys
+import tempfile
+import time
+
+sys.dont_write_bytecode = True   # no cache folder beside the installed scripts
+
+
+def _base():
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-javaflow")
+    loader = importlib.machinery.SourceFileLoader("vwc_base", path)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwc_base", loader))
+    loader.exec_module(mod)
+    return mod
+
+
+jf = _base()       # a private copy: merge() is replaced in it below
+UNK, Bad, Spent = jf.UNK, jf.Bad, jf.Spent
+CODE = (".c", ".cpp", ".cc", ".cxx")
+INFO = {
+    "buffer": ("high", "a copy or index can go past the end (or start) of a buffer", "memory is overwritten or leaked", "check the length against the buffer size first"),
+    "unsafe-call": ("high", "a call that cannot limit how much it reads", "any long input overwrites memory", "use a bounded read"),
+    "command": ("high", "a value from outside reaches a system command", "someone can run their own commands", "pass fixed commands, or check the value against an allowed list"),
+    "pathtraver": ("high", "a value from outside chooses a file path", "someone can reach files outside the intended folder", "keep only the file name, or check the resolved path"),
+    "format": ("high", "a value from outside is used as a format string", "memory can be read or written", "use a fixed format such as \"%s\""),
+    "ldapi": ("high", "a value from outside is built into a directory (LDAP) filter", "someone can match entries they should not", "escape it for LDAP"),
+    "intoverflow": ("medium", "arithmetic on an unchecked number can overflow", "sizes and checks can wrap around", "check the range before the operation"),
+    "divzero": ("medium", "the divisor can be zero", "the program stops", "check for zero first"),
+    "memfree": ("high", "memory is used or freed after it was already freed", "crashes or code execution", "set the pointer to NULL after freeing and do not reuse it"),
+    "null": ("medium", "a NULL pointer is used", "the program stops", "check the pointer first"),
+    "cleartext": ("medium", "a password received in clear text is used", "it can be read on the way", "send it encrypted and decrypt it here"),
+    "crypto": ("medium", "a weak or outdated cipher is used", "the protected data can be recovered", "use AES-GCM or ChaCha20-Poly1305"),
+    "hash": ("medium", "a broken hash (MD4, MD5 or SHA-1) is used", "collisions or passwords can be worked out", "use SHA-256 or a password hash"),
+    "weakrand": ("medium", "rand() is used for a value that looks secret", "it can be guessed", "use the system's secure random source"),
+    "memleak": ("medium", "memory is allocated and never freed or passed on", "a long-running program runs out of memory", "free it on every path"),
+    "moved-free": ("high", "a pointer is moved and then freed", "the program crashes or the heap is damaged", "keep the original pointer for free()"),
+    "unchecked": ("medium", "the result of a call is tested the wrong way", "a failure goes unnoticed", "compare the pointer with NULL"),
+    "recursion": ("medium", "a function always calls itself", "the program runs out of stack", "add a condition that stops it"),
+    "loop": ("medium", "a loop has no way to end", "the program hangs", "change the loop variable inside, or break"),
+}
+INFO["memleak-maybe"] = ("low",) + INFO["memleak"][1:]
+INFO["alloc-maybe"] = ("low", "a number from outside sets how much memory is taken", "someone can exhaust memory", "limit it before allocating")
+# switches for measuring what each method is worth
+OPT = {"buffers": True, "calls": True, "ranges": True, "state": True, "taint": True, "settings": True, "localpath": True, "deepnull": False, "allrand": True}
+
+# ---------------------------------------------------------------- preprocessing and tokens
+
+TOKEN = re.compile(r'''(?P<ws>[ \t\r\f\v\\]+)|(?P<nl>\n)|(?P<com>//[^\n]*|/\*.*?(?:\*/|\Z))|(?P<str>(?:u8|[LuU])?"(?:\\.|[^"\\\n])*"?)
+|(?P<chr>[LuU]?'(?:\\.|[^'\\\n]){1,12}')|(?P<num>0[xX][0-9a-fA-F']+[uUlLi0-9]*|\d[\d']*(?:\.\d*)?(?:[eE][+-]?\d+)?(?:i64|[uUlLfF])*|\.\d+(?:[eE][+-]?\d+)?[fFlL]?)
+|(?P<id>[A-Za-z_\u0080-\uffff$][\w$]*)|(?P<op>>>=|<<=|\.\.\.|->\*|->|::|\+\+|--|&&|\|\||==|!=|<=|>=|\+=|-=|\*=|/=|%=|&=|\|=|\^=|<<|>>|[-+*/%&|^!~=<>?:;,.(){}\[\]@\#`])|(?P<other>.)''', re.S | re.X)
+
+LIMITS = {"CHAR": (-128, 127), "UCHAR": (0, 255), "SHRT": (-32768, 32767), "USHRT": (0, 65535), "INT": (-2147483648, 2147483647),
+          "UINT": (0, 4294967295), "LONG": (-2147483648, 2147483647), "ULONG": (0, 4294967295), "LLONG": (-2 ** 63, 2 ** 63 - 1), "SIZE": (0, 2 ** 64 - 1)}
+PREDEFINED = {}
+for _k, (_lo, _hi) in LIMITS.items():
+    PREDEFINED[_k + "_MAX"] = _hi
+    if _lo:
+        PREDEFINED[_k + "_MIN"] = _lo
+PREDEFINED["RAND_MAX"] = 32767
+
+
+def preprocess(text):
+    """(the text with directives and dead branches blanked, object-like macros). Takes the Windows branch."""
+    text = re.sub(r"//[^\n]*|/\*.*?(?:\*/|\Z)|(\"(?:\\.|[^\"\\\n])*\"?|'(?:\\.|[^'\\\n]){0,12}')",
+                  lambda m: m.group(1) or "\n" * m.group().count("\n") + " ", text, flags=re.S)
+    lines, macros, stack = text.split("\n"), {}, []
+    i = 0
+    while i < len(lines):
+        line = lines[i].lstrip()
+        if not line.startswith("#"):
+            if not all(s[0] for s in stack):
+                lines[i] = ""
+            i += 1
+            continue
+        full, lines[i] = line, ""
+        while full.endswith("\\") and i + 1 < len(lines):
+            i += 1
+            full, lines[i] = full[:-1] + " " + lines[i], ""
+        i += 1
+        m = re.match(r"#\s*(\w+)\s*(.*)", full)
+        if not m:
+            continue
+        word, rest = m.group(1), m.group(2).strip()
+        live = all(s[0] for s in stack)
+        if word in ("if", "ifdef", "ifndef"):
+            if word == "ifdef":
+                on = rest.split()[0:1] in (["_WIN32"], ["WIN32"], ["_MSC_VER"]) or rest.split()[0] in macros if rest else False
+            elif word == "ifndef":
+                on = rest.split()[0:1] not in (["_WIN32"], ["WIN32"]) and not (rest and rest.split()[0] in macros)
+            else:
+                on = rest not in ("0",) and not re.match(r"!\s*(?:defined\s*\(?\s*)?_WIN32", rest)
+            stack.append([on, on])
+        elif word == "elif" and stack:
+            on = not stack[-1][1] and rest != "0"
+            stack[-1] = [on, stack[-1][1] or on]
+        elif word == "else" and stack:
+            stack[-1] = [not stack[-1][1], True]
+        elif word == "endif" and stack:
+            stack.pop()
+        elif word == "define" and live:
+            d = re.match(r"(\w+)(\(?)\s*(.*)", rest)
+            if d and not d.group(2) and d.group(3):
+                macros.setdefault(d.group(1), d.group(3))
+    return "\n".join(lines), macros
+
+
+def tokens(text, macros):
+    out, line, at, end = [], 1, 0, len(text)
+    made = {}
+
+    def expand(name, depth):
+        if name not in made:
+            made[name] = []
+            made[name] = [(m.lastgroup, m.group()) for m in TOKEN.finditer(macros[name]) if m.lastgroup not in ("ws", "nl", "com")]
+        for kind, s in made[name]:
+            if kind == "id" and s in macros and depth < 4:
+                expand(s, depth + 1)
+            elif len(out) < 400000:
+                out.append((kind, s, line, at))
+
+    while at < end:
+        m = TOKEN.match(text, at)
+        kind, s = m.lastgroup, m.group()
+        if kind == "id" and s in macros and len(macros[s]) < 120:
+            expand(s, 0)
+        elif kind == "id" and s in PREDEFINED:
+            out.append(("num", str(PREDEFINED[s]), line, at))
+        elif kind not in ("ws", "nl", "com"):
+            out.append((kind, s, line, at))
+        line += s.count("\n")
+        at = m.end()
+    out += [("eof", "", line, end)] * 4
+    return out
+
+
+# ---------------------------------------------------------------- reading C and C++
+
+SIZES = {"char": 1, "bool": 1, "BYTE": 1, "CHAR": 1, "int8_t": 1, "uint8_t": 1, "wchar_t": 2, "WCHAR": 2, "short": 2, "int16_t": 2, "uint16_t": 2, "int": 4,
+         "long": 4, "float": 4, "unsigned": 4, "signed": 4, "int32_t": 4, "uint32_t": 4, "DWORD": 4, "double": 8, "int64_t": 8, "__int64": 8, "uint64_t": 8,
+         "size_t": 8, "TCHAR": 1, "twoIntsStruct": 8, "TwoIntsClass": 8}
+TYPEWORDS = set(SIZES) | {"void", "const", "static", "volatile", "struct", "union", "enum", "auto", "register", "extern", "inline", "class", "typename",
+                          "constexpr", "FILE", "virtual", "explicit", "friend", "mutable"}
+QUALIFIERS = {"const", "static", "volatile", "register", "extern", "inline", "virtual", "explicit", "friend", "mutable", "constexpr", "typename",
+              "__stdcall", "__cdecl", "WINAPI", "CALLBACK"}
+ASSIGN = ("=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=")
+KEYWORDS = {"if", "while", "for", "switch", "return", "sizeof", "case", "else", "do", "goto", "break", "continue", "new", "delete", "throw"}
+
+
+class CParser(jf.Parser):
+    def __init__(self, text, path):
+        clean, self.macros = preprocess(text)
+        self.t, self.i, self.path = tokens(clean, self.macros), 0, path
+        self.writes, self.functions, self.globals, self.classes, self.bad = None, [], [], {}, 0
+        self.unions = set()
+
+    def match_end(self, at):
+        """index after the brace or parenthesis that closes the one at token at"""
+        opening = self.t[at][1]
+        closing = {"{": "}", "(": ")", "[": "]"}.get(opening)
+        if closing is None:     # the file ended where a bracket was expected
+            return at if self.t[at][0] == "eof" else at + 1
+        depth = 0
+        while self.t[at][0] != "eof":
+            s = self.t[at][1]
+            depth += (s == opening) - (s == closing)
+            at += 1
+            if not depth:
+                break
+        return at
+
+    def unit(self, cls=None, stop=None):
+        while self.kind() != "eof":
+            if self.i >= (stop or len(self.t)):
+                return
+            s = self.peek()
+            if s in ("}", ";"):
+                self.i += 1
+                continue
+            if s in ("public", "private", "protected") and self.peek(1) == ":":
+                self.i += 2
+                continue
+            # find where this declaration ends: ';' or a '{' outside parentheses
+            k, paren, eq = self.i, None, False
+            while self.t[k][0] != "eof" and self.t[k][1] not in (";", "{", "}"):
+                if self.t[k][1] in ("(", "["):
+                    if self.t[k][1] == "(" and paren is None and not eq:
+                        paren = k
+                    k = self.match_end(k)
+                    continue
+                eq = eq or (self.t[k][1] == "=" and self.t[k - 1][1] != "operator")
+                k += 1
+            head = [x[1] for x in self.t[self.i:k]]
+            end = self.t[k][1]
+            if end == "{" and head and (head[0] == "namespace" or head[:2] == ["extern", '"C"']):
+                self.i = k + 1
+                continue
+            if end == "{" and paren is None and not eq and ("class" in head or "struct" in head or "union" in head):
+                word = next(x for x in head if x in ("class", "struct", "union"))
+                names = head[head.index(word) + 1:]
+                name = names[0] if names else "?"
+                bases = [x for x in names[names.index(":") + 1:] if x not in ("public", "private", "protected", ",", "virtual", "::", "std")] if ":" in names else []
+                info = self.classes.setdefault(name, {"fields": {}, "bases": bases, "methods": {}})
+                if word == "union":
+                    self.unions.add(name)
+                after = self.match_end(k)
+                self.i = k + 1
+                self.unit(info if cls is None else cls, after - 1)
+                self.i = after
+                continue
+            if end == "{" and paren is not None and not eq:
+                self.function(paren, k, cls)
+                continue
+            if end == "{":                                  # = {...} or enum {...}
+                self.i = self.match_end(k)
+                if head and head[0] != "enum" and "typedef" not in head:
+                    while self.peek() not in (";", "") and self.kind() != "eof":
+                        self.i += 1
+                    self.i += 1
+                continue
+            if end == ";" and head and head[0] not in ("typedef", "using", "template") and paren is None:
+                decl = self.try_decl(";")
+                if decl:
+                    if cls is None:
+                        self.globals.extend(decl[2])
+                    else:
+                        for d in decl[2]:
+                            cls["fields"][d[1]] = d[0]
+            self.i = k + 1 if end == ";" else k
+
+    def function(self, paren, brace, cls):
+        k = paren - 1
+        if k < self.i or self.t[k][0] != "id":
+            self.i = self.match_end(brace)
+            return
+        name, owner, line = self.t[k][1], None, self.t[k][2]
+        if k - 2 >= self.i and self.t[k - 1][1] == "::":
+            owner = self.t[k - 2][1]
+        elif k >= 2 and self.t[k - 1][1] == "~":
+            name = "~" + name
+            if self.t[k - 2][1] == "::":
+                owner = self.t[k - 3][1]
+        self.i = paren
+        try:
+            params = self.cparams()
+        except (Bad, IndexError, RecursionError):
+            params = []
+        # a constructor's member list may itself hold braces
+        while self.peek() != "{" and self.kind() != "eof":
+            if self.peek() == "(":
+                self.i = self.match_end(self.i)
+            else:
+                self.i += 1
+        start = self.i
+        try:
+            body = self.block()
+        except (Bad, IndexError, RecursionError):
+            self.bad += 1
+            body = ("block", line, [])
+        self.i = self.match_end(start)
+        fn = {"name": name, "params": params, "body": body, "line": line, "cls": owner, "path": self.path}
+        info = cls
+        if owner is not None:
+            info = self.classes.setdefault(owner, {"fields": {}, "bases": [], "methods": {}})
+        elif cls is not None:
+            fn["cls"] = next((n for n, c in self.classes.items() if c is cls), None)
+        if info is not None:
+            info["methods"][name] = fn
+        self.functions.append(fn)
+
+    def cparams(self):
+        self.need("(")
+        out = []
+        while not self.take(")"):
+            if self.kind() == "eof":   # a list that never closes, as in a macro: without this it loops for ever
+                raise Bad()
+            start = self.i
+            depth = 0
+            while self.kind() != "eof" and not (depth == 0 and self.peek() in (",", ")")):
+                depth += (self.peek() in ("(", "[", "<")) - (self.peek() in (")", "]", ">"))
+                self.i += 1
+            part = self.t[start:self.i]
+            self.take(",")
+            ids = [x[1] for x in part if x[0] == "id" and x[1] not in QUALIFIERS]
+            if len(ids) >= 2:
+                base = ids[-2]
+                stars = sum(x[1] in ("*", "[") for x in part)
+                out.append((base + "*" * stars, ids[-1], any(x[1] == "&" for x in part)))
+            elif ids and ids[0] != "void":
+                out.append((ids[0], "_%d" % len(out), False))
+        return out
+
+    def block(self):
+        line = self.line()
+        self.need("{")
+        out = []
+        while not self.take("}"):
+            if self.kind() == "eof":
+                break
+            start = self.i
+            try:
+                out.append(self.statement())
+            except (Bad, IndexError):
+                self.bad += 1
+                self.i = start
+                while self.kind() != "eof" and self.peek() not in (";", "}"):
+                    self.i = self.match_end(self.i) if self.peek() in ("{", "(") else self.i + 1
+                if self.i == start and self.peek() == "}":
+                    break
+                self.take(";")
+        return ("block", line, out)
+
+    def statement(self):
+        line, s = self.line(), self.peek()
+        if s == "{":
+            return self.block()
+        if s == "do":
+            self.i += 1
+            body = self.statement()
+            self.need("while")
+            cond = self.paren()
+            self.need(";")
+            return ("dowhile", line, cond, body)
+        if s in ("if", "while", "return", "break", "continue", ";"):
+            if s == "if" and self.peek(1) == "constexpr":
+                del self.t[self.i + 1]
+            return jf.Parser.statement(self)
+        if s == "for":
+            return self.for_statement()
+        if s == "switch":
+            return self.switch()
+        if s == "throw":
+            self.i += 1
+            value = None if self.peek() == ";" else self.expr()
+            self.need(";")
+            return ("return", line, value)
+        if s == "try":
+            self.i += 1
+            body = self.block()
+            catches = []
+            while self.take("catch"):
+                self.i = self.match_end(self.i)
+                catches.append(("e", self.block()))
+            return ("try", line, [], body, catches, None)
+        if s == "goto":
+            self.i += 1
+            label = self.next()
+            self.need(";")
+            # this path leaves here, unless the label comes right next
+            return ("block", line, []) if self.peek() == label else ("throw", line, ("lit", line, 0))
+        if self.kind() == "id" and self.peek(1) == ":" and s not in ("case", "default"):
+            self.i += 2
+            return ("block", line, [])
+        if s in ("typedef", "using"):
+            while self.next() != ";":
+                pass
+            return ("block", line, [])
+        decl = self.try_decl(";")
+        if decl:
+            return decl
+        value = self.expr()
+        while self.take(","):
+            value = ("bin", line, ",", value, self.expr())
+        self.need(";")
+        return ("expr", line, value)
+
+    def ctype(self):
+        """a type name with its stars, or Bad. Leaves the cursor at the declared name."""
+        while self.peek() in QUALIFIERS:
+            self.i += 1
+        if self.peek() in ("struct", "union", "enum", "class"):
+            self.i += 1
+        words = [self.name()]
+        if words[0] in KEYWORDS:
+            raise Bad("keyword")
+        if words[0] in ("unsigned", "signed", "long", "short"):
+            while self.peek() in ("int", "char", "long", "short", "double", "__int64"):
+                words.append(self.next())
+        while self.peek() == "::":
+            self.i += 1
+            words.append(self.name())
+        template = ""
+        if self.peek() == "<":
+            start = self.i
+            self.type_args()
+            template = "<%s>" % " ".join(x[1] for x in self.t[start + 1:self.i - 1])
+        if len(words) > 1 and words[0] in ("long", "unsigned", "signed", "short"):
+            name = "__int64" if words.count("long") > 1 else ("char" if "char" in words else "short" if "short" in words else "int")
+            if words[0] == "unsigned":
+                name = "unsigned " + name
+        else:
+            name = words[-1]
+        stars, self.byref = "", False
+        while self.peek() in ("*", "&", "&&", "const"):
+            s = self.next()
+            stars += "*" if s == "*" else ""
+            self.byref = self.byref or s == "&"
+        return name + template + stars
+
+    def try_decl(self, closer):
+        start, line = self.i, self.line()
+        if self.kind() != "id" and self.peek() != "::":
+            return None
+        try:
+            self.take("::")
+            vtype = self.ctype()
+            out = []
+            while True:
+                if self.peek() == "(" and self.peek(1) == "*":            # function pointer
+                    self.i += 2
+                    name = self.name()
+                    self.need(")")
+                    if self.peek() != "(":
+                        raise Bad("not a function pointer")
+                    self.i = self.match_end(self.i)
+                    t = "fn"
+                else:
+                    t = vtype
+                    while self.take("*"):
+                        t += "*"
+                        self.take("const")
+                    name = self.name()
+                    if name in KEYWORDS:
+                        raise Bad("keyword")
+                dims = []
+                while self.take("["):
+                    dims.append(None if self.peek() == "]" else self.expr())
+                    self.need("]")
+                init = None
+                if self.take("="):
+                    init = self.array_init(t) if self.peek() == "{" else self.expr()
+                elif self.peek() == "(" and t != "fn":
+                    init = ("ctor", line, self.arguments())
+                elif self.peek() == "{":
+                    init = self.array_init(t)
+                if self.peek() not in (",", ";", ":"):
+                    raise Bad("not a declaration")
+                if self.byref and init is not None and init[0] == "name" and not dims:
+                    t = "&" + t
+                out.append((t, name, init, dims))
+                if not self.take(","):
+                    break
+            if self.peek() != ":":
+                if closer:
+                    self.need(closer)
+        except (Bad, IndexError):
+            self.i = start
+            return None
+        return ("vars", line, out)
+
+    def for_statement(self):
+        line = self.line()
+        self.i += 1
+        self.need("(")
+        init = []
+        if self.peek() != ";":
+            decl = self.try_decl("")
+            if decl and self.take(":"):
+                source = self.expr()
+                self.need(")")
+                return ("each", line, decl[2][0][0], decl[2][0][1], source, self.statement())
+            if decl:
+                init.append(decl)
+            else:
+                init.append(("expr", line, self.expr()))
+                while self.take(","):
+                    init.append(("expr", line, self.expr()))
+        self.need(";")
+        cond = None if self.peek() == ";" else self.expr()
+        self.need(";")
+        step = []
+        while self.peek() != ")":
+            step.append(("expr", line, self.expr()))
+            self.take(",")
+        self.need(")")
+        return ("loop", line, init, cond, step, self.statement())
+
+    # ---- expressions
+
+    def expr(self):
+        line = self.line()
+        left = self.ternary()
+        op = self.peek()
+        if op in ASSIGN:
+            self.i += 1
+            value = self.array_init(None) if self.peek() == "{" else self.expr()
+            return ("assign", line, op, left, value)
+        return left
+
+    def ternary(self):
+        line = self.line()
+        cond = self.binary(1)
+        if self.take("?"):
+            a = self.expr()
+            self.need(":")
+            return ("cond", line, cond, a, self.expr())
+        return cond
+
+    def binary(self, level):
+        left = self.unary()
+        while True:
+            op = self.peek()
+            prec = jf.LEVELS.get(op)
+            if prec is None or prec < level or op == "instanceof":
+                return left
+            line = self.line()
+            self.i += 1
+            left = ("bin", line, op, left, self.binary(prec + 1))
+
+    def unary(self):
+        line, s = self.line(), self.peek()
+        if s in ("!", "~", "-", "+", "&", "*", "&&"):
+            self.i += 1
+            return ("un", line, s, self.unary())
+        if s in ("++", "--"):
+            self.i += 1
+            return ("assign", line, "+=" if s == "++" else "-=", self.unary(), ("lit", line, 1))
+        if s == "sizeof":
+            self.i += 1
+            if self.peek() == "(":
+                end = self.match_end(self.i)
+                inner = self.t[self.i + 1:end - 1]
+                if inner and inner[0][1] in TYPEWORDS | {"unsigned"}:
+                    self.i = end
+                    base = next((x[1] for x in inner if x[1] in SIZES and x[1] != "unsigned"), "int")
+                    size = 8 if any(x[1] == "*" for x in inner) else SIZES[base]
+                    return ("lit", line, size)
+            return ("sizeof", line, self.unary())
+        if s == "new":
+            return self.creation()
+        if s == "delete":
+            self.i += 1
+            if self.take("["):
+                self.need("]")
+            return ("delete", line, self.unary())
+        if s == "(":
+            cast = self.try_cast()
+            if cast:
+                return cast
+        return self.postfix()
+
+    def try_cast(self):
+        start, line = self.i, self.line()
+        self.i += 1
+        try:
+            if self.kind() != "id":
+                raise Bad("not a type")
+            kind = self.ctype()
+            self.need(")")
+        except (Bad, IndexError):
+            self.i = start
+            return None
+        nk, ns = self.kind(), self.peek()
+        bare = kind.rstrip("*")
+        if (nk in ("id", "str", "num", "chr") or ns in ("(", "!", "~")) or ((bare in TYPEWORDS or kind.endswith("*")) and ns in ("&", "-", "*", "{")):
+            return ("cast", line, kind, self.unary())
+        self.i = start
+        return None
+
+    def creation(self):
+        line = self.line()
+        self.need("new")
+        if self.peek() == "(" and self.peek(1) in ("std", "nothrow"):
+            self.i = self.match_end(self.i)
+        kind = self.ctype()
+        if self.take("["):
+            count = self.expr()
+            self.need("]")
+            if self.peek() in ("(", "{"):
+                self.i = self.match_end(self.i)
+            return ("new", line, kind, count, None)
+        args = self.arguments() if self.peek() == "(" else []
+        return ("new", line, kind, None, args)
+
+    def primary(self):
+        line, kind, s = self.line(), self.kind(), self.peek()
+        if kind == "str":
+            self.i += 1
+            text = jf.unescape(s[s.index('"') + 1:-1])
+            while self.kind() == "str":
+                n = self.next()
+                text += jf.unescape(n[n.index('"') + 1:-1])
+            return ("str", line, text, s[0] == "L")
+        if kind == "chr":
+            self.i += 1
+            c = jf.unescape(s[s.index("'") + 1:-1])
+            return ("lit", line, ord(c[0]) if c else 0)
+        if kind == "num":
+            self.i += 1
+            t = s.replace("'", "")
+            t = re.sub(r"(?i)(?:i64|[ul]+)$", "", t)
+            try:
+                return ("lit", line, int(t, 0) if not re.match(r"0\d", t) else int(t, 8))
+            except ValueError:
+                try:
+                    return ("lit", line, float(t.rstrip("fF")))
+                except ValueError:
+                    return ("lit", line, UNK)
+        if s == "(":
+            return self.paren()
+        if s == "{":
+            return self.array_init(None)
+        if s == "[":                                        # a lambda
+            self.i = self.match_end(self.i)
+            if self.peek() == "(":
+                self.i = self.match_end(self.i)
+            while self.peek() != "{" and self.kind() != "eof":
+                self.i += 1
+            self.i = self.match_end(self.i)
+            return ("lit", line, UNK)
+        if s == "::":
+            self.i += 1
+        name = self.name()
+        if name in ("NULL", "nullptr"):
+            return ("lit", line, None)
+        if name in ("true", "false"):
+            return ("lit", line, int(name == "true"))
+        scope = None
+        while self.peek() == "::":
+            self.i += 1
+            scope, name = name, self.name()
+        if name.endswith("_cast") and self.peek() == "<":
+            self.i += 1
+            kind = self.ctype()
+            self.take(">")
+            return ("cast", line, kind, self.paren())
+        if self.peek() == "<":
+            start = self.i
+            try:
+                self.type_args()
+                if self.peek() not in ("(", "::"):
+                    self.i = start
+            except (Bad, IndexError):
+                self.i = start
+        if self.peek() == "(":
+            return ("call", line, None, name, self.arguments(), scope)
+        return ("name", line, name)
+
+    def postfix(self):
+        node = self.primary()
+        while True:
+            line, s = self.line(), self.peek()
+            if s in (".", "->"):
+                self.i += 1
+                name = self.name()
+                if self.peek() == "::":
+                    self.i += 1
+                    name = self.name()
+                if s == "->":
+                    node = ("un", line, "*", node)
+                if self.peek() == "(":
+                    node = ("call", line, node, name, self.arguments(), None)
+                else:
+                    node = ("field", line, node, name)
+            elif s == "[":
+                self.i += 1
+                index = self.expr()
+                self.need("]")
+                node = ("index", line, node, index)
+            elif s == "(":
+                node = ("call", line, node, None, self.arguments(), None)
+            elif s in ("++", "--"):
+                self.i += 1
+                node = ("assign", line, "p+=" if s == "++" else "p-=", node, ("lit", line, 1))
+            else:
+                return node
+
+
+# ---------------------------------------------------------------- values
+
+CLEAN = frozenset()
+REMOTE = frozenset(("src", "num", "path", "net"))       # arrived over the network
+LOCAL = frozenset(("src", "num"))                       # this machine: console, files, environment
+
+
+class CV:
+    __slots__ = ("taint", "const", "type", "cap", "unit", "slen", "lo", "hi", "aid", "mem", "off", "freed", "null", "fn", "cls", "fields", "items", "ref", "uninit")
+
+    def __init__(self, taint=CLEAN, const=UNK, type=None, cap=None, unit=None, slen=None, lo=None, hi=None, aid=None, mem=None, off=0,
+                 freed=False, null=False, fn=None, cls=None, fields=None, items=None, ref=None, uninit=False):
+        self.taint, self.const, self.type, self.cap, self.unit, self.slen = taint, const, type, cap, unit, slen
+        self.lo, self.hi, self.aid, self.mem, self.off, self.freed, self.null = lo, hi, aid, mem, off, freed, null
+        self.fn, self.cls, self.fields, self.items, self.ref, self.uninit = fn, cls, fields, items, ref, uninit
+
+    def but(self, **change):
+        v = _copy(self)
+        for k, val in change.items():
+            setattr(v, k, val)
+        return v
+
+    def all(self):
+        t = self.taint
+        for v in self.items or ():
+            t |= v.taint
+        for v in (self.fields or {}).values():
+            t |= v.taint
+        return t
+
+
+# every slot written out: many times faster than a getattr loop, and these two run millions of times
+_ns = {"CV": CV, "new": object.__new__}
+exec("def _copy(s):\n v = new(CV)\n" + "".join(" v.%s = s.%s\n" % (k, k) for k in CV.__slots__) + " return v\n", _ns)
+exec("def _common(a, b):\n v = new(CV)\n" + "".join(
+    " x, y = a.%s, b.%s\n v.%s = x if x is y%s else None\n" % (k, k, k, "" if k == "fields" else " or (type(x) is type(y) and x == y)")
+    for k in CV.__slots__) + " return v\n", _ns)
+_copy, _common = _ns["_copy"], _ns["_common"]
+
+
+def merge(a, b):
+    if a is b:
+        return a
+    if a.uninit or b.uninit:                    # declared and not yet given a value on one path
+        keep, other = (b, a) if a.uninit else (a, b)
+        return keep.but(type=keep.type or other.type)
+    out = _common(a, b)
+    out.taint = a.taint | b.taint
+    out.const = a.const if a.const is not UNK and type(a.const) is type(b.const) and a.const == b.const else UNK
+    out.off = out.off or 0
+    if a.cap is not None and b.cap is not None and a.unit == b.unit:
+        out.cap, out.unit, out.mem = min(a.cap, b.cap), a.unit, a.mem
+        out.off = min(a.off, b.off)
+    out.freed = a.freed and b.freed
+    out.null = a.null and b.null
+    out.lo = None if a.lo is None or b.lo is None else min(a.lo, b.lo)
+    out.hi = None if a.hi is None or b.hi is None else max(a.hi, b.hi)
+    out.type = a.type or b.type
+    out.cls = a.cls or b.cls
+    out.fn = a.fn or b.fn
+    out.fields = dict(a.fields or {}, **(b.fields or {})) if a.fields or b.fields else None
+    return out
+
+
+jf.merge = merge
+
+
+def num(n, type="int"):
+    return CV(const=n, type=type, lo=n if isinstance(n, int) else None, hi=n if isinstance(n, int) else None)
+
+
+def bounds(v):
+    if isinstance(v.const, int):
+        return v.const, v.const
+    return v.lo, v.hi
+
+
+RANGES = {"char": (-128, 127), "short": (-32768, 32767), "int": (-2147483648, 2147483647), "int64_t": (-2 ** 63, 2 ** 63 - 1),
+          "__int64": (-2 ** 63, 2 ** 63 - 1), "long": (-2147483648, 2147483647), "unsigned int": (0, 4294967295), "unsigned char": (0, 255),
+          "unsigned short": (0, 65535), "size_t": (0, 2 ** 64 - 1), "unsigned __int64": (0, 2 ** 64 - 1)}
+
+
+def size_of(t):
+    if not t:
+        return None
+    if t.endswith("*"):
+        return 8
+    return SIZES.get(t.replace("unsigned ", "").split("<")[0])
+
+
+# ---------------------------------------------------------------- what the library calls mean
+
+PRINTF = {"printf": 0, "vprintf": 0, "wprintf": 0, "vwprintf": 0, "fprintf": 1, "vfprintf": 1, "fwprintf": 1, "vfwprintf": 1, "sprintf": 1, "vsprintf": 1,
+          "syslog": 1, "snprintf": 2, "_snprintf": 2, "vsnprintf": 2, "_vsnprintf": 2, "_snwprintf": 2, "_vsnwprintf": 2, "swprintf": 2, "vswprintf": 2}
+SHELL = re.compile(r"^_?w?(?:system|popen|execlp?e?|execv[pe]*|spawnlp?e?|spawnv[pe]*|execlpe)$|^(?:CreateProcess[AW]?|ShellExecute[AW]?|WinExec)$")
+OPENERS = re.compile(r"^_?w?(?:fopen|freopen|open|creat|unlink|remove|rmdir|mkdir|opendir)(?:_s)?$|^(?:CreateFile[AW]?|DeleteFile[AW]?|fopen64|open64)$")
+CONTAINERS = {"vector", "list", "map", "deque"}
+STREAMS = {"ifstream", "ofstream", "fstream", "wifstream", "wofstream", "wfstream"}
+COPY = {"strcpy", "wcscpy", "stpcpy", "lstrcpy", "lstrcpyA", "lstrcpyW"}
+CAT = {"strcat", "wcscat", "lstrcat", "lstrcatA", "lstrcatW"}
+NCOPY = {"strncpy": 1, "wcsncpy": 2, "memcpy": 0, "memmove": 0, "wmemcpy": 2, "wmemmove": 2}
+DEREFS = COPY | CAT | set(NCOPY) | {"strlen", "wcslen", "strcmp", "strncmp", "strdup", "strchr", "strstr", "strtok", "atoi", "atol"}
+GUARD_FREE = {"free", "delete", "printLine", "printWLine"}
+WEAK_CIPHER = re.compile(r"\bCALG_(?:DES|3DES|3DES_112|RC2|RC4|RC5)\b|^(?:EVP_(?:des|rc2|rc4|bf)\w*|DES_(?:ecb|ncbc|cbc|set_key|key_sched)\w*|RC4(?:_set_key)?|RC2_\w+)$")
+WEAK_HASH = re.compile(r"\bCALG_(?:MD2|MD4|MD5|SHA1|SHA)\b|^(?:EVP_(?:md2|md4|md5|sha1)|(?:MD2|MD4|MD5|SHA1)(?:_Init|Init)?)$")
+SECRETISH = jf.SECRETISH
+WORTH = re.compile(r"\b\w*(?:cpy|cat|printf|memmove|memset|exec\w*|spawn\w*|system|popen|free|delete|malloc|calloc|alloca|ALLOCA|fopen|open|CreateFile\w*|rand|RAND\w*|recv|scanf\w*|"
+                   r"fgets\w*|gets|getenv\w*|atoi|LogonUser\w*|ldap_\w+|Crypt\w+|EVP_\w+|MD5\w*|SHA1\w*|DES_\w+|RC4\w*)\b|\[|\bcin\b|/|\+\+|--|\*|->")
+
+
+# ---------------------------------------------------------------- the project
+
+class Project:
+    """C and C++ files under one folder: an index of function names, files read when something in them is needed"""
+
+    DEFINES = re.compile(r"^[ \t]*(?:[A-Za-z_][\w:<>,*&\s]*?[\s*&])??((?:\w+::)?~?\w+)\s*\([^;{}()]*(?:\([^()]*\)[^;{}()]*)*\)\s*(?:const\s*)?(?::[^;{}]*)?\{", re.M)
+
+    def __init__(self, root, read=None):
+        self.root, self.read = os.path.abspath(root), read or jf.read_text
+        self.parsed, self.names, self.where, self.unions = {}, None, {}, set()
+        self.sources = {}       # path -> is it a file; asked for every class name met
+
+    def file(self, path, text=None):
+        if path not in self.parsed:
+            path = os.path.abspath(path)
+        if path not in self.parsed:
+            if text is None:
+                text = self.read(path)
+            p = None
+            if text is not None and len(text) <= 600000:
+                try:
+                    p = CParser(text, path)
+                    p.unit()
+                    self.unions |= p.unions
+                    for m in re.finditer(r"\bunion\s*\{[^{}]*\}\s*(\w+)\s*;", text):
+                        self.unions.add(m.group(1))
+                except (Bad, RecursionError, IndexError):
+                    p = None
+            self.parsed[path] = p
+            if len(self.parsed) > 600:
+                for key in list(self.parsed)[:200]:
+                    del self.parsed[key]
+        return self.parsed[path]
+
+    def index(self):
+        if self.names is not None:
+            return
+        self.names = {}
+        count = 0
+        for base, dirs, names in os.walk(self.root):
+            dirs[:] = sorted(d for d in dirs if d.lower() not in (".git", "node_modules", "build", "test", "tests"))
+            for name in sorted(names):
+                if not name.lower().endswith(CODE):
+                    continue
+                path = os.path.join(base, name)
+                # a pipe planted under a source name would block the read for ever
+                text = self.read(path) if os.path.isfile(path) else None
+                count += 1
+                if text is None or len(text) > 600000 or count > 6000:
+                    continue
+                space = re.findall(r"^\s*namespace\s+(\w+)", text, re.M)
+                for m in self.DEFINES.finditer(text):
+                    n = m.group(1).rsplit("::", 1)[-1]
+                    if n not in KEYWORDS:
+                        self.names.setdefault(n, []).append((path, space[0] if space else None, m.group(1).split("::")[0] if "::" in m.group(1) else None))
+
+    def function(self, name, near, scope=None, cls=None):
+        """the one function of that name, or None when there is no single answer"""
+        p = self.parsed.get(near)
+        if p is not None and scope is None:
+            for f in p.functions:
+                if f["name"] == name and f["cls"] == cls:
+                    return f
+        self.index()
+        found = self.names.get(name, ())
+        if scope is not None:
+            found = [x for x in found if x[1] == scope or x[2] == scope]
+        if cls is not None:
+            found = [x for x in found if x[2] == cls] or found
+        paths = sorted({x[0] for x in found})
+        if len(paths) > 1:
+            # files that belong together share the start of their names
+            stem = re.sub(r"(?:_[a-zA-Z0-9]+|[a-e])?\.\w+$", "", os.path.basename(near))
+            here = [x for x in paths if os.path.dirname(x) == os.path.dirname(near) and os.path.basename(x).startswith(stem)]
+            paths = here
+        if len(paths) != 1:
+            return None
+        p = self.file(paths[0])
+        if p is not None:
+            for f in p.functions:
+                if f["name"] == name and (cls is None or f["cls"] == cls):
+                    return f
+
+    def class_info(self, name, near):
+        p = self.parsed.get(near)
+        if p is not None and name in p.classes and p.classes[name]["methods"]:
+            return p.classes[name]
+        base = os.path.dirname(near)
+        stem = os.path.join(base, name)
+        for ext in (".cpp", ".cc"):
+            there = self.sources.get(stem + ext)
+            if there is None:
+                there = self.sources[stem + ext] = os.path.isfile(stem + ext)
+            if there:
+                q = self.file(stem + ext)
+                if q is not None and name in q.classes:
+                    return q.classes[name]
+        return p.classes.get(name) if p is not None else None
+
+
+# ---------------------------------------------------------------- following values
+
+class Frame:
+    __slots__ = ("env", "path", "cls", "exits", "returns", "jumps", "conts", "yields", "types", "alias")
+
+    def __init__(self, env, path, cls):
+        self.env, self.path, self.cls, self.types, self.alias = env, path, cls, {}, {}
+        self.exits, self.returns, self.jumps, self.conts, self.yields = [], [], [], [], []
+
+
+class Flow(jf.Flow):
+    def __init__(self, project, budget=12000):
+        self.p, self.budget = project, budget
+        self.finds, self.stack, self.steps, self.ids = set(), [], 0, 0
+        self.secretish, self.branchy, self.decrypted, self.bounded = False, False, False, False
+
+    def scan_file(self, path, text=None, seconds=3.0):
+        """set of (rule, path, line), or None when the file cannot be read"""
+        self.finds = set()
+        if text is None:
+            text = self.p.read(os.path.abspath(path))
+        if text is None or len(text) > 600000:
+            return None
+        self.finds |= {(rule, path, line) for rule, line in shape_checks(text)}
+        if not WORTH.search(text):
+            return self.finds
+        parsed = self.p.file(path, text)
+        if parsed is None:
+            return None
+        lines = text.split("\n")
+        deadline = time.monotonic() + seconds
+        starts = sorted(f["line"] for f in parsed.functions) + [len(lines) + 1]
+        for fn in parsed.functions:
+            if time.monotonic() > deadline:
+                break
+            end = next((x for x in starts if x > fn["line"]), len(lines) + 1)
+            self.secretish = bool(SECRETISH.search("\n".join(lines[fn["line"] - 1:end - 1])))
+            self.steps, self.stack, self.decrypted, self.bounded = 0, [], False, False
+            env = {}
+            for ptype, name, _ in fn["params"]:
+                env[name] = CV(type=ptype)
+            try:
+                self.run_function(fn, env, {})
+            except (Spent, RecursionError):
+                pass
+        return self.finds
+
+    def report(self, rule, fr, line):
+        # a caller handing NULL to a function that checks it some other way is normal in real code
+        if rule in ("null", "buffer") and len(self.stack) > 1 and self.branchy and not OPT["deepnull"]:
+            return
+        self.finds.add((rule, fr.path, line))
+
+    def new_id(self):
+        self.ids += 1
+        return self.ids
+
+    def global_env(self, path):
+        env = {}
+        p = self.p.parsed.get(path)
+        if p is None:
+            return env
+        fr = Frame(env, path, None)
+        written = None
+        for t, name, init, dims in p.globals[:200]:
+            try:
+                v = self.declare(t, init, dims, fr, "static")
+            except (Spent, RecursionError):
+                break
+            # a global that something assigns again is not a constant
+            if "const" not in name:
+                if written is None:
+                    written = getattr(p, "written", None)   # the same for every visit to this file
+                if written is None:
+                    written = p.written = set()
+                    for f in p.functions:
+                        collect(f["body"], written)
+                if name in written:
+                    v = v.but(const=UNK, lo=None, hi=None, null=False)
+            env["::" + name] = v
+        return env
+
+    def run_function(self, fn, env, shared):
+        path = fn["path"]
+        fr = Frame(env, path, fn["cls"])
+        if "::" + path not in shared:
+            saved = self.steps
+            for k, v in self.global_env(path).items():
+                shared.setdefault(k, v)
+            shared["::" + path] = num(0)
+            self.steps = saved
+        fr.env.update({k: v for k, v in shared.items() if k not in fr.env})
+        self.stack.append(id(fn))
+        if "branchy" not in fn:
+            fn["branchy"] = has_if(fn["body"]) or len(fn["body"][2]) > 8
+        outer, self.branchy = self.branchy, fn["branchy"]
+        try:
+            alive = self.exec(fn["body"], fr)
+        finally:
+            self.stack.pop()
+            self.branchy = outer
+        ends = fr.exits + ([fr.env] if alive else [])
+        out = jf.join(ends) if ends else fr.env
+        value = CV()
+        if fr.returns:
+            value = fr.returns[0]
+            for v in fr.returns[1:]:
+                value = merge(value, v)
+        return value, out
+
+    def invoke(self, fn, args, fr, this=None, nodes=()):
+        if not OPT["calls"] or len(self.stack) > 5 or self.stack.count(id(fn)) > 0:
+            return None
+        env = {}
+        for i, (ptype, name, _) in enumerate(fn["params"]):
+            env[name] = args[i] if i < len(args) else CV()
+            if env[name].null and self.branchy and not OPT["deepnull"]:
+                # in a function full of branches, "certainly NULL here" is not certain enough to follow
+                env[name] = env[name].but(null=False, const=UNK)
+            if env[name].type is None:
+                env[name] = env[name].but(type=ptype)
+        if this is not None:
+            for k, v in (this.fields or {}).items():
+                env["this." + k] = v
+        shared = {k: v for k, v in fr.env.items() if k.startswith("::")}
+        value, out = self.run_function(fn, env, shared)
+        for k, v in out.items():
+            if k.startswith("::"):
+                fr.env[k] = v
+        # what the function may have changed for its caller: C++ references and &variable
+        for i, a in enumerate(nodes[:len(fn["params"])]):
+            _, name, byref = fn["params"][i]
+            n = strip(a)
+            if byref and n[0] == "name" and n[2] in fr.env and name in out:
+                fr.env[n[2]] = out[name]
+        for a in nodes:
+            n = strip(a)
+            if n[0] == "un" and n[2] == "&" and strip(n[3])[0] == "name":
+                key = strip(n[3])[2]
+                if key in fr.env:
+                    fr.env[key] = CV(fr.env[key].taint, type=fr.env[key].type)
+        return value
+
+    # ---- statements
+
+    def exec(self, node, fr):
+        if node[0] == "vars":
+            self.steps += 1
+            for t, name, init, dims in node[2]:
+                if t.startswith("&"):
+                    fr.alias[name] = fr.alias.get(init[2], init[2])
+                    continue
+                fr.alias.pop(name, None)
+                fr.env[name] = self.declare(t, init, dims, fr, "stack")
+                fr.types[name] = t
+            return True
+        if node[0] == "dowhile":
+            _, line, cond, body = node
+            outer_jumps, outer_conts = fr.jumps, fr.conts
+            fr.jumps, fr.conts = [], []
+            alive = self.exec(body, fr)
+            ends = fr.jumps + fr.conts + ([fr.env] if alive else [])
+            fr.jumps, fr.conts = outer_jumps, outer_conts
+            if ends:
+                fr.env = jf.join(ends)
+                self.eval(cond, fr)
+            return bool(ends)
+        return jf.Flow.exec(self, node, fr)
+
+    def declare(self, t, init, dims, fr, mem):
+        unit = size_of(t)
+        if dims:
+            count = None
+            if dims[0] is not None:
+                c = self.eval(dims[0], fr).const
+                count = c if isinstance(c, int) else None
+            v = CV(type=t + "*", cap=count, unit=unit, aid=self.new_id(), mem=mem)
+            if init is not None:
+                got = self.eval(init, fr)
+                if got.items is not None:
+                    v.items = got.items
+                    if v.cap is None:
+                        v.cap = len(got.items)
+                    if got.items and got.items[0].const == 0:
+                        v.slen = 0
+                elif got.slen is not None:
+                    v.slen, v.taint = got.slen, got.taint
+                    if v.cap is None:
+                        v.cap = got.slen + 1
+            if len(dims) > 1:
+                v.cap = None
+            return v
+        base = t.split("<")[0]
+        if base in STREAMS and init is not None and init[0] == "ctor":
+            vals = [self.eval(a, fr) for a in init[2]]
+            if vals and "path" in vals[0].all():
+                self.report("pathtraver", fr, init[1])
+            return CV(type=base)
+        if init is not None and init[0] == "ctor":
+            vals = [self.eval(a, fr) for a in init[2]]
+            if self.p.class_info(base, fr.path):
+                obj = self.construct(base, vals, fr)
+                self.destroy(obj, fr)
+                return obj
+            if len(vals) == 1:
+                return vals[0].but(type=t)
+            return CV(type=t)
+        if init is None:
+            if not t.endswith("*") and base not in SIZES and t != "fn" and self.p.class_info(base, fr.path):
+                return self.construct(base, [], fr)
+            return CV(type=t, uninit=True)
+        v = self.eval(init, fr)
+        return self.convert(v, t, fr, init[1])
+
+    def convert(self, v, t, fr, line):
+        if t.endswith("*") or t == "fn":
+            size = size_of(t[:-1]) if t.endswith("*") else None
+            if v.const == 0 or (v.const is None and v.null):
+                return CV(type=t, const=None, null=True)
+            out = v.but(type=t)
+            if size and v.unit and size != v.unit and t != "void*" and v.cap is not None:
+                out.cap, out.unit = v.cap * v.unit // size, size
+            elif size and not v.unit:
+                out.unit = size
+            return out
+        base = t.split("<")[0]
+        if base in RANGES and isinstance(v.const, int) and base not in ("size_t",):
+            lo, hi = RANGES[base]
+            if not lo <= v.const <= hi:
+                return v.but(type=t, const=UNK, lo=None, hi=None)
+        if base == "auto" or base not in SIZES and base not in RANGES:
+            return v
+        return v.but(type=t)
+
+    def exec_loop(self, node, fr, item=None):
+        _, line, init, cond, step, body = node
+        for s in init:
+            self.exec(s, fr)
+        counter = None
+        # for (i = a; i < n; i++): inside the body i is anywhere from a to n - 1
+        if OPT["ranges"] and cond is not None and cond[0] == "bin" and cond[2] in ("<", "<=", "!=") and cond[3][0] == "name" and len(step) == 1:
+            name = cond[3][2]
+            start = fr.env.get(name)
+            if start is not None and isinstance(start.const, int) and step[0][2][0] == "assign" and step[0][2][2] in ("+=", "p+=") and step[0][2][4][2] == 1:
+                top = self.eval(cond[4], fr)
+                hi = top.const if isinstance(top.const, int) else None
+                if hi is not None:
+                    hi -= 0 if cond[2] == "<=" else 1
+                    if hi < start.const:
+                        return True
+                counter = (name, CV(type=start.type, lo=start.const, hi=hi, taint=top.taint))
+        if cond is not None and counter is None:
+            c = self.eval(cond, fr).const
+            if c is None or c == 0:
+                return True
+        outer_jumps, outer_conts = fr.jumps, fr.conts
+        ends = [dict(fr.env)] if (cond is not None and counter is None and self.eval(cond, fr).const is UNK) or item else []
+        forever = cond is None or (cond[0] == "lit" and cond[2] == 1)
+        fr.jumps, fr.conts = [], []
+        if item:
+            fr.env[item[0]] = item[1]
+        if cond is not None and counter is None:
+            self.cleanse(self.guards(cond, fr)[0], fr)
+        if counter:
+            fr.env[counter[0]] = counter[1]
+        alive = self.exec(body, fr)
+        nexts = fr.conts + ([fr.env] if alive else [])
+        ends.extend(fr.jumps)
+        if nexts:
+            fr.env = jf.join(nexts)
+            if counter is None:
+                for s in step:
+                    self.exec(s, fr)
+            ends.append(dict(fr.env))
+        fr.jumps, fr.conts = outer_jumps, outer_conts
+        if not ends:
+            return forever is False
+        fr.env = jf.join(ends)
+        if counter and counter[1].hi is not None:
+            fr.env[counter[0]] = num(counter[1].hi + 1, counter[1].type)
+        return True
+
+    def cleanse(self, what, fr):
+        for name, change in what.items():
+            key = name if name in fr.env else "::" + name
+            v = fr.env.get(key)
+            if v is None:
+                continue
+            new = v.but()
+            for k, val in change.items():
+                if k == "lo":
+                    new.lo = val if new.lo is None else max(new.lo, val)
+                elif k == "hi":
+                    new.hi = val if new.hi is None else min(new.hi, val)
+                elif k == "clear":
+                    new.taint = new.taint - val
+                else:
+                    setattr(new, k, val)
+            fr.env[key] = new
+
+    def guards(self, cond, fr):
+        """(what is known about each name when the condition holds, and when it does not)"""
+        kind = cond[0]
+        if kind == "un" and cond[2] == "!":
+            a, b = self.guards(cond[3], fr)
+            return b, a
+        if kind == "name":
+            return {cond[2]: {"null": False}}, {}
+        if kind == "bin" and cond[2] in ("&&", "||"):
+            a, b = self.guards(cond[3], fr)
+            c, d = self.guards(cond[4], fr)
+
+            def both(x, y):
+                out = {k: dict(v) for k, v in x.items()}
+                for k, v in y.items():
+                    out.setdefault(k, {}).update(v)
+                return out
+            return (both(a, c), {}) if cond[2] == "&&" else ({}, both(b, d))
+        if kind == "call" and cond[3] in ("strstr", "strchr", "wcsstr", "wcschr") and cond[4] and cond[4][0][0] == "name":
+            n = cond[4][0][2]
+            return {}, {n: {"clear": frozenset(("path",))}}
+        if kind != "bin" or cond[2] not in ("<", ">", "<=", ">=", "==", "!="):
+            return {}, {}
+        op, left, right = cond[2], cond[3], cond[4]
+        if strip(left)[0] not in ("name", "call") or (strip(left)[0] == "call" and strip(left)[3] not in ("abs", "labs", "fabs", "llabs", "imaxabs")):
+            left, right = right, left
+            op = {"<": ">", ">": "<", "<=": ">=", ">=": "<="}.get(op, op)
+        left = strip(left)
+        both_sides = False
+        if left[0] == "call" and left[3] in ("abs", "labs", "fabs", "llabs", "imaxabs") and left[4]:
+            left, both_sides = strip(left[4][0]), True
+        if left[0] != "name":
+            return {}, {}
+        name = left[2]
+        other = self.eval(right, fr)
+        if other.const is None or (other.const == 0 and (fr.env.get(name) or CV()).type and fr.env[name].type.endswith("*")):
+            yes, no = {name: {"null": True}}, {name: {"null": False, "const": UNK}}
+            return (yes, no) if op == "==" else (no, yes) if op == "!=" else ({}, {})
+        value = other.const if isinstance(other.const, (int, float)) else None
+        if both_sides:
+            checked = {name: {"lo": -(10 ** 30), "hi": 10 ** 30, "checked": True}}
+            small = {name: {"lo": -46340, "hi": 46340}}
+            if op in ("<", "<="):
+                return small, {}
+            if op in (">", ">="):
+                return {name: {"fn": "nonzero"}}, {}
+            return {}, {}
+        if op == "!=" and value == 0:
+            return {name: {"lo": 1}} if False else {name: {"const": UNK, "fn": "nonzero"}}, {name: {"const": 0, "fn": None}}
+        if op == "==":
+            return ({name: {"const": int(value), "lo": int(value), "hi": int(value)}} if value is not None else {}), \
+                   ({name: {"fn": "nonzero"}} if value == 0 else {})
+        limit = int(value) if value is not None else None
+        if limit is None:                                   # compared with something unknown: taken as a real check
+            if op in ("<", "<="):
+                return {name: {"hi": 10 ** 30}}, {name: {"lo": -(10 ** 30)}}
+            return {name: {"lo": -(10 ** 30)}}, {name: {"hi": 10 ** 30}}
+        yes, no = {
+            "<": ({"hi": limit - 1}, {"lo": limit}), "<=": ({"hi": limit}, {"lo": limit + 1}),
+            ">": ({"lo": limit + 1}, {"hi": limit}), ">=": ({"lo": limit}, {"hi": limit - 1}), "!=": ({}, {}),
+        }[op]
+        return {name: yes} if yes else {}, {name: no} if no else {}
+
+    def exec_if(self, node, fr):
+        _, _, cond, then, other = node
+        c = self.eval(cond, fr).const
+        if c is not UNK:
+            if c not in (0, None):
+                return self.exec(then, fr)
+            return self.exec(other, fr) if other else True
+        yes, no = self.guards(cond, fr)
+        before = dict(fr.env)
+        self.cleanse(yes, fr)
+        a = self.exec(then, fr)
+        after_then = fr.env
+        fr.env = dict(before)
+        self.cleanse(no, fr)
+        b = self.exec(other, fr) if other else True
+        if a and b:
+            fr.env = jf.join([after_then, fr.env])
+        elif a:
+            fr.env = after_then
+        return a or b
+
+    # ---- expressions
+
+    def eval(self, node, fr):
+        self.steps += 1
+        if self.steps > self.budget:
+            raise Spent()
+        kind = node[0]
+        if kind == "lit":
+            if node[2] is None:
+                return CV(const=None, null=True)
+            return num(node[2]) if isinstance(node[2], int) else CV(const=node[2])
+        if kind == "str":
+            unit = 2 if node[3] else 1
+            text = node[2]
+            n = len(text.split("\0")[0])
+            return CV(type="wchar_t*" if node[3] else "char*", cap=len(text) + 1, unit=unit, slen=n, aid=self.new_id(), mem="static", const=text)
+        if kind == "name":
+            return self.lookup(node[2], fr)
+        if kind == "call":
+            return self.call(node, fr)
+        if kind == "bin":
+            return self.binary(node, fr)
+        if kind == "assign":
+            return self.assign(node, fr)
+        if kind == "un":
+            return self.unop(node, fr)
+        if kind == "index":
+            base = self.eval(node[2], fr)
+            i = self.eval(node[3], fr)
+            self.access(base, i, node[1], fr)
+            if base.items and (base.type or "").split("<")[0] in CONTAINERS:
+                return base.items[-1]
+            if base.items is not None and isinstance(i.const, int) and 0 <= i.const < len(base.items):
+                return base.items[i.const]
+            return CV(base.taint, type=(base.type or "")[:-1] or None)
+        if kind == "field":
+            v = self.eval(node[2], fr)
+            if v.fields and node[3] in v.fields:
+                return v.fields[node[3]]
+            if v.fields and (v.type or "").split("<")[0] in self.p.unions:
+                return next(iter(v.fields.values()))
+            return CV(v.taint)
+        if kind == "cast":
+            v = self.eval(node[3], fr)
+            return self.convert(v, node[2], fr, node[1])
+        if kind == "cond":
+            c = self.eval(node[2], fr).const
+            if c is not UNK:
+                return self.eval(node[3 if c not in (0, None) else 4], fr)
+            yes, no = self.guards(node[2], fr)
+            before = dict(fr.env)
+            self.cleanse(yes, fr)
+            a = self.eval(node[3], fr)
+            fr.env = dict(before)
+            self.cleanse(no, fr)
+            b = self.eval(node[4], fr)
+            fr.env = before
+            return merge(a, b)
+        if kind == "sizeof":
+            inner = strip(node[2])
+            if inner[0] == "name":
+                v = self.lookup(inner[2], fr)
+                t = fr.types.get(inner[2])
+                if v.mem in ("stack", "static") and v.cap is not None and v.unit and t and not t.endswith("*"):
+                    return num(v.cap * v.unit, "size_t")
+                size = size_of(t or v.type)
+                return num(size, "size_t") if size else CV()
+            if inner[0] == "un" and inner[2] == "*":
+                v = self.eval(inner[3], fr)
+                return num(v.unit, "size_t") if v.unit else CV()
+            if inner[0] == "str":
+                return num(len(inner[2]) + 1, "size_t")
+            size = size_of(self.eval(inner, fr).type)
+            return num(size, "size_t") if size else CV()
+        if kind == "new":
+            _, line, t, count, args = node
+            if count is not None:
+                n = self.eval(count, fr)
+                self.allocation(n, line, fr)
+                return CV(type=t + "*", cap=n.const if isinstance(n.const, int) else None, unit=size_of(t), aid=self.new_id(), mem="heap")
+            vals = [self.eval(a, fr) for a in args]
+            base = t.split("<")[0]
+            if self.p.class_info(base, fr.path):
+                return self.construct(base, vals, fr).but(type=base + "*", aid=self.new_id(), mem="heap")
+            return CV(vals[0].taint if vals else CLEAN, type=t + "*", cap=1, unit=size_of(t), aid=self.new_id(), mem="heap", items=vals[:1] or None)
+        if kind == "delete":
+            v = self.eval(node[2], fr)
+            self.destroy(v, fr)
+            self.release(v, node[2], node[1], fr)
+            return CV()
+        if kind == "array":
+            items = [self.eval(x, fr) for x in node[2]]
+            return CV(items=items)
+        return CV()
+
+    def allocation(self, n, line, fr):
+        if OPT["ranges"] and "num" in n.taint and n.hi is None and n.const is UNK:
+            pass        # an unchecked size on its own is left to the arithmetic that built it
+
+    def construct(self, name, vals, fr):
+        obj = CV(type=name, cls=name, fields={})
+        info = self.p.class_info(name, fr.path)
+        if info and name in info["methods"]:
+            ctor = info["methods"][name]
+            env = {n: (vals[i] if i < len(vals) else CV()) for i, (_, n, _r) in enumerate(ctor["params"])}
+            if len(self.stack) < 4 and id(ctor) not in self.stack:
+                _, out = self.run_function(ctor, env, {})
+                for k, v in out.items():
+                    if k.startswith("this."):
+                        obj.fields[k[5:]] = v
+        elif vals:
+            obj.taint = vals[0].taint
+        obj.items = vals or None
+        return obj
+
+    def destroy(self, obj, fr):
+        info = self.p.class_info(obj.cls, fr.path) if obj.cls else None
+        fn = info["methods"].get("~" + obj.cls) if info else None
+        if fn:
+            self.invoke(fn, [], fr, this=obj)
+
+    def lookup(self, name, fr):
+        name = fr.alias.get(name, name)
+        v = fr.env.get(name)
+        if v is not None:
+            return v
+        v = fr.env.get("::" + name)
+        if v is not None:
+            return v
+        v = fr.env.get("this." + name)
+        if v is not None:
+            return v
+        return CV(fn=name) if name not in ("stdin", "stdout", "stderr", "cin") else CV(type=name)
+
+    def store(self, target, v, fr, line):
+        kind = target[0]
+        if kind == "name":
+            name = fr.alias.get(target[2], target[2])
+            key = name if name in fr.env else "::" + name if "::" + name in fr.env else name
+            if fr.cls and key == name and name not in fr.env:
+                key = "this." + name
+            old = fr.env.get(key)
+            t = fr.types.get(name) or (old.type if old is not None else None)
+            fr.env[key] = self.convert(v, t, fr, line) if t else v
+        elif kind == "un" and target[2] == "*":
+            base = self.eval(target[3], fr)
+            self.access(base, num(0), line, fr)
+            if base.ref is not None and base.ref in fr.env:
+                fr.env[base.ref] = v
+                return
+            self.update(base, fr, taint=base.taint | v.taint)
+        elif kind == "index":
+            base = self.eval(target[2], fr)
+            i = self.eval(target[3], fr)
+            self.access(base, i, line, fr)
+            if v.const == 0:
+                if isinstance(i.const, int):
+                    slen = i.const if base.slen is None or i.const < base.slen else base.slen
+                    self.update(base, fr, slen=slen)
+                elif i.taint:
+                    self.update(base, fr, slen=None)
+            else:
+                changes = {"taint": base.taint | v.taint}
+                if isinstance(i.hi, int) and base.cap is not None and i.hi < base.cap:
+                    changes["slen"] = None
+                if base.items is not None and isinstance(i.const, int) and 0 <= i.const < len(base.items):
+                    changes["items"] = base.items[:i.const] + [v] + base.items[i.const + 1:]
+                self.update(base, fr, **changes)
+        elif kind == "field":
+            holder = target[2]
+            h = self.eval(holder, fr)
+            fields = dict(h.fields or {})
+            fields[target[3]] = v
+            inner = holder[3] if holder[0] == "un" and holder[2] == "*" else holder
+            if inner[0] == "name":
+                key = inner[2] if inner[2] in fr.env else "::" + inner[2]
+                if key in fr.env:
+                    fr.env[key] = fr.env[key].but(fields=fields)
+
+    def update(self, ptr, fr, **change):
+        """every name that points into the same memory sees the change"""
+        if ptr.aid is None:
+            return
+        for k, v in list(fr.env.items()):
+            if v.aid == ptr.aid:
+                fr.env[k] = v.but(**change)
+
+    def access(self, base, index, line, fr):
+        """one element of base at index is read or written"""
+        if base.freed and OPT["state"]:
+            self.report("memfree", fr, line)
+        if base.null and OPT["state"]:
+            self.report("null", fr, line)
+        if not OPT["buffers"]:
+            return
+        lo, hi = bounds(index)
+        under = base.cap is not None and (base.off < 0 and (lo is None or lo + base.off < 0) or
+                                          lo is not None and lo + base.off < 0 and (isinstance(index.const, int) or "num" in index.taint))
+        over = base.cap is not None and hi is not None and hi + base.off >= base.cap and (isinstance(index.const, int) or index.hi < 10 ** 29)
+        if "num" in index.taint and index.const is UNK and base.cap is not None and (index.hi is None or index.lo is None):
+            over = True
+        if under or over:
+            self.report("buffer", fr, line)
+
+    def span(self, ptr, need_bytes, line, fr):
+        """need_bytes are read or written starting at ptr"""
+        if not OPT["buffers"]:
+            return
+        if ptr.off < 0 and ptr.cap is not None:
+            self.report("buffer", fr, line)
+        elif ptr.cap is not None and ptr.unit and need_bytes is not None and need_bytes > (ptr.cap - ptr.off) * ptr.unit:
+            self.report("buffer", fr, line)
+
+    def release(self, v, node, line, fr):
+        if not OPT["state"]:
+            return
+        if v.freed:
+            self.report("memfree", fr, line)
+            return
+        self.update(v, fr, freed=True)
+        n = strip(node)
+        if n[0] == "name" and v.aid is None:
+            key = n[2] if n[2] in fr.env else "::" + n[2]
+            if key in fr.env:
+                fr.env[key] = fr.env[key].but(freed=True, aid=self.new_id())
+
+    def unop(self, node, fr):
+        _, line, op, target = node
+        if op == "&":
+            inner = strip(target)
+            if inner[0] == "index":
+                base = self.eval(inner[2], fr)
+                i = self.eval(inner[3], fr)
+                return base.but(off=base.off + i.const) if isinstance(i.const, int) else base
+            v = self.eval(target, fr)
+            if inner[0] == "name" and inner[2] in fr.types and v.mem not in ("stack", "static"):
+                return CV(v.taint, type=(v.type or "") + "*", items=[v], ref=fr.alias.get(inner[2], inner[2]))
+            if v.cap is None and v.mem is None:
+                unit = size_of(v.type)
+                return CV(v.taint, type=(v.type or "") + "*", cap=1 if unit else None, unit=unit, items=[v])
+            return v
+        v = self.eval(target, fr)
+        if op == "*":
+            if v.freed and OPT["state"]:
+                self.report("memfree", fr, line)
+            if v.null and OPT["state"]:
+                self.report("null", fr, line)
+            if v.off < 0 and v.cap is not None and OPT["buffers"]:
+                self.report("buffer", fr, line)
+            if v.ref is not None and v.ref in fr.env:
+                return fr.env[v.ref]
+            if v.items:
+                return v.items[0]
+            if v.fields is not None:
+                return v
+            return CV(v.taint, type=(v.type or "")[:-1] or None, fn=v.fn)
+        c = v.const
+        if op == "!":
+            if c is UNK:
+                return CV()
+            return num(int(c in (0, None)))
+        if op == "-":
+            if isinstance(c, (int, float)):
+                return CV(const=-c, type=v.type, lo=-c if isinstance(c, int) else None, hi=-c if isinstance(c, int) else None)
+            return CV(v.taint, type=v.type)
+        if op == "~" and isinstance(c, int):
+            return num(~c)
+        return v if op == "+" else CV(v.taint)
+
+    def assign(self, node, fr):
+        _, line, op, target, value = node
+        v = self.eval(value, fr)
+        if op != "=":
+            old = self.eval(target, fr)
+            post = op.startswith("p")
+            new = self.arithmetic(op.lstrip("p")[:-1], old, v, line, fr, store_type=old.type)
+            self.store(target, new, fr, line)
+            return old if post else new
+        self.store(target, v, fr, line)
+        return v
+
+    def binary(self, node, fr):
+        op = node[2]
+        a = self.eval(node[3], fr)
+        if op == ",":
+            return self.eval(node[4], fr)
+        if op == "&&" and a.const == 0:
+            return num(0)
+        if op == "||" and a.const not in (UNK, 0, None):
+            return num(1)
+        if op in ("&&", "||"):
+            yes, no = self.guards(node[3], fr)
+            before = dict(fr.env)
+            self.cleanse(yes if op == "&&" else no, fr)
+            b = self.eval(node[4], fr)
+            fr.env = before
+        else:
+            b = self.eval(node[4], fr)
+        if op == ">>" and node_root(node[3]) in ("cin", "wcin"):
+            target = strip(node[4])
+            if target[0] == "name" and b.cap is not None and b.mem in ("stack", "heap") and OPT["settings"] and not self.bounded:
+                self.report("unsafe-call", fr, node[1])
+            if target[0] in ("name", "index"):
+                self.store(node[4], CV(LOCAL, type=b.type) if b.cap is None else b.but(taint=LOCAL, slen=None), fr, node[1])
+            return CV(type="cin")
+        return self.arithmetic(op, a, b, node[1], fr)
+
+    def arithmetic(self, op, a, b, line, fr, store_type=None):
+        x, y = a.const, b.const
+        # pointer arithmetic
+        if op in ("+", "-") and a.type and a.type.endswith("*"):
+            if isinstance(y, int):
+                off = a.off + (y if op == "+" else -y)
+                slen = a.slen - y if a.slen is not None and op == "+" and 0 <= y <= a.slen else None
+                return a.but(off=off, slen=slen, const=UNK)
+            return a.but(const=UNK, slen=None, cap=None) if op == "+" else CV(a.taint)
+        if op in ("/", "%"):
+            if OPT["state"] and op in ("/", "%"):
+                if y == 0 and isinstance(y, (int, float)):
+                    self.report("divzero", fr, line)
+                elif y is UNK and b.fn != "nonzero" and "num" in b.taint and not (isinstance(b.lo, int) and b.lo > 0) and not (isinstance(b.hi, int) and b.hi < 0):
+                    self.report("divzero", fr, line)
+        taint = a.taint | b.taint
+        kind = store_type or a.type
+        if op == "||" and any(c not in (UNK, 0, None) for c in (x, y)):
+            return num(1)
+        if op == "&&" and any(c is None or c == 0 for c in (x, y)):
+            return num(0)
+        if op in ("==", "!=", "<", ">", "<=", ">=", "&&", "||"):
+            if x is None and y == 0 or y is None and x == 0:
+                x = y = 0
+            if x is UNK or y is UNK:
+                return CV()
+            try:
+                return num(int({"==": lambda: x == y, "!=": lambda: x != y, "<": lambda: x < y, ">": lambda: x > y,
+                                "<=": lambda: x <= y, ">=": lambda: x >= y, "&&": lambda: bool(x) and bool(y), "||": lambda: bool(x) or bool(y)}[op]()))
+            except TypeError:
+                return CV()
+        alo, ahi = bounds(a)
+        blo, bhi = bounds(b)
+        lo = hi = const = None
+        const = UNK
+        try:
+            if isinstance(x, (int, float)) and isinstance(y, (int, float)):
+                if op == "+":
+                    const = x + y
+                elif op == "-":
+                    const = x - y
+                elif op == "*":
+                    const = x * y
+                elif op == "/" and y:
+                    const = int(x / y) if isinstance(x, int) and isinstance(y, int) else x / y
+                elif op == "%" and y:
+                    const = x - y * int(x / y)
+                elif op in ("&", "|", "^", "<<", ">>") and isinstance(x, int) and isinstance(y, int) and 0 <= (y if op in ("<<", ">>") else 0) < 100:
+                    const = {"&": lambda: x & y, "|": lambda: x | y, "^": lambda: x ^ y, "<<": lambda: x << y, ">>": lambda: x >> y}[op]()
+                if isinstance(const, int):
+                    lo = hi = const
+            elif op == "+":
+                lo = None if alo is None or blo is None else alo + blo
+                hi = None if ahi is None or bhi is None else ahi + bhi
+            elif op == "-":
+                lo = None if alo is None or bhi is None else alo - bhi
+                hi = None if ahi is None or blo is None else ahi - blo
+            elif op == "%" and isinstance(y, int) and y:
+                lo, hi = (0 if alo is not None and alo >= 0 else 1 - abs(y)), abs(y) - 1
+            elif op == "&" and isinstance(y, int) and y >= 0:
+                lo, hi = 0, y
+        except (OverflowError, ValueError, TypeError, ZeroDivisionError):
+            const = UNK
+        if OPT["ranges"] and op in ("+", "-", "*"):
+            wide = (a.type or "int").replace("unsigned ", "")
+            t = (a.type if a.type in RANGES else "int") if wide not in ("int64_t", "__int64") else wide
+            unsigned = (a.type or "").startswith("unsigned")
+            lowest, highest = RANGES.get(t, RANGES["int"])
+            if isinstance(const, int) and isinstance(x, int) and isinstance(y, int):
+                goal = store_type if store_type in RANGES else t
+                lowest, highest = RANGES[goal]
+                if (not lowest <= const <= highest) and (x in (lowest, highest) or y in (lowest, highest)):
+                    self.report("intoverflow", fr, line)
+            elif "num" in taint:
+                risk = False
+                for v, other in ((a, b), (b, a)):
+                    if "num" not in v.taint or v.const is not UNK:
+                        continue
+                    k = other.const if isinstance(other.const, int) else None
+                    if op == "+" and v.hi is None and k != 0:
+                        risk = risk or k is None or k > 0
+                    elif op == "-" and v is a and v.lo is None:
+                        risk = risk or k is None or k > 0
+                    elif op == "*" and (k is None or abs(k) > 1) and (v.hi is None or v.lo is None and (v.hi is None or v.hi > 0) and False):
+                        risk = True
+                if risk and (a.type in RANGES or a.type is None):
+                    self.report("intoverflow", fr, line)
+        out = CV(taint, const, type=kind, lo=lo, hi=hi)
+        if op == "-" and ((a.type or "").endswith("*")):
+            out.type = "int"
+        return out
+
+    # ---- calls
+
+    def source(self, fr, node, taint, numeric=False):
+        """node (an argument) is filled from outside"""
+        n = strip(node)
+        if n[0] == "un" and n[2] == "&":
+            n = strip(n[3])
+        if not OPT["taint"]:
+            taint = CLEAN
+        if n[0] == "name":
+            key = n[2] if n[2] in fr.env else "::" + n[2]
+            v = fr.env.get(key)
+            if v is None:
+                return
+            if v.cap is not None or (v.type or "").endswith("*"):
+                self.update(v, fr, taint=taint, slen=None, items=None)
+                if v.aid is None:
+                    fr.env[key] = v.but(taint=taint)
+            else:
+                fr.env[key] = CV(taint, type=v.type)
+        elif n[0] == "bin" and n[2] == "+":
+            self.source(fr, n[3], taint)
+        elif n[0] in ("index", "field"):
+            self.store(n, CV(taint), fr, n[1])
+
+    def call(self, node, fr):
+        _, line, recv, name, args, scope = node
+        target = None
+        if recv is not None and name is None:               # (*fp)(x) or obj.field(x)
+            f = self.eval(recv, fr)
+            vals = [self.eval(a, fr) for a in args]
+            if f.fn:
+                fn = self.p.function(f.fn, fr.path)
+                if fn:
+                    return self.invoke(fn, vals, fr, nodes=args) or CV()
+            return CV()
+        if recv is not None:
+            target = self.eval(recv, fr)
+        if recv is None and name in fr.env and fr.env[name].fn:
+            name = fr.env[name].fn
+        vals = [self.eval(a, fr) for a in args]
+        carried = CLEAN
+        for v in vals:
+            carried |= v.all()
+
+        if recv is None:
+            got = self.library(name, args, vals, carried, line, fr)
+            if got is not None:
+                return got
+            self.sinks_c(name, args, vals, line, fr)
+            if SHELL.match(name) or OPENERS.match(name):
+                return CV()
+        else:
+            if name == "c_str" or name == "data":
+                return target
+            if (target.type or "").split("<")[0] in CONTAINERS:
+                base = strip(recv)
+                if name in ("push_back", "push_front", "insert") and vals and base[0] == "name" and base[2] in fr.env:
+                    fr.env[base[2]] = fr.env[base[2]].but(items=(fr.env[base[2]].items or [])[-5:] + [vals[-1]])
+                    return CV()
+                if name in ("back", "front", "at") and target.items:
+                    return target.items[-1]
+            if name == "width" and node_root(recv) in ("cin", "wcin"):
+                self.bounded = True
+                return CV()
+            if name in ("open",) and (target.type or "") in STREAMS:
+                if vals and "path" in vals[0].all():
+                    self.report("pathtraver", fr, line)
+                return CV()
+            if name in ("getline", "read", "get") and (node_root(recv) in ("cin", "wcin")) and args:
+                self.source(fr, args[0], LOCAL)
+                return CV()
+
+        fn = None
+        if recv is not None:
+            cls = target.cls or (target.type or "").rstrip("*").split("<")[0]
+            info = self.p.class_info(cls, fr.path) if cls else None
+            seen = 0
+            while info is not None and seen < 4:
+                fn = info["methods"].get(name)
+                if fn:
+                    break
+                info = self.p.class_info(info["bases"][0], fr.path) if info["bases"] else None
+                seen += 1
+        else:
+            # NULL written straight into a call is an optional argument, not a mistake
+            # so is a NULL held in a struct member: only a plain variable carries it into the function
+            vals = [v.but(null=False, const=UNK) if v.null and strip(a)[0] not in ("name", "un") else v for a, v in zip(args, vals)]
+            info = self.p.class_info(name, fr.path) if name[:1].isupper() else None
+            if info and info["methods"]:
+                return self.construct(name, vals, fr)
+            fn = self.p.function(name, fr.path, scope=scope, cls=None)
+            if fn is None and fr.cls:
+                info = self.p.class_info(fr.cls, fr.path)
+                fn = info["methods"].get(name) if info else None
+        if fn is not None:
+            out = self.invoke(fn, vals, fr, this=target, nodes=args)
+            if out is not None:
+                return out
+        if target is not None:
+            if vals and target.type:
+                base = strip(recv)
+                if base[0] == "un" and base[2] == "*":
+                    base = strip(base[3])
+                if base[0] == "name" and base[2] in fr.env and carried:
+                    v = fr.env[base[2]]
+                    fr.env[base[2]] = v.but(taint=v.taint | carried)
+            return CV(target.all() | carried)
+        # handed to something unknown: a pointer it gets may be changed or filled
+        for a, v in zip(args, vals):
+            if v.mem and v.cap is not None:
+                self.update(v, fr, slen=None, items=None)
+            elif strip(a)[0] == "un" and strip(a)[2] == "&" and strip(strip(a)[3])[0] == "name":
+                n = strip(strip(a)[3])[2]
+                if n in fr.env:
+                    fr.env[n] = CV(fr.env[n].taint, type=fr.env[n].type)
+        return CV(carried)
+
+    def library(self, name, args, vals, carried, line, fr):
+        """calls whose effect is known; None for the rest"""
+        first = vals[0] if vals else CV()
+        if name == "setw":
+            self.bounded = True
+            return CV()
+        if name == "make_pair" and len(vals) == 2:
+            return vals[1]
+        if name in ("free", "cfree", "_freea", "g_free") and args:
+            self.release(first, args[0], line, fr)
+            return CV()
+        if name in DEREFS or name in ("printLine", "printWLine"):
+            for i, v in enumerate(vals[:2]):
+                if v.freed and OPT["state"]:
+                    self.report("memfree", fr, line)
+                if v.null and OPT["state"] and name not in ("printLine", "printWLine") and (i == 0 or name in COPY | CAT):
+                    self.report("null", fr, line)
+                if v.off < 0 and v.cap is not None and OPT["buffers"] and (name in ("printLine", "printWLine", "strlen", "wcslen") or name in COPY | CAT):
+                    self.report("buffer", fr, line)
+        if name in ("malloc", "alloca", "ALLOCA", "_alloca", "calloc", "realloc", "_aligned_malloc"):
+            size = vals[1 if name == "realloc" and len(vals) > 1 else 0] if vals else None
+            if size is not None and "num" in size.taint and size.hi is None:
+                self.report("alloc-maybe", fr, line)
+            n = vals[1] if name == "realloc" and len(vals) > 1 else first
+            size = n.const if isinstance(n.const, int) else None
+            if name == "calloc" and len(vals) > 1:
+                size = size * vals[1].const if size is not None and isinstance(vals[1].const, int) else None
+            return CV(type="void*", cap=size, unit=1, aid=self.new_id(), mem="stack" if "lloca" in name or "LLOCA" in name else "heap")
+        if name in ("strdup", "_strdup", "wcsdup", "_wcsdup"):
+            return CV(first.taint, type=first.type, cap=None if first.slen is None else first.slen + 1, unit=first.unit, slen=first.slen, aid=self.new_id(), mem="heap")
+        if name in ("strlen", "wcslen", "_tcslen"):
+            if first.slen is not None:
+                return num(first.slen, "size_t")
+            return CV(type="size_t", taint=CLEAN)
+        if name in ("memset", "wmemset") and len(vals) > 2:
+            width = 2 if name == "wmemset" else 1
+            n = vals[2].const if isinstance(vals[2].const, int) else None
+            if n is not None:
+                self.span(first, n * width, line, fr)
+                unit = first.unit or width
+                slen = 0 if vals[1].const == 0 else (n * width // unit)
+                self.update(first, fr, slen=slen, taint=CLEAN)
+            return first
+        if name in COPY and len(vals) > 1:
+            dest, src = first, vals[1]
+            if src.slen is not None:
+                self.span(dest, (src.slen + 1) * (src.unit or dest.unit or 1), line, fr)
+            elif src.taint and dest.cap is not None and dest.mem == "stack":
+                if OPT["buffers"]:
+                    self.report("buffer", fr, line)
+            self.update(dest, fr, slen=src.slen, taint=src.taint)
+            return dest
+        if name in CAT and len(vals) > 1:
+            dest, src = first, vals[1]
+            total = None
+            if src.slen is not None and dest.slen is not None:
+                total = dest.slen + src.slen
+                self.span(dest, (total + 1) * (dest.unit or 1), line, fr)
+            elif src.slen is not None and dest.cap is not None:
+                self.span(dest, (src.slen + 1) * (dest.unit or 1), line, fr)
+            elif src.taint and dest.cap is not None and dest.mem == "stack" and OPT["buffers"]:
+                self.report("buffer", fr, line)
+            self.update(dest, fr, slen=total, taint=dest.taint | src.taint)
+            return dest
+        if (name in NCOPY or name in ("strncat", "wcsncat")) and len(vals) > 2:
+            dest, src = first, vals[1]
+            width = NCOPY.get(name) or (2 if name.startswith("wcs") else 1)
+            width = width if width else 1
+            count = vals[2]
+            n = count.const if isinstance(count.const, int) else None
+            if name in ("strncat", "wcsncat"):
+                if n is not None and src.slen is not None and dest.slen is not None:
+                    self.span(dest, (dest.slen + min(n, src.slen) + 1) * width, line, fr)
+                self.update(dest, fr, slen=None, taint=dest.taint | src.taint)
+                return dest
+            if n is not None:
+                need = n * width
+                self.span(dest, need, line, fr)
+                if name.startswith(("mem", "wmem")):
+                    self.span(src, need, line, fr)
+                elif src.off < 0:
+                    self.span(src, need, line, fr)
+            elif "num" in count.taint and dest.cap is not None and OPT["buffers"] and (count.hi is None or count.hi * width > dest.cap - dest.off):
+                self.report("buffer", fr, line)
+            elif dest.off < 0 or src.off < 0:
+                self.span(dest if dest.off < 0 else src, None, line, fr)
+            slen = None
+            if src.slen is not None and n is not None and name != "memset":
+                units = n * width // (dest.unit or width)
+                slen = src.slen if src.slen < units else (units if name.endswith(("mcpy", "move")) else None)
+            self.update(dest, fr, slen=slen, taint=src.taint)
+            return dest
+        if name in ("snprintf", "_snprintf", "_snwprintf", "swprintf") and len(vals) > 2:
+            n = vals[1].const
+            fmt = vals[2].const
+            size = None
+            if isinstance(n, int) and first.cap is not None and isinstance(fmt, str) and fmt == "%s" and len(vals) > 3 and vals[3].slen is not None:
+                size = min(n, vals[3].slen + 1) * (first.unit or 1)
+                self.span(first, size, line, fr)
+            self.sinks_c(name, args, vals, line, fr)
+            taint = CLEAN
+            for v in vals[2:]:
+                taint |= v.taint
+            self.update(first, fr, taint=taint, slen=vals[3].slen if fmt == "%s" and len(vals) > 3 and size is not None else None)
+            return CV(type="int")
+        if name in ("sprintf", "vsprintf") and len(vals) > 1:
+            fmt = vals[1].const
+            total = None
+            if isinstance(fmt, str) and fmt == "%s" and len(vals) > 2 and vals[2].slen is not None:
+                total = vals[2].slen
+                self.span(first, (total + 1) * (first.unit or 1), line, fr)
+            self.sinks_c(name, args, vals, line, fr)
+            taint = CLEAN
+            for v in vals[1:]:
+                taint |= v.taint
+            self.update(first, fr, taint=taint, slen=total)
+            return CV(type="int")
+        # ---- input
+        if name in ("recv", "recvfrom", "SSL_read", "BIO_read", "InternetReadFile") and len(args) > 1:
+            dest = vals[1]
+            if dest.freed:
+                self.report("memfree", fr, line)
+            self.source(fr, args[1], REMOTE)
+            # how many bytes arrived is chosen by the sender, up to the size asked for
+            most = vals[2].const if len(vals) > 2 and isinstance(vals[2].const, int) else 1 << 20     # no buffer is read a gigabyte at a time
+            return CV(frozenset(("num",)) if OPT["taint"] else CLEAN, lo=-1, hi=most, type="int")
+        if name in ("read", "fread", "ReadFile") and len(args) > 2:
+            self.source(fr, args[0 if name == "fread" else 1], LOCAL)
+            return CV(type="int")
+        if name in ("fgets", "fgetws") and len(args) > 2:
+            if len(vals) > 1 and isinstance(vals[1].const, int):
+                self.span(first, vals[1].const * (first.unit or 1), line, fr)
+            self.source(fr, args[0], LOCAL)
+            return first.but(null=False, taint=LOCAL if OPT["taint"] else CLEAN)
+        if name in ("gets", "_getws"):
+            if OPT["settings"]:
+                self.report("unsafe-call", fr, line)
+            if args:
+                self.source(fr, args[0], LOCAL)
+            return CV(type="char*")
+        if name in ("scanf", "wscanf", "fscanf", "fwscanf", "sscanf", "swscanf", "scanf_s", "fscanf_s", "sscanf_s"):
+            start = 1 if name.startswith("scanf") or name.startswith("wscanf") else 2
+            fmt = vals[start - 1].const if len(vals) >= start else None
+            taint = LOCAL
+            if "sscanf" in name or "swscanf" in name:
+                taint = first.taint
+            for a in args[start:]:
+                if taint:
+                    self.source(fr, a, taint | frozenset(("num",)) if taint else taint)
+            if isinstance(fmt, str) and re.search(r"%l?s", fmt) and OPT["settings"] and len(vals) > start and vals[start].cap is not None:
+                self.report("buffer", fr, line)
+            return CV(type="int")
+        if name in ("getenv", "_wgetenv", "secure_getenv"):
+            return CV(LOCAL if OPT["taint"] else CLEAN, type="wchar_t*" if "_w" in name else "char*")
+        if name in ("GetEnvironmentVariableA", "GetEnvironmentVariableW") and len(args) > 1:
+            self.source(fr, args[1], LOCAL)
+            return CV(type="int")
+        if name in ("atoi", "atol", "atoll", "_wtoi", "_wtol", "_atoi64", "_wtoi64", "strtol", "strtoul", "wcstol", "strtoll", "atof", "_wtof", "strtod", "ntohl", "ntohs", "htonl", "htons"):
+            return CV(frozenset(("num",)) if "src" in first.taint else CLEAN, type="int")
+        if name in ("RAND32", "RAND64", "rand", "random", "lrand48"):
+            if name in ("rand", "random", "lrand48") and OPT["settings"] and (self.secretish or OPT["allrand"]):
+                self.report("weakrand", fr, line)
+            if name.startswith("RAND"):
+                return CV(frozenset(("num",)) if OPT["taint"] else CLEAN, type="int" if name == "RAND32" else "__int64")
+            return CV(lo=0, hi=32767, type="int")
+        if name in ("abs", "labs", "llabs", "fabs"):
+            return CV(first.taint, type=first.type)
+        if name in ("CryptDecrypt", "CryptUnprotectData", "EVP_DecryptFinal_ex", "EVP_DecryptUpdate"):
+            self.decrypted = True
+            for a in args[1:]:
+                n = strip(a)
+                if n[0] == "name" and n[2] in fr.env and fr.env[n[2]].cap is not None:
+                    self.update(fr.env[n[2]], fr, taint=CLEAN)
+            return CV()
+        return None
+
+    def sinks_c(self, name, args, vals, line, fr):
+        if not vals:
+            return
+        if name in PRINTF:
+            i = PRINTF[name]
+            if name in ("swprintf", "snprintf", "_snprintf") and len(vals) > 1 and not isinstance(vals[1].const, int) and not vals[1].const is UNK:
+                i = 1
+            if len(vals) > i and "src" in vals[i].all():
+                self.report("format", fr, line)
+        if SHELL.match(name) and any("src" in v.all() for v in vals):
+            self.report("command", fr, line)
+        if OPENERS.match(name):
+            path = vals[1] if name in ("fopen_s", "_wfopen_s") and len(vals) > 1 else vals[0]
+            if "path" in path.all() or (OPT["localpath"] and "src" in path.all()):
+                self.report("pathtraver", fr, line)
+        if name.startswith("ldap_search") and len(vals) > 3 and "src" in vals[3].all():
+            self.report("ldapi", fr, line)
+        if name.startswith("LogonUser") and len(vals) > 2 and "net" in vals[2].all() and not self.decrypted:
+            self.report("cleartext", fr, line)
+        if OPT["settings"]:
+            if WEAK_CIPHER.match(name):
+                self.report("crypto", fr, line)
+            elif WEAK_HASH.match(name):
+                self.report("hash", fr, line)
+            elif name.startswith("Crypt"):
+                for a in args:
+                    n = strip(a)
+                    if n[0] == "name" and WEAK_CIPHER.search(n[2]):
+                        self.report("crypto", fr, line)
+                    elif n[0] == "name" and WEAK_HASH.search(n[2]):
+                        self.report("hash", fr, line)
+
+
+# ---------------------------------------------------------------- checks on the shape of one function
+
+BLANK = re.compile(r'''//[^\n]*|/\*.*?(?:\*/|\Z)|"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n]){0,12}'|^[ \t]*#(?:[^\n]*\\\n)*[^\n]*''', re.S | re.M)
+HEAD = re.compile(r"(?<![\w.>])(~?[A-Za-z_]\w*)\s*\((?:[^;{}()]|\((?:[^;{}()]|\([^;{}()]*\))*\))*\)\s*(?:const\s*)?\{")
+ALLOCATES = r"(?:\([^()]*\*\s*\)\s*)?(?:malloc|calloc|strdup|strndup|wcsdup)\s*\("
+# library calls that read or fill what they are given and keep nothing
+BORROWS = frozenset("""printf fprintf sprintf snprintf puts fputs fgets gets scanf fscanf sscanf memcpy memmove memset memcmp strcpy strncpy
+strcat strncat strcmp strncmp strlen strchr strrchr strstr read write fread fwrite recv send if while for switch return sizeof""".split())
+# these give a pointer or NULL, so a test against a number is never right
+POINTER = r"(?:fopen|freopen|fdopen|malloc|calloc|realloc|fgets|getenv|strdup|strchr|strstr|popen|opendir|getcwd|tmpfile)"
+
+
+def bodies(masked):
+    """(name, start of body, end of body) for each function of the blanked source"""
+    at = 0
+    while True:
+        m = HEAD.search(masked, at)
+        if not m:
+            return
+        at = m.end()
+        if m.group(1) in KEYWORDS:
+            continue
+        depth, i = 1, m.end()
+        while i < len(masked) and depth:
+            depth += {"{": 1, "}": -1}.get(masked[i], 0)
+            i += 1
+        yield m.group(1), m.end(), i - 1
+        at = i
+
+
+def block(body, at):
+    """the statement or braced block that starts at or after at"""
+    while at < len(body) and body[at].isspace():
+        at += 1
+    if body[at:at + 1] != "{":
+        end = body.find(";", at)
+        return body[at:len(body) if end < 0 else end + 1]
+    depth, i = 1, at + 1
+    while i < len(body) and depth:
+        depth += {"{": 1, "}": -1}.get(body[i], 0)
+        i += 1
+    return body[at:i]
+
+
+def kept(body, p):
+    """True when the pointer p is returned, stored or handed to code that may keep or free it"""
+    q = re.escape(p)
+    if re.search(r"\breturn\b\s*(?:\([^()]*\)\s*|[^;()]*[?:]\s*)?\(?\s*%s\b(?!\s*(?:\[|->))" % q, body):
+        return True
+    if re.search(r"(?<![=!<>+\-*/])=(?!=)\s*(?:\([^()]*\)\s*)?&?%s\b(?!\s*(?:\[|->|==|!=))" % q, body):
+        return True
+    if re.search(r"[{,]\s*%s\s*\}|&\s*%s\b|\bdelete\b[^;]*\b%s\b" % (q, q, q), body):
+        return True
+    for m in re.finditer(r"(?<![\w.>])([A-Za-z_]\w*)\s*\(((?:[^;()]|\([^()]*\))*)\)", body):
+        if m.group(1) not in BORROWS and re.search(r"(?:^|,)\s*(?:\([^()]*\)\s*)?%s\s*(?:[+\-]\s*\w+\s*)?(?:,|$)" % q, m.group(2)):
+            return True
+    return False
+
+
+def shape_checks(text):
+    """{(rule, line)}: things visible in the shape of one function, with no values followed"""
+    masked = BLANK.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), text)
+    found = set()
+
+    def add(rule, at):
+        found.add((rule, masked.count("\n", 0, at) + 1))
+
+    for m in re.finditer(r"\b%s\s*\((?:[^;()]|\([^()]*\))*\)\s*\)?\s*(?:<=?\s*0\b|==\s*(?:-\s*1\b|EOF\b)|!=\s*(?:-\s*1\b|EOF\b))" % POINTER, masked):
+        add("unchecked", m.start())
+    for name, start, end in bodies(masked):
+        body = masked[start:end]
+        # the same wrong test, on a variable that holds such a result
+        for m in re.finditer(r"(?<![\w.>])([A-Za-z_]\w*)\s*=\s*(?:\([^()]*\)\s*)?%s\s*\(" % POINTER, body):
+            t = re.compile(r"\bif\s*\(\s*%s\s*(?:<=?\s*0\s*\)|[!=]=\s*(?:-\s*1\b|EOF\b))" % m.group(1)).search(body, m.end())
+            if t:
+                add("unchecked", start + t.start())
+        # locals that are given fresh memory here
+        for m in re.finditer(r"(?m)(?:^|[;{}])[ \t]*(?:(?:const|unsigned|signed|struct)\s+)*[A-Za-z_]\w*\s*\*+\s*([A-Za-z_]\w*)\s*(?:=\s*|;(?:[^;{}]*;){0,4}?\s*\1\s*=\s*)" + ALLOCATES, body):
+            p = m.group(1)
+            freed = [f.start() for f in re.finditer(r"\b(?:free|realloc)\s*\(\s*(?:\([^()]*\)\s*)?%s\b" % p, body)]
+            moved = re.search(r"(?<![\w.>*\]])(?:%s\s*(?:\+\+|--|\+=|-=)|(?:\+\+|--)\s*%s\b(?!\s*(?:\[|->|\.))|%s\s*=\s*%s\s*[+\-])" % (p, p, p, p), body[m.end():])
+            if freed and moved and m.end() + moved.start() < freed[-1]:
+                add("moved-free", start + freed[-1])
+            elif not freed and not moved and not kept(body[m.end():], p) and not re.search(r"\bexit\s*\(", body) and name != "main":
+                add("memleak", start + m.end())
+            elif not freed and not moved and name == "main" and not kept(body[m.end():], p):
+                add("memleak-maybe", start + m.end())
+        # a function that always calls itself
+        call = re.search(r"(?<![\w.>:])%s\s*\(" % re.escape(name), body)
+        if call and not re.search(r"\b(?:if|switch|while|for|return)\b|\?|&&|\|\||::", body[:call.start()]):
+            line = body[:call.start()].rsplit(";", 1)[-1]
+            if re.match(r"[\s{}]*(?:[\w\s*]*=\s*)?$", line):
+                add("recursion", start + call.start())
+        # loops whose condition nothing inside can change
+        for m in re.finditer(r"\b(?:(while)\s*\(\s*([a-z_]\w*)\s*(?:<|<=|>|>=|!=)\s*(\w+)\s*\)|(for)\s*\([^;()]*;\s*([a-z_]\w*)\s*(?:<|<=|>|>=|!=)\s*(\w+)\s*;\s*\))", body):
+            names = [x for x in (m.group(2) or m.group(5), m.group(3) or m.group(6)) if not x.isdigit() and not x.isupper()]
+            inner = block(body, m.end())
+            if inner.strip() in (";", "") or "volatile" in body or re.search(r"\b(?:break|return|goto|exit|abort|throw)\b|\w\s*\(", inner):
+                continue
+            if not names or any(re.search(r"(?:\+\+|--|&)\s*%s\b|\b%s\s*(?:\+\+|--|(?:<<|>>|[+\-*/%%&|^])?=(?!=))" % (x, x), inner) for x in names):
+                continue
+            if all(re.search(r"(?m)\b(?:int|long|short|char|size_t|unsigned|uint\w*)\b[^;(){}]*\b%s\b" % x, body) for x in names):
+                add("loop", start + m.start())
+    return found
+
+
+def strip(node):
+    while node[0] == "cast":
+        node = node[3]
+    return node
+
+
+def node_root(node):
+    while node[0] in ("bin", "call", "field", "index"):
+        if node[0] == "bin":
+            node = node[3]
+        elif node[0] == "call":
+            if node[2] is None:
+                return node[3]
+            node = node[2]
+        else:
+            node = node[2]
+    return node[2] if node[0] == "name" else None
+
+
+def has_if(node):
+    if isinstance(node, tuple) and node and node[0] in ("if", "switch"):
+        return True
+    return isinstance(node, (tuple, list)) and any(has_if(x) for x in node)
+
+
+def collect(node, out):
+    """names something assigns"""
+    if isinstance(node, tuple):
+        if node and node[0] == "assign" and node[3][0] == "name":
+            out.add(node[3][2])
+        for x in node:
+            collect(x, out)
+    elif isinstance(node, list):
+        for x in node:
+            collect(x, out)
+
+
+# ---------------------------------------------------------------- entry points
+
+def scan_file(path, root=None, text=None, project=None):
+    project = project or Project(root or os.path.dirname(path))
+    return Flow(project).scan_file(path, text)
+
+
+PLANTED = """#include <stdlib.h>
+#define N 10
+void f() {
+    char small[N];
+    char big[100];
+    memset(big, 'A', 99);
+    big[99] = '\\0';
+    strcpy(small, big);
+    system(getenv("X"));
+    char *p = (char *)malloc(10);
+    free(p);
+    free(p);
+}
+"""
+
+
+def self_test():
+    with tempfile.TemporaryDirectory(prefix="vorwatch-cflow-") as tmp:
+        path = os.path.join(tmp, "a.c")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(PLANTED)
+        got = scan_file(path, tmp)
+    found = sorted((rule, line) for rule, _, line in got or ())
+    if found != [("buffer", 8), ("command", 9), ("memfree", 12)]:
+        return "the C flow rules did not find their planted problem: %s" % found
+
+
+def main(argv):
+    if len(argv) != 1:
+        print("usage: vorwatch-cflow FOLDER_OR_FILE")
+        return 2
+    target = argv[0]
+    single = os.path.isfile(target)
+    files = [target] if single else [os.path.join(b, n) for b, _, ns in os.walk(target) for n in ns if n.lower().endswith(CODE) and os.path.isfile(os.path.join(b, n))]
+    project = Project(os.path.dirname(target) or "." if single else target)
+    flow, out = Flow(project), set()
+    for path in sorted(files):
+        out |= flow.scan_file(path) or set()
+    for rule, path, line in sorted(out, key=lambda x: (x[1], x[2])):
+        print("%s:%d  %s  %s" % (path, line, rule, INFO[rule][1]))
+    print("%d finding(s) in %d C/C++ file(s)" % (len(out), len(files)))
+    return 1 if out else 0
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # file, advisory and model text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

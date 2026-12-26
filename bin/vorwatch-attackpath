@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""vorwatch-attackpath: join findings that add up to one way in: reachable + weakness + (secret or root).
+
+  vorwatch-attackpath findings.txt [more files ...]
+
+Reads FIND lines from vorwatch-appscan, vorwatch-libscan and the parity helpers. What runs and what is reachable
+comes from vorwatch-context. It only joins what was already found: no new probing, and a chain is a likely path,
+not a proven one.
+"""
+import importlib.machinery
+import importlib.util
+import os
+import re
+import sys
+
+sys.dont_write_bytecode = True
+_p = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-pcommon")
+_l = importlib.machinery.SourceFileLoader("vwp", _p)
+vwp = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwp", _l))
+_l.exec_module(vwp)
+
+MARKERS = ("package.json", "requirements.txt", "pyproject.toml", "setup.py", "Pipfile", "composer.json", "Gemfile", "go.mod", ".git")
+ECOSYSTEMS = ("npm", "PyPI", "Go", "crates.io", "Packagist", "RubyGems", "Maven", "NuGet", "Pub", "Hex", "SwiftURL", "ConanCenter", "Julia")
+
+
+def parse(line):
+    """(kind, severity, path, description) or None. kind: entry (lets someone in) or secret (worth taking)"""
+    f = line.rstrip("\n").split("\t")
+    if len(f) < 5 or f[0] != "FIND":
+        return None
+    if f[1] in ECOSYSTEMS:
+        if len(f) < 8 or (f[5] not in ("CRITICAL", "HIGH") and not f[4].startswith("MAL-")):
+            return None
+        return "entry", "HIGH", f[7], "%s library %s %s (%s)" % (f[5].lower(), f[2], f[3], f[4])
+    check, sev, where, what = f[1], f[2], re.sub(r":\d+$", "", f[3]), f[4]
+    if check in ("secrets", "git") or re.search(r"(?i)secret|private key|environment file|credentials in", what):
+        return ("secret", sev, where, what) if sev != "LOW" else None
+    if sev == "HIGH" and check in ("code", "admin", "files", "deps", "proof"):
+        return "entry", sev, where, what
+    return None
+
+
+def project(path):
+    """the nearest folder above the path that looks like an application"""
+    start = d = path if os.path.isdir(path) else os.path.dirname(path)
+    while d and d != os.path.dirname(d):
+        if any(os.path.exists(os.path.join(d, m)) for m in MARKERS):
+            return os.path.normcase(os.path.realpath(d))
+        d = os.path.dirname(d)
+    return os.path.normcase(os.path.realpath(start))
+
+
+def within(path, folder):
+    return path == folder or path.startswith(folder + os.sep)
+
+
+def runs_as_root(run, folder):
+    """True, False, or None when nothing says either way"""
+    verdict = None
+    units = run.sys_root + "/etc/systemd/system"
+    if os.path.isdir(units):
+        for f in sorted(os.listdir(units)):
+            if not f.endswith(".service"):
+                continue
+            t = run.read(os.path.join(units, f), "chain") or ""
+            paths = re.findall(r"(?m)^WorkingDirectory=-?(\S+)", t)
+            for line in re.findall(r"(?m)^ExecStart=(.*)$", t):
+                paths += [w for w in line.split() if w.startswith("/")]
+            if any(within(os.path.normcase(os.path.realpath(run.sys_root + p)), folder) for p in paths):
+                user = re.search(r"(?m)^User=(\S+)", t)
+                if not user or user.group(1) == "root":
+                    return True
+                verdict = False
+    if not run.sys_root and os.path.isdir("/proc"):
+        for pid in os.listdir("/proc"):
+            if pid.isdigit():
+                try:
+                    if within(os.readlink("/proc/%s/cwd" % pid), folder):
+                        if os.stat("/proc/%s" % pid).st_uid == 0:
+                            return True
+                        verdict = False
+                except PermissionError:
+                    run.err("chain", "some running programs could not be inspected (run as root)")
+                except OSError:
+                    continue
+    return verdict
+
+
+def chain(run, items, exposure_of, root_of):
+    apps = {}
+    for kind, sev, path, what in items:
+        apps.setdefault(project(path), {"entry": set(), "secret": set()})[kind].add(what)
+    for folder, got in sorted(apps.items()):
+        if not got["entry"]:
+            continue
+        exposure = exposure_of(folder)
+        if exposure == "unknown":
+            run.err("chain", "could not tell whether %s is reachable" % folder)
+        if exposure != "public":
+            continue
+        root = root_of(folder)
+        if not got["secret"] and not root:
+            continue
+        parts = ["reachable from outside", "weakness: " + sorted(got["entry"])[0]]
+        if got["secret"]:
+            parts.append("secret nearby: " + sorted(got["secret"])[0])
+        if root:
+            parts.append("runs as root")
+        run.find("chain", "HIGH", folder, "likely way in: " + " -> ".join(parts),
+                 "together these turn one flaw into " + ("control of the server" if root else "stolen keys"),
+                 "break the chain first: fix the weakness, then " + ("run the app as its own user" if root else "move and rotate the secret"))
+
+
+def scan(run):
+    items, read = [], 0
+    for path in sys.argv[1:]:
+        text = run.read(path, "chain")
+        if text is None:
+            run.err("chain", "%s could not be read" % path)
+            continue
+        read += 1
+        for line in text.split("\n"):
+            if line.startswith("ERR\t"):
+                run.err("chain", "an input scan was incomplete: " + vwp.clean(line[4:])[:150])
+            got = parse(line)
+            if got:
+                items.append(got)
+    if not read:
+        run.err("chain", "no findings file was given, so no chains were worked out")
+        return
+    context = vwp.load("vorwatch-context")
+    live = context.Live(run.sys_root, context.Web(run.sys_root))
+    for p in sorted(set(live.problems)):
+        run.err("chain", p)
+    chain(run, items, lambda f: live.level(f)[0], lambda f: runs_as_root(run, f))
+    run.stats.append("%d finding file(s), %d usable finding(s)" % (read, len(items)))
+
+
+def self_test():
+    lines = ["FIND\tcode\tHIGH\t/nowhere/app/a.js:3\trequest input reaches exec\tw\tf",
+             "FIND\tsecrets\tHIGH\t/nowhere/app/b.js\tlooks like it contains an AI provider key\tw\tf"]
+    items = [parse(x) for x in lines]
+    a, b = vwp.Run(), vwp.Run()
+    chain(a, items, lambda f: "public", lambda f: True)
+    chain(b, items, lambda f: "dormant", lambda f: True)
+    if len(a.finds) != 1 or "runs as root" not in a.finds[0][3]:
+        return "a planted chain was not joined"
+    if b.finds:
+        return "an unreachable app was reported as a chain"
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # file, advisory and model text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    vwp.main("chain", self_test, scan)

@@ -1,0 +1,1157 @@
+#!/usr/bin/env python3
+"""vorwatch-ci: scan a repository in a CI job, write SARIF and GitLab security reports, fail on severity.
+
+  vorwatch-ci [FOLDER] [--out DIR] [--fail-on CRITICAL|HIGH|MEDIUM|LOW|NONE] [--decisions F]
+              [--with FILE.sarif ...] [--online-libs] [--changed] [--since REF]
+              [--baseline F] [--write-baseline F] [--sbom] [--comment] [--annotate] [--ignore-unfixed]
+              [--policy F] [--kev F] [--allow-incomplete]
+  vorwatch-ci --setup github|gitlab [FOLDER]     add the CI job and the helpers to a repository
+  vorwatch-ci --install-hook [FOLDER]            add a git pre-commit hook that looks for secrets
+  vorwatch-ci --staged [FOLDER]                  what that hook runs: secrets in the lines being committed
+
+--changed scans only files changed since REF (default: the pull or merge request base, else the last commit).
+  Problems that need an unchanged file to be seen are missed, so also run a full scan on the main branch.
+--baseline F fails and lists only problems that are not in F. Make F with --write-baseline F.
+--ignore-unfixed does not fail the job for a library problem with no fixed version listed. It is still reported.
+--sbom also writes sbom.cdx.json and vorwatch.vex.cdx.json (CycloneDX 1.5).
+--comment posts a summary on the pull or merge request with your token in VORWATCH_COMMENT_TOKEN.
+--annotate does that and also puts a note on added lines that have a problem (20 at most). It updates its
+  earlier notes, needs git history, and never changes code.
+
+Nothing leaves the job unless --online-libs (library names and versions to api.osv.dev) or --comment (problem
+titles and file paths to your code host) is given. Both obey the offline switch and are written to the ledger.
+Writes vorwatch.sarif, gl-sast-report.json, gl-secret-detection-report.json,
+gl-dependency-scanning-report.json and vorwatch-triage.json. Alert only: your files are never changed or fixed.
+--policy F (or VORWATCH_POLICY) is the CI owner's merge gate: see vorwatch-policy. It replaces the --fail-on
+  default; an explicit --fail-on applies as well. A vorwatch-policy.json in the repository can only make the
+  gate stricter (in a pull request it is read from the base branch); what it tries to loosen is printed.
+--kev F is the CISA known exploited list (default: kev-cache.txt in the Vorwatch folder).
+A grade A to E is printed with its rule; it says "not graded" when not every check ran.
+Exit: 0 the gate passed, 1 the gate failed (too many findings, known exploited, or licence),
+  2 the result is not complete: a scanner, the policy, the KEV list or the licence check did not run.
+  3 incomplete: something was not read (a large or unreadable file or folder, a broken lockfile), so the gate
+    does not pass. --allow-incomplete passes it anyway.
+"""
+import concurrent.futures
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.realpath(__file__))
+
+
+def _load(name):
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), os.path.join(HERE, name))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+triage = _load("vorwatch-triage")
+vwg = triage.vwg
+VERSION = "0.20.0-dev"
+GL = {"secret": ("secret_detection", "gl-secret-detection-report.json"),
+      "vuln": ("dependency_scanning", "gl-dependency-scanning-report.json"),
+      "other": ("sast", "gl-sast-report.json")}
+
+
+def gitlab_report(kind, entries, problems, start, end):
+    tool = {"id": "vorwatch", "name": "Vorwatch", "version": VERSION, "vendor": {"name": "Vorwatch"}}
+    vulns, files = [], {}
+    for e in entries:
+        ids = [{"type": "vorwatch_id", "name": e["id"], "value": e["id"]}]
+        ids += [{"type": "cve" if i.startswith("CVE-") else "ghsa" if i.startswith("GHSA-") else "osv", "name": i, "value": i}
+                for i in e["vuln_ids"]]
+        loc = {"file": e["path"]}
+        if kind == "dependency_scanning":
+            dep = {"package": {"name": e["package"] or "unknown"}, "version": e["version"] or "unknown"}
+            loc["dependency"] = dep
+            files.setdefault(e["path"], []).append(dep)
+        else:
+            loc["start_line"] = max(e["line"], 1)
+        item = {"id": str(uuid.UUID(hashlib.sha256((e["id"] + e["path"]).encode("utf-8", "replace")).hexdigest()[:32])),
+                "category": kind, "name": e["what"][:250], "description": "%s. %s" % (e["why"] or e["what"], e["ranked"]),
+                "severity": e["sev"].capitalize(), "solution": e["fix"], "location": loc, "identifiers": ids,
+                "scanner": {"id": "vorwatch", "name": "Vorwatch"}}
+        if kind == "secret_detection":
+            item["raw_source_code_extract"] = "[not recorded]"
+        vulns.append(item)
+    report = {"version": "15.0.7", "vulnerabilities": vulns,
+              "scan": {"analyzer": tool, "scanner": tool, "type": kind, "start_time": start, "end_time": end,
+                       "status": "failure" if problems else "success",
+                       "messages": [{"level": "warn", "value": p[:400]} for p in problems]}}
+    if kind == "dependency_scanning":
+        report["dependency_files"] = [{"path": p, "package_manager": "unknown", "dependencies": d} for p, d in sorted(files.items())]
+    return report
+
+
+def sarif_report(entries, problems, by_comment=()):
+    """vorwatch-sarif does the conversion; ids and ignores are added so nothing disappears. A finding set aside by
+    a vorwatch:ignore comment is kept as a suppressed result, after the others, so a code host shows it as such"""
+    sarif_mod = vwg.load("vorwatch-sarif")
+    rows = ["FIND\t%s\t%s\t%s%s\t%s\t%s\t%s" % (e["check"], "HIGH" if e["sev"] == "CRITICAL" else e["sev"], e["path"],
+            ":%d" % e["line"] if e["line"] else "", e["what"], e["why"] or e["ranked"], e["fix"] or "-") for e in entries]
+    rows += ["STAT\t" + l for l in by_comment if l.startswith("ignored: ")]
+    out = sarif_mod.convert(rows + ["ERR\tci\t" + p for p in problems])[0]
+    for e, res in zip(entries, out["runs"][0]["results"]):
+        res["partialFingerprints"] = {"vorwatchId/v1": e["id"]}
+        if e["ignored"]:
+            res["suppressions"] = [{"kind": "external", "justification": "until %(until)s: %(reason)s" % e["ignored"]}]
+    return out
+
+
+def online_libs(folder, env):
+    """(lines, problem). Off unless asked; goes through the Vorwatch switch and ledger."""
+    cloud = vwg.helper_path("vorwatch-cloud")
+    if not cloud or not vwg.helper_path("vorwatch-libscan"):
+        return "", "library check: vorwatch-cloud or vorwatch-libscan was not found"
+    if (env.get("VORWATCH_OSV_DB") or os.environ.get("VORWATCH_OSV_DB")):   # nothing leaves: no switch, no ledger entry
+        print("library advisories: looked up in the offline database (VORWATCH_OSV_DB); nothing was sent")
+        return vwg.run_helper("vorwatch-libscan", env={"VORWATCH_LIB_ROOTS": folder, "VORWATCH_LIB_CACHE": env["VORWATCH_LIB_CACHE"],
+                                                  "VORWATCH_PAR_NO_PIP": "1"},
+                              timeout=600)
+    gate = subprocess.run([sys.executable, "-I", cloud, "gate", "library-cve"], capture_output=True, env=env, timeout=30)
+    if gate.returncode != 0:
+        return "", "library check: blocked by the offline or library-cve switch, so no library advisories were checked"
+    print("outside call: library names and versions sent to api.osv.dev (recorded in the ledger)")
+    return vwg.run_helper("vorwatch-libscan", env={"VORWATCH_LIB_ROOTS": folder, "VORWATCH_LIB_CACHE": env["VORWATCH_LIB_CACHE"],
+                                                  "VORWATCH_PAR_NO_PIP": "1"},
+                          timeout=600)
+
+
+GENERIC_SHAPES = ("password in a URL", "hard-coded secret")
+LONG_LINE = 4000
+
+
+def shape_hits(appscan, text, fixed_only=False):
+    """[(line number, kind)] once per line; a private key spans lines, so the whole text is searched.
+    A provider's fixed format counts on a line of any length: padding a line (or minifying) must not hide a key.
+    The two generic shapes on a very long line are named with " (on a very long line)" so the caller can rank them low."""
+    hits = {}
+    for kind, rx in appscan.KEY_SHAPES:
+        generic = kind in GENERIC_SHAPES
+        if fixed_only and generic:
+            continue
+        for m in rx.finditer(text):
+            if hasattr(appscan, "real_shape") and not appscan.real_shape(kind, m.group(0)):
+                continue
+            start = text.rfind("\n", 0, m.start()) + 1
+            end = text.find("\n", m.start())
+            line = text.count("\n", 0, start) + 1
+            if (len(text) if end < 0 else end) - start < LONG_LINE or not generic:
+                if hits.get(line, "").endswith(" (on a very long line)"):
+                    del hits[line]
+                hits.setdefault(line, kind)
+            else:
+                hits.setdefault(line, kind + " (on a very long line)")
+    return sorted(hits.items())
+
+
+def binary_head(path):
+    """the start of a file the text reader set aside as binary, as Latin-1, so fixed key formats can still be searched:
+    one planted NUL byte must not make a credentials file unread"""
+    try:
+        with open(path, "rb") as f:
+            return f.read(vwg.vwp.MAX_READ).decode("latin-1")
+    except OSError:
+        return ""
+
+
+JSON_LOCKS = ("package-lock.json", "npm-shrinkwrap.json", "composer.lock", "Pipfile.lock", "packages.lock.json")
+# a repository is read to its end: Java and Kotlin packages alone are often 8 or more folders down (src/main/java/com/...),
+# and the time limits still bound the walk and are said
+CI_DEPTH = os.environ.get("VORWATCH_PAR_DEPTH", "").strip() if os.environ.get("VORWATCH_PAR_DEPTH", "").strip().isdigit() else "40"
+EXPECTED_GAPS = ("cannot tell what environment",)     # a CI job has no running program or service unit to read
+
+
+def readable_json(path):
+    try:
+        if os.path.getsize(path) > 32 * 1024 * 1024:
+            return False
+        with open(path, encoding="utf-8-sig") as f:
+            return isinstance(json.load(f), dict)
+    except (OSError, ValueError, RecursionError):
+        return False
+
+
+def repo_secrets(folder, out_dir):
+    """appscan looks for secret text only in web folders; in a repository every file matters. Same patterns."""
+    appscan = vwg.load("vorwatch-appscan")
+    canary = "AKIA" + "Q" * 16
+    lines = ["OK\tself-test"]
+    if not any(rx.search(canary) for _, rx in appscan.KEY_SHAPES):
+        return "ERR\tsecrets\tself-test failed", "the secret patterns missed a planted key"
+    run = vwg.vwp.Run()
+    run.deadline = time.monotonic() + 240
+    run.depth = int(CI_DEPTH)
+    # folders the shared walk skips (vendor, node_modules, backups, ...) are read when git tracks files in them:
+    # a committed secret is in the repository whatever its folder is called. Without git they are named as not read.
+    listed = git(folder, "ls-files", "-z")
+    tracked = set()
+    for p in (listed or "").split("\0"):
+        parts = p.split("/")[:-1]
+        tracked.update("/".join(parts[:i + 1]) for i in range(len(parts)))
+    unread = []
+    for base, dirs, files in run.walk(folder, "secrets", skip={".git"}):
+        keep = []
+        for d in dirs:
+            rel = os.path.relpath(os.path.join(base, d), folder).replace(os.sep, "/")
+            if d in vwg.vwp.SKIP_DIRS and d != ".git" and rel not in tracked:
+                if listed is None:
+                    unread.append(rel)
+                continue
+            keep.append(d)
+        dirs[:] = keep
+        for name in files:
+            path = os.path.join(base, name)
+            if os.path.islink(path) or own_helper(folder, os.path.relpath(path, folder)) or own_report(path, out_dir):
+                continue
+            if name in JSON_LOCKS and not readable_json(path):
+                run.errors.append(("libraries", "%s could not be read as JSON, so its packages were not checked" % path))
+            sample = vwg.vwp.NONPROD_PATH.search(os.path.relpath(path, folder).replace("\\", "/"))
+            text = run.read(path, "secrets")
+            hits = shape_hits(appscan, text) if text is not None else shape_hits(appscan, binary_head(path), True)
+            text = text or ""
+            rows = text.split("\n") if sample else []
+            docs = None
+            for n, kind in hits:
+                long_line = kind.endswith(" (on a very long line)")
+                kind = kind.replace(" (on a very long line)", "")
+                # a provider's key shape in a sample is still a leak unless the line shows the value is made up
+                made_up = sample and bool(vwg.vwp.MADE_UP.search(rows[n - 1] if n <= len(rows) else ""))
+                low = long_line or sample and (made_up or kind in vwg.vwp.GENERIC_KINDS and kind != "private key")
+                if not sample and kind == "hard-coded secret" and hasattr(vwg.vwp, "doc_lines"):
+                    # a docstring or doc comment quotes examples (RFC 6749 does): listed LOW in the extra tier
+                    docs = vwg.vwp.doc_lines(path, text) if docs is None else docs
+                    low = long_line or n in docs
+                # test, fixture, document and example files: ranked low; weak or made-up values are extra tier
+                sev = "LOW" if low or sample and kind == "private key" else appscan.secret_severity(kind, os.path.relpath(path, folder))
+                run.find("secrets", sev, "%s:%d" % (path, n), "looks like it contains %s" % kind,
+                         "everyone with the repository has it", "remove it, then issue a new one",
+                         "extra tier (lower precision)" if low else "")
+    if unread:
+        run.errors.append(("secrets", "git could not list the tracked files, so %d folder(s) named like installed or "
+                           "vendored code were not read (first: %s)" % (len(unread), unread[0])))
+    lines += ["\t".join(("FIND",) + f) for f in run.finds]
+    lines += ["ERR\t%s\t%s" % e for e in run.errors]
+    return "\n".join(lines) + "\n", None
+
+
+def git(folder, *args):
+    """output of a read-only git command, or None. Repository hooks and diff programs are not run."""
+    try:
+        # a scanned repository's own config can name filter programs that "git diff" would run: each is blanked.
+        # Passed in the environment, because a filter name may hold "=".
+        # GIT_OPTIONAL_LOCKS=0: "git diff" must not rewrite the index, which runs a post-index-change hook
+        env = dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_CONFIG_COUNT="0", GIT_OPTIONAL_LOCKS="0")
+        names = subprocess.run(["git", "-C", folder, "config", "--null", "--name-only", "--get-regexp", r"^filter\."],
+                               capture_output=True, timeout=30, env=env).stdout.decode("utf-8", "surrogateescape")
+        drivers = {n.rsplit(".", 1)[0] for n in names.split("\0") if n.count(".") >= 2}
+        # no hook runs; "rev-parse --git-path" still has to name the real hooks folder for --install-hook
+        pairs = [("protocol.allow", "never")] + ([] if args[:1] == ("rev-parse",) else [("core.hooksPath", os.devnull)]) + [(d + "." + k, v) for d in sorted(drivers) for k, v in
+                                                 (("clean", ""), ("smudge", ""), ("process", ""), ("required", "false"))]
+        for i, (key, value) in enumerate(pairs):
+            env["GIT_CONFIG_KEY_%d" % i], env["GIT_CONFIG_VALUE_%d" % i] = key, value
+        env["GIT_CONFIG_COUNT"] = str(len(pairs))
+        r = subprocess.run(["git", "-C", folder, "-c", "core.quotepath=false", "-c", "core.fsmonitor=false"] + list(args),
+                           capture_output=True, timeout=120, env=env)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else None
+
+
+def changed_files(folder, since):
+    """(paths relative to folder, problem)"""
+    if not since:
+        # the same base the gate trusts; else what is not committed yet, or when nothing is (a CI job), the last commit
+        since = base_ref()
+        if not since:
+            found, problem = changed_files(folder, "HEAD")
+            return (found, problem) if found or problem else changed_files(folder, "HEAD~1")
+    if since.startswith("-"):
+        return None, "%s is not a git revision" % since
+    base = git(folder, "merge-base", since, "HEAD")
+    if base is None:
+        return None, "git could not compare with %s (is git installed and the history fetched?)" % since
+    diff = git(folder, "diff", "--name-only", "-z", "--relative", "--no-renames", "--no-ext-diff", "--diff-filter=d",
+               base.strip(), "--")
+    new = git(folder, "ls-files", "-z", "--others", "--exclude-standard")
+    if diff is None or new is None:
+        return None, "git could not list the changed files"
+    return sorted(set(p for p in (diff + new).split("\0") if p)), None
+
+
+# read beside a changed file so rules about a project still see its manifest; their own findings are dropped
+CONTEXT = ("package.json", "package-lock.json", "requirements.txt", "pyproject.toml", "go.mod", "Cargo.toml",
+           "composer.json", "Gemfile", ".gitignore", ".dockerignore")
+
+
+def changed_tree(folder, names, out_dir, tree):
+    """copy the changed files into tree; returns the relative paths that were copied only as context"""
+    context = set()
+
+    def copy(rel):
+        src, dst = os.path.join(folder, rel), os.path.join(tree, rel)
+        if os.path.islink(src) or not os.path.isfile(src) or own_report(os.path.realpath(src), out_dir) \
+                or not os.path.realpath(src).startswith(folder.rstrip(os.sep) + os.sep):
+            return False
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copyfile(src, dst)
+        return True
+
+    os.makedirs(tree, exist_ok=True)
+    changed = {n for n in names if not own_helper(folder, n) and copy(n)}
+    for d in sorted({os.path.dirname(n) for n in changed}):
+        for name in CONTEXT:
+            rel = (d + "/" if d else "") + name
+            if rel not in changed and copy(rel):
+                context.add(rel)
+    return context
+
+
+def base_key(e):
+    """no line number, so code that only moved is not new"""
+    what = ",".join(e["vuln_ids"]) + "|" + e["package"] if e["vuln_ids"] else re.sub(r"\d+", "N", e["what"].lower())
+    return hashlib.sha256(("%s|%s|%s" % (e["category"], e["path"], what)).encode("utf-8", "replace")).hexdigest()[:24]
+
+
+def mark_new(entries, path):
+    """sets e["new"]; returns a problem, in which case everything counts as new"""
+    known, problem = {}, None
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        assert data["vorwatchBaseline"] == 1
+        for key, lines in data["findings"].items():
+            known[key] = list(lines)
+    except (OSError, ValueError, AssertionError, KeyError, TypeError, AttributeError, RecursionError):
+        known, problem = {}, "the baseline %s could not be read, so every problem counts as new" % path
+    groups = {}
+    for e in entries:
+        groups.setdefault(base_key(e), []).append(e)
+    for key, group in groups.items():
+        lines = known.get(key, [])
+        room = len(lines)
+        # those still on their old line are matched first; a moved one then takes a remaining place
+        for e in sorted(group, key=lambda e: (e["line"] not in lines, e["line"])):
+            e["new"] = room <= 0
+            room -= 1
+    return problem
+
+
+def write_baseline(entries, path):
+    found = {}
+    for e in entries:
+        found.setdefault(base_key(e), []).append(e["line"])
+    triage.save(path, json.dumps({"vorwatchBaseline": 1, "findings": found}, indent=1, sort_keys=True))
+
+
+def base_ref():
+    """the trusted revision when the job scans a pull or merge request (or a side branch on GitLab), else None"""
+    env = os.environ
+    if env.get("GITHUB_BASE_REF"):
+        return "origin/" + env["GITHUB_BASE_REF"]
+    for key in ("CI_MERGE_REQUEST_DIFF_BASE_SHA", "CI_MERGE_REQUEST_TARGET_BRANCH_SHA"):
+        if env.get(key):
+            return env[key]
+    if env.get("CI_MERGE_REQUEST_TARGET_BRANCH_NAME"):
+        return "origin/" + env["CI_MERGE_REQUEST_TARGET_BRANCH_NAME"]
+    branch, default = env.get("CI_COMMIT_BRANCH"), env.get("CI_DEFAULT_BRANCH")
+    if branch and default and branch != default:
+        return "origin/" + default
+    event = github_event()
+    # a merge queue run holds the pull request's change too
+    if env.get("GITHUB_EVENT_NAME") == "merge_group":
+        queued = str((event.get("merge_group") or {}).get("base_ref") or "")
+        queued = queued[len("refs/heads/"):] if queued.startswith("refs/heads/") else env.get("VORWATCH_BASE_BRANCH", "")
+        return "origin/" + queued.lstrip("-") if queued else "HEAD~1"
+    # a GitHub push to a side branch: the job sets VORWATCH_BASE_BRANCH to the default branch (else the event says it)
+    branch = env.get("GITHUB_REF_NAME")
+    default = env.get("VORWATCH_BASE_BRANCH") or str((event.get("repository") or {}).get("default_branch") or "")
+    if env.get("GITHUB_EVENT_NAME") == "push" and env.get("GITHUB_REF_TYPE", "branch") == "branch" and branch \
+            and default and branch != default:
+        return "origin/" + default
+    return None
+
+
+def github_event():
+    """the GitHub event payload, or {}"""
+    try:
+        with open(os.environ.get("GITHUB_EVENT_PATH") or "", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
+def trusted(path, folder, base, scratch, said):
+    """A file of set-aside or known problems. In a pull request one that lives in the repository is read from
+    the base branch, never from the change being scanned. Files outside the repository are used as they are."""
+    top = folder.rstrip(os.sep) + os.sep
+    full = os.path.abspath(path)
+    if not base or not (full.startswith(top) or os.path.realpath(path).startswith(top)):
+        return path
+    rel = os.path.relpath(full, folder).replace("\\", "/")
+    copy = os.path.join(scratch, "base-" + os.path.basename(path))
+    text = None if base.startswith("-") or rel.startswith("..") else git(folder, "show", "%s:./%s" % (base, rel))
+    if text is None:
+        if os.path.exists(full):
+            said.append("%s is not on the base branch (%s), so it was not used" % (rel, base))
+        return copy      # not there: nothing is set aside and nothing counts as already known
+    with open(copy, "w", encoding="utf-8", newline="") as f:
+        f.write(text)
+    if os.path.isfile(full):
+        with open(full, encoding="utf-8", errors="replace", newline="") as f:
+            if f.read().replace("\r\n", "\n") != text.replace("\r\n", "\n"):
+                said.append("%s was changed by this pull request; the base branch copy was used" % rel)
+    return copy
+
+
+REPORTS = ("vorwatch.sarif", "vorwatch-triage.json", "sbom.cdx.json", "vorwatch.vex.cdx.json", "outbound.jsonl",
+           "comment.md")
+
+
+def own_report(path, out_dir):
+    """True only for a file this tool writes into the output folder. Anything else there, such as code committed
+    under vorwatch-reports/, is part of the repository and is scanned."""
+    full = os.path.abspath(path if os.path.exists(path) else re.sub(r":\d+$", "", path))
+    return os.path.dirname(full) == out_dir and os.path.basename(full) in REPORTS + tuple(n for _, n in GL.values())
+
+
+def own_helper(folder, rel):
+    """True only for a copied helper that is byte for byte one of the helpers now running"""
+    parts = rel.replace("\\", "/").split("/")
+    if parts[:2] != [".vorwatch", "bin"] or len(parts) != 3:
+        return False
+    try:
+        with open(os.path.join(folder, *parts), "rb") as a, open(os.path.join(HERE, parts[2]), "rb") as b:
+            return a.read() == b.read()
+    except OSError:
+        return False
+
+
+def write_sbom(folder, entries, finds, decisions_file, write):
+    """sbom.cdx.json and vorwatch.vex.cdx.json for the whole repository; returns the problems"""
+    sbom = vwg.load("vorwatch-sbom")
+    os.environ["VORWATCH_PAR_NO_PIP"] = "1"     # the runner's own packages are not the repository's
+    run = sbom.vwp.Run()
+    run.deadline = time.monotonic() + 240
+    lib = sbom.vwp.load("vorwatch-libscan")
+    lib.GLOBAL_NPM = []
+    packages = sbom.discover(run, lib, [folder])
+    bom = sbom.build(packages, sbom.licences_on_disk(run, set(packages.values()), [folder], lib))
+    problems = ["%s: %s" % e for e in run.errors]
+    vex, left = sbom.vex(entries, finds, packages, triage.read_decisions(decisions_file, []), triage.applies)
+    if left:
+        problems.append("%d advisory finding(s) name no known package, so they are not in the VEX file" % left)
+    for name, doc, check in (("sbom.cdx.json", bom, sbom.check_bom), ("vorwatch.vex.cdx.json", vex, sbom.check_vex)):
+        wrong = check(doc)
+        if wrong:
+            problems.append("%s was not written: %s" % (name, "; ".join(wrong[:3])))
+        else:
+            write(name, doc)
+    return problems
+
+
+def code_span(appscan, s):
+    """text from the repository, redacted and inert: no mention, link, markup or quick action"""
+    s = str(s)
+    for _, rx in appscan.KEY_SHAPES:
+        s = rx.sub("[redacted]", s)
+    return "`%s`" % re.sub(r"[`\x00-\x1f\x7f\u2028\u2029]", " ", vwg.redact(s))[:200]
+
+
+def comment_text(appscan, entries, new_only, scope, broken):
+    """titles, places and ids only. Text from the repository sits in code spans, so it cannot mention or link."""
+    def code(s):
+        return code_span(appscan, s)
+
+    lines = ["<!-- vorwatch-summary -->", "### Vorwatch: %d %sproblem(s)%s" % (len(entries), "new " if new_only else "", scope), ""]
+    for sev in ("CRITICAL", "HIGH", "MEDIUM", "LOW"):
+        n = sum(1 for e in entries if e["sev"] == sev)
+        if n:
+            lines.append("- %s: %d" % (sev, n))
+    lines.append("")
+    for e in entries[:20]:
+        lines.append("- %s %s in %s [%s]" % (e["sev"], code(e["what"]),
+                                              code(e["path"] + (":%d" % e["line"] if e["line"] else "")), e["id"]))
+    if len(entries) > 20:
+        lines.append("- and %d more (see the job reports)" % (len(entries) - 20))
+    if broken:
+        lines.append("\n**Not a complete result: %d check(s) did not run.**" % len(broken))
+    lines.append("\nAlert only. Nothing was changed.")
+    return "\n".join(lines)
+
+
+def post_comment(text, count, out_dir):
+    """add the summary, or update the one from an earlier run. Returns a line to print; never fails the job."""
+    env = os.environ
+    token = env.get("VORWATCH_COMMENT_TOKEN", "").strip()
+    if not token:
+        return "comment not posted: set VORWATCH_COMMENT_TOKEN to your own token"
+    if env.get("GITLAB_CI") or env.get("CI_PROJECT_ID"):
+        number = env.get("CI_MERGE_REQUEST_IID", "")
+        base, project = env.get("CI_API_V4_URL", ""), env.get("CI_PROJECT_ID", "")
+        if not (base and project.isdigit() and number.isdigit()):
+            return "comment not posted: this is not a merge request pipeline"
+        listing = "%s/projects/%s/merge_requests/%s/notes" % (base, project, number)
+        headers, method, one = {"PRIVATE-TOKEN": token}, "PUT", listing + "/%d"
+    else:
+        try:
+            with open(env.get("GITHUB_EVENT_PATH", ""), encoding="utf-8") as f:
+                number = int(json.load(f)["pull_request"]["number"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return "comment not posted: this is not a pull request job"
+        base, repo = env.get("GITHUB_API_URL") or "https://api.github.com", env.get("GITHUB_REPOSITORY", "")
+        if not re.match(r"^[\w.\-]+/[\w.\-]+$", repo):
+            return "comment not posted: GITHUB_REPOSITORY is not set"
+        listing = "%s/repos/%s/issues/%d/comments" % (base, repo, number)
+        headers, method, one = {"Authorization": "Bearer " + token}, "PATCH", "%s/repos/%s/issues/comments/%%d" % (base, repo)
+    headers.update({"Content-Type": "application/json", "User-Agent": "vorwatch"})
+    cloud = vwg.load("vorwatch-cloud")
+    if not env.get("VORWATCH_DIR") and not env.get("VORWATCH_CLOUD_LEDGER"):
+        env["VORWATCH_CLOUD_LEDGER"] = os.path.join(out_dir, "outbound.jsonl")     # kept with the job's reports
+    sent = "summary of %d problem(s): titles and file paths" % count
+    try:
+        old = None
+        for page in range(1, 6):
+            got = cloud.call("pr-comment", "%s?per_page=100&page=%d" % (listing, page), "token, to find the earlier summary",
+                             headers, opted=True)
+            # only our own earlier summary: anyone can post a comment that starts with the marker, then edit
+            # it after this job has written into it
+            mine = os.environ.get("VORWATCH_COMMENT_USER") or ("" if os.environ.get("GITLAB_CI") else "github-actions[bot]")
+            old = next((c["id"] for c in got if str(c.get("body", "")).startswith("<!-- vorwatch-summary -->")
+                        and (not mine or str((c.get("user") or c.get("author") or {}).get("login") or
+                                             (c.get("author") or {}).get("username") or "") == mine)), None)
+            if old or len(got) < 100:
+                break
+        if old:
+            try:
+                cloud.call("pr-comment", one % int(old), sent, headers, {"body": text}, opted=True, method=method)
+                return "comment updated"
+            except cloud.urllib.error.HTTPError as e:
+                if e.code not in (403, 404):     # someone else wrote the marker: add our own instead
+                    raise
+        cloud.call("pr-comment", listing, sent, headers, {"body": text}, opted=True)
+        return "comment posted"
+    except Exception as e:      # only the kind of error: messages can quote addresses or headers
+        why = "HTTP %d" % e.code if isinstance(e, cloud.urllib.error.HTTPError) else \
+            str(e) if isinstance(e, PermissionError) else type(e).__name__
+        return "comment not posted: %s" % why
+
+
+def added_lines(folder, base, head):
+    """{repository path: line numbers this change adds}, or None. Files that differ between the change and the
+    checked-out tree (a merge commit) are left out, so a note never lands on the wrong line."""
+    if not base or base.startswith("-") or not re.match(r"^(HEAD|[0-9a-fA-F]{7,64})$", head):
+        return None
+    start = git(folder, "merge-base", base, head)
+    if start is None:
+        return None
+    safe = ("--no-renames", "--no-ext-diff", "--no-textconv")
+    names = git(folder, "diff", "--name-only", "-z", "--diff-filter=d", *safe, start.strip(), head, "--")
+    moved = git(folder, "diff", "--name-only", "-z", *safe, head, "HEAD", "--")
+    top = (git(folder, "rev-parse", "--show-toplevel") or "").strip()
+    if names is None or moved is None or not top:
+        return None
+    out = {}
+    for name in set(n for n in names.split("\0") if n) - set(moved.split("\0")):
+        diff = git(top, "--literal-pathspecs", "diff", "-U0", "--text", "--no-color", *safe, start.strip(), head, "--", name)
+        for m in re.finditer(r"(?m)^@@ -\S+ \+(\d+)(?:,(\d+))? @@", diff or ""):
+            first = int(m.group(1))
+            out.setdefault(name, set()).update(range(first, first + int(m.group(2) or 1)))
+    return out
+
+
+def post_annotations(appscan, entries, folder, out_dir, limit=20):
+    """one note per problem on a line the change adds; earlier notes are updated. Never fails the job."""
+    env = os.environ
+    token = env.get("VORWATCH_COMMENT_TOKEN", "").strip()
+    if not token:
+        return "line notes not posted: set VORWATCH_COMMENT_TOKEN to your own token"
+    gitlab = bool(env.get("GITLAB_CI") or env.get("CI_PROJECT_ID"))
+    if gitlab:
+        number = env.get("CI_MERGE_REQUEST_IID", "")
+        base, project = env.get("CI_API_V4_URL", ""), env.get("CI_PROJECT_ID", "")
+        if not (base and project.isdigit() and number.isdigit()):
+            return "line notes not posted: this is not a merge request pipeline"
+        request = "%s/projects/%s/merge_requests/%s" % (base, project, number)
+        listing, headers = request + "/discussions", {"PRIVATE-TOKEN": token}
+        head = env.get("CI_MERGE_REQUEST_SOURCE_BRANCH_SHA") or env.get("CI_COMMIT_SHA") or "HEAD"
+    else:
+        try:
+            with open(env.get("GITHUB_EVENT_PATH", ""), encoding="utf-8") as f:
+                pull = json.load(f)["pull_request"]
+            number, head = int(pull["number"]), str(pull["head"]["sha"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return "line notes not posted: this is not a pull request job"
+        base, repo = env.get("GITHUB_API_URL") or "https://api.github.com", env.get("GITHUB_REPOSITORY", "")
+        if not re.match(r"^[\w.\-]+/[\w.\-]+$", repo):
+            return "line notes not posted: GITHUB_REPOSITORY is not set"
+        listing = "%s/repos/%s/pulls/%d/comments" % (base, repo, number)
+        headers = {"Authorization": "Bearer " + token}
+    added = added_lines(folder, base_ref(), head)
+    if added is None:
+        return "line notes not posted: git could not list the added lines (fetch the full history)"
+    prefix = (git(folder, "rev-parse", "--show-prefix") or "").strip()
+    wanted = [(prefix + e["path"], e) for e in entries if e["line"] in added.get(prefix + e["path"], ())]
+    if not wanted:
+        return "no line notes: no problem is on an added line"
+    headers.update({"Content-Type": "application/json", "User-Agent": "vorwatch"})
+    cloud = vwg.load("vorwatch-cloud")
+    if not env.get("VORWATCH_DIR") and not env.get("VORWATCH_CLOUD_LEDGER"):
+        env["VORWATCH_CLOUD_LEDGER"] = os.path.join(out_dir, "outbound.jsonl")
+    sent = "one line note: problem title and file path"
+
+    def call(url, body=None, method=None, why="token, to find earlier line notes"):
+        return cloud.call("pr-comment", url, why, headers, body, opted=True, method=method)
+
+    posted = updated = same = refused = 0
+    try:
+        old, versions = {}, None
+        for page in range(1, 6):
+            got = call("%s?per_page=100&page=%d" % (listing, page))
+            for item in got:
+                for note in (item.get("notes") or [])[:1] if gitlab else [item]:
+                    m = re.match(r"<!-- vorwatch-line (\w{16}) -->", str(note.get("body", "")))
+                    mine = os.environ.get("VORWATCH_COMMENT_USER") or ("" if gitlab else "github-actions[bot]")
+                    who = note.get("user") or note.get("author") or {}
+                    if m and mine and str(who.get("login") or who.get("username") or "") != mine:
+                        m = None   # a note someone else wrote with our marker is not ours to trust or edit
+                    if m:
+                        url = "%s/%s/notes/%d" % (listing, re.sub(r"\W", "", str(item["id"])), int(note["id"])) if gitlab \
+                            else "%s/repos/%s/pulls/comments/%d" % (base, repo, int(note["id"]))
+                        old[m.group(1)] = (url, note["body"])
+            if len(got) < 100:
+                break
+        for path, e in wanted[:limit]:
+            key = hashlib.sha256((e["id"] + "\0" + path).encode("utf-8", "replace")).hexdigest()[:16]
+            text = "<!-- vorwatch-line %s -->\nVorwatch %s: %s [%s]\n\nAlert only. Nothing was changed." % (
+                key, e["sev"], code_span(appscan, e["what"]), code_span(appscan, e["id"]).strip("`"))
+            try:
+                if key in old:
+                    if old[key][1].replace("\r\n", "\n") == text:
+                        same += 1
+                    else:
+                        call(old[key][0], {"body": text}, "PUT" if gitlab else "PATCH", sent)
+                        updated += 1
+                    continue
+                if gitlab:
+                    if versions is None:
+                        versions = call(request + "/versions", why="token, to find the change's revisions")[0]
+                    body = {"body": text, "position": {
+                        "position_type": "text", "new_path": path, "old_path": path, "new_line": e["line"],
+                        "base_sha": versions["base_commit_sha"], "start_sha": versions["start_commit_sha"],
+                        "head_sha": versions["head_commit_sha"]}}
+                else:
+                    body = {"body": text, "commit_id": head, "path": path, "line": e["line"], "side": "RIGHT"}
+                call(listing, body, why=sent)
+                posted += 1
+            except cloud.urllib.error.HTTPError as err:
+                if err.code not in ((400, 403, 404) if key in old else (400, 422)):
+                    raise
+                refused += 1
+    except Exception as e:      # only the kind of error, as for the summary
+        why = "HTTP %d" % e.code if isinstance(e, cloud.urllib.error.HTTPError) else \
+            str(e) if isinstance(e, PermissionError) else type(e).__name__
+        return "line notes stopped after %d: %s" % (posted + updated, why)
+    return "line notes: %d posted, %d updated, %d unchanged, %d refused by the host, %d over the limit" % (
+        posted, updated, same, refused, max(0, len(wanted) - limit))
+
+
+def staged(folder):
+    """secrets in the lines being committed. Exit 1 stops the commit; values are never printed."""
+    appscan = vwg.load("vorwatch-appscan")
+    names = git(folder, "diff", "--cached", "--name-only", "-z", "--no-renames", "--diff-filter=d")
+    if names is None or not shape_hits(appscan, "AKIA" + "Q" * 16):
+        sys.stderr.write("vorwatch: the staged changes could not be checked for secrets\n")
+        return 2
+    top = (git(folder, "rev-parse", "--show-toplevel") or "").strip()
+    found = 0
+    for name in (n for n in names.split("\0") if n):
+        diff = git(top, "--literal-pathspecs", "diff", "--cached", "-U0", "--text", "--no-color", "--no-renames",
+                   "--no-ext-diff", "--no-textconv", "--", name)
+        if diff is None:
+            sys.stderr.write("vorwatch: %s could not be checked for secrets\n" % vwg.vwp.clean(name))
+            return 2
+        hunks, row = [], None
+        for line in diff.split("\n"):
+            m = re.match(r"^@@ -\S+ \+(\d+)", line)
+            if m:
+                row = []
+                hunks.append((int(m.group(1)), row))
+            elif row is not None and line.startswith("+"):
+                row.append(line[1:].rstrip("\r"))
+        for start, added in hunks:
+            for n, kind in shape_hits(appscan, "\n".join(added)):
+                if kind.endswith(" (on a very long line)"):   # minified code: as before, not a reason to stop a commit
+                    continue
+                found += 1
+                print("%s:%d  looks like it contains %s" % (vwg.redact(vwg.vwp.clean(name)), start + n - 1, kind))
+    if found:
+        print("vorwatch: commit stopped, %d possible secret(s). Remove them and issue new ones. "
+              "If it is a false alarm: git commit --no-verify" % found)
+        return 1
+    return 0
+
+
+def install_hook(folder):
+    where = git(folder, "rev-parse", "--git-path", "hooks")
+    if where is None:
+        sys.stderr.write("%s is not a git repository\n" % folder)
+        return 2
+    path = os.path.join(folder, where.strip(), "pre-commit")
+    # the repository's own config names the hooks folder: only write inside the checkout or its git folder
+    top = (git(folder, "rev-parse", "--show-toplevel") or "").strip() or folder
+    common = (git(folder, "rev-parse", "--git-common-dir") or ".git").strip()
+    real = os.path.realpath(path)
+    allowed = [os.path.realpath(top), os.path.realpath(os.path.join(folder, common))]
+    if os.path.islink(path) or not any(real.startswith(a + os.sep) for a in allowed):
+        sys.stderr.write("%s is a link or is outside the repository, so nothing was written\n" % path)
+        return 2
+
+    def quote(s):
+        return "'%s'" % s.replace("\\", "/").replace("'", "'\\''")
+
+    line = "%s %s --staged" % (quote(sys.executable), quote(os.path.realpath(__file__)))
+    if os.path.exists(path):
+        print("%s already exists and was not changed. Add this line to it:\n  %s || exit 1" % (path, line))
+        return 2
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write("#!/bin/sh\n# Vorwatch: stops a commit that adds what looks like a secret. Delete this file to remove it.\n"
+                "exec %s\n" % line)
+    os.chmod(path, 0o755)
+    print("added %s" % path)
+    return 0
+
+
+def setup(host, folder):
+    """copy the helpers and the CI job into a repository. Existing CI files are never overwritten."""
+    places = (os.path.join(HERE, "..", "ci-templates"), os.path.join(HERE, "..", "share", "vorwatch", "ci-templates"))
+    source = next((d for d in places if os.path.isdir(d)), None)
+    if host not in ("github", "gitlab") or not os.path.isdir(folder) or not source:
+        sys.stderr.write("use: vorwatch-ci --setup github|gitlab [FOLDER] (needs the ci-templates folder)\n")
+        return 2
+    bin_dir = os.path.join(folder, ".vorwatch", "bin")
+    helpers = [n for n in sorted(os.listdir(HERE)) if re.match(r"^vorwatch-[a-z0-9\-]+$", n)]
+    # a link planted in the repository would send these writes outside it
+    top = os.path.realpath(folder)
+    for rel in [".vorwatch/bin/" + n for n in helpers] + [".github/workflows/vorwatch.yml",
+                                                          ".vorwatch/gitlab-ci.yml", ".gitlab-ci.yml"]:
+        if os.path.realpath(os.path.join(folder, rel)) != os.path.join(top, os.path.normpath(rel)):
+            sys.stderr.write("%s goes through a link, so nothing was written\n" % os.path.join(folder, rel))
+            return 2
+    os.makedirs(bin_dir, exist_ok=True)
+    for name in helpers:
+        if name:
+            shutil.copyfile(os.path.join(HERE, name), os.path.join(bin_dir, name))
+    target = os.path.join(folder, ".github", "workflows", "vorwatch.yml") if host == "github" \
+        else os.path.join(folder, ".vorwatch", "gitlab-ci.yml")
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    if os.path.exists(target):
+        print("%s already exists and was not changed" % target)
+    else:
+        shutil.copyfile(os.path.join(source, "github-actions.yml" if host == "github" else "gitlab-ci.yml"), target)
+        print("added %s" % target)
+    if host == "gitlab":
+        main_file, line = os.path.join(folder, ".gitlab-ci.yml"), "include: .vorwatch/gitlab-ci.yml"
+        if os.path.exists(main_file):
+            print("add this to .gitlab-ci.yml (or to its include list): %s" % line)
+        else:
+            with open(main_file, "w", encoding="utf-8", newline="\n") as f:
+                f.write(line + "\n")
+            print("added %s" % main_file)
+    print("helpers copied to %s; commit them with the job" % bin_dir)
+    return 0
+
+
+def licence_check(policy, rules, folder):
+    """(results, number unknown, packages looked at, problems) over the whole repository"""
+    sbom = vwg.load("vorwatch-sbom")
+    os.environ["VORWATCH_PAR_NO_PIP"] = "1"
+    run = sbom.vwp.Run()
+    run.deadline = time.monotonic() + 240
+    lib = sbom.vwp.load("vorwatch-libscan")
+    lib.GLOBAL_NPM = []
+    packages = sbom.discover(run, lib, [folder])
+    bom = sbom.build(packages, sbom.licences_on_disk(run, set(packages.values()), [folder], lib))
+    found, unknown = policy.licence_results(rules, bom["components"], sbom.licence_of)
+    return found, unknown, len(packages), ["licences: %s: %s" % e for e in run.errors]
+
+
+def not_read_why(appscan, exclude, path, rel):
+    """why the code rules leave out this file, or None (the same folder and name rules as the application scan)"""
+    name = os.path.basename(rel)
+    if not name.endswith(appscan.CODE_EXT):
+        return None
+    for part in rel.split("/")[:-1]:
+        if part.lower() in appscan.CODE_SKIP_DIRS:
+            return "in a build or test folder (%s)" % part
+        if part in appscan.SKIP_DIRS or part in exclude.VENDORED:
+            return "in a vendored or installed-packages folder (%s)" % part
+    if name.endswith((".min.js", ".d.ts")) or ".test." in name or ".spec." in name:
+        return "named as a test, type or minified file"
+    return exclude.reason(path)
+
+
+def pr_marks(folder, root, base, scratch, said):
+    """In a pull request: (value for VORWATCH_UNTRUSTED_HEADERS, changed code files the code rules do not read).
+    A "generated" comment the change added is written by whoever writes the code, like an ignore comment, so
+    it is not trusted; the base branch copy must already carry it. Folder and name rules still apply, and
+    every changed file they leave out is listed, so a reviewer sees it."""
+    if not base:
+        return "", []
+    appscan, exclude = vwg.load("vorwatch-appscan"), vwg.load("vorwatch-exclude")
+    changed, problem = changed_files(folder, base)
+    if changed is None:
+        said.append("%s, so no \"generated\" comment at the top of a file was trusted" % problem)
+        return "*", []
+    untrusted, not_read = [], []
+    for rel in changed:
+        path = os.path.join(folder, rel)
+        if not rel.endswith(appscan.CODE_EXT) or not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "rb") as f:
+                head = f.read(1500).decode("utf-8", "replace")
+        except OSError:
+            continue
+        if exclude.HEADER.search(head):
+            before = git(folder, "show", "%s:./%s" % (base, rel)) if not base.startswith("-") else None
+            if before is None or not exclude.HEADER.search(before.encode("utf-8")[:1500].decode("utf-8", "replace")):
+                untrusted.append(os.path.join(root, rel))
+    listing = os.path.join(scratch, "untrusted-headers")
+    with open(listing, "w", encoding="utf-8") as f:
+        f.write("\0".join(untrusted))
+    os.environ["VORWATCH_UNTRUSTED_HEADERS"] = listing
+    try:
+        for rel in changed:
+            why = not_read_why(appscan, exclude, os.path.join(folder, rel), rel)
+            if why:
+                not_read.append("%s (%s)" % (rel, why))
+    finally:
+        del os.environ["VORWATCH_UNTRUSTED_HEADERS"]
+    return listing, not_read
+
+
+def comments_used():
+    """vorwatch:ignore comments are written by whoever writes the code, so the gate disregards them unless the CI owner
+    sets VORWATCH_IGNORE_COMMENTS=true, and always in a pull or merge request, whose own change could add them"""
+    return "true" if os.environ.get("VORWATCH_IGNORE_COMMENTS", "").strip().lower() == "true" and not base_ref() else "false"
+
+
+def ignored_by_comment(files):
+    """the lines of the application scan that list findings set aside by a vorwatch:ignore comment"""
+    out = []
+    for path in files:
+        if os.path.basename(path) == "vorwatch-appscan.txt":
+            with open(path, encoding="utf-8") as f:
+                out += [l.split("\t", 1)[1] for l in f.read().split("\n") if re.match(r"STAT\t(?:ignored: |\d+ finding\(s\) ignored by comment)", l)]
+    return out
+
+
+def scan(folder, libs, scratch, out_dir, untrusted_headers=""):
+    """(files with scan output, problems). The runner's own /etc and processes are kept out of it."""
+    empty = os.path.join(scratch, "noroot")
+    os.makedirs(empty, exist_ok=True)
+    env = {"VORWATCH_SYS_ROOT": empty, "VORWATCH_PAR_ROOTS": folder, "VORWATCH_APP_DIRS": folder, "VORWATCH_WEB_ROOTS": "none",
+           "VORWATCH_ADMIN_URLS": "none", "VORWATCH_APP_EXTERNAL": "false", "VORWATCH_APP_PROOF": "false",
+           "VORWATCH_APP_LOGS": "false", "VORWATCH_APP_TIMEOUT": "240", "VORWATCH_APP_MAX_PER_CHECK": "0", "VORWATCH_APP_GATE": "true", "VORWATCH_TAINT_SECONDS": "180", "VORWATCH_PAR_TIMEOUT": "240",
+           "VORWATCH_PAR_NO_PIP": "1", "VORWATCH_LIB_CACHE": os.path.join(scratch, "osv.json"), "VORWATCH_PAR_DEPTH": CI_DEPTH,
+           "VORWATCH_DIR": os.environ.get("VORWATCH_DIR") or scratch, "VORWATCH_IGNORE_COMMENTS": comments_used(),
+           "VORWATCH_UNTRUSTED_HEADERS": untrusted_headers, "VORWATCH_IGNORE_LIST_ALL": "true"}
+    files, problems = [], []
+
+    def keep(name, out, problem):
+        if problem:
+            problems.append(problem)
+        path = os.path.join(scratch, name + ".txt")
+        # a CI job has no running programs, which is expected and keeps severity from being lowered
+        out = "\n".join(l for l in out.split("\n") if not l.startswith("ERR\tcontext\t"))
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(out or "ERR\t%s\tno output\n" % name)
+        files.append(path)
+        return path
+
+    # separate read-only processes, so they run side by side; results are kept in the same order as before
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(2, min(4, os.cpu_count() or 2))) as pool:
+        jobs = [(name, pool.submit(vwg.run_helper, name, ("files",) if name == "vorwatch-k8s" else (), env, 300))
+                for name in ("vorwatch-appscan", "vorwatch-confscan", "vorwatch-cicheck", "vorwatch-k8s")]
+        second = pool.submit(vwg.run_helper, "vorwatch-secrets2", env=dict(env, VORWATCH_PAR_TIMEOUT="540"), timeout=600)
+        for name, job in jobs:
+            keep(name, *job.result())
+        keep("secrets", *repo_secrets(folder, out_dir))
+        keep("vorwatch-secrets2", *second.result())
+    args = []
+    if libs:
+        out, problem = online_libs(folder, dict(os.environ, **env))
+        args = ["--osv", keep("libs", out or "ERR\tlibs\tnot run\n", problem)]
+    out, problem = vwg.run_helper("vorwatch-deprisk", args, env, 300)
+    if not libs:     # expected without --online-libs; it is said once at the end, not reported as a failure
+        out = "\n".join(l for l in out.split("\n") if not (l.startswith("ERR\t") and "--osv" in l))
+    keep("vorwatch-deprisk", out, problem)
+    return files, problems
+
+
+def main(argv):
+    args, opts, flags, extra = [], {}, set(), []
+    it = iter(argv)
+    for a in it:
+        if a in ("--out", "--fail-on", "--decisions", "--since", "--baseline", "--write-baseline", "--setup",
+                 "--policy", "--kev"):
+            opts[a] = next(it, "")
+        elif a == "--with":
+            extra.append(next(it, ""))
+        elif a in ("--online-libs", "--changed", "--sbom", "--comment", "--annotate", "--staged", "--install-hook", "--extra-tier", "--ignore-unfixed",
+                   "--allow-incomplete"):
+            flags.add(a)
+        else:
+            args.append(a)
+    fail = opts.get("--fail-on", "HIGH").upper()
+    folder = os.path.realpath(args[0] if args else ".")
+    if "--setup" in opts:
+        return setup(opts["--setup"], folder)
+    if "--install-hook" in flags:
+        return install_hook(folder)
+    if "--staged" in flags:
+        return staged(folder)
+    if len(args) > 1 or not os.path.isdir(folder) or (fail != "NONE" and fail not in triage.RANK):
+        sys.stderr.write(__doc__)
+        return 2
+    if not opts.get("--out") and os.path.islink("vorwatch-reports"):
+        sys.stderr.write("vorwatch-reports is a link, so nothing was written to it (remove it, or give --out)\n")
+        return 2
+    out_dir = os.path.realpath(opts.get("--out") or "vorwatch-reports")
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+        with tempfile.TemporaryFile(dir=out_dir):
+            pass
+    except OSError as e:
+        sys.stderr.write("the reports cannot be written to %s (%s). Give a folder you can write to with --out.\n"
+                         % (out_dir, e.strerror))
+        return 2
+    for name in ["vorwatch.sarif", "vorwatch-triage.json", "sbom.cdx.json", "vorwatch.vex.cdx.json", "outbound.jsonl"] \
+            + [n for _, n in GL.values()]:
+        if os.path.islink(os.path.join(out_dir, name)):
+            os.remove(os.path.join(out_dir, name))
+    start = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+    only, context, narrowed = None, set(), "--changed" in flags or "--since" in opts
+    said = []
+    if narrowed:
+        only, problem = changed_files(folder, opts.get("--since"))
+        if only is None:     # never a smaller scan than asked for by mistake: fall back to everything
+            said.append("%s, so the whole repository was scanned" % problem)
+            narrowed = False
+    with tempfile.TemporaryDirectory() as scratch:
+        root = folder
+        if narrowed:
+            root = os.path.join(os.path.realpath(scratch), "changed")
+            context = changed_tree(folder, only, out_dir, root)
+            said.append("only changed files were scanned (%d)" % len(only))
+        untrusted_headers, not_read = pr_marks(folder, root, base_ref(), scratch, said)
+        files, problems = scan(root, "--online-libs" in flags, scratch, out_dir, untrusted_headers)
+        by_comment = [l.replace(root, folder) for l in ignored_by_comment(files)]
+        said += ["changed by this pull request but not read by the code rules: " + l for l in not_read[:50]]
+        if len(not_read) > 50:
+            said.append("%d more changed file(s) not read by the code rules (all are in vorwatch-triage.json)" % (len(not_read) - 50))
+        if comments_used() == "false" and os.environ.get("VORWATCH_IGNORE_COMMENTS", "").strip().lower() == "true":
+            said.append("vorwatch:ignore comments were not used: in a pull or merge request the change could add them")
+        said += ["set aside by a vorwatch:ignore comment (does not count for the gate): " + l for l in by_comment[:50]]
+        if len(by_comment) > 50:
+            said.append("%d more line(s) about vorwatch:ignore comments (all are in vorwatch-triage.json and vorwatch.sarif)" % (len(by_comment) - 50))
+        if root != folder:
+            for path in files:     # report the repository's paths, not the copy's
+                with open(path, encoding="utf-8") as f:
+                    text = f.read()
+                for old in (root, root.replace("\\", "/")):
+                    text = text.replace(old, folder)
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(text)
+        finds, notes, live = vwg.read_inputs(files)
+        more_finds, broken_inputs, _ = vwg.read_inputs(extra)
+    # our own reports from an earlier run, and the copied helpers, are not part of the repository
+    finds = [f for f in finds + more_finds if not own_report(f["path"], out_dir)]
+    finds = [f for f in finds if triage.relpath(f["path"], folder) not in context
+             and not own_helper(folder, triage.relpath(f["path"], folder).split(":")[0])]
+    ignore = opts.get("--decisions") or os.path.join(folder, "vorwatch-decisions.json")
+    pr, baseline = base_ref(), opts.get("--baseline")
+    held = tempfile.TemporaryDirectory()
+    ignore = trusted(ignore, folder, pr, held.name, said)
+    policy = vwg.load("vorwatch-policy")
+    owner, policy_problems = None, []
+    owner_file = opts.get("--policy") or os.environ.get("VORWATCH_POLICY")
+    if "--policy" in opts or owner_file:
+        owner, problem = policy.read(trusted(owner_file, folder, pr, held.name, said))
+        if problem:
+            policy_problems.append(problem.replace(held.name, "(base branch)"))
+    repo_file, repo = os.path.join(folder, policy.NAME), {}
+    if not (owner_file and os.path.realpath(owner_file) == os.path.realpath(repo_file)):
+        read_from = trusted(repo_file, folder, pr, held.name, said)
+        if os.path.lexists(read_from):
+            repo, problem = policy.read(read_from)
+            if problem:
+                policy_problems.append(problem.replace(read_from, policy.NAME))
+    gate = policy.base_gate(owner, fail, "--fail-on" in opts, triage.RANK, baseline is not None)
+    gate, loosened = policy.tighten(gate, repo)
+    if baseline is not None:
+        baseline = trusted(baseline, folder, pr, held.name, said)
+    entries, more, stale = triage.triage(finds, live, folder, ignore)
+    kev_file = opts.get("--kev") or os.path.join(triage.home(), "kev-cache.txt")
+    kev_notes = []
+    triage.exploited(entries, kev_file, None, kev_notes)
+    for e in entries:
+        e["tags"] = policy.tags(e)
+    broken = problems + broken_inputs + policy_problems
+    kev_missing = next((n for n in kev_notes if n.startswith("no KEV list")), "")
+    if gate["known_exploited"]:
+        if kev_missing:
+            broken.append("known exploited could not be checked: " + kev_missing)
+        elif "--online-libs" not in flags and not extra:
+            broken.append("known exploited could not be checked: library advisories were not looked up (--online-libs)")
+    if gate["new_only"] and baseline is None:
+        broken.append("the gate counts only new findings but no --baseline was given, so every one counts")
+    licences, unknown, seen = [], 0, 0
+    if gate["licences"]:
+        licences, unknown, seen, problems_l = licence_check(policy, gate["licences"], folder)
+        broken += problems_l
+    if narrowed:
+        stale = []      # most decisions cannot match when only some files are read
+    if "--baseline" in opts:
+        problem = mark_new(entries, baseline)
+        if problem:
+            broken.append(problem)
+            more.append(problem)
+    everything = sorted(set(broken + notes + more))
+    listed = entries if "--extra-tier" in flags or vwg.show_extra() else [e for e in entries if e["tier"] != "extra"]
+    held = len(entries) - len(listed)
+    shown = [e for e in listed if e.get("new", True)]
+    end = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+
+    def write(name, data):
+        with open(os.path.join(out_dir, name), "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=1)
+
+    sarif = sarif_report(listed, broken, [l.replace(folder + os.sep, "") for l in by_comment])
+    sarif["runs"][0]["properties"] = {"extraTierNotListed": held}
+    # what was not read must not look like a clean run to whatever reads the SARIF
+    unread = sorted({n for n in notes if not any(g in n for g in EXPECTED_GAPS)})
+    if unread:
+        run = sarif["runs"][0]["invocations"][0]
+        run["executionSuccessful"] = False
+        run["toolExecutionNotifications"] += [{"level": "warning", "message": {"text": "not checked: " + n[:300]}}
+                                              for n in unread]
+    if "--baseline" in opts:     # every finding stays in, so a code host does not close the old ones
+        for e, res in zip(listed, sarif["runs"][0]["results"]):
+            res["baselineState"] = "new" if e["new"] else "unchanged"
+    policy.tag_sarif(sarif, listed)
+    write("vorwatch.sarif", sarif)
+    for cat, (kind, name) in GL.items():
+        # what was not read is a warning there too: a security dashboard must not show a partial scan as a clean one
+        write(name, gitlab_report(kind, [e for e in listed if e["category"] == cat and not e["ignored"]],
+                                  broken + ["not checked: " + n for n in unread], start, end))
+    # the grade is of the whole project, so old (baseline) findings count and a partial scan has none
+    not_run = "only changed files were scanned" if narrowed else \
+        "%d check(s) did not run" % len(broken) if broken else \
+        "library advisories were not checked (--online-libs)" if "--online-libs" not in flags else \
+        "known exploited ones were not marked (no KEV list, --kev F)" if kev_missing else ""
+    letter, why = policy.grade(listed, not_run)
+    projects = vwg.load("vorwatch-projects")
+    in_projects = projects.by_project(listed, gate, not_run, folder)
+    write("vorwatch-triage.json", {"projects": in_projects, "findings": entries, "not_checked": everything, "unused_ignores": stale,
+                                   "grade": letter, "grade_why": why, "grade_rule": policy.GRADE_RULE,
+                                   "gate": gate, "policy_loosening_ignored": loosened, "ignored_by_comment": by_comment,
+                                   "changed_not_read_by_code_rules": not_read,
+                                   "licences": [dict(zip(("verdict", "package", "version", "licence"), r))
+                                                for r in licences]})
+    if "--sbom" in flags:
+        said += ["SBOM/VEX: " + p for p in write_sbom(folder, entries, finds, ignore, write)]
+    if "--write-baseline" in opts:
+        if broken or narrowed:
+            said.append("the baseline was not written: it needs a complete scan of the whole repository")
+            broken = broken or ["no baseline was written"]
+        else:
+            write_baseline(entries, opts["--write-baseline"])
+            said.append("baseline written to %s" % opts["--write-baseline"])
+    print(triage.render(shown, everything, stale, 50, "--extra-tier" in flags))
+    if held:
+        print(vwg.extra_line(held, "vorwatch ci --extra-tier (all are in vorwatch-triage.json)"))
+    for line in said:
+        print(triage.vwg.vwp.clean(line))
+    if "--baseline" in opts:
+        print("%d problem(s) already in the baseline are not listed" % (len(listed) - len(shown)))
+    if flags & {"--comment", "--annotate"}:
+        open_now = [e for e in shown if not e["ignored"]]
+        scope = " in changed files" if narrowed else ""
+        text = comment_text(vwg.load("vorwatch-appscan"), open_now, "--baseline" in opts, scope, broken)
+        print(post_comment(text, len(open_now), out_dir))
+        if "--annotate" in flags:
+            print(post_annotations(vwg.load("vorwatch-appscan"), open_now, folder, out_dir))
+    if "--online-libs" not in flags:
+        print("library advisories were not checked (add --online-libs to allow the call to api.osv.dev)")
+    tagged = {}
+    for e in shown:
+        if not e["ignored"] and e["tags"]:
+            key = " ".join(e["tags"])
+            tagged[key] = tagged.get(key, 0) + 1
+    if tagged:
+        print("OWASP/CWE: " + "; ".join("%s (%d)" % t for t in sorted(tagged.items())))
+    counted = shown if gate["new_only"] else listed
+    if "--ignore-unfixed" in flags:
+        unfixed = [e for e in counted if not e["ignored"] and e["category"] == "vuln"
+                   and e["fix"].startswith("no fixed version listed")]
+        counted = [e for e in counted if e not in unfixed]
+        if unfixed:
+            print("%d problem(s) with no fixed version listed did not fail the job (--ignore-unfixed)" % len(unfixed))
+    bad = policy.breaches(gate, counted)
+    if gate["licences"]:
+        wrong = [r for r in licences if r[0] != "unknown"]
+        print("licences: %d package(s) checked, %d denied or not approved, %d unknown" % (seen, len(wrong), unknown))
+        for verdict, name, version, lic in sorted(licences, key=lambda r: (r[0] == "unknown", r))[:30]:
+            print("  %s: %s" % (verdict, triage.vwg.vwp.clean("%s %s (%s)" % (name, version, lic))[:200]))
+        if len(licences) > 30:
+            print("  and %d more (see vorwatch-triage.json)" % (len(licences) - 30))
+        if wrong:
+            bad.append("%d package licence(s) denied or not approved" % len(wrong))
+        if unknown and gate["licences"].get("unknown") == "fail":
+            bad.append("%d package licence(s) unknown" % unknown)
+    print("grade: %s (%s)" % (letter, why) if letter else why)
+    if len(in_projects) > 1:
+        print("\n".join(triage.vwg.vwp.clean(line)[:300] for line in projects.table(in_projects)))
+    print(policy.GRADE_RULE)
+    print("gate%s: %s" % (" (%s)" % ("owner policy" if owner is not None else "--fail-on " + fail), policy.describe(gate)))
+    for line in loosened:
+        print("WARNING: %s in the repository would loosen the gate and was ignored: %s" % (policy.NAME, triage.vwg.vwp.clean(line)[:300]))
+    for line in policy_problems:
+        print(triage.vwg.vwp.clean(line))
+    if bad:
+        print("FAILED: " + "; ".join(bad))
+        return 1
+    if broken:
+        print("FAILED: a scanner did not run, so this is not a clean result")
+        return 2
+    gaps = [n for n in set(notes) if not any(g in n for g in EXPECTED_GAPS)]
+    if gaps:
+        said_gaps = "%d thing(s) were not checked (listed above as \"not checked\")" % len(gaps)
+        if "--allow-incomplete" not in flags:
+            print("INCOMPLETE: " + said_gaps + ", so the gate does not pass; --allow-incomplete passes it anyway")
+            return 3
+        print("incomplete, allowed (--allow-incomplete): " + said_gaps)
+    return 0
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # file, advisory and model text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

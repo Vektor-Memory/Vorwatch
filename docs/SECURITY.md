@@ -1,0 +1,49 @@
+# Security
+
+## What it is for
+
+Early signs of trouble and exposed mistakes on a Linux server you run. It alerts. It does not prevent.
+
+## Threat model
+
+Who we assume might attack, the rules we hold to and how to report a problem: [THREAT-MODEL.md](THREAT-MODEL.md).
+
+| Concern | Handling |
+|---|---|
+| Vorwatch damaging the server | It does not ban, block or repair. It writes its own data, config, cron entries and log rotation |
+| Config used to run code | The config is shell code. It is used only if owned by root or you and not world writable |
+| Another user planting links in the data folder | As root it refuses a data folder owned by another user |
+| Other users reading results | Files are created with a restrictive umask. `baseline` copies passwd and shadow with mode 600 |
+| Data leaving the server | Switches, offline mode and a call record. See [CLOUD-AND-PRIVACY.md](CLOUD-AND-PRIVACY.md) |
+| Dashboard access | Loopback only, random token or team passwords, optional TOTP, Host header check, HttpOnly and SameSite=Strict cookie. A signed-in operator can only write set-aside decisions and team work notes; a team admin can also enable or disable add-on checks |
+
+It is not designed to survive an attacker who already has root. Such an attacker can edit Vorwatch, its baseline or its alerts.
+
+## Known limits
+
+- The first baseline accepts what is already there, including anything already compromised.
+- Checks run on a schedule. Short-lived activity between runs can be missed.
+- Run as a normal user and it cannot see other users' processes.
+- Code rules are narrow and miss things. Python newer than the server's Python gets only the simpler rules.
+- `vorwatch app` also has pattern rules for PHP, Go, Ruby, Java, Kotlin, Scala, C#, Swift, Rust, C, C++, shell and Dart. They follow input only inside one function of one file.
+- Pattern rules also cover PowerShell, Windows batch, Perl, Lua, R, Julia, Tcl, Groovy, Visual Basic .NET, VBScript and VBA, classic ASP, Objective-C, Elixir, Erlang, Clojure, SQL dialects, F#, OCaml, Haskell, Nim, Crystal, Apex, Solidity, ColdFusion, Pascal, GDScript and Zig. They look at one line at a time and do not prove that outside input reaches it. Most have a handful of rules, and their false alarms have not been measured on real code for most of these languages. `vorwatch doctor` lists which languages are read by data-flow and which by pattern rules.
+- Exposure ranking can be wrong: unusual start paths, code baked into container images or uncommon tunnels can make live code look unused.
+- "Served" proof covers files the web server hands out, not application routes.
+- Attack paths are likely chains, not proven ones.
+- Rootkit signs are a short list. Install rkhunter or chkrootkit for signature scans.
+- The dashboard uses plain http on loopback. Cookies are shared between ports on one host name, so do not run untrusted local web servers on the computer you browse from.
+- Syslog over udp or tcp is not encrypted.
+- Cross-file following of request input covers Python, Java, C, C++ and C#, and JavaScript in part. It has limits and can miss flows.
+- Detection of real vulnerabilities is low. On 218 real JavaScript and TypeScript CVEs the default tier flagged the exact line for 0.9% (17.0% with `--extra-tier`). Ranking scores are judgements.
+
+## Not verified for 0.17.0
+
+- Installed on one server (aarch64), where it runs from cron. Upgrade from 0.16.0 and rollback were run in a sandbox there and in WSL; 0.16.0 is not in git history, so that run cannot be repeated from this repository. New-user runs were also made in Ubuntu 24.04 and Debian 12 containers (x86_64).
+- The dashboard runs on Linux: a static aarch64 build is installed on one server.
+- Tried live: Kubernetes checks on a local kind cluster, the Cloudflare posture check on a real zone, a connection to the Google Cloud API (results not checked), and pull request line notes posted from a PC to a private test repository (not from inside GitHub Actions).
+- Tried live in part: the AWS API check (identity, IAM summary and users, bucket list) and the Azure API check (empty subscription, no errors). Their other rules are untested on real resources. Not tried: Hetzner, DigitalOcean, Slack, Telegram, EPSS, the Bitbucket, Azure, Jenkins and CircleCI templates, an editor, the Trivy database merge and the Checkov install. Registry pull was tried on one public image only.
+- TLS and local-socket syslog are untested.
+
+## Reporting a problem
+
+Report security problems privately: on the repository's Security tab, choose "Report a vulnerability". Do not open a public issue for them.

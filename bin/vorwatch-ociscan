@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""vorwatch-ociscan: scan an image saved as a `docker save` tar or an OCI image layout tar. Read only.
+
+  vorwatch-ociscan IMAGE.tar [--list] [--dockerfile PATH]
+
+The reading, package lists and advisory lookups are vorwatch-imagescan's; this adds the OCI layout
+(index.json and blobs/), which has no manifest.json. Nothing from the image is run or unpacked.
+"""
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import platform
+import sys
+import tarfile
+import tempfile
+
+sys.dont_write_bytecode = True
+_l = importlib.machinery.SourceFileLoader("nx", os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-nxcommon"))
+nx = importlib.util.module_from_spec(importlib.util.spec_from_loader("nx", _l))
+_l.exec_module(nx)
+scan = nx.load("vorwatch-imagescan")
+_docker = scan.read_image
+ARCH = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}
+
+
+def names(path):
+    with tarfile.open(path, mode="r:*") as t:
+        return {scan.norm(n) for n in t.getnames()}
+
+
+def read_oci(path):
+    """same result as imagescan.read_image, for an OCI image layout"""
+    files, notes, budget = {}, set(), [scan.MAX_MEMBERS, scan.MAX_KEPT]
+    origin, present = {}, set()
+    with tarfile.open(path, mode="r:*") as image:
+        members = {scan.norm(m.name): m for m in image.getmembers() if m.isfile()}
+
+        def blob(desc):
+            algo, _, digest = str(desc.get("digest", "")).partition(":")
+            member = members.get("blobs/%s/%s" % (algo, digest))
+            if algo != "sha256" or member is None:
+                raise ValueError("a blob named by the image is missing or uses an unknown digest")
+            return image.extractfile(member), digest
+
+        def document(desc):
+            stream, digest = blob(desc)
+            data = stream.read(scan.MAX_FILE + 1)
+            if len(data) > scan.MAX_FILE:
+                raise ValueError("a manifest is too large")
+            if hashlib.sha256(data).hexdigest() != digest:
+                raise ValueError("a manifest does not match its digest")
+            return json.loads(data)
+
+        index = json.loads(image.extractfile(members["index.json"]).read(scan.MAX_FILE))
+        found, queue, steps = [], [(d, "") for d in index.get("manifests") or []], 0
+        while queue:
+            desc, name = queue.pop(0)
+            steps += 1
+            if steps > 100:
+                raise ValueError("the index lists more manifests than the limit")
+            marks = desc.get("annotations") or {}
+            name = marks.get("org.opencontainers.image.ref.name") or name
+            if marks.get("vnd.docker.reference.type") == "attestation-manifest" or name.endswith((".sig", ".att", ".sbom")):
+                continue
+            doc = document(desc)
+            if "manifests" in doc:
+                queue += [(d, name) for d in doc["manifests"]]
+            elif "layers" in doc:
+                found.append((desc.get("platform") or {}, doc, name))
+        if not found:
+            raise ValueError("the OCI layout holds no image")
+        want = ARCH.get(platform.machine().lower(), "amd64")
+        found.sort(key=lambda f: (f[0].get("os", "linux") != "linux", f[0].get("architecture", want) != want))
+        chosen, doc, name = found[0]
+        if len(found) > 1:
+            notes.add("the file holds %d images or platforms; only one (%s) was checked"
+                      % (len(found), chosen.get("architecture") or "the first"))
+        try:
+            history = document(doc["config"]).get("history") or []
+        except (KeyError, ValueError, AttributeError):
+            history = []
+        if len(doc["layers"]) > 1000:
+            raise ValueError("the image lists more layers than the limit")
+        with tempfile.TemporaryDirectory() as tmp:
+            scan.libscan.CONFINE = tmp      # files from the image must not pull in files of this machine
+            for number, layer in enumerate(doc["layers"]):
+                added = scan.read_layer(blob(layer)[0], files, notes, budget, tmp)
+                for value in added.values():
+                    for key in scan.keys_of(value):
+                        if key not in present:
+                            origin[key] = number
+                present = {key for value in files.values() for key in scan.keys_of(value)}
+    return files, name or "image", notes, origin, (history, len(doc["layers"]))
+
+
+def read_any(path):
+    if os.path.exists(path) and not os.path.isfile(path):
+        raise OSError("%s is not a regular file" % path)
+    have = names(path)
+    if "manifest.json" not in have and "index.json" in have:
+        return read_oci(path)
+    return _docker(path)
+
+
+scan.read_image = read_any
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    if set(sys.argv[1:]) & {"--help", "-h"}:
+        print(__doc__)
+        sys.exit(0)
+    sys.exit(scan.main(sys.argv[1:]))

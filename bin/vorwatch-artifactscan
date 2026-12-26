@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""vorwatch-artifactscan: can what you run or release be swapped without anyone noticing? Files only, no network.
+
+  vorwatch-artifactscan            (folders: VORWATCH_PAR_ROOTS, see vorwatch-pcommon)
+
+Looks at Dockerfiles, compose and Kubernetes files, shell scripts and GitHub or GitLab pipelines for:
+images with a tag but no digest, downloads that are not checked, and images or releases published with
+no signature, checksum or provenance. It cannot verify a signature; it only sees whether a step is written.
+Images with no tag or :latest are already reported by vorwatch-confscan and vorwatch-k8s.
+"""
+import importlib.machinery
+import importlib.util
+import os
+import re
+import sys
+
+sys.dont_write_bytecode = True
+_l = importlib.machinery.SourceFileLoader("vwp", os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-pcommon"))
+vwp = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwp", _l))
+_l.exec_module(vwp)
+
+R = {
+    "digest": ("LOW", "an image is chosen by tag, not by digest", "a tag can be moved to different content", "add @sha256:... after the tag"),
+    "download": ("MEDIUM", "a release or program is downloaded and not checked", "a replaced file would be installed unnoticed",
+                 "compare a published SHA-256, or verify a signature or attestation"),
+    "unsigned-image": ("LOW", "a pipeline publishes an image with no signature or provenance step", "users cannot tell your image from another",
+                       "sign it with cosign or add a build provenance attestation"),
+    "unsigned-release": ("LOW", "a pipeline publishes a release with no checksum, signature or provenance step",
+                         "users cannot check what they download", "publish SHA-256 sums and sign or attest them"),
+}
+VERIFY = re.compile(r"(?i)\b(?:sha(?:1|256|512)sum|shasum)\b[^\n]*(?:\s-c\b|--check)|\bgpg2?\s+[^\n]*--verify|\bgpgv\s|cosign\s+verify|"
+                    r"minisign\s+-[A-Za-z]*V|slsa-verifier|gh\s+attestation\s+verify|openssl\s+dgst\s+[^\n]*-verify|--checksum[= ]|"
+                    r"sha(?:256|512)sum\b[^\n]*\|\s*grep|(?:\[\[?|\btest)\s[^\n]*sha(?:256|512)")
+FETCH = re.compile(r"(?:\b(?:curl|wget)\b|\bInvoke-WebRequest\b)[^\n]*?(https?://[^\s\"'|;)]+)")
+PROGRAM = re.compile(r"(?i)(?:/releases/(?:latest/)?download/|\.(?:tar\.gz|tgz|tar\.xz|tar\.bz2|zip|deb|rpm|apk|jar|exe|msi|bin|AppImage|sh)(?:$|\?))")
+TO_SHELL = re.compile(r"[^\n]*?\|\s*(?:sudo\s+)?(?:ba|z)?sh\b")   # piping into a shell is reported by vorwatch-confscan
+SIGNED = re.compile(r"(?i)cosign\s+(?:sign|attest)|attest-build-provenance|actions/attest\b|slsa-github-generator|notation\s+sign|"
+                    r"provenance:\s*(?:true|mode=)|--provenance(?:=|\s+)(?!false)\S+|--attest\b|docker\s+trust\s+sign")
+SUMMED = re.compile(r"(?i)sha(?:256|512)sum|shasum\s+-a|SHA256SUMS|checksums?\.(?:txt|sha256)|cosign\s+sign|gpg2?\s+[^\n]*--(?:detach-)?sign|"
+                    r"minisign\s+-S|attest-build-provenance|actions/attest\b|slsa-github-generator|goreleaser")
+PUSH_IMAGE = re.compile(r"(?m)^[ \t]*(?:-\s+)?(?:run:\s*)?(?:docker|podman)\s+(?:buildx\s+build\s[^\n]*--push|push)\b|"
+                        r"uses:\s*docker/build-push-action@[^\n]*(?:\n(?![ \t]*-\s)[^\n]*)*?\n[ \t]*push:[ \t]*(?!false)\S")
+RELEASE = re.compile(r"uses:\s*(?:softprops/action-gh-release|ncipollo/release-action)@|\bgh\s+release\s+(?:create|upload)\b|"
+                     r"\brelease-cli\s+create\b|(?m:^[ \t]+release:[ \t]*\n[ \t]+tag_name:)")
+
+
+def uncomment(text):
+    return re.sub(r"(?m)^[ \t]*#.*$", "", text)
+
+
+def kind_of(path):
+    name = os.path.basename(path).lower()
+    where = path.replace("\\", "/")
+    if name.startswith(("dockerfile", "containerfile")) or name.endswith(".dockerfile"):
+        return "dockerfile"
+    if name.endswith((".yml", ".yaml")):
+        return "pipeline" if "/.github/workflows/" in where or name == ".gitlab-ci.yml" else "yaml"
+    if name.endswith((".sh", ".bash")) or name == "makefile":
+        return "shell"
+    return None
+
+
+def from_images(text):
+    """(start of the FROM line, image) with --flags skipped; no repeated regex group to backtrack"""
+    word = re.compile(r"\s*(\S+)")
+    done = 0
+    for m in re.finditer(r"(?im)^[ \t]*FROM(?=\s)", text):
+        if m.start() < done:
+            continue
+        w = word.match(text, m.end())
+        while w and len(w.group(1)) > 2 and w.group(1).startswith("--"):
+            after = word.match(text, w.end())
+            if not after:
+                break
+            w = after
+        if w:
+            done = w.end()
+            yield m.start(), w.group(1)
+
+
+def digest_hits(kind, text):
+    if kind == "dockerfile":
+        stages = {m.lower() for m in re.findall(r"(?im)^[ \t]*FROM\s+.*\sAS\s+(\S+)", text)}
+        found = from_images(text)
+    else:
+        stages = set()
+        if not re.search(r"(?m)^(?:services|apiVersion|kind|jobs|image):|^[ \t]+(?:image|container):", text):
+            return
+        found = ((m.start(), m.group(1)) for m in re.finditer(r"(?m)^[ \t]*(?:-[ \t]+)?image:[ \t]*[\"']?([^\s\"'#]+)", text))
+    for start, image in found:
+        tag = image.rsplit("/", 1)[-1].partition(":")[2]
+        if image.lower() not in stages and "@sha256:" not in image and "$" not in image and "{" not in image and tag not in ("", "latest"):
+            yield "digest", vwp.line_of(text, start)
+
+
+def blocks(kind, text):
+    """(first line, text) of each unit a check must sit in: one RUN, one pipeline step or job, or a whole script"""
+    if kind == "shell":
+        yield 1, text
+        return
+    start = r"(?im)^(?=[ \t]*(?:RUN|ADD|FROM)\s)" if kind == "dockerfile" \
+        else r"(?m)^(?=[ \t]*-[ \t]+(?:name|run|uses|id):|[ ]{0,2}[A-Za-z_][\w.-]*:[ \t]*$)"
+    cuts = [0] + [m.start() for m in re.finditer(start, text)] + [len(text)]
+    for a, b in zip(cuts, cuts[1:]):
+        if b > a:
+            yield vwp.line_of(text, a), text[a:b]
+
+
+def check(kind, text):
+    """[(rule, line)] for one file"""
+    text = uncomment(text)
+    if kind != "shell":
+        yield from digest_hits(kind, text)
+    if kind == "yaml":
+        return
+    for first, block in blocks(kind, text):
+        if VERIFY.search(block):
+            continue
+        joined = block.replace("\\\n", "  ")   # the same number of lines is not needed: the first is enough
+        for m in FETCH.finditer(joined):
+            if PROGRAM.search(m.group(1)) and not TO_SHELL.match(joined, m.start()):
+                yield "download", first + joined.count("\n", 0, m.start())
+    if kind == "pipeline":
+        m = PUSH_IMAGE.search(text)
+        if m and not SIGNED.search(text):
+            yield "unsigned-image", vwp.line_of(text, m.start())
+        m = RELEASE.search(text)
+        if m and not SUMMED.search(text):
+            yield "unsigned-release", vwp.line_of(text, m.start())
+
+
+def self_test():
+    cases = [("dockerfile", "FROM a:1\n", "digest"), ("shell", "curl -LO https://x/releases/download/v1/a.tgz\n", "download"),
+             ("pipeline", "  - run: docker push x/y:1\n", "unsigned-image"), ("pipeline", "  - run: gh release create v1 a\n", "unsigned-release")]
+    for kind, text, rule in cases:
+        if rule not in {r for r, _ in check(kind, text)}:
+            return "%s did not find its planted problem" % rule
+
+
+def scan(run):
+    seen = 0
+    for root in run.roots("artifacts"):
+        for base, dirs, files in run.walk(root, "artifacts"):
+            for name in files:
+                path = os.path.join(base, name)
+                kind = kind_of(path)
+                text = run.read(path, "artifacts") if kind and not os.path.islink(path) else None
+                if text is None:
+                    continue
+                seen += 1
+                for rule, line in check(kind, text):
+                    sev, what, why, fix = R[rule]
+                    run.find("artifacts", sev, "%s:%d" % (path, line), what, why, fix)
+    run.stats.append("%d build and deploy file(s) checked for artifact integrity" % seen)
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # file, advisory and model text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    vwp.main("artifacts", self_test, scan)

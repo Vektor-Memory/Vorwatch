@@ -1,0 +1,461 @@
+#!/usr/bin/env python3
+"""Read-only host checks: who changed a file, general log rules, extra hardening. Prints one finding per line.
+
+usage: vorwatch-hostaudit who|logs|signins|harden [--root DIR] [FILE...]
+logs reads auth.log/secure/syslog/messages/kern.log and their newest uncompressed rotation, or the journal when
+there is no text log; it exits 3 when nothing could be read.
+"""
+import datetime
+import glob
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+
+TAIL = 4 * 1024 * 1024
+BRUTE = 20
+
+
+def clean(text, limit=120):
+    """log and audit text is untrusted: printable, short"""
+    return "".join(c if c.isprintable() else "?" for c in text)[:limit]
+
+
+def tail(path, size=TAIL):
+    """the last part of an ordinary file; nothing for a pipe, device or unreadable file"""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                return []
+            f.seek(max(0, st.st_size - size))
+            return f.read(size).decode("utf-8", "replace").split("\n")
+    except OSError:
+        return []
+
+
+def at(root, path):
+    return os.path.join(root or "/", path.lstrip("/"))
+
+
+# --- who and when -----------------------------------------------------------
+EVENT = re.compile(r"^(?:node=\S+ )?type=(SYSCALL|PATH) msg=audit\((\d+)\.\d+:(\d+)\):(.*)$")
+
+
+def field(text, name):
+    m = re.search(r'(?:^| )%s=("[^"]*"|\S+)' % name, text)
+    return m.group(1).strip('"') if m else ""
+
+
+def audit_records(root, wanted):
+    """the newest audit event for each wanted absolute path (needs auditd with a watch on the file)"""
+    calls, found = {}, {}
+    for line in tail(at(root, "var/log/audit/audit.log.1")) + tail(at(root, "var/log/audit/audit.log")):
+        m = EVENT.match(line)
+        if not m:
+            continue
+        kind, when, serial, rest = m.groups()
+        if kind == "SYSCALL":
+            calls[(when, serial)] = rest
+        elif field(rest, "name") in wanted and (when, serial) in calls:
+            if field(calls[(when, serial)], "success") != "no":
+                found[field(rest, "name")] = (int(when), calls[(when, serial)])
+    return found
+
+
+def account(root, uid):
+    for line in tail(at(root, "etc/passwd")):
+        part = line.split(":")
+        if len(part) > 2 and part[2] == uid:
+            return "%s (uid %s)" % (part[0], uid)
+    return "uid " + uid
+
+
+def utc(seconds):
+    return datetime.datetime.fromtimestamp(seconds, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def who(root, paths):
+    records = audit_records(root, set(paths))
+    for path in paths:
+        bits = []
+        try:
+            st = os.stat(at(root, path))
+            bits.append("content last written %s, file owner %s" % (utc(st.st_mtime), account(root, str(st.st_uid))))
+        except OSError:
+            bits.append("file is gone or cannot be read")
+        if path in records:
+            when, call = records[path]
+            auid = field(call, "auid")
+            login = "no login session" if auid in ("", "unset", "4294967295") else account(root, auid)
+            bits.append("audit log %s: login %s, ran %s" % (utc(when), login, field(call, "exe") or "unknown"))
+        else:
+            bits.append("who: not recorded (no readable audit record)")
+        yield clean(path) + ": " + clean("; ".join(bits), 300)
+
+
+# --- log rules --------------------------------------------------------------
+LOGS_TAIL = 256 * 1024 * 1024   # per file: a flood of failed connections between two checks must not push a sign-in out
+PRI = re.compile(r"^<\d{1,3}>")
+# busybox syslogd (Alpine) writes "facility.priority" between the host and the program
+HEADER = re.compile(r"^((?:[A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d|\d{4}-\d\d-\d\dT\S+)) \S+ (?:[a-z0-9]+\.[a-z]+ )?"
+                    r"([^\s\[:]+)(?:\[\d+\])?: (.*)$")
+# RFC 5424: VERSION TIMESTAMP HOST APP PROCID MSGID [SD] MSG
+R5424 = re.compile(r'^1 (\S+) \S+ (\S+) \S+ \S+ (?:-|(?:\[(?:[^\]"\\]|\\.|"(?:[^"\\]|\\.)*")*\])+) ?(.*)$')
+# the address is taken from the END of the line: the user name before it is chosen by whoever connects
+SSH_END = re.compile(r" from ([0-9a-fA-F.:]+(?:%[\w.-]+)?) port \d+ ssh2(?::.*)?$")
+SSHD = ("sshd", "sshd-session", "sshd-auth")
+PASSWORD = ("password", "keyboard-interactive/pam")   # both are a typed password
+KEYS = re.compile(r"Accepted |Failed |new user|to group|NOT in sudoers|incorrect password|FAILED SU|Out of memory|"
+                  r"segfault at|EXT4-fs error|I/O error|XFS |audit daemon|ROOT LOGIN|root login|session opened|COMMAND=|\(to root\)|"
+                  r"Executing command|ran command| \S+:root\s*$")
+RULES = [  # programs, pattern, finding; "@" findings are single events and carry the log's own time
+    (("useradd",), r"^new user: name=([^,]+)", "@Log: new account created: {0}"),
+    (("useradd", "usermod", "gpasswd"), r"(?:add '([^']+)' to group|user (\S+) added by \S+ to group) '?(?:sudo|wheel|root)'?$",
+     "@Log: account added to an administrator group: {0}"),
+    (("sudo",), r"^\s*(\S+) : user NOT in sudoers", "Log: sudo tried by an account with no sudo rights: {0}"),
+    (("sudo",), r"^\s*(\S+) : \d+ incorrect password attempts", "Log: repeated wrong sudo password: {0}"),
+    (("su",), r"^FAILED SU \(to root\) (\S+)", "Log: failed switch to root by: {0}"),
+    (("kernel",), r"Out of memory: Killed process \d+ \(([^)]+)\)", "Log: program killed for lack of memory: {0}"),
+    (("kernel",), r"\b([^\s\[]+)\[\d+\]: segfault at ", "Log: program crashed with a memory fault: {0}"),
+    (("kernel",), r"(EXT4-fs error|I/O error, dev \w+|XFS .*[Cc]orruption)", "Log: disk or file system error: {0}"),
+    (("auditd",), r"^The audit daemon is exiting", "Log: the audit daemon stopped"),
+]
+
+
+CUT = {}   # log file -> bytes before the part read: said as a finding, never a silent gap
+
+
+def log_lines(path, size=None):
+    """the last part of an ordinary file, one line at a time; nothing for a pipe, device or unreadable file"""
+    size = size or LOGS_TAIL
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return
+    with os.fdopen(fd, "rb") as f:
+        try:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                return
+            if st.st_size > size:
+                CUT[path] = st.st_size - size
+            f.seek(max(0, st.st_size - size))
+            for raw in f:
+                yield raw.decode("utf-8", "replace")
+        except OSError:
+            return
+
+
+def is_readable(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return False
+    try:
+        return stat.S_ISREG(os.fstat(fd).st_mode)
+    finally:
+        os.close(fd)
+
+
+def rotated(path):
+    """the newest uncompressed rotated copy: name.1 (Debian) or name-YYYYMMDD (dateext, RHEL)"""
+    best = None
+    for p in [path + ".1"] + glob.glob(glob.escape(path) + "-[0-9]*"):
+        if p.endswith((".gz", ".xz", ".bz2", ".zst")):
+            continue
+        try:
+            t = os.stat(p).st_mtime
+        except OSError:
+            continue
+        if best is None or t > best[0]:
+            best = (t, p)
+    return best[1] if best else None
+
+
+def journal(root):
+    """journald-only hosts (no text log): two days of the journal, on the real system only. None when it
+    cannot be read, or only this account's own part of it can."""
+    if root not in ("", "/") or not shutil.which("journalctl"):
+        return None
+    try:
+        r = subprocess.run(["journalctl", "-q", "--no-pager", "-o", "short-iso", "--since", "-2days",
+                            "-t", "sshd", "-t", "sshd-session", "-t", "sshd-auth", "-t", "sudo", "-t", "su", "-t", "login",
+                            "-t", "pkexec", "-t", "doas", "-t", "run0",
+                            "-t", "useradd", "-t", "usermod", "-t", "gpasswd", "-t", "kernel", "-t", "auditd"],
+                           capture_output=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    err = r.stderr.decode("utf-8", "replace")
+    if r.returncode != 0 or "insufficient permissions" in err or "not seeing messages from other users" in err:
+        return None
+    return [l for l in r.stdout.decode("utf-8", "replace").split("\n") if l and not l.startswith("-- ")]
+
+
+def parse(line):
+    """(time, program, message) or None; CR, NUL and a syslog <PRI> are tolerated"""
+    line = PRI.sub("", line.replace("\0", "").rstrip("\r\n"))
+    m = HEADER.match(line)
+    if m:
+        return m.groups()
+    m = R5424.match(line)
+    if m:
+        return m.group(1), m.group(2), m.group(3)
+    return None
+
+
+# successful root sign-ins and sudo: "kind<TAB>who<TAB>time"; vorwatch decides what is new
+ROOT_KEY = re.compile(r"^Accepted (publickey|hostbased|gssapi\S*|none) for root from ")   # none: empty password
+KEY_PRINT = re.compile(r" ssh2: (\S+ SHA256:[\w+/=]+)")
+SUDO_OK = re.compile(r"^\s*(\S+) : (?:TTY=\S+ ; )?PWD=.*? ; USER=root ; (?:GROUP=\S+ ; )?(?:TSID=\S+ ; )?(?:ENV=.*? ; )?COMMAND=")
+SU_OK = (re.compile(r"^\(to root\) (\S+) on "),
+         re.compile(r"^\+ \S+ (\S+):root\s*$"))   # busybox su (Alpine)
+# PAM: "by NAME(uid=N)"; NAME is empty when the caller has no login record, uid 0 means root itself (sudo su, cron)
+PAM_ROOT = re.compile(r"^pam_unix\(([\w.-]+):session\): session opened for user root(?:\(uid=0\))? by ([^\s(]*)(?:\(uid=(\d+)\))?")
+PAM_WAYS = {"su": "su", "su-l": "su", "doas": "doas", "polkit-1": "pkexec", "systemd-run0": "run0", "run0": "run0"}
+# util-linux "ROOT LOGIN ON tty1 [FROM host]", shadow "ROOT LOGIN  on '/dev/tty1'", busybox "root login on 'tty1'"
+CONSOLE = re.compile(r"^(?:ROOT LOGIN\s+(?:ON|on)|root login on)\s+'?(?:/dev/)?([\w/.-]+)'?(?: FROM (\S+))?")
+PKEXEC = re.compile(r"^(\S+): Executing command \[USER=root\] ")
+DOAS = re.compile(r"^(\S+) ran command .* as root from ")
+
+
+def signin(prog, text):
+    """(kind, who) for a successful root sign-in or sudo, else None; every pattern starts at the message start"""
+    if prog in SSHD:
+        m, end = ROOT_KEY.match(text), SSH_END.search(text)
+        if m and end:
+            key = KEY_PRINT.search(text, end.start())
+            return "root", "over SSH with %s from %s%s" % (m.group(1), clean(end.group(1)),
+                                                          " (%s)" % clean(key.group(1)) if key else "")
+        return None
+    m = PAM_ROOT.match(text)
+    if m and m.group(1) in PAM_WAYS:
+        way, name, uid = PAM_WAYS[m.group(1)], m.group(2), m.group(3)
+        if name == "root" or (uid == "0" and way != "run0") or not (name or uid):
+            return None
+        who = clean(name) if name else "uid " + uid
+        return ("root", "by su from account %s" % who) if way == "su" else ("sudo", "%s (%s)" % (who, way))
+    if prog == "su":
+        for pattern in SU_OK:
+            m = pattern.match(text)
+            if m and m.group(1) != "root":
+                return "root", "by su from account %s" % clean(m.group(1))
+    elif prog == "login":
+        m = CONSOLE.match(text)
+        if m:
+            return "root", "on the console %s%s" % (clean(m.group(1)), " from %s" % clean(m.group(2)) if m.group(2) else "")
+    elif prog == "sudo":
+        m = SUDO_OK.match(text)
+        if m and m.group(1) != "root":
+            return "sudo", clean(m.group(1))
+    elif prog in ("pkexec", "doas"):
+        m = (PKEXEC if prog == "pkexec" else DOAS).match(text)
+        if m and m.group(1) != "root":
+            return "sudo", "%s (%s)" % (clean(m.group(1)), prog)
+    return None
+
+
+def signins(root):
+    """one line for every successful root sign-in and sudo, or None when no log could be read"""
+    def collect(sources):
+        out = {}
+        for lines in sources:
+            for line in lines:
+                parsed = KEYS.search(line) and parse(line)
+                hit = parsed and signin(parsed[1], parsed[2])
+                if hit:
+                    out["%s\t%s\t%s" % (hit + (clean(parsed[0], 40),))] = None
+        return list(out)
+    return logs(root, collect)
+
+
+def logs(root, collect=None):
+    """findings, newest sign-ins first, or None when no log could be read. A sign-in or account change carries
+    its log time, so a second one from the same address is a new finding."""
+    sources, readable, signins = [], False, False
+    CUT.clear()
+    for name in ("auth.log", "secure", "syslog", "messages", "kern.log"):
+        path = at(root, "var/log/" + name)
+        old = rotated(path)   # read first, so a sign-in just before a rotation is still seen
+        sources += ([log_lines(old)] if old else []) + [log_lines(path)]
+        here = is_readable(path) or bool(old and is_readable(old))
+        readable = readable or here
+        signins = signins or (here and name in ("auth.log", "secure"))
+    if not signins:   # journald-only hosts may still have syslog or kern.log
+        lines = journal(root)
+        if lines is not None:
+            sources.append(lines)
+        elif not readable:
+            sys.stderr.write("vorwatch-hostaudit: no readable log under var/log and no journal; log rules not run\n")
+            return None
+    return (collect or rules)(sources)
+
+
+def rules(sources):
+    failed, events, found = {}, [], set()
+    for lines in sources:
+        for line in lines:
+            parsed = KEYS.search(line) and parse(line)   # most lines name none of the rules: skip them quickly
+            if not parsed:
+                continue
+            when, prog, text = parsed
+            when = clean(when, 40)
+            if prog in SSHD:
+                end = SSH_END.search(text)
+                if not end:
+                    continue
+                ip = end.group(1)
+                if any(text.startswith("Failed %s for " % k) for k in PASSWORD):
+                    failed[ip] = failed.get(ip, 0) + 1
+                    if failed[ip] == BRUTE:
+                        found.add("Log: %d or more failed SSH passwords from %s" % (BRUTE, clean(ip)))
+                elif text.startswith("Accepted "):
+                    if re.match(r"Accepted (?:password|keyboard-interactive\S*) for root ", text):
+                        events.append("Log: root signed in over SSH with a password from %s at %s" % (clean(ip), when))
+                    if failed.get(ip, 0) >= 5:
+                        events.append("Log: SSH sign-in succeeded after repeated failures from %s at %s" % (clean(ip), when))
+                continue
+            for progs, pattern, message in RULES:
+                hit = prog in progs and re.search(pattern, text)
+                if hit:
+                    what = message.lstrip("@").format(clean(next((g for g in hit.groups() if g), "")))
+                    if message.startswith("@"):
+                        events.append("%s at %s" % (what, when))
+                    else:
+                        found.add(what)
+    ordered = list(dict.fromkeys(reversed(events)))   # newest first, so the cut below never drops a new sign-in
+    # root sign-ins, then new or promoted accounts, then other sign-ins (newest first within each): these are
+    # never cut by the limit of 50. Each kind has its own bound of 2000, so other sign-ins, which any local account
+    # can forge with logger, cannot push an account change out; what a bound leaves out is said, never dropped in silence
+    kinds, kept, left = ([], [], []), [], 0
+    for e in ordered:
+        kinds[0 if "root signed in" in e else 2 if "signed in" in e or "succeeded" in e else 1].append(e)
+    for group in kinds:
+        kept += group[:2000]
+        left += max(0, len(group) - 2000)
+    ordered = kept + (["Log: %d more sign-in or account events not listed (older ones of a kind with more than 2000)" % left]
+                      if left else [])
+    # a log written faster than it is read (a flood between two checks) can hold a sign-in before the part read
+    cut = ["Log: %s is larger than %d MB, so only its newest %d MB were read: a sign-in before them may have been missed"
+           % (clean(os.path.basename(p), 60), LOGS_TAIL >> 20, LOGS_TAIL >> 20) for p in sorted(CUT)]
+    return cut + (ordered + sorted(found))[:max(50, len(ordered))]
+
+
+# --- hardening --------------------------------------------------------------
+SYSCTLS = [  # key, accepted values, finding
+    ("kernel/kptr_restrict", "12", "Kernel addresses are visible to programs (kernel.kptr_restrict=1)"),
+    ("kernel/unprivileged_bpf_disabled", "12", "Any user can load BPF programs (kernel.unprivileged_bpf_disabled=1)"),
+    ("fs/protected_fifos", "12", "Named pipe protection is off (fs.protected_fifos=1)"),
+    ("fs/protected_regular", "12", "Protection for files in shared folders is off (fs.protected_regular=2)"),
+    ("net/ipv4/icmp_echo_ignore_broadcasts", "1", "Broadcast pings are answered (net.ipv4.icmp_echo_ignore_broadcasts=1)"),
+    ("net/ipv4/conf/all/send_redirects", "0", "ICMP redirects are sent (net.ipv4.conf.all.send_redirects=0)"),
+    ("net/ipv6/conf/all/accept_redirects", "0", "IPv6 redirects are accepted (net.ipv6.conf.all.accept_redirects=0)"),
+]
+MODES = [  # path pattern, permission bits that must be off, finding
+    ("etc/gshadow", 0o037, "Group password file is open to others (chmod 640)"),
+    ("etc/group", 0o022, "Others can change the group list (chmod 644)"),
+    ("etc/passwd", 0o022, "Others can change the account list (chmod 644)"),
+    ("etc/ssh/sshd_config", 0o022, "Others can change the SSH server settings (chmod go-w)"),
+    ("etc/ssh/ssh_host_*_key", 0o037, "SSH host private key is open to others (chmod 600)"),
+    ("root/.ssh", 0o022, "Others can change root's SSH folder (chmod 700)"),
+    ("root/.ssh/authorized_keys", 0o022, "Others can change root's sign-in keys (chmod 600)"),
+    ("etc/profile", 0o022, "Others can change the login script (chmod go-w)"),
+    ("etc/profile.d/*", 0o022, "Others can change a login script (chmod go-w)"),
+    ("etc/systemd/system/*", 0o022, "Others can change a service file (chmod go-w)"),
+]
+
+
+def harden(root):
+    for key, good, message in SYSCTLS:
+        value = "".join(tail(at(root, "proc/sys/" + key), 64)).strip()
+        if value and value not in good:
+            yield message
+    base = at(root, "")
+    for pattern, bad, message in MODES:
+        for path in sorted(glob.glob(os.path.join(glob.escape(base), pattern))):
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            if stat.S_ISCHR(st.st_mode):   # a masked service points at /dev/null
+                continue
+            if st.st_mode & bad:
+                yield "%s: /%s" % (message, clean(os.path.relpath(path, base).replace(os.sep, "/")))
+    yield from sudo_rules(base)
+    try:
+        owner = os.lstat(base).st_uid   # root's on a real host; the test folder's owner under --root
+    except OSError:
+        return
+    # a service drop-in, or a file owned by another account, changes what root runs as much as a writable one
+    for pattern in ("etc/systemd/system/*", "etc/systemd/system/*/*", "etc/profile.d/*", "etc/sudoers.d/*", "etc/cron.d/*"):
+        for path in sorted(glob.glob(os.path.join(glob.escape(base), pattern))):
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            rel = "/" + clean(os.path.relpath(path, base).replace(os.sep, "/"))
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            if pattern.endswith("/*/*") and st.st_mode & 0o022:
+                yield "Others can change a service setting file (chmod go-w): " + rel
+            if st.st_uid != owner:
+                yield "A system start-up or sudo file is owned by another account (chown root): " + rel
+
+
+ROOT_SHELLS = {"sh", "bash", "dash", "zsh", "ksh", "mksh", "fish", "csh", "tcsh", "busybox", "su"}
+
+
+def sudo_rules(base):
+    """NOPASSWD ALL in any form sudo reads: tags (NOPASSWD:SETENV:), continued lines, a command alias of ALL,
+    ALL with exceptions after it, and Defaults !authenticate"""
+    files = [os.path.join(base, "etc/sudoers")] + sorted(glob.glob(os.path.join(glob.escape(base), "etc/sudoers.d/*")))
+    lines = []
+    for path in files:
+        lines += re.sub(r"\\\r?\n", " ", "\n".join(tail(path))).split("\n")
+    every = {"ALL"}
+    for line in lines:
+        m = re.match(r"\s*Cmnd_Alias\s+(.*)$", line)
+        for part in (m.group(1).split(":") if m else []):
+            name, _, cmds = part.partition("=")
+            if "ALL" in [c.strip() for c in cmds.split("#")[0].split(",")]:
+                every.add(name.strip())
+    for line in lines:
+        text = line.split("#")[0] if not line.lstrip().startswith("#include") else ""
+        word = text.split()[0] if text.split() else ""
+        if word.startswith("Defaults"):
+            if re.search(r"(?:^|[\s,])!\s*authenticate\b", text[len(text) - len(text.lstrip()) + len(word):]):
+                yield "sudo asks no password at all (Defaults !authenticate): " + clean(word)
+            continue
+        if word.endswith("_Alias") or not word:
+            continue
+        m = re.match(r"\s*(\S+)\s+.*?\bNOPASSWD\s*:((?:\s*[A-Z_]+\s*:)*)(.*)$", text)
+        if m and any(c.strip() in every for c in m.group(3).split(",")):
+            yield "Full root without a password through sudo: " + clean(m.group(1))
+        elif m and any(os.path.basename(c.split()[0]) in ROOT_SHELLS for c in m.group(3).split(",") if c.split() and not c.strip().startswith("!")):
+            # a shell, or su, run as root is the same as ALL
+            yield "Full root without a password through sudo (a shell): " + clean(m.group(1))
+
+
+def main(argv):
+    root = ""
+    if "--root" in argv[1:2] and len(argv) > 2:
+        root, argv = argv[2], argv[:1] + argv[3:]
+    if not argv or argv[0] not in ("who", "logs", "signins", "harden"):
+        sys.stderr.write(__doc__)
+        return 2
+    lines = who(root, argv[1:]) if argv[0] == "who" else logs(root) if argv[0] == "logs" else signins(root) if argv[0] == "signins" else harden(root)
+    if lines is None:
+        return 3   # logs: nothing could be read, so the rules did not run
+    for line in lines:
+        print(line)
+    return 0
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # log text and file names may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

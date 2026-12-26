@@ -1,0 +1,753 @@
+#!/usr/bin/env python3
+"""vorwatch-tplrules: CloudFormation, Azure ARM, Bicep and Helm chart templates, loaded by vorwatch-confscan.
+
+Written from the AWS CloudFormation and Azure resource reference documentation (property names and defaults).
+A value that is computed (Ref, Fn::*, [parameters()], a Bicep expression) is not known and is not reported.
+Helm: values.yaml is applied to plain {{ .Values.x }}, "toYaml .Values.x" and "if .Values.x"; other template logic
+is not run, so settings built by helpers are not seen.
+Optionally a helm you installed renders the whole chart too (Linux): set VORWATCH_HELM to its full path and
+VORWATCH_HELM_SHA256 to the checksum of that file. It runs on a copy of the chart, with no network and limits.
+"""
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+
+R = {}       # key: (severity, what, why, fix)
+FN = "~fn~"  # stands for a value that is only known when deployed
+SECRET = re.compile(r"(?i)(password|passwd|secret|api_?key|access_?key|token|private_?key)")
+NOT_SECRET = re.compile(r"(?i)(arn|name|id|path|file|url|uri|length|policy|expir|enabled|required|version|type|rotation|update)s?$")
+PORTS = (22, 3389, 3306, 5432, 6379, 9200, 11211, 27017, 1433, 5984, 2375)
+MAX_JSON = 1000000
+
+
+def rule(key, sev, what, why, fix):
+    R[key] = (sev, what, why, fix)
+    return key
+
+
+OPEN = rule("cl-open", "HIGH", "a sensitive port is open to the whole internet", "anyone can try to log in", "limit the source to your own addresses")
+PUBLIC = rule("cl-public", "HIGH", "storage or a database is made public", "data can be read by strangers", "make it private")
+ADMIN = rule("cl-admin", "HIGH", "a policy allows every action on every resource", "whoever holds it controls the account", "name the actions and resources needed")
+ANYONE = rule("cl-anyone", "HIGH", "a policy lets anyone use a resource", "strangers can read or change it", "name the accounts, or add a condition")
+SECRETS = rule("cl-secret", "HIGH", "a password or key is written into a template", "it is kept in the repository and in deployment history", "use a secret store or a secure parameter, then rotate it")
+ENC = rule("cl-enc", "MEDIUM", "storage or a database is not encrypted at rest", "a copy of the disk can be read", "turn encryption on")
+PLAIN = rule("cl-plain", "MEDIUM", "unencrypted connections are accepted", "traffic can be read or changed on the way", "require HTTPS or TLS")
+OLDTLS = rule("cl-tls", "MEDIUM", "old TLS versions are accepted", "they have known weaknesses", "require TLS 1.2 or newer")
+IMDS = rule("cl-imds", "MEDIUM", "the instance metadata service accepts requests without a token", "a web flaw can be used to take the server's credentials", "set HttpTokens to required")
+NOAUTH = rule("cl-noauth", "HIGH", "a function address needs no sign-in", "anyone who finds it can run it", "require IAM or add your own check")
+PRIV = rule("cl-priv", "HIGH", "a container runs privileged", "it can take over the host", "remove privileged")
+AUTH = rule("cl-auth", "MEDIUM", "a weaker sign-in method is left on", "a leaked shared password gives full access", "turn it off and use identities or keys")
+AUDIT = rule("cl-audit", "LOW", "a protection for logs, keys or recovery is off", "there is less to rely on after an incident", "turn the setting on")
+
+
+UNSURE = []   # checked settings whose value could not be worked out; vorwatch-confscan reports them
+REF = "~ref~"   # a CloudFormation !Ref, until the parameters are read
+
+
+def unsure(what):
+    UNSURE.append(what)
+
+
+def known(v):
+    return not (isinstance(v, dict) or (isinstance(v, str) and (v.startswith(FN) or v.startswith("[") or "{{" in v)))
+
+
+def low(v):
+    return str(v).strip().lower()
+
+
+def get(obj, path):
+    """the values at "a/b/c"; lists on the way are walked into"""
+    found = [obj]
+    for part in path.split("/"):
+        step = []
+        for o in found:
+            for x in (o if isinstance(o, list) else [o]):
+                if isinstance(x, dict):
+                    step += [v for k, v in x.items() if k.lower() == part.lower()]
+                    if any(k == "Ref" or k.startswith("Fn::") for k in x):
+                        unsure(path)
+                elif isinstance(x, str) and not known(x):
+                    unsure(path)
+        found = step
+    return found
+
+
+def apply(obj, table):
+    """table rows: (mode, path, argument, key). need: absent; on: absent or false; off: written false;
+    yes: written true; is: written and matches the argument"""
+    for mode, path, arg, key in table:
+        found = get(obj, path)
+        if mode in ("need", "on") and not found:
+            yield key
+        for v in found:
+            for x in (v if isinstance(v, list) else [v]):
+                if not known(x):
+                    unsure(path)
+                    continue
+                if (mode in ("on", "off") and low(x) == "false") or (mode == "yes" and low(x) == "true") \
+                        or (mode == "is" and re.search(arg, str(x))):
+                    yield key
+
+
+def open_to_all(source):
+    if not known(source):
+        unsure("source address")
+    return known(source) and str(source).strip() in ("0.0.0.0/0", "::/0", "*", "Internet", "Any")
+
+
+def sensitive(lo, hi):
+    return any(lo <= p <= hi for p in PORTS)
+
+
+def literal_secret(name, value):
+    return bool(isinstance(value, str) and known(value) and len(value) >= 6 and SECRET.search(name) and not NOT_SECRET.search(name)
+                and not re.search(r"(?i)^(<.*>|\$\{.*|\{\{.*|changeme|change_me|x{4,}|\*+|your[-_ ].*)$|resolve:", value))
+
+
+def secrets_in(obj, depth=0):
+    if depth > 8:
+        return
+    for k, v in (obj.items() if isinstance(obj, dict) else enumerate(obj) if isinstance(obj, list) else ()):
+        if literal_secret(str(k), v):
+            yield SECRETS
+        yield from secrets_in(v, depth + 1)
+    if isinstance(obj, dict):       # {"Name": "DB_PASSWORD", "Value": "..."}
+        names = {k.lower(): v for k, v in obj.items()}
+        if isinstance(names.get("name"), str) and literal_secret(names["name"], names.get("value")):
+            yield SECRETS
+
+
+# ------------------------------------------------------------ CloudFormation
+CFN = {
+    "AWS::S3::Bucket": [("is", "AccessControl", r"^PublicRead", PUBLIC)] + [
+        ("off", "PublicAccessBlockConfiguration/" + p, "", PUBLIC)
+        for p in ("BlockPublicAcls", "BlockPublicPolicy", "IgnorePublicAcls", "RestrictPublicBuckets")],
+    "AWS::RDS::DBInstance": [("yes", "PubliclyAccessible", "", PUBLIC), ("off", "DeletionProtection", "", AUDIT),
+                             ("is", "BackupRetentionPeriod", r"^0$", AUDIT)],
+    "AWS::Redshift::Cluster": [("yes", "PubliclyAccessible", "", PUBLIC), ("on", "Encrypted", "", ENC)],
+    "AWS::AmazonMQ::Broker": [("yes", "PubliclyAccessible", "", PUBLIC)],
+    "AWS::EFS::FileSystem": [("on", "Encrypted", "", ENC)],
+    "AWS::ElastiCache::ReplicationGroup": [("on", "AtRestEncryptionEnabled", "", ENC), ("on", "TransitEncryptionEnabled", "", PLAIN)],
+    "AWS::CloudFront::Distribution": [
+        ("is", "DistributionConfig/DefaultCacheBehavior/ViewerProtocolPolicy", r"^allow-all$", PLAIN),
+        ("is", "DistributionConfig/CacheBehaviors/ViewerProtocolPolicy", r"^allow-all$", PLAIN),
+        ("is", "DistributionConfig/ViewerCertificate/MinimumProtocolVersion", r"^(SSLv3|TLSv1(_2016|\.1_2016)?)$", OLDTLS)],
+    "AWS::EC2::Instance": [("is", "MetadataOptions/HttpTokens", r"^optional$", IMDS)],
+    "AWS::EC2::LaunchTemplate": [("is", "LaunchTemplateData/MetadataOptions/HttpTokens", r"^optional$", IMDS)],
+    "AWS::Lambda::Url": [("is", "AuthType", r"^NONE$", NOAUTH)],
+    "AWS::EKS::Cluster": [("is", "ResourcesVpcConfig/PublicAccessCidrs", r"^0\.0\.0\.0/0$", OPEN)],
+    "AWS::ECS::TaskDefinition": [("yes", "ContainerDefinitions/Privileged", "", PRIV)],
+    "AWS::CloudTrail::Trail": [("on", "EnableLogFileValidation", "", AUDIT), ("off", "IsLogging", "", AUDIT)],
+    "AWS::ECR::Repository": [("off", "ImageScanningConfiguration/ScanOnPush", "", AUDIT)],
+    "AWS::Elasticsearch::Domain": [("on", "EncryptionAtRestOptions/Enabled", "", ENC), ("off", "DomainEndpointOptions/EnforceHTTPS", "", PLAIN)],
+    "AWS::OpenSearchService::Domain": [("on", "EncryptionAtRestOptions/Enabled", "", ENC), ("off", "DomainEndpointOptions/EnforceHTTPS", "", PLAIN)],
+}
+
+
+def ingress_open(rule_):
+    if not any(open_to_all(rule_.get(k)) for k in ("CidrIp", "CidrIpv6")):
+        return False
+    if str(rule_.get("IpProtocol")) == "-1":
+        return True
+    try:
+        return sensitive(int(rule_["FromPort"]), int(rule_["ToPort"]))
+    except (KeyError, ValueError, TypeError):
+        if not all(known(rule_.get(k)) for k in ("FromPort", "ToPort")):
+            unsure("port")
+        return False
+
+
+def policies(obj, depth=0):
+    """(statement, is a resource policy) of every policy document"""
+    if depth > 8:
+        return
+    for k, v in (obj.items() if isinstance(obj, dict) else enumerate(obj) if isinstance(obj, list) else ()):
+        if k == "Statement":
+            for s in (v if isinstance(v, list) else [v]):
+                if isinstance(s, dict):
+                    yield s
+        else:
+            yield from policies(v, depth + 1)
+
+
+def cfn_resource(kind, props):
+    yield from apply(props, CFN.get(kind, ()))
+    # settings a cluster or a snapshot decides are not asked of the instance
+    if kind == "AWS::RDS::DBInstance" and not ({"DBClusterIdentifier", "SourceDBInstanceIdentifier", "DBSnapshotIdentifier"} & set(props)):
+        yield from apply(props, [("on", "StorageEncrypted", "", ENC)])
+    if kind == "AWS::RDS::DBCluster" and not ({"SnapshotIdentifier", "SourceDBClusterIdentifier", "ReplicationSourceIdentifier"} & set(props)):
+        yield from apply(props, [("on", "StorageEncrypted", "", ENC)])
+    if kind == "AWS::EC2::Volume" and "SnapshotId" not in props:
+        yield from apply(props, [("on", "Encrypted", "", ENC)])
+    if kind == "AWS::KMS::Key" and low(props.get("KeySpec", "symmetric_default")) == "symmetric_default":
+        yield from apply(props, [("on", "EnableKeyRotation", "", AUDIT)])
+    if kind == "AWS::EC2::SecurityGroup":
+        rules = props.get("SecurityGroupIngress")
+        if rules is not None and not isinstance(rules, list):
+            unsure("SecurityGroupIngress")
+        if any(isinstance(r, dict) and ingress_open(r) for r in (rules if isinstance(rules, list) else [])):
+            yield OPEN
+    if kind == "AWS::EC2::SecurityGroupIngress" and ingress_open(props):
+        yield OPEN
+    if kind == "AWS::ElasticLoadBalancingV2::Listener" and props.get("Protocol") == "HTTP":
+        if not any(low(t) == "redirect" for t in get(props, "DefaultActions/Type")):
+            yield PLAIN
+    for s in policies(props):
+        if s.get("Effect") != "Allow":
+            continue
+        actions, resources = (x if isinstance(x, list) else [x] for x in (s.get("Action"), s.get("Resource")))
+        if "*" in actions and "*" in resources and "Condition" not in s:
+            yield ADMIN
+        principal = s.get("Principal")
+        if isinstance(principal, dict):
+            aws = principal.get("AWS")
+            principal = "*" if aws == "*" or (isinstance(aws, list) and "*" in aws) else ""
+        if principal == "*" and "Condition" not in s:
+            yield ANYONE
+    yield from secrets_in(props)
+
+
+def yaml_load(text):
+    """the first YAML document, with CloudFormation's short function tags turned into unknown values"""
+    text = re.sub(r"(?m)((?:^[ \t]*-|:)[ \t]+)![A-Za-z:]+[ \t]*([|>][+\-]?[ \t]*)$", r"\1\2", text)
+    text = re.sub(r"((?:^[ \t]*-|:|\[|,)[ \t]*)!Ref[ \t]+([\w:]+)", r'\1"~ref~\2"', text, flags=re.M)
+    text = re.sub(r"(?m)((?:^[ \t]*-|:|\[|,)[ \t]*)![A-Za-z:]+[ \t]*$", r"\1", text)
+    text = re.sub(r"(?m)((?:^[ \t]*-|:|\[|,)[ \t]*)![A-Za-z:]+[ \t]+(\[.*\]|\{.*\}|\"[^\"]*\"|'[^']*'|[^,\]\n]+)", r'\1"~fn~"', text)
+    docs = _yaml()(text)
+    return docs[0] if docs else {}
+
+
+def _yaml(cache=[]):
+    """the small YAML reader of vorwatch-k8s, loaded on first use (that helper itself loads vorwatch-confscan)"""
+    if not cache:
+        import importlib.machinery
+        import importlib.util
+        path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-k8s")
+        loader = importlib.machinery.SourceFileLoader("vwk8syaml", path)
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwk8syaml", loader))
+        loader.exec_module(module)
+        cache.append(module.yaml_docs)
+    return cache[0]
+
+
+def line_of(text, name):
+    m = re.search(r"(?m)^[ \t]*[\"']?%s[\"']?[ \t]*:" % re.escape(str(name)), text) or \
+        re.search(r"\"%s\"" % re.escape(str(name)), text)
+    return text.count("\n", 0, m.start()) + 1 if m else 1
+
+
+def cfn_resolve(v, params, depth=0):
+    """Ref and ${name} replaced by the parameter's Default; anything else computed stays unknown"""
+    if depth > 30:
+        return FN
+    if isinstance(v, str) and v.startswith(REF):
+        name = v[len(REF):]
+        return params[name] if name in params else FN
+    if isinstance(v, list):
+        return [cfn_resolve(x, params, depth + 1) for x in v]
+    if isinstance(v, dict):
+        if list(v) == ["Ref"] and isinstance(v["Ref"], str):
+            return cfn_resolve(REF + v["Ref"], params, depth + 1)
+        sub = v.get("Fn::Sub")
+        if len(v) == 1 and isinstance(sub, str):
+            out = re.sub(r"\$\{([\w:]+)\}", lambda m: str(params.get(m.group(1), FN)), sub)
+            return FN if FN in out else out
+        return {k: cfn_resolve(x, params, depth + 1) for k, x in v.items()}
+    return v
+
+
+def cloudformation(text, path=None):
+    doc = json.loads(text) if text.lstrip().startswith("{") else yaml_load(text)
+    if not isinstance(doc, dict):
+        return
+    params = {k: p["Default"] for k, p in (doc.get("Parameters") or {}).items()
+              if isinstance(p, dict) and isinstance(p.get("Default"), (str, int, float, bool))}
+    for name, res in (doc.get("Resources") or {}).items():
+        if isinstance(res, dict) and isinstance(res.get("Type"), str):
+            props = cfn_resolve(res.get("Properties"), params)
+            for key in sorted(set(cfn_resource(res["Type"], props if isinstance(props, dict) else {}))):
+                yield key, line_of(text, name)
+    for name, p in (doc.get("Parameters") or {}).items():
+        if isinstance(p, dict) and literal_secret(name, p.get("Default")):
+            yield SECRETS, line_of(text, name)
+
+
+# ------------------------------------------------------------ Azure (ARM templates and Bicep)
+AZ_TLS = r"^(TLS)?1[._]?[01]$"
+ARM = {
+    "microsoft.storage/storageaccounts": [("off", "supportsHttpsTrafficOnly", "", PLAIN), ("yes", "allowBlobPublicAccess", "", PUBLIC),
+                                          ("is", "minimumTlsVersion", AZ_TLS, OLDTLS)],
+    "microsoft.storage/storageaccounts/blobservices/containers": [("is", "publicAccess", r"^(Blob|Container)$", PUBLIC)],
+    "microsoft.sql/servers": [("is", "minimalTlsVersion", AZ_TLS, OLDTLS)],
+    "microsoft.keyvault/vaults": [("off", "enablePurgeProtection", "", AUDIT), ("off", "enableSoftDelete", "", AUDIT)],
+    "microsoft.web/sites": [("on", "httpsOnly", "", PLAIN), ("is", "siteConfig/minTlsVersion", AZ_TLS, OLDTLS),
+                            ("is", "siteConfig/ftpsState", r"^AllAllowed$", PLAIN), ("yes", "siteConfig/remoteDebuggingEnabled", "", AUTH)],
+    "microsoft.cache/redis": [("yes", "enableNonSslPort", "", PLAIN), ("is", "minimumTlsVersion", AZ_TLS, OLDTLS)],
+    "microsoft.containerservice/managedclusters": [("off", "enableRBAC", "", AUTH)],
+    "microsoft.containerregistry/registries": [("yes", "adminUserEnabled", "", AUTH), ("yes", "anonymousPullEnabled", "", PUBLIC)],
+    "microsoft.dbformysql/servers": [("is", "sslEnforcement", r"^Disabled$", PLAIN), ("is", "minimalTlsVersion", AZ_TLS, OLDTLS)],
+    "microsoft.dbforpostgresql/servers": [("is", "sslEnforcement", r"^Disabled$", PLAIN), ("is", "minimalTlsVersion", AZ_TLS, OLDTLS)],
+    "microsoft.compute/virtualmachines": [("off", "osProfile/linuxConfiguration/disablePasswordAuthentication", "", AUTH)],
+    "microsoft.compute/virtualmachinescalesets": [("off", "virtualMachineProfile/osProfile/linuxConfiguration/disablePasswordAuthentication", "", AUTH)],
+}
+
+
+def nsg_open(p):
+    if not isinstance(p, dict) or low(p.get("direction")) != "inbound" or low(p.get("access")) != "allow":
+        return False
+    sources = [p.get("sourceAddressPrefix")] + (p.get("sourceAddressPrefixes") or [])
+    if not any(open_to_all(s) for s in sources):
+        return False
+    ranges = [p.get("destinationPortRange")] + (p.get("destinationPortRanges") or [])
+    for r in ranges:
+        if r == "*":
+            return True
+        m = re.match(r"(\d+)(?:-(\d+))?$", str(r))
+        if m and sensitive(int(m.group(1)), int(m.group(2) or m.group(1))):
+            return True
+    return False
+
+
+def arm_resource(kind, res):
+    kind = kind.lower()
+    props = res.get("properties")
+    props = props if isinstance(props, dict) else {}
+    yield from apply(props, ARM.get(kind, ()))
+    if kind == "microsoft.network/networksecuritygroups":
+        if any(nsg_open(r) for r in get(props, "securityRules/properties")):
+            yield OPEN
+    if kind.endswith("/securityrules") and nsg_open(props):
+        yield OPEN
+    if kind.endswith("/firewallrules") and str(props.get("endIpAddress")) == "255.255.255.255" and str(props.get("startIpAddress")) == "0.0.0.0":
+        yield OPEN
+    yield from secrets_in(props)
+
+
+def arm_walk(resources, parent=""):
+    """(type, resource) of a resources list or symbolic-name map, children included"""
+    for res in (resources.values() if isinstance(resources, dict) else resources or []):
+        if isinstance(res, dict) and isinstance(res.get("type"), str):
+            kind = res["type"] if "/" in res["type"] else parent + "/" + res["type"]
+            yield kind, res
+            yield from arm_walk(res.get("resources"), kind)
+
+
+ARM_REF = re.compile(r"^\[\s*(parameters|variables)\(\s*'([^']+)'\s*\)\s*\]$")
+
+
+def arm_resolve(v, names, depth=0):
+    """[parameters('x')] and [variables('x')] replaced; other expressions stay as written (unknown)"""
+    if depth > 30:
+        return FN
+    if isinstance(v, str):
+        m = ARM_REF.match(v)
+        if m and m.group(2) in names[m.group(1)]:
+            return arm_resolve(names[m.group(1)][m.group(2)], names, depth + 1)
+        return v
+    if isinstance(v, list):
+        return [arm_resolve(x, names, depth + 1) for x in v]
+    if isinstance(v, dict):
+        return {k: arm_resolve(x, names, depth + 1) for k, x in v.items()}
+    return v
+
+
+def arm(text, path=None):
+    doc = json.loads(re.sub(r"(?m)^\s*//.*$", "", text))
+    seen = {}
+    names = {"parameters": {k: p["defaultValue"] for k, p in (doc.get("parameters") or {}).items()
+                            if isinstance(p, dict) and "defaultValue" in p},
+             "variables": doc.get("variables") if isinstance(doc.get("variables"), dict) else {}}
+    for kind, res in arm_walk(doc.get("resources")):
+        name = res.get("name")
+        line = 1
+        if isinstance(name, str):
+            at = [m.start() for m in re.finditer(r"\"name\"\s*:\s*%s" % re.escape(json.dumps(name)), text)]
+            if at:
+                line = text.count("\n", 0, at[min(seen.get(name, 0), len(at) - 1)]) + 1
+            seen[name] = seen.get(name, 0) + 1
+        for key in sorted(set(arm_resource(kind, arm_resolve(res, names)))):
+            yield key, line
+    for name, p in (doc.get("parameters") or {}).items():
+        if isinstance(p, dict) and p.get("defaultValue") not in (None, ""):
+            d = p["defaultValue"]
+            if literal_secret(name, d) or (low(p.get("type")) == "securestring" and isinstance(d, str) and known(d) and d):
+                yield SECRETS, line_of(text, name)
+
+
+BICEP_TOKEN = re.compile(r"'''.*?'''|'(?:\\.|[^'\\\n])*'|//[^\n]*|/\*.*?\*/|[{}\[\]:,\n]|[ \t\r]+|[^'{}\[\]:,\n \t\r/]+|/", re.S)
+
+
+def bicep_value(tokens, i, depth=0, names={}):
+    """(value, next index) of the value that starts at tokens[i]; an expression is FN"""
+    if tokens[i] in "{[" and depth < 30:
+        close, out, key = "}" if tokens[i] == "{" else "]", {} if tokens[i] == "{" else [], None
+        i += 1
+        while i < len(tokens) and tokens[i] != close:
+            t = tokens[i]
+            if t in (",", "\n", ":"):
+                i += 1
+            elif close == "}" and key is None:
+                if i + 1 < len(tokens) and tokens[i + 1] == ":":
+                    key, i = t.strip("'"), i + 2
+                else:       # a child resource or a loop inside the object: skip the line
+                    while i < len(tokens) and tokens[i] not in ("\n", "{", "}"):
+                        i += 1
+                    if i < len(tokens) and tokens[i] == "{":
+                        _, i = bicep_value(tokens, i, depth + 1, names)
+            else:
+                value, i = bicep_value(tokens, i, depth + 1, names)
+                if close == "}":
+                    out[key], key = value, None
+                else:
+                    out.append(value)
+        return out, i + 1
+    start, level = i, 0
+    while i < len(tokens) and (level or tokens[i] not in (",", "\n", "}", "]")):
+        level += {"{": 1, "[": 1, "}": -1, "]": -1}.get(tokens[i], 0)
+        i += 1
+    raw = tokens[start:i]
+    if len(raw) == 1:
+        t = raw[0]
+        if t.startswith("'"):
+            out = re.sub(r"\$\{(\w+)\}", lambda m: str(names.get(m.group(1), FN)), t.strip("'"))
+            return (FN if "${" in out or FN in out else out), i
+        if t in ("true", "false"):
+            return t == "true", i
+        if re.match(r"-?\d+$", t):
+            return int(t), i
+        if t in names:
+            return names[t], i
+    return FN, max(i, start + 1)
+
+
+def bicep_tokens(text):
+    return [t for t in BICEP_TOKEN.findall(text) if t == "\n" or (t.strip() and not t.startswith(("//", "/*")))]
+
+
+def bicep_names(text):
+    """params with a default, and vars, in the order written (an earlier one may be used by a later one)"""
+    names = {}
+    for m in re.finditer(r"(?m)^[ \t]*(?:param\s+(\w+)\s+\w+|var\s+(\w+))[ \t]*=[ \t]*", text):
+        tokens = bicep_tokens(text[m.end():m.end() + 4000])
+        if tokens:
+            value = bicep_value(tokens, 0, 0, names)[0]
+            if value != FN:
+                names[m.group(1) or m.group(2)] = value
+    return names
+
+
+def bicep(text, path=None):
+    names = bicep_names(text)
+    for m in re.finditer(r"(?m)^[ \t]*resource\s+\w+\s+'([^'@]+)@[^']*'[^={\n]*=\s*(?:\[\s*for\b[^:\n]*:\s*)?(?:if\s*\([^{\n]*\)\s*)?\{", text):
+        res, _ = bicep_value(bicep_tokens(text[m.end() - 1:m.end() + 40000]), 0, 0, names)
+        line = text.count("\n", 0, m.start()) + 1
+        for key in sorted(set(arm_resource(m.group(1), res))):
+            yield key, line
+    for m in re.finditer(r"(?m)^[ \t]*param\s+(\w+)\s+string\s*=\s*'([^'\n]*)'", text):
+        before = text[:m.start()].rstrip().rsplit("\n", 3)
+        secure = any(x.strip() == "@secure()" for x in before[-3:])
+        if literal_secret(m.group(1), m.group(2)) or (secure and m.group(2) and "${" not in m.group(2)):
+            yield SECRETS, text.count("\n", 0, m.start()) + 1
+
+
+# ------------------------------------------------------------ Helm chart templates
+def chart_of(path):
+    """the chart folder a file under templates/ belongs to, or ''"""
+    folder = os.path.dirname(os.path.abspath(path))
+    for _ in range(6):
+        parent = os.path.dirname(folder)
+        if os.path.basename(folder) == "templates" and os.path.isfile(os.path.join(parent, "Chart.yaml")):
+            return parent
+        folder = parent
+    return ""
+
+
+def chart_values(chart, cache={}):
+    if chart not in cache:
+        try:
+            with open(os.path.join(chart, "values.yaml"), encoding="utf-8", errors="replace") as f:
+                docs = _yaml()(f.read(MAX_JSON))
+            cache[chart] = docs[0] if docs and isinstance(docs[0], dict) else {}
+        except FileNotFoundError:
+            cache[chart] = {}
+        except (OSError, ValueError, RecursionError):
+            cache[chart] = None    # unreadable: the templates cannot be filled in, which must not look clean
+    return cache[chart]
+
+
+VALUES_UNREAD = set()   # charts whose values.yaml could not be read; vorwatch-confscan reports them
+
+
+def lookup(values, dotted):
+    for part in dotted.split("."):
+        if not isinstance(values, dict) or part not in values:
+            return None
+        values = values[part]
+    return values
+
+
+def dump(value, indent):
+    pad = " " * indent
+    if isinstance(value, dict):
+        out = []
+        for k, v in value.items():
+            if isinstance(v, (dict, list)) and v:
+                out += [pad + "%s:" % k] + dump(v, indent + 2)
+            else:
+                out.append(pad + "%s: %s" % (k, scalar(v)))
+        return out
+    if isinstance(value, list):
+        out = []
+        for v in value:
+            if isinstance(v, dict) and v:
+                sub = dump(v, indent + 2)
+                out += [pad + "- " + sub[0].lstrip()] + sub[1:]
+            else:
+                out.append(pad + "- %s" % scalar(v))
+        return out
+    return []
+
+
+def scalar(v):
+    return {True: "true", False: "false"}[v] if isinstance(v, bool) else "" if v is None else "{}" if v == {} else \
+        "[]" if v == [] else str(v).replace("\n", " ")
+
+
+def render(text, values):
+    """(rendered text, line in the template for each rendered line)"""
+    out, at, off = [], [], []
+    for number, raw in enumerate(text.split("\n"), 1):
+        action = re.match(r"^\s*\{\{-?\s*(if|with|range|define|block|end|else)\b\s*(.*?)\s*-?\}\}\s*$", raw)
+        if action:
+            word, rest = action.group(1), action.group(2)
+            if word == "end":
+                if off:
+                    off.pop()
+            elif word == "else":
+                if off and off[-1] is not None:
+                    off[-1] = not off[-1]
+            elif word == "if" and re.match(r"^\.Values\.[\w.]+$", rest):
+                off.append(not lookup(values, rest[8:]))
+            else:
+                off.append(None)        # a condition that is not run: both branches are read
+            continue
+        if any(off):
+            continue
+        block = re.match(r"^(\s*)(?:[\w\-]+:\s*)?\{\{-?\s*toYaml\s+\.Values\.([\w.]+)\s*\|\s*(n?indent)\s+(\d+)\s*-?\}\}\s*$", raw)
+        if block:
+            head = re.match(r"^(\s*[\w\-]+:)\s*\{\{", raw)
+            lines = ([head.group(1)] if head else []) + dump(lookup(values, block.group(2)), int(block.group(4)))
+            out += lines
+            at += [number] * len(lines)
+            continue
+
+        def one(m):
+            v = lookup(values, m.group(1))
+            return scalar(v) if isinstance(v, (str, int, bool)) else FN
+        line = values_only(raw, one)
+        line = re.sub(r"\{\{.*?\}\}", FN, line)
+        out.append(line)
+        at.append(number)
+    return "\n".join(out), at
+
+
+VALUE_START = re.compile(r"\{\{-?\s*\.Values\.([\w.]+)")
+VALUE_FILTER = re.compile(r"\s*\|\s*(?:quote|squote|default\s+(?:\x22[^\x22\s]*\x22|'[^'\s]*'|(?!\}\})[^\s|\x22'](?:(?!\}\})[^\s|])*))")
+VALUE_END = re.compile(r"\s*-?\}\}")
+
+
+def values_only(raw, one):
+    """replace {{ .Values.x | filters }}; filters are read one at a time so nothing can backtrack"""
+    out, done = [], 0
+    for m in VALUE_START.finditer(raw):
+        if m.start() < done:
+            continue
+        pos = m.end()
+        step = VALUE_FILTER.match(raw, pos)
+        while step:
+            pos = step.end()
+            step = VALUE_FILTER.match(raw, pos)
+        end = VALUE_END.match(raw, pos)
+        if end:
+            out += [raw[done:m.start()], one(m)]
+            done = end.end()
+    return "".join(out) + raw[done:]
+
+
+HELM_CHECKED = re.compile(r"^\s*(?:-\s+)?(privileged|hostNetwork|hostPID|hostIPC|hostPath|allowPrivilegeEscalation|runAsUser|"
+                          r"runAsNonRoot|readOnlyRootFilesystem|automountServiceAccountToken|securityContext|capabilities)\s*:(.*)$")
+
+
+def helm(text, rules, path):
+    """rules is the Kubernetes rule function of vorwatch-confscan"""
+    values = chart_values(chart_of(path)) if path else {}
+    if values is None:
+        VALUES_UNREAD.add(chart_of(path))
+        values = {}
+    rendered, at = render(text, values)
+    for line in rendered.split("\n"):
+        m = HELM_CHECKED.match(line)
+        if m and FN in m.group(2):
+            unsure(m.group(1))
+    seen = set()
+    for key, line in rules(rendered):
+        found = key, at[min(line, len(at)) - 1] if at else 1
+        if found not in seen:
+            seen.add(found)
+            yield found
+
+
+# ------------------------------------------------------------ optional: render with an installed helm
+HELM_FILES, HELM_BYTES, HELM_OUTPUT, HELM_BINARY, HELM_SECONDS = 2000, 20000000, 5000000, 300000000, 30
+
+
+def _plain(path, limit):
+    """the bytes of a plain file that is not a link, at most limit of them"""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise ValueError("it holds something that is not a plain file")
+        data = f.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("it is too large")
+    return data
+
+
+def helm_copy(chart, target):
+    """copy the chart, refusing links and packed subcharts; returns the files copied, relative to the chart"""
+    copied, total, seen = set(), 0, 0
+
+    def failed(e):
+        raise ValueError("a folder in it could not be read")
+    if os.path.islink(chart):
+        raise ValueError("the chart folder is a link")
+    for folder, dirs, files in os.walk(chart, onerror=failed):
+        for name in dirs + files:
+            if os.path.islink(os.path.join(folder, name)):
+                raise ValueError("it holds a link, which helm would follow out of the chart")
+        rel = os.path.relpath(folder, chart)
+        os.makedirs(os.path.join(target, rel), exist_ok=True)
+        seen += len(dirs) + len(files)
+        if seen > HELM_FILES:
+            raise ValueError("it holds too many files")
+        for name in files:
+            if name.lower().endswith((".tgz", ".tar.gz", ".tar", ".zip")):
+                raise ValueError("it holds a packed archive")
+            data = _plain(os.path.join(folder, name), HELM_BYTES - total)
+            total += len(data)
+            with open(os.path.join(target, rel, name), "wb") as f:
+                f.write(data)
+            copied.add(os.path.normpath(os.path.join(rel, name)).replace(os.sep, "/"))
+    return copied
+
+
+def helm_limits():
+    import resource
+    for what, value in ((resource.RLIMIT_CPU, HELM_SECONDS), (resource.RLIMIT_DATA, 1 << 30),
+                        (resource.RLIMIT_FSIZE, HELM_OUTPUT), (resource.RLIMIT_CORE, 0)):
+        hard = resource.getrlimit(what)[1]
+        value = value if hard == resource.RLIM_INFINITY else min(value, hard)
+        resource.setrlimit(what, (value, value))
+
+
+def helm_wanted():
+    return bool(os.environ.get("VORWATCH_HELM"))
+
+
+def helm_render(chart):
+    """{template path relative to the chart: rendered text}. ValueError says why the chart was not rendered."""
+    helm_path, want = os.environ.get("VORWATCH_HELM", ""), os.environ.get("VORWATCH_HELM_SHA256", "").strip().lower()
+    if not os.path.isabs(helm_path):
+        raise ValueError("VORWATCH_HELM is not a full path")
+    if not re.match(r"^[0-9a-f]{64}$", want):
+        raise ValueError("VORWATCH_HELM_SHA256 is not set to a SHA-256 checksum")
+    unshare = next((p for p in ("/usr/bin/unshare", "/bin/unshare") if os.path.isfile(p)), "")
+    if os.name != "posix" or not unshare:
+        raise ValueError("the network cannot be cut off on this system, so helm was not run")
+    with tempfile.TemporaryDirectory(prefix="vorwatch-helm-") as top:
+        try:
+            binary = _plain(os.path.realpath(helm_path), HELM_BINARY)
+        except OSError:
+            raise ValueError("VORWATCH_HELM could not be read")
+        if hashlib.sha256(binary).hexdigest() != want:
+            raise ValueError("the checksum of VORWATCH_HELM does not match, so it was not run")
+        program, copy, out, err = (os.path.join(top, n) for n in ("helm", "chart", "out", "err"))
+        with open(program, "wb") as f:       # the bytes that were checked are the bytes that run
+            f.write(binary)
+        os.chmod(program, 0o700)
+        try:
+            copied = helm_copy(chart, copy)
+        except OSError:
+            raise ValueError("a file in it could not be copied")
+        env = {"PATH": "", "HOME": top, "KUBECONFIG": os.devnull, "TMPDIR": top, "HELM_CACHE_HOME": top + "/cache",
+               "HELM_CONFIG_HOME": top + "/config", "HELM_DATA_HOME": top + "/data", "HELM_PLUGINS": top + "/plugins"}
+        with open(out, "wb") as o, open(err, "wb") as e:
+            run = subprocess.Popen([unshare, "-rn", "--", program, "template", "vorwatch", copy], stdin=subprocess.DEVNULL,
+                                   stdout=o, stderr=e, env=env, cwd=top, start_new_session=True, preexec_fn=helm_limits)
+            try:
+                code = run.wait(timeout=HELM_SECONDS)
+            except subprocess.TimeoutExpired:
+                raise ValueError("helm did not finish in %d seconds" % HELM_SECONDS)
+            finally:
+                try:
+                    os.killpg(run.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                run.wait()
+        if code:
+            raise ValueError("helm could not render it, or the network could not be cut off (exit %d)" % code)
+        text = _plain(out, HELM_OUTPUT).decode("utf-8", "replace")
+    got = {}
+    for part in re.split(r"(?m)^---[ \t]*$", text):
+        m = re.match(r"\s*# Source: [^/\n]+/([^\n]+)", part)
+        name = m.group(1).strip() if m else ""
+        name = name if name in copied else "Chart.yaml"    # a template cannot name a file that is not in the chart
+        got[name] = got.get(name, "") + "---\n" + part.strip("\n") + "\n"
+    return got
+
+
+def kind_of(path, name, read):
+    """"cloudformation", "arm", "bicep", "helm" or None"""
+    if name.endswith(".bicep"):
+        return "bicep"
+    if name.endswith((".yaml", ".yml", ".tpl")) and chart_of(path):
+        return "helm" if not name.endswith(".tpl") else None
+    if not name.endswith((".json", ".yaml", ".yml", ".template")):
+        return None
+    try:
+        if os.path.getsize(path) > MAX_JSON:
+            return None
+    except OSError:
+        return None
+    text = read(path) or ""
+    if name.endswith(".json") or text.lstrip().startswith("{"):
+        if "deploymentTemplate.json" in text and re.search(r"schema\.management\.azure\.com", text):
+            return "arm"
+        if "\"AWSTemplateFormatVersion\"" in text or re.search(r"\"Type\"\s*:\s*\"AWS::\w+::", text) and "\"Resources\"" in text:
+            return "cloudformation"
+        return None
+    if re.search(r"(?m)^AWSTemplateFormatVersion\s*:", text) or \
+            (re.search(r"(?m)^Resources:\s*$", text) and re.search(r"(?m)^\s+Type:\s*[\"']?AWS::", text)):
+        return "cloudformation"
+    return None
+
+
+# (rule kind, expected rule key, vulnerable text, clean text)
+CANARIES = [
+    ("cloudformation", PUBLIC, "Resources:\n  B:\n    Type: AWS::S3::Bucket\n    Properties:\n      AccessControl: PublicRead\n",
+     "Resources:\n  B:\n    Type: AWS::S3::Bucket\n    Properties:\n      AccessControl: Private\n"),
+    ("arm", PLAIN, '{"resources":[{"type":"Microsoft.Storage/storageAccounts","properties":{"supportsHttpsTrafficOnly":false}}]}',
+     '{"resources":[{"type":"Microsoft.Storage/storageAccounts","properties":{"supportsHttpsTrafficOnly":true}}]}'),
+    ("bicep", PLAIN, "resource r 'Microsoft.Cache/redis@2023-01-01' = {\n  properties: {\n    enableNonSslPort: true\n  }\n}\n",
+     "resource r 'Microsoft.Cache/redis@2023-01-01' = {\n  properties: {\n    enableNonSslPort: false\n  }\n}\n"),
+]

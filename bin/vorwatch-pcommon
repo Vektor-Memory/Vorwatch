@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+"""Shared parts of the Vorwatch parity helpers: output lines, limits, safe walking, helper loading.
+
+Lines on stdout (tab separated):
+  OK    self-test
+  FIND  <check> <HIGH|MEDIUM|LOW> <where> <what> <why it matters> <how to fix>
+  STAT  <what was looked at>
+  ERR   <check> <why it could not be checked>
+
+Environment: VORWATCH_PAR_ROOTS (default: the LIB_ROOTS, APP_DIRS and WEB_ROOTS folders if set, else
+/home /opt /srv /var/www), VORWATCH_PAR_TIMEOUT (seconds, 60),
+VORWATCH_PAR_DEPTH (7), VORWATCH_SYS_ROOT (testing: a folder that stands in for /).
+"""
+import importlib.machinery
+import importlib.util
+import os
+import re
+import sys
+import time
+
+sys.dont_write_bytecode = True
+MAX_READ = 1024 * 1024
+HERE = os.path.dirname(os.path.realpath(__file__))
+SKIP_DIRS = {"node_modules", "vendor", "venv", ".venv", ".git", ".cache", "__pycache__", "site-packages", "backups", "snap"}
+SECRET_NAME = re.compile(r"(?i)(secret|token|passwo?r?d|passwd|api_?key|private_?key|credential)")
+# test, fixture, documentation and example files: what is found there is shown in the extra tier, not dropped
+NONPROD_PATH = re.compile(r"(?i)(?:^|/)(?:tests?|specs?|__tests__|__mocks__|mocks?|fixtures?|_fixtures?|testdata|test-?data|test-?resources|"
+                          r"docs?|docs_src|documentation|examples?|_examples?|samples?|demos?)/|(?:^|/)(?-i:[a-z][a-z]*Tests?)/|[._\-](?:test|spec)s?\.\w+$|(?:^|/)test_[^/]*$|"
+                          r"(?:^|/)conftest\.py$|(?-i:[A-Za-z0-9](?:Test|Tests|Spec|IT)\.(?:java|kt|cs|scala|groovy))$|\.(?:md|markdown|rst|adoc)$")
+# a provider-shaped key stays in the default tier even there, unless the line shows it is made up
+MADE_UP = re.compile(r"(?i)x{6,}|0{8,}|1234567890|abcdefghij|klmnopqrst|qrstuvwxyz|(?<![a-z])(?:fake|dummy|example|sample|placeholder|redacted)")
+GENERIC_KINDS = ("private key", "password in a URL", "hard-coded secret")
+
+
+def doc_lines(path, text):
+    """line numbers inside a Python docstring (a string written as a statement, doctests included) or a JavaScript
+    or TypeScript /** doc comment: manuals quote example tokens there (RFC 6749 does). Strings that are assigned
+    or passed are code and are not included. A file that cannot be read as Python gives none."""
+    out = set()
+    if path.endswith((".py", ".pyi")):
+        import ast
+        import warnings
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                tree = ast.parse(text)
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            return out
+        for node in ast.walk(tree):
+            body = getattr(node, "body", None)
+            for st in body if isinstance(body, list) else []:
+                if isinstance(st, ast.Expr) and isinstance(st.value, ast.Constant) and isinstance(st.value.value, str):
+                    out.update(range(st.lineno, (st.end_lineno or st.lineno) + 1))
+    elif path.endswith((".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")):
+        pos, line, end = 0, 1, -1
+        while True:     # every search goes forward only: many comments or "/**" in strings must not make it slow
+            start = text.find("/**", pos)
+            if start < 0:
+                break
+            if end < start + 3:
+                end = text.find("*/", start + 3)
+            if end < 0:
+                break
+            k = start - 1
+            while k >= pos and text[k] in " \t":
+                k -= 1
+            if k >= 0 and text[k] not in "\r\n":
+                line += text.count("\n", pos, start + 3)
+                pos = start + 3     # not a doc comment: "src/**/*.js" in a string, or code before it on the line
+                continue
+            first = line + text.count("\n", pos, start)
+            line = first + text.count("\n", start, end + 2)
+            out.update(range(first, line + 1))
+            pos = end + 2
+    return out
+
+
+def load(name):
+    """load a sibling helper, or one from VORWATCH_BIN_DIR (the installed Vorwatch bin folder)"""
+    for d in (HERE, os.environ.get("VORWATCH_BIN_DIR", "")):
+        path = os.path.join(d, name) if d else ""
+        if path and os.path.isfile(path):
+            loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), path)
+            module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+            loader.exec_module(module)
+            return module
+    raise ImportError("the %s helper was not found (set VORWATCH_BIN_DIR)" % name)
+
+
+def clean(s):
+    """one line of output: no tab, line break or terminal control code from a scanned file"""
+    return re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]+", " ", str(s))
+
+
+# a value that starts like a published token format but does not have its full shape is not that token
+VENDOR_SHAPES = [(p, re.compile(rx)) for p, rx in (
+    (("ghp_", "gho_", "ghu_", "ghr_"), r"gh[pour]_[A-Za-z0-9]{36}"), (("github_pat_",), r"github_pat_[A-Za-z0-9_]{40,}"),
+    (("glpat-",), r"glpat-[A-Za-z0-9_\-]{20}"), (("npm_",), r"npm_[A-Za-z0-9]{36}"), (("sk_live_", "rk_live_", "sk_test_", "rk_test_"), r"[sr]k_(?:live|test)_[A-Za-z0-9]{20,}"),
+    (("xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-"), r"xox[baprs]-\d+-[A-Za-z0-9\-]{10,}"), (("AKIA", "ASIA"), r"A[KS]IA[0-9A-Z]{16}"),
+    (("SG.",), r"SG\.[A-Za-z0-9_\-]{22}\.[A-Za-z0-9_\-]{43}"), (("hf_",), r"hf_[A-Za-z]{30,}"), (("dckr_pat_",), r"dckr_pat_[A-Za-z0-9_\-]{27}"),
+    (("shpat_", "shpss_", "shpca_", "shppa_"), r"shp(?:at|ss|ca|pa)_[0-9a-fA-F]{32}"), (("dop_v1_", "doo_v1_", "dor_v1_"), r"do[opr]_v1_[0-9a-f]{64}"))]
+FAKE_VALUE = re.compile(r"(?i)example|dummy|sample|placeholder|not[_\- ]?a[_\- ]?real|redacted|^\*+|\*{4,}|([xX0])\1{7,}")
+
+
+def wrong_vendor_shape(value):
+    """True for a value that carries a token prefix but not the rest of that token's shape (a stub, a cut copy)"""
+    v = str(value).strip().strip("\"'")
+    for prefixes, rx in VENDOR_SHAPES:
+        if v.startswith(prefixes):
+            return not rx.match(v)          # longer than the format is not a stub
+    return False
+
+
+def literal(value):
+    """a value written out in the file, not a variable or placeholder"""
+    v = str(value).strip().strip("\"'")
+    return len(v) >= 4 and not v.startswith(("$", "<", "{", "/run/", "%")) and \
+        not re.match(r"(?i)(change|example|your|xxx|dummy|placeholder|true$|false$|null$|none$)", v) and \
+        not re.match(r"^\d{1,5}(?:\.\d+)?[smhdw]?$|^\d{4}-\d\d-\d\d(?:[T ][\d:.]+Z?)?$|^v?\d+(?:\.\d+){1,3}$", v) and \
+        not FAKE_VALUE.search(v) and not wrong_vendor_shape(v)
+
+
+def line_of(text, pos):
+    return text.count("\n", 0, pos) + 1
+
+
+# files whose name says they are text: a NUL byte or a UTF-16 encoding must not make them unread
+TEXT_NAMES = re.compile(r"(?i)(\.(js|mjs|cjs|ts|jsx|tsx|py|sh|bash|ps1|rb|php|go|java|kt|kts|scala|cs|rs|c|h|cc|cpp|swift|"
+                        r"dart|lua|pl|vue|svelte|html?|xml|json|ya?ml|toml|ini|cfg|conf|properties|env|tf|tfvars|txt|md|"
+                        r"sql|gradle|pem|key|npmrc|netrc|pgpass|dockerfile)|(^|[\\/])(\.env[\w.-]*|dockerfile|\.npmrc|\.netrc|"
+                        r"\.pgpass|\.git-credentials))$")
+
+
+JS_ENDS = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")
+
+
+def source_text(path, text):
+    """line ends as the language reads them: a lone carriage return ends a line in JavaScript, Python, PHP, Java and C#,
+    and U+2028 and U+2029 do in JavaScript, so a comment cannot hide the code after one"""
+    ext = os.path.splitext(path)[1].lower()
+    if ext in JS_ENDS + (".py", ".php", ".java", ".cs") and "\r" in text:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if ext in JS_ENDS:
+        text = text.replace("\u2028", "\n").replace("\u2029", "\n")
+    return text
+
+
+def text_bytes(path, data):
+    """data as UTF-8 for a file that is text by its name: UTF-16 with a byte order mark is decoded, stray NULs dropped"""
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return data.decode("utf-16", "replace").encode("utf-8")
+    if TEXT_NAMES.search(path):
+        return data.replace(b"\0", b"")
+    return data
+
+
+class Run:
+    def __init__(self):
+        self.deadline = time.monotonic() + int(os.environ.get("VORWATCH_PAR_TIMEOUT") or 60)
+        self.depth = int(os.environ.get("VORWATCH_PAR_DEPTH") or 7)
+        self.sys_root = os.environ.get("VORWATCH_SYS_ROOT", "")
+        self.finds, self.errors, self.stats = [], [], []
+
+    def find(self, check, sev, where, what, why, fix, note=""):
+        # a note travels with a placeholder "tried" field, as application findings do
+        self.finds.append((check, sev, clean(where), clean(what), why, fix) + ((note, "-") if note else ()))
+
+    def err(self, check, msg):
+        if (check, clean(msg)) not in self.errors:
+            self.errors.append((check, clean(msg)))
+
+    def late(self, check):
+        if time.monotonic() <= self.deadline:
+            return False
+        self.err(check, "time limit reached, so not everything was checked (raise VORWATCH_PAR_TIMEOUT)")
+        return True
+
+    def roots(self, check):
+        cfg = os.environ.get("VORWATCH_PAR_ROOTS", "")
+        if not cfg:   # otherwise the folders named for the library, application and web checks
+            named = []
+            for key in ("VORWATCH_LIB_ROOTS", "VORWATCH_APP_DIRS", "VORWATCH_WEB_ROOTS"):
+                value = os.environ.get(key, "")
+                if value and value != "none":
+                    named += [value] if os.path.isdir(value) else value.split()
+            if os.environ.get("VORWATCH_LIB_ROOTS") or os.environ.get("VORWATCH_APP_DIRS"):
+                found = [d for d in dict.fromkeys(named) if os.path.isdir(d)]
+                if len(found) != len(dict.fromkeys(named)):
+                    self.err(check, "a configured folder was not found (VORWATCH_LIB_ROOTS, VORWATCH_APP_DIRS or VORWATCH_WEB_ROOTS)")
+                return found
+        wanted = cfg.split(os.pathsep if os.pathsep in cfg else None) if cfg else \
+            [self.sys_root + d for d in ("/home", "/opt", "/srv", "/var/www")]
+        # a single Windows path (testing) must not be split at its drive colon
+        if cfg and os.path.isdir(cfg):
+            wanted = [cfg]
+        found = [d for d in wanted if os.path.isdir(d)]
+        if not found or (cfg and len(found) != len(wanted)):
+            self.err(check, "a folder to search was not found (set VORWATCH_PAR_ROOTS)")
+        return found
+
+    def walk(self, root, check, skip=SKIP_DIRS, depth=None):
+        def onerr(e):
+            self.err(check, "some folders could not be read (first: %s)" % e.filename)
+        base = root.rstrip("/\\").count(os.sep)
+        told = False
+        depth = depth or self.depth
+        for d, dirs, files in os.walk(root, onerror=onerr):
+            if self.late(check):
+                return
+            if d.count(os.sep) - base >= depth:
+                deeper = sorted(x for x in dirs if x not in skip)
+                if deeper and not told:
+                    told = True
+                    self.err(check, "folders more than %d levels down were not checked (first: %s; raise VORWATCH_PAR_DEPTH)"
+                             % (depth, os.path.join(d, deeper[0])))
+                dirs[:] = []
+            yield d, dirs, sorted(files)
+            dirs[:] = sorted(x for x in dirs if x not in skip)
+
+    def read(self, path, check):
+        try:
+            if not os.path.isfile(path):
+                return None
+            with open(path, "rb") as f:
+                data = f.read(MAX_READ + 1)
+        except OSError:
+            self.err(check, "some files could not be read (first: %s)" % path)
+            return None
+        cut = len(data) > MAX_READ   # before NULs are dropped or UTF-16 is decoded, both of which shrink it
+        data = text_bytes(path, data)
+        if b"\0" in data[:4096]:   # not text, whatever its size: nothing to report as partly checked
+            return None
+        if cut or len(data) > MAX_READ:
+            self.err(check, "%s is larger than 1 MB, so only its start was checked" % path)
+        return data[:MAX_READ].decode("utf-8", "replace").replace("\r\n", "\n")
+
+    def emit(self, out=None):
+        out = out or sys.stdout
+        order = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
+        for f in sorted(set(self.finds), key=lambda f: (order[f[1]], f[0], f[2], f[3])):
+            out.write("\t".join(("FIND",) + f) + "\n")
+        for s in self.stats:
+            out.write("STAT\t%s\n" % clean(s))
+        for c, m in self.errors:
+            out.write("ERR\t%s\t%s\n" % (c, m))
+
+
+def main(check, self_test, scan):
+    """self-test first: a rule that cannot find its planted problem must not report 'nothing found'"""
+    if set(sys.argv[1:]) & {"--help", "-h"}:   # help never scans or writes
+        print(sys.modules["__main__"].__doc__)
+        sys.exit(0)
+    try:
+        problem = self_test()
+        if problem:
+            print("ERR\t%s\tself-test failed: %s" % (check, clean(problem)))
+        else:
+            print("OK\tself-test")
+        run = Run()
+        scan(run)
+        run.emit()
+    except Exception as e:  # a crash must never look like "nothing found"
+        print("ERR\t%s\tthe check crashed: %s: %s" % (check, type(e).__name__, clean(e)[:120]))

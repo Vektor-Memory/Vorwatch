@@ -1,0 +1,902 @@
+#!/usr/bin/env python3
+"""vorwatch-k8s: more Kubernetes and infrastructure-as-code rules than vorwatch-confscan. Read only.
+
+  vorwatch-k8s files [FOLDER...]   manifests, Terraform, Dockerfiles under FOLDER, else VORWATCH_PAR_ROOTS
+  vorwatch-k8s live            audit the cluster your kubectl points at (only "kubectl get"; secrets are never requested)
+
+In files mode the basic pod rules that vorwatch-confscan already has are left to it, unless VORWATCH_K8S_BASIC=true
+(set by 'vorwatch k8s', which runs without confscan). YAML is read by a small
+built-in reader: a file it cannot read is reported, not skipped. VORWATCH_KUBECTL overrides the kubectl command.
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+_p = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-gcommon")
+_l = importlib.machinery.SourceFileLoader("vwg", _p)
+vwg = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwg", _l))
+_l.exec_module(vwg)
+vwp = vwg.vwp
+confscan = vwg.load("vorwatch-confscan")
+BASIC_TOO = os.environ.get("VORWATCH_K8S_BASIC", "") == "true"
+
+
+# ------------------------------------------------------------ a small, bounded YAML subset reader
+# Block and flow collections, quoted, plain and block scalars, anchors, aliases, merge keys; tags are ignored.
+# Anything else raises ValueError: the file was not checked. Aliases share one object, and what they would
+# expand to is counted, so an "anchor bomb" is refused.
+
+MAX_TEXT, MAX_DEPTH, MAX_SIZE = 5 * 1024 * 1024, 64, 400000
+
+
+class Map(dict):
+    """a mapping that knows the line of each key, and of each block scalar value"""
+    def __init__(self):
+        super().__init__()
+        self.line, self.block = {}, {}
+
+
+class Seq(list):
+    def __init__(self):
+        super().__init__()
+        self.block = {}
+
+
+def bad(why="unsupported YAML"):
+    raise ValueError(why)
+
+
+def scalar(s):
+    value = {"true": True, "false": False, "null": None, "~": None, "": None}
+    low = s.lower() if len(s) < 6 else s
+    if low in value:
+        return value[low]
+    return int(s) if len(s) < 30 and re.fullmatch(r"-?\d+", s) else s
+
+
+class Quoted(str):
+    """a value written in quotes is text, so "yes" in quotes is not a boolean"""
+
+
+def yaml_on(v):
+    """true as Kubernetes (YAML 1.1) reads it; only for fields that are booleans, so a key named on stays a word"""
+    return v is True or isinstance(v, str) and not isinstance(v, Quoted) and v.lower() in ("yes", "on", "y")
+
+
+def yaml_off(v):
+    """false as Kubernetes (YAML 1.1) reads it"""
+    return v is False or isinstance(v, str) and not isinstance(v, Quoted) and v.lower() in ("no", "off", "n")
+
+
+def comment_cut(s):
+    """s without its comment; only for text that is outside quotes"""
+    m = re.search(r"(?:^|(?<=\s))#", s)
+    return (s[:m.start()] if m else s).rstrip()
+
+
+def key_split(s):
+    """(key, quoted, rest) when the line starts a mapping entry, else None"""
+    if s[:1] in ("\"", "'"):
+        m = re.match(r'"(?:[^"\\]|\\.)*"' if s[0] == '"' else r"'(?:[^']|'')*'", s)
+        if not m:
+            return None
+        after = s[m.end():].lstrip(" \t")
+        if after[:1] == ":" and after[1:2] in ("", " ", "\t"):
+            return unquote(m.group(0)), True, after[1:].strip()
+        return None
+    if s[:1] in ("[", "{", "|", ">", "#"):
+        return None
+    m = re.search(r":(?=[ \t]|$)", s)
+    if not m or re.search(r"(?:^|\s)#", s[:m.start()]):
+        return None
+    return s[:m.start()].rstrip(), False, s[m.end():].strip()
+
+
+ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "0": "\0", "\"": "\"", "\\": "\\", "/": "/", " ": " "}
+
+
+def unquote(s):
+    body = s[1:-1]
+    if s[0] == "'":
+        return body.replace("''", "'")
+
+    def one(m):
+        e = m.group(1)
+        if len(e) > 1:
+            n = int(e[1:], 16)
+            return chr(n) if n <= 0x10FFFF else bad()
+        return ESCAPES.get(e, "\\" + e)
+    return re.sub(r"\\(x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|.)", one, body, flags=re.S)
+
+
+class Reader:
+    def __init__(self, lines, first, strict, size):
+        self.lines, self.first, self.strict, self.size = lines, first, strict, size
+        self.i, self.anchors = 0, {}
+
+    def spend(self, n):
+        self.size[0] += n
+        if self.size[0] > MAX_SIZE:
+            bad("YAML too large once expanded")
+
+    def peek(self):
+        """(indent, text) of the next line that holds something, or None"""
+        while self.i < len(self.lines):
+            raw = self.lines[self.i]
+            text = raw.lstrip(" ")
+            if text.strip() and not text.lstrip().startswith("#"):
+                if text[0] == "\t" or text.startswith("{{"):     # a tab indent, or a template action
+                    bad()
+                return len(raw) - len(text), text.rstrip()
+            self.i += 1
+        return None
+
+    def document(self):
+        got = self.peek()
+        if got is None:
+            return None
+        value = self.block(got[0], 0)
+        if self.peek() is not None:
+            bad()
+        return value
+
+    def block(self, n, depth):
+        """the node whose first line is the current one, at indent n"""
+        if depth > MAX_DEPTH:
+            bad("YAML nested too deeply")
+        text = self.peek()[1]
+        if text == "-" or text.startswith("- "):
+            return self.sequence(n, depth)
+        if key_split(text):
+            return self.mapping(n, depth)
+        return self.value(text, n - 1, n, depth)[0]
+
+    def sequence(self, n, depth):
+        out = Seq()
+        while True:
+            got = self.peek()
+            if not got or got[0] != n or not (got[1] == "-" or got[1].startswith("- ")):
+                break
+            self.spend(1)
+            rest = got[1][1:].lstrip(" ")
+            at = self.i + self.first
+            if not rest or rest.startswith("#"):
+                self.i += 1
+                below = self.peek()
+                out.append(self.block(below[0], depth + 1) if below and below[0] > n else None)
+                continue
+            col = n + len(got[1]) - len(rest)
+            if rest == "-" or rest.startswith("- ") or key_split(rest):     # "- key: value": read on from its column
+                self.lines[self.i] = " " * col + rest
+                out.append(self.block(col, depth + 1))
+            else:
+                value, is_block = self.value(rest, n, col, depth + 1)
+                if is_block:
+                    out.block[len(out)] = at + 1
+                out.append(value)
+        self.check_end(n)
+        return out
+
+    def check_end(self, n):
+        got = self.peek()
+        if got and got[0] > n:
+            bad()
+
+    def mapping(self, n, depth):
+        out, merged = Map(), []
+        while True:
+            got = self.peek()
+            if not got or got[0] != n or got[1] == "-" or got[1].startswith("- "):
+                break
+            part = key_split(got[1])
+            if not part:
+                bad()
+            key, quoted, rest = part
+            if not quoted:
+                if key == "?" or key.startswith(("? ", "{{")):
+                    bad()
+                key, _ = self.props(key)
+                if key.startswith("*"):
+                    key = self.alias(key[1:])
+                    if isinstance(key, (dict, list)):
+                        bad()
+                elif key != "<<":
+                    key = scalar(key)
+            number = self.i + self.first + 1
+            value, is_block = self.after_key(rest, n, depth)
+            self.spend(1)
+            if key == "<<" and not quoted:
+                merged += value if isinstance(value, list) else [value]
+                continue
+            if self.strict and key in out:
+                bad("a key is written twice")
+            out[key], out.line[key] = value, number
+            if is_block:
+                out.block[key] = number + 1
+        for source in merged:
+            if not isinstance(source, dict):
+                bad()
+            self.spend(len(source))
+            for k, v in source.items():
+                if k not in out:
+                    out[k], out.line[k] = v, source.line.get(k, 1)
+                    if k in source.block:
+                        out.block[k] = source.block[k]
+        self.check_end(n)
+        return out
+
+    def props(self, rest):
+        """take leading !tags and &anchor off a value"""
+        anchor = None
+        while rest[:1] in ("!", "&"):
+            word = rest.split(None, 1)
+            if word[0][0] == "&":
+                anchor = word[0][1:]
+            rest = word[1] if len(word) > 1 else ""
+        return rest, anchor
+
+    def alias(self, name):
+        if name not in self.anchors:
+            bad("unknown alias")
+        value, size = self.anchors[name]
+        self.spend(size)
+        return value
+
+    def keep(self, anchor, value, before):
+        if anchor:
+            extra = len(value) // 64 if isinstance(value, str) else 0
+            self.anchors[anchor] = value, self.size[0] - before + 1 + extra
+
+    def after_key(self, rest, n, depth):
+        rest, anchor = self.props(rest)
+        before = self.size[0]
+        if not rest or rest.startswith("#"):
+            self.i += 1
+            got = self.peek()
+            value, is_block = None, False
+            if got and got[0] > n:
+                head, inner = self.props(got[1])
+                if inner and (not head or head.startswith("#")):     # an anchor on its own line
+                    bad()
+                if got[1][:1] in "[{\"'|>*&!" and not key_split(got[1]):
+                    value, is_block = self.value(got[1], n, got[0], depth + 1)
+                else:
+                    value = self.block(got[0], depth + 1)
+            elif got and got[0] == n and (got[1] == "-" or got[1].startswith("- ")):
+                value = self.sequence(n, depth + 1)
+        else:
+            col = len(self.lines[self.i].rstrip()) - len(rest)
+            value, is_block = self.value(rest, n, col, depth + 1)
+        self.keep(anchor, value, before)
+        return value, is_block
+
+    def value(self, rest, n, col, depth):
+        """(value, is it a block scalar) for a value that starts with `rest` on the current line"""
+        if depth > MAX_DEPTH:
+            bad("YAML nested too deeply")
+        rest, anchor = self.props(rest)
+        before, is_block = self.size[0], False
+        self.spend(1)
+        if not rest or rest.startswith("#"):
+            self.i += 1
+            got = self.peek()
+            value = self.block(got[0], depth + 1) if got and got[0] > n else None
+        elif rest[0] == "*":
+            value = self.alias(comment_cut(rest[1:]))
+            self.i += 1
+        elif rest[0] in "|>":
+            value, is_block = self.block_scalar(comment_cut(rest), n), True
+        elif rest[0] in "[{\"'":
+            line = self.lines[self.i].rstrip()
+            pos = [self.i, len(line) - len(rest)]
+            value = self.flow(pos, depth)
+            tail = self.lines[pos[0]][pos[1]:].strip()
+            if tail and not tail.startswith("#"):
+                bad()
+            self.i = pos[0] + 1
+        else:
+            value = self.plain(rest, n)
+        self.keep(anchor, value, before)
+        return value, is_block
+
+    def plain(self, rest, n):
+        parts = [comment_cut(rest)]
+        ended = parts[0] != rest.rstrip()
+        self.i += 1
+        while not ended:
+            got = self.peek()
+            if not got or got[0] <= n:
+                break
+            if key_split(got[1]):
+                bad()
+            parts.append(comment_cut(got[1]))
+            ended = parts[-1] != got[1]
+            self.i += 1
+        return scalar(" ".join(parts))
+
+    def block_scalar(self, head, n):
+        m = re.fullmatch(r"([|>])([1-9]?)([+\-]?)([1-9]?)", head)
+        if not m:
+            bad()
+        step = m.group(2) or m.group(4)
+        inner = max(n, 0) + int(step) if step else None
+        self.i += 1
+        body = []
+        while self.i < len(self.lines):
+            raw = self.lines[self.i]
+            lead = len(raw) - len(raw.lstrip(" "))
+            if raw.strip():
+                if inner is None:
+                    if lead <= n:
+                        break
+                    inner = lead
+                elif lead < inner:
+                    break
+            body.append(raw[inner:] if inner is not None else "")
+            self.i += 1
+        while body and not body[-1].strip():
+            body.pop()
+        if m.group(1) == "|":
+            text = "\n".join(body)
+        else:
+            text = "".join(a + ("\n" if not a or not b or a[:1] == " " or b[:1] == " " else " ") for a, b in zip(body, body[1:]))
+            text += body[-1] if body else ""
+        return text + "\n" if body and m.group(3) != "-" else text
+
+    # flow style: a cursor [line, column] that may run over several lines
+    def skip(self, pos):
+        while True:
+            line = self.lines[pos[0]]
+            while pos[1] < len(line) and line[pos[1]] in " \t\r":
+                pos[1] += 1
+            if pos[1] < len(line) and not (line[pos[1]] == "#" and (pos[1] == 0 or line[pos[1] - 1] in " \t")):
+                return line[pos[1]]
+            if pos[0] + 1 >= len(self.lines):
+                bad("unclosed YAML")
+            pos[0], pos[1] = pos[0] + 1, 0
+
+    def flow(self, pos, depth):
+        if depth > MAX_DEPTH:
+            bad("YAML nested too deeply")
+        c = self.skip(pos)
+        self.spend(1)
+        if c in "[{":
+            pos[1] += 1
+            return self.flow_list(pos, depth) if c == "[" else self.flow_map(pos, depth)
+        if c in "\"'":
+            return self.quoted(pos)
+        props = re.compile(r"(?:[!&][^\s,\[\]{}]*\s*)*").match(self.lines[pos[0]], pos[1])
+        if props.end() > pos[1]:
+            anchor = re.findall(r"&([^\s,\[\]{}]+)", props.group(0))
+            pos[1] = props.end()
+            before = self.size[0]
+            value = None if self.skip(pos) in ",]}" else self.flow(pos, depth + 1)
+            self.keep(anchor and anchor[-1], value, before)
+            return value
+        m = re.compile(r"(?:[^,\[\]{}:#]|:(?![ \t,\[\]{}]|$)|(?<![ \t])#)*").match(self.lines[pos[0]], pos[1])
+        word = m.group(0).strip()
+        if not word:
+            bad()
+        pos[1] = m.end()
+        return self.alias(word[1:]) if word[0] == "*" else scalar(word)
+
+    def quoted(self, pos):
+        q = self.lines[pos[0]][pos[1]]
+        rx = re.compile(r'(?:[^"\\]|\\.)*(?:\\$)?' if q == '"' else r"(?:[^']|'')*")
+        parts, col = [], pos[1] + 1
+        while True:
+            line = self.lines[pos[0]]
+            m = rx.match(line, col)
+            if line[m.end():m.end() + 1] == q:
+                parts.append(m.group(0))
+                pos[1] = m.end() + 1
+                break
+            if pos[0] + 1 >= len(self.lines):
+                bad("unclosed quote")
+            parts.append(line[col:].rstrip())
+            pos[0] += 1
+            col = len(self.lines[pos[0]]) - len(self.lines[pos[0]].lstrip())
+        joined = parts[0]
+        for p in parts[1:]:
+            joined = joined[:-1] + p if q == '"' and joined.endswith("\\") else joined + " " + p
+        return Quoted(unquote(q + joined + q))
+
+    def flow_list(self, pos, depth):
+        out = Seq()
+        while True:
+            if self.skip(pos) == "]":
+                pos[1] += 1
+                return out
+            value = self.flow(pos, depth + 1)
+            if self.skip(pos) == ":":                  # [a: b]
+                pos[1] += 1
+                pair = Map()
+                number = pos[0] + self.first + 1
+                if isinstance(value, (dict, list)):
+                    bad()
+                pair[value] = None if self.skip(pos) in ",]" else self.flow(pos, depth + 1)
+                pair.line[value] = number
+                value = pair
+            out.append(value)
+            c = self.skip(pos)
+            if c == ",":
+                pos[1] += 1
+            elif c != "]":
+                bad()
+
+    def flow_map(self, pos, depth):
+        out = Map()
+        while True:
+            if self.skip(pos) == "}":
+                pos[1] += 1
+                return out
+            number = pos[0] + self.first + 1
+            key = self.flow(pos, depth + 1)
+            if isinstance(key, (dict, list)):          # {{ .Values.x }} of a template
+                bad()
+            value = None
+            if self.skip(pos) == ":":
+                pos[1] += 1
+                if self.skip(pos) not in ",}":
+                    value = self.flow(pos, depth + 1)
+            if self.strict and key in out:
+                bad("a key is written twice")
+            out[key], out.line[key] = value, number
+            c = self.skip(pos)
+            if c == ",":
+                pos[1] += 1
+            elif c != "}":
+                bad()
+
+
+def yaml_docs(text, strict=False):
+    """the documents of a YAML text; ValueError when it cannot be read. strict: a repeated key is refused too"""
+    if len(text) > MAX_TEXT:
+        bad("YAML too large")
+    lines = text.lstrip("\ufeff").replace("\r\n", "\n").split("\n")
+    size, docs, start, chunk = [0], [], 0, []
+    for number, raw in enumerate(lines + ["---"]):
+        mark = re.match(r"(---|\.\.\.)(?=\s|$)", raw)
+        if not mark:
+            if not (raw.startswith("%") and not any(x.strip() for x in chunk)):
+                chunk.append(raw)
+            else:
+                chunk.append("")
+            continue
+        doc = Reader(chunk, start, strict, size)
+        if doc.peek() is not None:
+            docs.append(doc.document())
+        rest = raw[3:].strip()
+        if rest and not rest.startswith("#") and mark.group(1) == "---":
+            chunk, start = [rest], number
+        else:
+            chunk, start = [], number + 1
+    return docs
+
+
+def walk(value):
+    """every mapping and list once, however often an alias repeats it"""
+    seen, stack = set(), [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, (dict, list)) and id(item) not in seen:
+            seen.add(id(item))
+            yield item
+            stack.extend(reversed(list(item.values()) if isinstance(item, dict) else item))
+
+
+# ------------------------------------------------------------ rules over objects (files and live)
+
+K = {  # key: (severity, what, why, fix, also in vorwatch-confscan)
+    "priv": ("HIGH", "runs a privileged container", "it can take over the node", "remove privileged", True),
+    "host": ("MEDIUM", "shares the host network, processes or files", "isolation from the node is gone", "remove hostNetwork, hostPID, hostIPC and hostPath", True),
+    "rootset": ("MEDIUM", "is set to run as root or gain privileges", "a flaw gives more control than needed", "set runAsNonRoot and allowPrivilegeEscalation: false", True),
+    "envsecret": ("MEDIUM", "has a secret written into its environment", "anyone who reads the object has it", "use a Secret reference", True),
+    "sock": ("HIGH", "mounts the container runtime socket", "it controls every container on the node", "remove the mount", False),
+    "cap": ("MEDIUM", "adds risky Linux capabilities", "they widen what a break-in can do", "drop ALL and add only NET_BIND_SERVICE if needed", False),
+    "nodrop": ("LOW", "does not drop Linux capabilities", "it keeps powers it rarely needs", "set capabilities.drop: [ALL]", False),
+    "nonroot": ("LOW", "does not require a non-root user", "the image may run as root", "set runAsNonRoot: true", False),
+    "rofs": ("LOW", "has a writable root filesystem", "an intruder can change files in the container", "set readOnlyRootFilesystem: true", False),
+    "limits": ("LOW", "has no memory limit", "one pod can starve the node", "set resources.limits.memory", False),
+    "tag": ("LOW", "uses an image without a fixed version", "a restart can pull something different", "pin a version or digest", False),
+    "token": ("LOW", "mounts the service account token by default", "a break-in can talk to the cluster API", "set automountServiceAccountToken: false if unused", False),
+    "seccomp": ("MEDIUM", "switches off the seccomp profile", "one less barrier against escape", "use RuntimeDefault", False),
+    "defns": ("LOW", "runs in the default namespace", "it is harder to separate and limit", "give the application its own namespace", False),
+    "wildrole": ("HIGH", "grants every verb on every resource", "it is cluster administrator by another name", "list the resources and verbs needed", False),
+    "secretrole": ("MEDIUM", "can read secrets", "every password it can list is exposed", "remove secrets or name them with resourceNames", False),
+    "escrole": ("HIGH", "can raise its rights or run commands in pods", "a small foothold becomes control", "remove bind, escalate, impersonate and pods/exec", False),
+    "anon": ("HIGH", "gives a role to people who have not logged in", "anyone who reaches the API has it", "remove system:anonymous and system:unauthenticated", False),
+    "admin": ("HIGH", "gives cluster-admin to an account", "whoever takes that account owns the cluster", "bind a narrower role", False),
+    "svcdb": ("HIGH", "exposes a database outside the cluster", "anyone who reaches the node can try to log in", "use ClusterIP", False),
+    "svcout": ("LOW", "is reachable from outside the cluster", "check this is meant to be public", "use ClusterIP or restrict sources", False),
+    "notls": ("MEDIUM", "serves without TLS", "traffic can be read on the way", "add a tls section", False),
+    "cmsecret": ("MEDIUM", "keeps something secret-looking in a ConfigMap", "ConfigMaps are readable by many", "move it to a Secret and rotate it", False),
+    "hostport": ("LOW", "opens a port directly on the node", "it bypasses Service rules", "use a Service instead of hostPort", False),
+    "procmount": ("MEDIUM", "unmasks /proc", "the container can see and change more of the node", "remove procMount: Unmasked", False),
+    "apparmor": ("MEDIUM", "switches off AppArmor", "one less barrier against escape", "use RuntimeDefault", False),
+    "sysctl": ("MEDIUM", "sets a kernel parameter outside the safe list", "it can affect the whole node", "keep to the safe sysctls", False),
+    "winhost": ("HIGH", "runs a Windows host process container", "it has the node's own rights", "remove hostProcess", False),
+    "selinux": ("MEDIUM", "sets a custom SELinux user, role or type", "it can widen what the container may touch", "remove seLinuxOptions or use container_t", False),
+    "noderole": ("HIGH", "can reach the kubelet through nodes/proxy", "it can run commands in pods and skip audit and admission", "remove nodes/proxy", False),
+    "tokenrole": ("HIGH", "can issue service account tokens", "it can act as any account it can name", "remove serviceaccounts/token or name the accounts", False),
+    "pvrole": ("MEDIUM", "can create persistent volumes", "a hostPath volume opens the node's files", "leave volume creation to the provisioner", False),
+    "csrrole": ("HIGH", "can approve certificate requests", "it can create new identities", "remove the approval permission", False),
+    "hookrole": ("MEDIUM", "can change admission webhooks", "it can read or alter every object being created", "limit who changes webhook configurations", False),
+    "allauth": ("MEDIUM", "gives a role to every signed-in account", "every user and pod gets it", "bind named users, groups or service accounts", False),
+    "nopolicy": ("LOW", "has workloads but no network policy", "every pod can reach every other pod", "add a default deny NetworkPolicy", False),
+    "noescalate": ("LOW", "does not forbid privilege escalation", "a program inside can gain more rights than it started with", "set allowPrivilegeEscalation: false", False),
+    "noseccomp": ("LOW", "does not set a seccomp profile", "system calls may be left unfiltered", "set seccompProfile.type: RuntimeDefault", False),
+    "voltype": ("LOW", "uses a volume type outside the restricted list", "it can reach storage or node resources directly", "use a claim, configMap, secret, projected or emptyDir volume", False),
+    "probehost": ("MEDIUM", "has a probe or lifecycle hook with its own host address", "the node can be made to call other machines", "remove the host field", False),
+    "secretenv": ("LOW", "passes a Secret in environment variables", "they are easily copied into logs and crash reports", "mount the Secret as a file", False),
+    "podrole": ("MEDIUM", "can create pods", "a new pod can use any service account or Secret in its namespace", "grant it only to what has to start pods", False),
+    "wildpart": ("MEDIUM", "uses a wildcard for verbs or resources", "it grants more than is listed, including things added later", "name the verbs and resources", False),
+    "masters": ("HIGH", "binds the system:masters group", "its members skip every permission check", "bind a narrower group and role", False),
+    "defsabind": ("MEDIUM", "gives a role to a default service account", "every pod that names no account gets it", "create an account for the workload", False),
+    "nopsa": ("LOW", "is a namespace that enforces no Pod Security Standard", "any pod setting is accepted there", "label it pod-security.kubernetes.io/enforce: baseline or restricted", False),
+}
+WORKLOADS = ("Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob")
+SYSTEM_NS = ("kube-system", "kube-public", "kube-node-lease")
+
+
+def d(v):
+    return v if isinstance(v, dict) else {}
+
+
+def lst(v):
+    return v if isinstance(v, list) else []
+
+
+def pod_spec(obj):
+    spec = d(obj.get("spec"))
+    if obj.get("kind") == "Pod":
+        return spec
+    if obj.get("kind") == "CronJob":
+        spec = d(d(spec.get("jobTemplate")).get("spec"))
+    return d(d(spec.get("template")).get("spec"))
+
+
+# kubernetes.io: Pod Security Standards
+SAFE_SYSCTLS = {"kernel.shm_rmid_forced", "net.ipv4.ip_local_port_range", "net.ipv4.ip_unprivileged_port_start", "net.ipv4.tcp_syncookies",
+                "net.ipv4.ping_group_range", "net.ipv4.ip_local_reserved_ports", "net.ipv4.tcp_keepalive_time", "net.ipv4.tcp_fin_timeout",
+                "net.ipv4.tcp_keepalive_intvl", "net.ipv4.tcp_keepalive_probes", "net.ipv4.tcp_rmem", "net.ipv4.tcp_wmem"}
+SELINUX_TYPES = {"", "container_t", "container_init_t", "container_kvm_t", "container_engine_t"}
+VOLUME_TYPES = {"configMap", "csi", "downwardAPI", "emptyDir", "ephemeral", "persistentVolumeClaim", "projected", "secret"}
+SECCOMP_SET = ("RuntimeDefault", "Localhost", "Unconfined")      # Unconfined is reported on its own
+
+
+def standard_keys(obj):
+    spec, meta = pod_spec(obj), d(obj.get("metadata"))
+    psc = d(spec.get("securityContext"))
+    if any(str(d(s).get("name")) not in SAFE_SYSCTLS for s in lst(psc.get("sysctls"))):
+        yield "sysctl"
+    template = d(d(d(obj.get("spec")).get("template")).get("metadata"))
+    if any(k.partition("/")[:2] == ("container.apparmor.security.beta.kubernetes.io", "/") and v == "unconfined"
+           for m in (meta, template) for k, v in d(m.get("annotations")).items()):
+        yield "apparmor"
+    everything = lst(spec.get("containers")) + lst(spec.get("initContainers")) + lst(spec.get("ephemeralContainers"))
+    for sc, c in [(psc, {})] + [(d(d(c).get("securityContext")), d(c)) for c in everything]:
+        if d(sc.get("appArmorProfile")).get("type") == "Unconfined":
+            yield "apparmor"
+        if d(sc.get("windowsOptions")).get("hostProcess") is True:
+            yield "winhost"
+        se = d(sc.get("seLinuxOptions"))
+        if se.get("user") or se.get("role") or str(se.get("type") or "") not in SELINUX_TYPES:
+            yield "selinux"
+        if sc.get("procMount") == "Unmasked":
+            yield "procmount"
+        if any(d(p).get("hostPort") for p in lst(c.get("ports"))):
+            yield "hostport"
+        hooks = [d(c.get(k)) for k in ("livenessProbe", "readinessProbe", "startupProbe")] + \
+            [d(h) for h in d(c.get("lifecycle")).values()]
+        if any(d(h.get(k)).get("host") for h in hooks for k in ("httpGet", "tcpSocket")):
+            yield "probehost"
+    for v in lst(spec.get("volumes")):
+        kinds = set(d(v)) - {"name"}
+        if kinds - VOLUME_TYPES - {"hostPath"}:          # hostPath is reported as host access
+            yield "voltype"
+    windows = d(spec.get("os")).get("name") == "windows"
+    for c in map(d, everything):
+        sc = d(c.get("securityContext"))
+        if not windows:
+            if "allowPrivilegeEscalation" not in sc and not yaml_on(sc.get("privileged")) and sc.get("runAsUser", psc.get("runAsUser")) != 0:
+                yield "noescalate"
+            if (d(sc.get("seccompProfile")).get("type") or d(psc.get("seccompProfile")).get("type")) not in SECCOMP_SET:
+                yield "noseccomp"
+        if any(d(d(e).get("valueFrom")).get("secretKeyRef") for e in lst(c.get("env"))) or \
+                any(d(e).get("secretRef") for e in lst(c.get("envFrom"))):
+            yield "secretenv"
+
+
+def rbac_keys(rule):
+    """kubernetes.io: RBAC good practices"""
+    verbs, res = set(map(str, lst(rule.get("verbs")))), set(map(str, lst(rule.get("resources"))))
+    change = verbs & {"create", "update", "patch", "*"}
+    if "nodes/proxy" in res:
+        yield "noderole"
+    if "serviceaccounts/token" in res and verbs & {"create", "*"}:
+        yield "tokenrole"
+    if "persistentvolumes" in res and verbs & {"create", "*"}:
+        yield "pvrole"
+    if "certificatesigningrequests/approval" in res and change:
+        yield "csrrole"
+    if res & {"validatingwebhookconfigurations", "mutatingwebhookconfigurations"} and change:
+        yield "hookrole"
+
+
+def pod_keys(obj):
+    spec = pod_spec(obj)
+    psc = d(spec.get("securityContext"))
+    vols = [d(d(v).get("hostPath")).get("path") for v in lst(spec.get("volumes")) if d(v).get("hostPath") is not None]
+    if vols or any(yaml_on(spec.get(k)) for k in ("hostNetwork", "hostPID", "hostIPC")):
+        yield "host"
+    if any(re.search(r"(docker|containerd|crio)[\w/]*\.sock", str(p)) for p in vols):
+        yield "sock"
+    if spec and spec.get("automountServiceAccountToken") is not False:
+        yield "token"
+    temporary = lst(spec.get("ephemeralContainers"))
+    for i, c in enumerate(lst(spec.get("containers")) + lst(spec.get("initContainers")) + temporary):
+        limited = i < len(lst(spec.get("containers")) + lst(spec.get("initContainers")))
+        c = d(c)
+        sc = d(c.get("securityContext"))
+        caps = d(sc.get("capabilities"))
+        add = {str(x).upper() for x in lst(caps.get("add"))}
+        if yaml_on(sc.get("privileged")) or add & {"ALL", "SYS_ADMIN"}:
+            yield "priv"
+        if add - {"NET_BIND_SERVICE", "ALL", "SYS_ADMIN"}:
+            yield "cap"
+        if "ALL" not in {str(x).upper() for x in lst(caps.get("drop"))}:
+            yield "nodrop"
+        user = sc.get("runAsUser", psc.get("runAsUser"))
+        if user == 0 or yaml_on(sc.get("allowPrivilegeEscalation")):
+            yield "rootset"
+        elif not yaml_on(sc.get("runAsNonRoot", psc.get("runAsNonRoot"))) and not user:
+            yield "nonroot"
+        if not yaml_on(sc.get("readOnlyRootFilesystem")):
+            yield "rofs"
+        if "Unconfined" in (d(sc.get("seccompProfile")).get("type"), d(psc.get("seccompProfile")).get("type")):
+            yield "seccomp"
+        if limited and not d(d(c.get("resources")).get("limits")).get("memory"):
+            yield "limits"
+        image = str(c.get("image") or "")
+        if image and "@sha256:" not in image and image.rsplit("/", 1)[-1].partition(":")[2] in ("", "latest"):
+            yield "tag"
+        for e in lst(c.get("env")):
+            e = d(e)
+            name = str(e.get("name", ""))
+            if vwp.SECRET_NAME.search(name) and e.get("value") is not None and vwp.literal(e["value"]) \
+                    and not re.search(r"(?i)(_file|_path|_name)$", name):
+                yield "envsecret"
+
+
+def object_keys(obj):
+    kind, meta = obj.get("kind"), d(obj.get("metadata"))
+    if kind in WORKLOADS:
+        yield from pod_keys(obj)
+        yield from standard_keys(obj)
+        if meta.get("namespace") == "default":
+            yield "defns"
+    elif kind in ("Role", "ClusterRole"):
+        name = str(meta.get("name", ""))
+        if name in ("cluster-admin", "admin", "edit") or name.startswith("system:"):
+            return                      # built in roles
+        for r in lst(obj.get("rules")):
+            yield from rbac_keys(d(r))
+            verbs, res = set(map(str, lst(d(r).get("verbs")))), set(map(str, lst(d(r).get("resources"))))
+            if "*" in verbs and "*" in res:
+                yield "wildrole"
+            elif res & {"secrets", "*"} and verbs & {"get", "list", "watch", "*"} and not d(r).get("resourceNames"):
+                yield "secretrole"
+            if verbs & {"escalate", "bind", "impersonate"} or (res & {"pods/exec", "pods/attach"} and verbs & {"create", "*"}):
+                yield "escrole"
+            if "pods" in res and verbs & {"create", "*"}:
+                yield "podrole"
+            if ("*" in verbs) != ("*" in res):
+                yield "wildpart"
+    elif kind in ("RoleBinding", "ClusterRoleBinding"):
+        ref = d(obj.get("roleRef")).get("name")
+        for s in lst(obj.get("subjects")):
+            name = str(d(s).get("name", ""))
+            if d(s).get("kind") == "ServiceAccount" and name == "default" and d(s).get("namespace") not in SYSTEM_NS:
+                yield "defsabind"
+            if name == "system:masters" and meta.get("name") != "cluster-admin":      # the built in binding
+                yield "masters"
+            elif name in ("system:anonymous", "system:unauthenticated"):
+                if ref != "system:public-info-viewer":
+                    yield "anon"
+            elif name in ("system:authenticated", "system:serviceaccounts") and ref not in ("system:basic-user", "system:discovery", "system:public-info-viewer"):
+                yield "allauth"
+            elif ref == "cluster-admin" and not name.startswith(("system:", "kubeadm:")) and d(s).get("namespace") not in SYSTEM_NS:
+                yield "admin"
+    elif kind == "Namespace":
+        labels = d(meta.get("labels"))
+        if meta.get("name") not in SYSTEM_NS and labels.get("pod-security.kubernetes.io/enforce") not in ("baseline", "restricted"):
+            yield "nopsa"
+    elif kind == "Service":
+        spec = d(obj.get("spec"))
+        if spec.get("type") in ("NodePort", "LoadBalancer"):
+            ports = {str(d(p).get(k)) for p in lst(spec.get("ports")) for k in ("port", "targetPort")}
+            yield "svcdb" if ports & confscan.DB_PORTS else "svcout"
+    elif kind == "Ingress":
+        if not d(obj.get("spec")).get("tls"):
+            yield "notls"
+    elif kind == "ConfigMap":
+        if any(vwp.SECRET_NAME.search(str(k)) and vwp.literal(v) and not re.search(r"(?i)(_file|_path|_name|url)$", str(k))
+               for k, v in d(obj.get("data")).items()):
+            yield "cmsecret"
+
+
+def report(run, obj, where, live, basic_too=False):
+    meta = d(obj.get("metadata"))
+    name = "%s %s%s" % (obj.get("kind"), str(meta["namespace"]) + "/" if meta.get("namespace") else "", meta.get("name", "?"))
+    for key in sorted(set(object_keys(obj))):
+        sev, what, why, fix, basic = K[key]
+        if basic and not (live or basic_too):
+            continue
+        if live and meta.get("namespace") in SYSTEM_NS:
+            sev, why = "LOW", why + " (a system namespace: often intended)"
+        run.find("k8s-live" if live else "kubernetes", sev, where or name.replace(" ", ":", 1), "%s %s" % (name, what), why, fix)
+
+
+# ------------------------------------------------------------ Terraform and Dockerfile extras (text)
+
+TF = (
+    (r"block_public_(?:acls|policy)\s*=\s*false|restrict_public_buckets\s*=\s*false|ignore_public_acls\s*=\s*false", "HIGH", "a public access block on storage is switched off"),
+    (r"allow_(?:blob_public_access|nested_items_to_be_public)\s*=\s*true", "HIGH", "Azure storage allows public blobs"),
+    (r"\"all(?:Users|AuthenticatedUsers)\"", "HIGH", "a Google Cloud resource is granted to everyone"),
+    (r"http_tokens\s*=\s*\"optional\"", "MEDIUM", "the instance metadata service accepts requests without a token"),
+    (r"(?:enable_https_traffic_only|https_traffic_only_enabled)\s*=\s*false", "MEDIUM", "storage accepts plain HTTP"),
+    (r"min(?:imum)?_tls_version\s*=\s*\"(?:TLS)?1[._][01]\"", "MEDIUM", "old TLS versions are accepted"),
+    (r"(?:actions|Action)\"?\s*[=:]\s*\[?\s*\"\*\"", "HIGH", "a policy allows every action"),
+    (r"skip_final_snapshot\s*=\s*true", "LOW", "a database is deleted without a final snapshot"),
+    (r"deletion_protection\s*=\s*false", "LOW", "deletion protection is off"),
+    (r"(?:is_multi_region_trail|enable_log_file_validation)\s*=\s*false", "LOW", "audit logging is weakened"),
+    (r"source_address_prefix\s*=\s*\"(?:\*|Internet|0\.0\.0\.0/0)\"", "HIGH", "an Azure rule is open to the whole internet"),
+)
+DF = (
+    (r"\bcurl\b[^\n;&|]*\s(?:-[a-zA-Z]*k[a-zA-Z]*|--insecure)\b|\bwget\b[^\n;&|]*--no-check-certificate", "MEDIUM", "a download skips the certificate check"),
+    (r"\bNODE_TLS_REJECT_UNAUTHORIZED[= ][\"']?0|\bPYTHONHTTPSVERIFY[= ]0|\bGIT_SSL_NO_VERIFY[= ](?:1|true)", "MEDIUM", "certificate checking is switched off in the image"),
+    (r"--allow-unauthenticated|--trusted-host\s", "MEDIUM", "packages are installed without verifying their source"),
+    (r"(?m)^.*\bapt(?:-get)?\s+install\b[^\n]*\ssudo\b", "LOW", "sudo is installed in the image"),
+    (r"(?m)^[^\S\n]*COPY\s+(?:--\S+\s+)*(?:\S*/)?(?:\.env|id_rsa|id_ed25519|\.npmrc|\.aws)\s", "HIGH", "a file that usually holds secrets is copied into the image"),
+)
+
+
+def text_rules(run, path, text, rules, check):
+    text = confscan.uncomment(text)
+    if check == "dockerfile":
+        text = re.sub(r"\\\n", "  ", text)
+    for pattern, sev, what in rules:
+        for m in re.finditer(pattern, text):
+            run.find(check, sev, "%s:%d" % (path, vwp.line_of(text, m.end() - 1)), what,
+                     "it weakens a protection that is usually on", "change the setting, or ignore it with a reason if it is intended")
+
+
+def large_data(path):
+    """a JSON file over the read limit that does not start like a Kubernetes manifest"""
+    try:
+        if os.path.getsize(path) <= vwp.MAX_READ:
+            return False
+        with open(path, "rb") as f:
+            return b'"apiVersion"' not in f.read(MAX_TEXT)    # anywhere, not only in the first 4 KB: padding first must not hide it
+    except OSError:
+        return False
+
+
+def files(run):
+    count = 0
+    for root in run.roots("k8s"):
+        for folder, _, names in run.walk(root, "k8s"):
+            for name in names:
+                path, low = os.path.join(folder, name), name.lower()
+                is_yaml = low.endswith((".yml", ".yaml", ".json")) and not low.startswith(("package", "tsconfig"))
+                is_df = low == "dockerfile" or low.startswith("dockerfile.") or low.endswith(".dockerfile")
+                if not (is_yaml or is_df or low.endswith(".tf")):
+                    continue
+                # large model and data JSON is not configuration: only a manifest is read
+                if low.endswith(".json") and not is_df and large_data(path):
+                    continue
+                text = run.read(path, "k8s")
+                if text is None:
+                    continue
+                if is_df:
+                    text_rules(run, path, text, DF, "dockerfile")
+                elif low.endswith(".tf"):
+                    text_rules(run, path, text, TF, "terraform")
+                # JSON on one line, or with apiVersion after other keys, is a manifest too: never skipped unread
+                elif re.search(r"(?m)^[^\S\n]*[{\"]*apiVersion\"?\s*:", text) or \
+                        (low.endswith(".json") and re.search(r'"apiVersion"\s*:', text)):
+                    try:      # one odd file must not end the check of all the others
+                        docs = [json.loads(text, object_hook=lambda o: {k: Quoted(v) if isinstance(v, str) else v for k, v in o.items()})] if low.endswith(".json") else yaml_docs(text)
+                        for doc in docs:
+                            for obj in lst(d(doc).get("items")) or [doc]:
+                                if d(obj).get("kind"):
+                                    # vorwatch-confscan reads no JSON, so the basic rules are not left to it there;
+                                    # 'vorwatch k8s files' run alone has no confscan beside it either
+                                    report(run, obj, path, False, low.endswith(".json") or BASIC_TOO)
+                    except Exception:
+                        run.err("k8s", "%s could not be read as YAML (a template?), so these rules did not check it" % path)
+                        continue
+                else:
+                    continue
+                count += 1
+    run.stats.append("%d infrastructure file(s)" % count)
+
+
+def live(run):
+    cmd = os.environ.get("VORWATCH_KUBECTL", "").split() or (["kubectl"] if shutil.which("kubectl") else [])
+    if not cmd:
+        run.err("k8s-live", "kubectl was not found, so the cluster was not audited")
+        return
+    cloud = vwg.load("vorwatch-cloud")
+    ok, why = cloud.allowed("k8s-live")
+    if not ok:
+        run.stats.append("not run: " + why)
+        return
+    cloud.record("k8s-live", "your cluster", "read-only kubectl get requests")
+    objects, policies_read = [], True
+    for resources in ("pods,deployments,statefulsets,daemonsets,jobs,cronjobs", "services,ingresses", "configmaps",
+                      "roles,rolebindings,clusterroles,clusterrolebindings", "namespaces", "networkpolicies"):
+        try:
+            r = subprocess.run(cmd + ["get", resources, "-A", "-o", "json", "--request-timeout=20s"],
+                               capture_output=True, text=True, errors="replace", timeout=30)
+            if r.returncode != 0:
+                raise ValueError((r.stderr.strip().split("\n")[0] or "exit %d" % r.returncode)[:100])
+            items = json.loads(r.stdout)["items"]
+        except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as e:
+            run.err("k8s-live", "%s could not be read: %s" % (resources, vwg.redact(str(e))[:120]))
+            policies_read = policies_read and resources != "networkpolicies"
+            continue
+        objects += items
+    used, covered = set(), set()
+    for obj in objects:
+        kind, meta = obj.get("kind"), d(obj.get("metadata"))
+        if kind == "NetworkPolicy":
+            covered.add(meta.get("namespace"))
+            continue
+        if kind in WORKLOADS:
+            used.add(meta.get("namespace"))
+        if kind in ("Pod", "Job", "ReplicaSet") and meta.get("ownerReferences"):
+            continue                    # its controller is checked instead
+        report(run, obj, "", True)
+    if policies_read:
+        for ns in sorted(n for n in used - covered if n and n not in SYSTEM_NS):
+            sev, what, why, fix, _ = K["nopolicy"]
+            run.find("k8s-live", sev, "Namespace:" + ns, "namespace %s %s" % (ns, what), why, fix)
+    run.stats.append("%d cluster object(s) read with kubectl get" % len(objects))
+
+
+def self_test():
+    bad = yaml_docs("kind: Pod\nspec:\n  containers:\n  - name: a\n    image: x\n    securityContext:\n      privileged: true\n")[0]
+    good = yaml_docs("kind: Pod\nspec:\n  automountServiceAccountToken: false\n  securityContext: {runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}\n"
+                     "  containers:\n  - image: x:1\n    securityContext:\n      readOnlyRootFilesystem: true\n      allowPrivilegeEscalation: false\n"
+                     "      capabilities:\n        drop: [ALL]\n    resources:\n      limits:\n        memory: 1Gi\n")[0]
+    if "priv" not in set(object_keys(bad)):
+        return "a planted privileged pod was missed"
+    if list(object_keys(good)):
+        return "a clean pod was flagged"
+
+
+def scan(run):
+    mode = sys.argv[1] if len(sys.argv) > 1 else "files"
+    if mode == "live":
+        live(run)
+    elif mode == "files":
+        if sys.argv[2:]:   # folders named on the command line replace the configured ones (they were ignored before)
+            os.environ["VORWATCH_PAR_ROOTS"] = os.pathsep.join(os.path.abspath(a) for a in sys.argv[2:])
+        files(run)
+    else:
+        run.err("k8s", "use: vorwatch-k8s files|live")
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # file, advisory and model text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    vwp.main("k8s", self_test, scan)

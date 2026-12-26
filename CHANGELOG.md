@@ -2,6 +2,240 @@
 
 All notable changes to Vörwatch are documented here.
 
+## Unreleased
+
+- Alerts for new root sign-ins by SSH key, su or console (urgent) and first sudo use per account; repeats in a daily summary.
+- Mark lines in rule tests (`expect`, `clean`, `known-miss`); new `vorwatch userflow test`.
+- `vorwatch:ignore` comment with a reason for code findings; counted and listed, never for secrets.
+- SARIF lists ignored findings as suppressed.
+- Propagator records for your own data-flow rules.
+- `vorwatch agents`: risky MCP settings and AI agent APIs open to the network, also in `check`.
+- Fixed, agent checks: hostile settings files and swapped-in pipes no longer stall a run; key-shaped names are hidden; more plain-http and TOML forms are seen.
+- Fixed, ignore comments: the CI gate uses them only with `VORWATCH_IGNORE_COMMENTS=true`, never in a pull or merge request, and lists what they set aside; data-flow records only add flow.
+- Fixed, alerts: a failed urgent email is retried without repeating every alert; an allow entry hides only its own finding; over `VORWATCH_FIM_LIST_MAX` (450) further changed files are summarised by folder.
+- Fixed, install: folders another user owns or can write are refused; uninstall keeps files it did not install.
+- `vorwatch agents` also reports unpinned npx packages, authentication switched off and local network listeners.
+- Fixed: ignore comments inside heredocs and raw strings are not honoured; `--purge` also removes old data folders and copies of the shadow file.
+- Fixed, false alarms: Flask `send_file` answers, `Number.parseInt`, a choice between two fixed words, PHP `(int)(...)` and your own escaper function.
+- More data flow: `export * as name`, and Python `getattr`, lambda and dictionary calls.
+- `vorwatch probe` caps response headers and pages; `vorwatch-deepsecrets history` caps git memory (`VORWATCH_DEEP_GIT_MB`, not on Windows).
+- File watch hashes files in batches. `allow.txt` and `VORWATCH_URGENT_ALSO` match a file change only by full path, `folder/` or `FILE-WATCH` text.
+- More data flow: nested destructuring, `then`, `for of`, `Promise.all` and server actions in JavaScript; PHP code after a function is read on its own.
+- More code and config checks in Java, Go, Kotlin, Scala, PHP, C#, Ruby, Swift, Rust, Docker and CI files, including XML parsers open to outside entities.
+- Fixed: model calls name the client, which some providers require.
+- Personal data: `vorwatch data` also finds card security codes, card stripe data and US routing numbers, and says when a card number is in several files; values are not printed.
+- More data flow in JavaScript, Python and PHP; `vorwatch reach` also matches Rust function names; template and IaC checks resolve more values.
+- Fixed: a quoted secret written over several lines is masked wherever text is redacted.
+- Fixed, upgrades: `vorwatch install` replaces the cron line an older copy wrote for the same data folder (else both ran every time); `install.sh` and `sudo vorwatch` keep using a `~/.vorwatch` an earlier version made, instead of a new empty folder; log rules get `VORWATCH_AUTH_LOG`, `VORWATCH_RULE_LINES` and `VORWATCH_ADDRESS_LABELS`, and `vorwatch fleet` gets `VORWATCH_FLEET` and `VORWATCH_FLEET_KEY`, from the config; file-watch lines are no longer doubled when run as a user.
+- Fixed, false alarms found on real web applications: query builders that hold only their own text, redirects after your own allow-list check, translated labels read as passwords, digests used only as cache keys, images that only build a package. Guessed passwords in tests, examples and man pages move to the extra tier.
+- Fixed: a Go file using MD5, SHA-1, DES, RC4 or `math/rand` for a secret ended the code check for all remaining files.
+- Fixed: small files made of blank lines, open comments or open brackets no longer hold up a scan. `vorwatch ci` leaves the runner's own packages out of the library check.
+- Fixed: `sudo vorwatch baseline` recorded the `authorized_keys` of the person who typed `sudo`, not root's. Run it once more after the update.
+
+## [0.17.0]
+
+- New: `vorwatch fix-plan` prints a suggested upgrade per library. It runs nothing; the commands have not been run against real package managers.
+- Changed: Kubernetes and workflow checks read YAML properly; files they cannot read are said to be not fully checked.
+- Changed: `vorwatch ci` lists confident secrets in test, document and example files as LOW.
+- New: `vorwatch reach` notes whether listed affected functions are used (Python, JavaScript). None of 486 real npm and PyPI records checked listed any, so it rarely helps yet.
+- New, optional: an offline advisory database (`vorwatch-osvdb sync`, then set `VORWATCH_OSV_DB`). Compared with online lookups on a small sample; the full OSV download is not yet tried.
+- Fixed: `vorwatch fix-plan` runs from the `vorwatch` command, and with the offline database both it and `vorwatch reach` read advisories from it.
+- New: secrets inside zip and tar files, in git history and in base64 are found; bare 40-character keys and `.pgpass` passwords are masked.
+- New: starter code rules, a Kotlin data-flow reader, CPAN advisories (off by default), optional Helm rendering (real Helm not tried), more personal data types and more checks of your own web pages.
+- Fixed: a crafted file with an unclosed string or comment no longer stalls the code check; a secret in PHP `define()` is found.
+- Fixed: Kubernetes settings written as `yes` or `on` are reported; CPAN findings are kept when another check cannot run, and need no OSV.dev; `uninstall --purge` keeps a linked data folder written with a trailing slash.
+- Fixed: the GitLab template no longer reports GitLab's own job token.
+- New: the CI templates work without a release by fetching one pinned commit; a GitHub Issues ticket template.
+- Fixed: the Docker audit no longer drops checks when a field is empty, CVSS 3 advisories get a level, card numbers followed by another number are found, and more missed flows in your own data-flow records are reported.
+- Fixed: `vorwatch install` keeps your own cron lines that mention `vorwatch check`.
+- Fixed: `uninstall` removes only the cron lines `vorwatch install` wrote. Other users' crontabs are never changed.
+- Fixed: `uninstall --purge` deletes only data folders Vorwatch made (marked `.vorwatch-data`). Folders from older versions are kept.
+- Fixed: privileged pods behind a byte-order mark or written as `yes` or `on` are reported.
+- Fixed: `VORWATCH_OFFLINE` accepts `1`, `yes` and `on`; a bad offline database record is refused at sync; a named Twilio key and a web token in JavaScript are listed by default; `reach` says unknown for a computed `require`.
+- Fixed: `uninstall --purge` keeps source checkouts, linked folders and other cron lines that only mention Vorwatch.
+- A check that did not run no longer reads as clean: `vorwatch ci` exits 3 when something was not read (`--allow-incomplete` passes it), and the report says "not checked" in place of zero.
+- Fixed: deleted secret files are found in git history, a request value sent straight back is reported, a failed rootkit scan is said and retried, and watching no critical files is a warning.
+- Fixed: masking of common secret names and token shapes now runs on every alert channel, including Slack, Telegram, webhooks, email and syslog. It works by pattern and can miss secrets. A failed send is tried again, shown by `vorwatch status`, and no longer mutes the urgent email.
+- Fixed: VS Code and the SARIF file no longer show an incomplete scan as clean; an upgrade keeps your baseline and does not alert on Vorwatch's own files.
+- Dashboard: long finding lists are paged and filtered; the report lists the top 50; sign-in refuses an unknown origin; a table cell cannot carry live HTML.
+- Fewer false alarms in the Go, PHP and Ruby "maybe" rules. A private key or written password in docs, example or test files is now LOW, so it no longer fails a HIGH gate; vendor key formats stay HIGH.
+- Fixed: setup no longer reports success when nothing is scheduled; a config or report folder you cannot use is said plainly.
+- Hostile repositories: code under the report folder, in tracked vendor folders, in UTF-16 or with a stray NUL byte is now read; a repository's git settings can no longer hide history or run a hook; skipped or partly read files are said. The GitHub template checks a side branch with the default branch's helpers and decisions.
+- Secrets: more token formats; fewer alerts on examples, placeholders and settings that only describe a secret; tokens in file names are hidden in reports.
+- Moved to the extra tier: a GitHub-owned action pinned only by tag; private keys, written passwords and URL passwords in test, example and documentation files (these now rank LOW); code findings under docs, examples, samples and demo folders. Folders named spec, testdata, fixtures and __mocks__ are no longer read by the web code rules.
+- New checks: XML readers left open to outside entities (Java, Kotlin, Scala; default tier). Extra tier: folder checks by text prefix, one-pass removal of `../`, archive extraction without a filter, archive entry names used as paths.
+- Fixed: SBOM no longer crashes on `renv.lock`, `cpanfile.snapshot` or `Podfile.lock`; `projects` no longer files other folders' findings under one project; `fleet export` creates the folder; `doctor` reads VORWATCH_CONFIG.
+- Server checks: port, account and critical file alerts are said once, not every 15 minutes; a firewall that is off and a weak sshd setting are no longer missed; one check runs at a time. Deep JSON, a very large change in git history and control codes in file names no longer crash a scan, hide later commits or erase output lines.
+- New: secrets inside one level of base64 and inside zip and tar files are found; `vorwatch libs --sbom FILE` checks a CycloneDX file; `*.deps.json`, `gems.locked`, cabal and stack lock files are read.
+- New, off by default: `vorwatch sbom --online` looks up missing licences at api.deps.dev, and the certificate log check also asks api.certspotter.com. The installer places the dashboard when a built one sits next to it.
+- Fixed: a tiny hostile tar or zip file can no longer stall or bloat the secrets scan; long blank runs in cabal and stack files are quick; a full disk keeps every state file.
+- Server checks: one new account is one alert; ports open to every address are reported on servers without ufw.
+- Fixed: `DB_PASS`/`PGPASS`-style values and Hugging Face and npm tokens are masked; a sample-looking user name no longer hides a real password in a URL; a large file that is only partly checked says so; code under `api`, `routes`, `pages` and `controllers` folders stays in the default tier.
+- Fixed: SARIF, reports, the evidence bundle, fleet exports and webhook messages no longer carry many forms of secrets in clear; remaining gaps are listed in the README.
+- `SPEC-ATTRIBUTION.txt` credits the CrossVul data (CC BY 4.0) behind the JavaScript call list, and is installed with it.
+- Server and cloud checks: a full disk is said, not read as a change; an empty cloud answer is not clean; `VORWATCH_DIR` wins over the config file; setuid programs under /home are walked once a day; sshd `Include` patterns are read under the right folder. `vorwatch ci` runs its helpers side by side.
+
+- Also: `vorwatch ticket-close`, `vorwatch userflow` (your own data-flow records), OpenVEX import and `renv.lock`, `Podfile.lock` and `cpanfile.snapshot` readers.
+- Opt-in commands: `vorwatch deep-secrets` (git history and image layers), `vorwatch reach` (which vulnerable packages your code imports) and `vorwatch gobin` (module versions inside Go programs).
+- A library scan that could not fetch the detail of some advisories now says how many.
+- Fixed: alert text could keep passwords written as `NAME=value`, and a token cut at the length limit could be sent. Crafted files could hide findings or stall a scan. Alerts over the ticket limit are no longer lost.
+- Fixed: four search expressions could take minutes on a crafted file. TLS connections now state TLS 1.2 as the lowest version.
+- Your own code rules can also say what a match must or must not be inside, what a metavariable must contain, and match statements with others in between (docs/RULES.md).
+- 106 more read-only cloud posture checks for AWS, Azure and Google Cloud. Tested against mock answers only, not tried on live accounts.
+- Package behaviour checks: installed JavaScript and Python package files are read, never run, for signs such as secrets sent to a collector address.
+- Dashboard sign-in through your own reverse proxy (off by default; loopback only; active team members only). Not tried with a real proxy.
+- A reusable pull request review workflow to copy, and a "Scan workspace" command and inline notes in the VS Code extension. The workflow has run on a real GitHub pull request; the extension has not been run inside VS Code.
+- Cross-file tracing also follows Python star re-exports, src/lib layouts, function aliases and request values returned by a JavaScript helper.
+- Your own checks, written as data (`vorwatch checks`, docs/CHECKS.md), `vorwatch doctor`, and a Checks page in the dashboard.
+- Hardening: a scanned repository cannot run programs through its git settings or send writes through links; a config file owned by another account is not run as root. `sudo vorwatch` on an install kept in your own folder now runs as you, and `install.sh` makes root the owner of the config, readable by your group.
+- The report starts with what is open now; alert counts are labelled as alerts logged. SSH password sign-in being enabled is reported. Debian and Ubuntu get an `apt-get install --only-upgrade` command to copy. The system package check now asks about every package and reads every page of answers. On Debian and Ubuntu it asks by source package, so libraries such as libssl3 are no longer missed.
+- New-user fixes: `vorwatch check --now` repeats the daily scans after a fix; the report lists world-writable files and open ports and ends with what to do next; `vorwatch fix` gives one command per package at the highest version needed, including where an advisory lists several fixed versions; the setup questions run the first baseline and cron as root; a first check fetches advisory details and end-of-life dates several at a time.
+- New, off by default: a signed webhook, Google Chat, Jira tickets and GitHub issues (`vorwatch-notify-more`); the live key check covers 13 more providers; untried CI files for Bitbucket, Azure Pipelines, Jenkins and CircleCI.
+- `vorwatch tracee`: optional alerts from the event log of Aqua Tracee, which you install and run yourself (see docs/TRACEE.md). Off by default, alert only.
+- Your own code rules: `vorwatch rules test|run`, and `VORWATCH_CUSTOM_RULES` adds them to the application scan (see docs/RULES.md).
+- More Kubernetes checks: privilege escalation, seccomp, volume types, probe hosts, Secrets in environment variables, wider RBAC, namespaces with no Pod Security Standard.
+- `vorwatch ci --ignore-unfixed`: a library problem with no fixed version is reported but does not fail the job.
+- A known malicious Trivy (0.69.4 to 0.69.6) is not used for scanning. Asking its version still runs it once.
+- Projects with no lockfile: exact versions are now read from `requirements-*.txt`, `setup.py`, `setup.cfg`, `package.json`, Gradle scripts and version catalogs, and Python eggs. Ranges and missing versions are listed as not checked. Nothing is run or looked up.
+- More lockfiles: Bun, Dart, Elixir, Swift, sbt, Julia, `pylock.toml`. Conan packages are listed and reported as not checked (no advisory source).
+- `vorwatch sbom`: SPDX 2.3 output, saved images (`--image`), system packages, dependency links, hashes, SPDX licence ids and more licence sources.
+- `vorwatch image`: Wolfi and Chainguard, and images that have only an Alpine or Debian version file.
+- An installed Trivy adds to `libs`, `image` and `sbom`: results are de-duplicated and marked as found by Trivy.
+- Fixed: `sudo vorwatch cloud on NAME` could leave the switch file unreadable to your own user and cron, which blocked every outside call. It is now always readable (switches only, no secrets), and `install.sh` repairs an existing one.
+- A page load chosen by an AI tool in a stdio-only server is now medium, not high: visitors cannot send it.
+- `vorwatch report --json` now includes the posture counts.
+- An unreadable image layer is refused cleanly on Python 3.14.
+- Stopping an application scan no longer leaves worker processes behind.
+- Fixed an endless loop on some C headers, and one slow file can no longer push a scan past its time limit.
+
+One release after 0.16.0. It holds the work that was numbered 0.17.0 to 0.19.0 and the five "next" sets. Alert only.
+
+### Added
+
+- Second secret pass: more token formats, typed declarations, fallback values, registry and sign-in files.
+- New, off by default: `vorwatch keycheck` asks a key's own provider whether it still works.
+- Second secret pass: also looks for Docker config `auth` values, one-time password seeds in `otpauth://` addresses, `ApiKey` authorization headers, and names with `passphrase` or `_PASS`. These are guesses, in the extra tier. On one half of the CredData repositories (used for development) they added 46 true and 1 false finding, a very small gain.
+- `vorwatch ai-scan FOLDER`: your own model reviews your code. Off until `cloud on ai-code` (another machine also `ai-code-remote`), and nothing is sent without `--send`. It shows the files and a cost estimate first, removes comments and recognised secrets (for a model on another machine, all longer strings; both prices are required there), limits files and spend, and does not resend unchanged files. Results are a separate tier that raises no alerts. In our test with `deepseek-v4.1-flash` a whole-file review found much more than the rules and also raised several times more alerts, many still there after the fix. That test used public code the model may have seen in training. A local model was not tested.
+- The application scan is much faster. It keeps results per file and reads only changed files again, uses more than one processor, and runs at low priority. The default time limit is 300 seconds.
+- Unpacked Node.js and Go runtimes are no longer read as your code. The report says which folders were not read.
+- Dockerfile findings point at the instruction, not the comment above it. Better reading of pip settings, unquoted firewall ports and account-wide IAM permissions.
+- JavaScript and TypeScript: request input is followed through express, koa, Nest, Next, Lambda and browser code (`vorwatch-jsflow`). Findings where input is only a function's parameter are in the extra tier.
+- JavaScript and TypeScript also report shell commands built from a function argument, and writes along a path of keys that can reach `Object.prototype`. Recursive merges of keys are in the extra tier: they were as common in fixed code as in vulnerable code.
+- `vorwatch engines`: lists Trivy, Hadolint, Checkov, Gitleaks, Semgrep and Opengrep. Those you installed add their results, each naming the engine and rule. It ships none of them, and installs one only when you run `vorwatch engines install` (pinned versions and checksums, asks first).
+- Terraform checks follow variables, tfvars, locals and local modules, and cover more AWS, Azure and Google Cloud resources. Kubernetes checks cover more Pod Security Standards and RBAC settings.
+- More Terraform and Dockerfile rules. Some are in the extra tier, listed with `--extra-tier` like lower-precision code results.
+- Code results have two tiers. Lower-precision ones move to an extra tier: always counted, shown with `--extra-tier`.
+
+- `vorwatch quantum`: post-quantum key exchange on your SSH server and local https sites, certificate types and expiry. Read only, information only.
+- Posture checks, a record of every outside call, offline mode, SBOM and SARIF (earlier unreleased work).
+- `vorwatch triage false-alarm`: mark a false alarm and, only with `--report FILE`, write a redacted report to send yourself. Nothing is sent.
+- `benchmarks/exposure/`: a small synthetic benchmark of exposure ranking.
+- `vorwatch triage`: one ranked list, with known-exploited (KEV) and optional EPSS ranking.
+- `vorwatch iam`, `k8s`, `runtime`, `image`, `verify`, `inventory`, `onboard`, `ci`, `fleet export|view`.
+- Code rules for 13 more languages, and cross-file following of request input (Python; JavaScript in part). Coverage for JavaScript, TypeScript, Go, PHP and Ruby is **basic**: expect missed problems. None of the benchmarks measures these languages.
+- Ruby: fewer false SQL alerts. `find(params[:id])`, hash forms of `find_by!` and `where.not` are no longer reported; text built into a query still is.
+- C, C++ and C# are followed through functions and files (`vorwatch-cflow`, `vorwatch-csflow`), as Java is. Fixed: a Java finding from the value follower could stop the code check (severity spelling).
+- `vorwatch data` (personal data in files), `export`, `notify` (Slack, Telegram, webhook, syslog).
+- `vorwatch cloud`: Hetzner, DigitalOcean, AWS, Azure, GCP and DKIM checks.
+- CI templates and an editor view (`vscode/`).
+- Dashboard: team sign-in with viewer, operator and admin roles (off by default), a Servers page for fleet reports, and setting a finding aside.
+- Container images: Debian, Ubuntu, Alpine and RPM packages. Fedora and Amazon Linux advisories are off until `vorwatch cloud on rpm-advisories`. On Fedora, Amazon Linux and SUSE hosts, pending security updates are read from the local dnf, yum or zypper cache.
+- Libraries: `pom.xml`, `Directory.Packages.props`, .NET project files and `pyproject.toml` are now read.
+- Maven: versions now also come from BOM imports, project modules and the Maven and Gradle caches. `vorwatch cloud on maven-central` (off by default) fetches missing parent and BOM files.
+
+- CI: `vorwatch ci` can scan only changed files, report only problems not in a baseline, post a pull or merge request summary (`--comment`, off unless given, your token, recorded in the ledger), write an SBOM and VEX file, install a secrets pre-commit hook and set up the CI job in one line. Fixed: a private key spread over lines was missed by the repository secrets scan.
+
+- `vorwatch confirm` (opt-in, loopback, HEAD/GET), `opinion` (patch to a file, never applied), `evidence`, `import-strix`, and a coding-agent skill for reading findings. Idea credited to Strix (Apache-2.0).
+
+- `vorwatch-mcp`: a read-only MCP server for your findings, coverage, history and evidence report, locally or over SSH (`docs/MCP.md`).
+
+- App check, alert only and read only:
+  - A file root runs, or a folder in root's PATH, that another account can change. MEDIUM when that account already has sudo, else HIGH.
+  - Environment, `.npmrc`, `.netrc`, `.pgpass` and `.git-credentials` files with secrets that every account can read.
+  - Private-looking notes tracked in the git repository behind a web folder, including ones deleted on disk. Git is not run.
+  - Submodule git configs are checked for credentials.
+  - Request history now gives the date of the last successful download. No client addresses.
+- Fewer false alerts: a plain user name (or one with an empty password) in a git URL is not a credential; missing values in code that nothing runs or serves are in the extra tier; the "more findings not listed" line stays in the tier it counts.
+
+- Secrets: the second pass now scores name and value pairs locally (weights fitted on half of Samsung CredData). `vorwatch ci` now runs the second pass and lists its confident results (LOW in test folders). Measured figures are in the README.
+- `vorwatch posture` and the daily check also run a second secret pass (`vorwatch-secrets2`) and image, download and release integrity checks (`vorwatch-artifactscan`). Fixed token formats are reported as usual; name-and-value guesses, weaker formats and test folders are in the extra tier. Neither was measured for precision on real projects.
+- `vorwatch cloud api aws|azure|gcp|hetzner|digitalocean`: the account checks over the provider's API, no vendor tool. Off until switched on. AWS and Azure have connected live, with most rules untested on real resources; Google Cloud connects; Hetzner and DigitalOcean are not tried.
+- `vorwatch image` also reads OCI layout tars. Tried on test files only.
+- `vorwatch pr-comment`: comment text from a SARIF file. It prints; it posts nothing.
+
+- Secrets in schedules, service units and logs that every account can read.
+- Files that root's scripts load (`source`, `.`, unit `EnvironmentFile`) that another account can change.
+- Terraform: remote modules already downloaded by `terraform init` are followed; unpinned remote modules are listed with `--extra-tier`.
+- Fixed: large results were sometimes reported as "did not finish", or errors missed (shell pipe under `pipefail`).
+- Fixed: the second secret pass is much faster and no longer lists public analytics beacon tokens.
+- Fixed: many new application-scan notes raise one summary alert. The pull request comment template writes the comment when problems are found.
+
+### Projects and attack paths
+
+- `vorwatch projects`: results, grade and merge gate for each project folder, monorepos included. `vorwatch check` saves them with a trend point; `vorwatch ci` prints one line per project.
+- `vorwatch schedule add NAME --project FOLDER`: the scheduled report for one project, with its trend.
+- Dashboard: Projects page (grade, gate, trend) and Attack paths page (internet, port, service, weakness). A link no scan showed is drawn dashed as "not known".
+
+### Changed where the sets overlapped
+
+- One triage tool. One record of judgements: `decisions.json` (`vorwatch triage ignore|decide|import-vex`). The text ignore file is gone; CI reads `vorwatch-decisions.json` from the repository.
+- Set-aside findings no longer alert.
+- One cloud helper and one set of switches. Every new outside service is off until switched on, including `k8s live` and EPSS.
+- Offline mode counts when set only in `vorwatch.conf`, and also blocks direct library and end-of-life lookups, `probe` and SSH `fleet`.
+- Cross-file analysis has a time and memory limit (20 s inside the app scan, 8 MB of source) and says what it skipped.
+- Fixed: a typed TypeScript assignment from the request was not followed into `exec`.
+
+### Measured
+
+Held-out halves, default / with `--extra-tier`: OWASP BenchmarkPython 78.8 / 85.9; OWASP BenchmarkJava 87.5 / 87.5; NIST Juliet Java 79.7 / 89.0; NIST Juliet C/C++ 62.9 / 80.8; NIST Juliet C# 76.4 / 91.3. **Vorwatch's rules were tuned on all five of these benchmarks.** The held-out half shares code templates with the development half, so these are not independent results or detection rates for your code. Details and losses: `docs/BENCHMARKS.md`.
+
+### Tested (2026-12-23)
+
+- All Python tests on Windows (Python 3.10) and Ubuntu 24.04 in WSL (Python 3.12, from a Linux folder).
+- Rust tests on Windows: 37 passed.
+- Server sandbox (aarch64): 56 checks passed, including upgrade from 0.16.0 and rollback; the live install and cron were unchanged. 0.16.0 was never committed to this repository, so that upgrade cannot be repeated from git.
+- WSL end to end with a packed install in a temporary folder, offline: check, triage, ignore, report, onboard, ci. No outside call was recorded.
+- Cross-file pass on the system Python libraries, 20 s limit: about 305 MB peak memory, most files skipped and reported.
+
+- Fixed: `baseline` and `check` no longer wait at a hidden `sudo` password prompt.
+- Coverage notes raise one summary alert; the detail is in the report and in Coverage. Large data JSON is not config-checked, and large login records are read in full.
+- The first posture check after an upgrade raises one summary line. Files put in place by `install.sh` are not reported as tampering while they match its record.
+- Vorwatch no longer reports its own processes as running from a temporary folder.
+
+### Not verified
+
+- Installed on one server (aarch64), where it runs from cron. A sandbox run on that server covered the checks, upgrade from 0.16.0 (not in git history) and rollback; `install.sh` and cron were also run in WSL (`tests/linux-e2e.sh`). New-user runs were also made in Ubuntu 24.04 and Debian 12 containers (x86_64). `vorwatch engines install` has not been run on it.
+- AWS and Azure have connected live, with most rules untested on real resources; Google Cloud connects; Hetzner and DigitalOcean are not tried. No real call to Slack, Telegram, EPSS or OSV was made by hand. Kubernetes ran on a local kind cluster only. No real GitLab or GitHub runner, or VS Code.
+- Container images: the only real one tried was one public Docker Hub image, by registry pull. OCI tars were tried on test files only, registry sign-in on mocks, signature checks with cosign 3.1.7 on Windows against public signed images and release files.
+- TLS and local-socket syslog.
+- Ranking scores and confidence are judgements, not measured rates.
+- The data check and the Hetzner, DigitalOcean and DKIM checks run only when you call them.
+
+- Evidence report in text, Markdown and a printable HTML document (CLI and dashboard Reports page): plain-language summary, top actions, findings, not checked, fixes and accepted risks.
+- The weekly email digest now carries that report (HTML, text part, Markdown attached); same switches and outbound record.
+- `vorwatch schedule`: daily, weekly, monthly, quarterly or cron schedules with per-recipient content and format, filters, quiet hours and email, Slack, Telegram, webhook or folder delivery. Run by `vorwatch check`.
+
+### Fixed after first-time-user testing
+
+- `vorwatch-check` and `vorwatch-exporter` find the data folder the installer sets up, instead of assuming `/var/lib/vorwatch`.
+- `vorwatch-check`, `vorwatch-exporter` and `vorwatch-notify-chat` no longer fail on text the terminal cannot show.
+- The node version check no longer starts a PM2 daemon where none was running.
+- `--help` only prints help. Unknown commands and options do nothing and exit 2.
+- A lookup that failed, was switched off or never ran is listed as not checked, never as clean; failures exit nonzero.
+- A pull request is scanned with the base branch's helpers, decisions file and baseline.
+- SBOM and posture checks search your configured folders. `vorwatch app` results reach triage, evidence and MCP.
+- `vorwatch taint` reports inline request handlers. `install.sh --defaults` asks nothing.
+- Text from files, advisories and models no longer stops a command when the terminal, pipe or locale cannot show a character or a file name is not UTF-8 (`tests/test_output.py`).
+
+### Known
+
+- Going back to 0.16.0 brings back its habit of starting a PM2 daemon where none was running.
+
+### Line notes and active site checks
+
+- `vorwatch ci --annotate` adds notes on added lines of a pull or merge request, beside the summary. Off unless given. Posted from a PC to a private test repository; not tried inside GitHub Actions or on GitLab.
+- `VORWATCH_PROBE_ACTIVE=true` adds GET-only open redirect, CORS, echo and debug-page checks for your listed loopback sites. Off unless set.
+
 ## [0.15.1] - 2026-12-21
 
 ### Added
@@ -91,9 +325,7 @@ All new checks report only. The first run records what is there; later changes a
   (e.g. your own) doesn't crowd out real signal in the report.
 
 ### Fixed
-- README example output used a sample IP sharing the real site owner's
-  `/24` subnet, differing only in the last octet — replaced with a fully
-  unrelated fictional address.
+- README example output now uses a fictional IP address.
 
 ## [0.10.2] - 2026-09-13
 
@@ -163,8 +395,8 @@ All new checks report only. The first run records what is there; later changes a
 - **Shell history tampering detection** — flags `.bash_history`/
   `.zsh_history` symlinked to `/dev/null` or truncated to 0 bytes.
 - **fail2ban bridge** — SSRF, high-value-secret, and adaptive-scan hits
-  now write to `/var/log/vorwatch-actionable.log`, picked up by a
-  dedicated `vorwatch-actionable` jail for automatic banning.
+  now write to `/var/log/vorwatch-actionable.log`, which your own fail2ban
+  jail can read. Vorwatch does not ban anything.
 - **CrowdSec blocklist integration** (optional, off by default) — merges
   a CrowdSec Service API blocklist into the same IP-reputation check as
   the existing firehol list via `VORWATCH_CROWDSEC_API_KEY` /
@@ -180,8 +412,7 @@ All new checks report only. The first run records what is there; later changes a
   — still pure coreutils/awk/grep, consistent with the project's
   dependency-free design goal.
 - Design informed by Anthropic's September 2026 Threat Intelligence
-  Report (GTG-50014, GTG-50020, GTG-50021, GTG-20006, GTG-10007) and
-  live findings on this project's own production VPS.
+  Report (GTG-50014, GTG-50020, GTG-50021, GTG-20006, GTG-10007).
 
 ## [0.9.1] and earlier
 - See git history — no changelog was kept prior to 0.10.0.

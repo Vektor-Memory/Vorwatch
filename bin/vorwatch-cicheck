@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""vorwatch-cicheck: GitHub Actions workflows and files tracked by git, in repositories on this server.
+
+Read only. git is never run (a hostile repository could make it run commands); the index file is read directly.
+"""
+import struct
+import importlib.machinery
+import importlib.util
+import os
+import re
+import sys
+
+sys.dont_write_bytecode = True
+_p = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-pcommon")
+_l = importlib.machinery.SourceFileLoader("vwp", _p)
+vwp = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwp", _l))
+_l.exec_module(vwp)
+
+R = {
+    "pin-3p": ("MEDIUM", "a third-party action is not pinned to a commit", "its owner can change what your pipeline runs", "use the full 40 character commit id"),
+    "pin-1p": ("LOW", "a GitHub action is pinned to a tag, not a commit", "tags can be moved", "pin the commit id"),
+    "prt-head": ("HIGH", "pull_request_target checks out the pull request code", "a stranger's pull request can run with your secrets", "use pull_request, or do not check out the head"),
+    "prt": ("LOW", "the workflow uses pull_request_target", "it runs with secrets for outside pull requests", "use pull_request unless secrets are required"),
+    "writeall": ("MEDIUM", "the workflow token can write everything", "a bad step can change code and releases", "list only the permissions needed"),
+    "noperm": ("LOW", "the workflow does not limit its token", "it may get write access by default", "add permissions: contents: read"),
+    "inject": ("HIGH", "text from outside is pasted into a shell command", "a crafted title or branch name runs commands", "pass it through env: and quote the variable"),
+    "selfhost": ("MEDIUM", "pull requests run on a self-hosted runner", "outside code can stay on your server", "use hosted runners for pull requests"),
+    "pipe": ("LOW", "a downloaded script is piped into a shell", "whoever controls the download controls the pipeline", "download, verify, then run"),
+    "trivy-tag": ("HIGH", "a trivy-action tag that was hijacked on 2026-03-19 (GHSA-69fq-xp46-6x23)", "runs from 19-20 March 2026 may have sent your secrets to an attacker",
+                  "pin trivy-action 0.35.0 or later by commit id; if it ran then, rotate every secret the job could read"),
+    "trivy-bad": ("HIGH", "a malicious Trivy release is named (0.69.4, 0.69.5 or 0.69.6, GHSA-69fq-xp46-6x23)", "those builds stole credentials",
+                  "use a current release pinned by digest; if it ever ran, rotate every secret it could read"),
+    "env": ("HIGH", "an environment file is committed", "everyone with the repository has its secrets", "git rm --cached it, add it to .gitignore, rotate the values"),
+    "key": ("HIGH", "a private key is committed", "everyone with the repository can use it", "remove it from history and replace the key"),
+}
+# only the old bare tags: the restored ones start with v, and 0.35.0 was never touched
+HIJACKED = re.compile(r"\baquasecurity/trivy-action@0\.(?:[0-9]|[12][0-9]|3[0-4])\.\d+(?![\w.-])")
+BAD_IMAGE = re.compile(r"\baqua(?:sec|security)/trivy:0\.69\.[456](?![\w.])")
+BAD_VERSION = re.compile(r"(?m)^[ \t]*(?:trivy-)?version:[ \t]*[\"']?v?0\.69\.[456](?![\w.])")
+TAINT = re.compile(r"\$\{\{\s*(?:github\.head_ref|github\.event\.(?:issue|pull_request|comment|review|discussion|head_commit|commits)"
+                   r"[\w.\[\]*]*\.(?:title|body|ref|label|message|email|name))\b")
+
+
+def run_blocks(text):
+    """(line number, text) of each run: value, including the indented lines of a block"""
+    lines = text.split("\n")
+    for i, line in enumerate(lines):
+        m = re.match(r"^(\s*(?:-\s+)?)(?:run|script):\s*(.*)$", line)
+        if not m:
+            continue
+        body = [m.group(2)]
+        for more in lines[i + 1:]:
+            if more.strip() and len(more) - len(more.lstrip()) <= len(m.group(1)):
+                break
+            body.append(more)
+        yield i + 1, "\n".join(body)
+
+
+def yaml_reader(cache=[]):
+    """the YAML reader of vorwatch-k8s, loaded on first use"""
+    if not cache:
+        path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-k8s")
+        loader = importlib.machinery.SourceFileLoader("vwk8syaml", path)
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwk8syaml", loader))
+        loader.exec_module(module)
+        cache.append(module)
+    return cache[0]
+
+
+def parsed(text):
+    """(uses, run blocks, permissions, self-hosted) from the YAML, or None when it cannot be read"""
+    reader = yaml_reader()
+    try:
+        docs = reader.yaml_docs(text)
+    except (ValueError, RecursionError):
+        return None
+    uses, runs, permissions, hosted = [], [], [], False
+    for node in (n for doc in docs for n in reader.walk(doc) if isinstance(n, dict)):
+        for k, v in node.items():
+            line = node.line.get(k, 1)
+            if k == "uses" and isinstance(v, str) and v.split():
+                uses.append((v.split()[0], line))
+            elif k in ("run", "script") and isinstance(v, str):
+                runs.append((line, v))
+            elif k == "permissions":
+                permissions.append(v)
+            elif k == "runs-on":
+                hosted = hosted or "self-hosted" in str(v)[:2000]
+    return sorted(uses, key=lambda u: u[1]), sorted(runs), permissions, hosted
+
+
+def by_lines(text):
+    """the same four things from a line search, for a workflow that is not readable YAML"""
+    uses = [(m.group(1), vwp.line_of(text, m.start(1)))
+            for m in re.finditer(r"(?m)^[ \t]*(?:-\s+)?uses:\s*[\"']?([^\s\"'#]+)", text)]
+    permissions = ["write-all"] * bool(re.search(r"(?m)^[ \t]*permissions:\s*write-all", text))
+    if not permissions and re.search(r"(?m)^[ \t]*permissions:", text):
+        permissions = [None]
+    return uses, list(run_blocks(text)), permissions, bool(re.search(r"(?m)^[ \t]*runs-on:.*self-hosted", text))
+
+
+def workflow(text, unread=None):
+    text = re.sub(r"(?m)^[ \t]*#.*$", "", text)
+    tree = parsed(text)
+    if tree is None and unread is not None:
+        unread.append(True)
+    uses, runs, permissions, hosted = tree or by_lines(text)
+    for ref, line in uses:
+        if ref.startswith("./") or "@" not in ref:
+            continue
+        name, _, at = ref.rpartition("@")
+        if not (re.match(r"[0-9a-f]{40}$", at) or at.startswith("sha256:")):
+            yield "pin-1p" if name.startswith(("actions/", "github/")) else "pin-3p", line
+    for m in HIJACKED.finditer(text):
+        yield "trivy-tag", vwp.line_of(text, m.start())
+    bad = list(BAD_IMAGE.finditer(text))
+    if re.search(r"\baquasecurity/(?:trivy-action|setup-trivy)@", text):
+        bad += BAD_VERSION.finditer(text)
+    for m in bad:
+        yield "trivy-bad", vwp.line_of(text, m.end())
+    prt = re.search(r"(?m)^(?![ \t]*if:).*\bpull_request_target\b", text)
+    if prt:
+        head = re.search(r"(?m)^[ \t]*ref:.*(?:pull_request\.head|head_ref|refs/pull/)", text)
+        yield ("prt-head", vwp.line_of(text, head.start())) if head else ("prt", vwp.line_of(text, prt.start()))
+    if "write-all" in [p for p in permissions if isinstance(p, str)]:
+        yield "writeall", 1
+    elif not permissions:
+        yield "noperm", 1
+    for line, body in runs:
+        if TAINT.search(body):
+            yield "inject", line
+        if re.search(r"\b(?:curl|wget)\b[^\n|;&]*\|\s*(?:sudo\s+)?(?:ba)?sh\b", body):
+            yield "pipe", line
+    if hosted and re.search(r"\bpull_request(?:_target)?\b", text):
+        yield "selfhost", 1
+
+
+def git_index(data):
+    """tracked file names from a version 2 or 3 index"""
+    if data[:4] != b"DIRC":
+        raise ValueError("not a git index")
+    version, count = struct.unpack(">II", data[4:12])
+    if version not in (2, 3):
+        raise ValueError("index version %d is not supported" % version)
+    pos, names = 12, []
+    for _ in range(count):
+        flags = struct.unpack(">H", data[pos + 60:pos + 62])[0]
+        start = pos + 62 + (2 if version == 3 and flags & 0x4000 else 0)
+        end = data.index(b"\0", start)
+        names.append(data[start:end].decode("utf-8", "replace"))
+        pos += (end - pos + 8) // 8 * 8
+    return names
+
+
+def tracked(run, repo):
+    index = os.path.join(repo, ".git", "index")
+    if not os.path.isfile(index):
+        return
+    try:
+        if os.path.getsize(index) > 20 * 1024 * 1024:
+            raise ValueError("index larger than 20 MB")
+        with open(index, "rb") as f:
+            names = git_index(f.read())
+    except (OSError, ValueError, struct.error) as e:
+        run.err("git", "tracked files of %s could not be listed (%s)" % (repo, e))
+        return
+    for name in names:
+        base = name.rsplit("/", 1)[-1].lower()
+        key = None
+        if re.match(r"\.env(\.(local|production|prod|staging|dev|development))?$", base):
+            key = "env"
+        elif re.match(r"id_(rsa|ed25519|ecdsa|dsa)$", base) or base.endswith((".pem", ".key")):
+            if not re.search(r"(^|/)(test|tests|fixtures|testdata|examples?)/", name):
+                if "PRIVATE KEY-----" in (run.read(os.path.join(repo, name), "git") or ""):
+                    key = "key"
+        if key:
+            sev, what, why, fix = R[key]
+            run.find("git", sev, os.path.join(repo, name), what, why, fix)
+
+
+def scan(run):
+    repos = flows = 0
+    for root in run.roots("ci"):
+        for d, dirs, _ in run.walk(root, "ci"):
+            if ".git" in dirs:
+                repos += 1
+                tracked(run, d)
+            folder = os.path.join(d, ".github", "workflows")
+            if not os.path.isdir(folder):
+                continue
+            try:
+                names = sorted(os.listdir(folder))
+            except OSError:
+                run.err("ci", "%s could not be read" % folder)
+                continue
+            for f in names:
+                text = run.read(os.path.join(folder, f), "ci") if f.endswith((".yml", ".yaml")) else None
+                if text is None:
+                    continue
+                flows += 1
+                said, unread = set(), []
+                found = list(workflow(text, unread))
+                if unread:
+                    run.err("ci", "%s was not fully checked: it could not be read as YAML" % os.path.join(folder, f))
+                for key, line in found:
+                    if key == "pin-1p":   # one line per file is enough for tagged first-party actions
+                        if key in said:
+                            continue
+                        said.add(key)
+                    sev, what, why, fix = R[key]
+                    # a GitHub-owned action at a tag is trusted as much as the runner itself: kept, extra tier
+                    run.find("ci", sev, "%s:%d" % (os.path.join(folder, f), line), what, why, fix,
+                             "extra tier (lower precision)" if key == "pin-1p" else "")
+    run.stats.append("%d repository(ies), %d workflow(s)" % (repos, flows))
+
+
+def self_test():
+    head = "on: pull_request_target\npermissions: {}\n"
+    cases = [("pin-3p", "  - uses: a/b@v1\n", "  - uses: a/b@" + "0" * 40 + "\n"),
+             ("prt-head", head + "      ref: ${{ github.event.pull_request.head.sha }}\n", head),
+             ("inject", "  - run: |\n      echo ${{ github.event.issue.title }}\n", "  - run: echo ${{ github.sha }}\n")]
+    for key, bad, good in cases:
+        if key not in [k for k, _ in workflow(bad)]:
+            return "a planted workflow problem was missed (%s)" % key
+        if key in [k for k, _ in workflow(good)]:
+            return "a clean workflow example was flagged (%s)" % key
+    entry = b"\0" * 60 + struct.pack(">H", 4) + b".env"
+    entry += b"\0" * (8 - len(entry) % 8)
+    if git_index(b"DIRC" + struct.pack(">II", 2, 1) + entry) != [".env"]:
+        return "the git index reader did not read its sample"
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # file, advisory and model text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    vwp.main("ci", self_test, scan)

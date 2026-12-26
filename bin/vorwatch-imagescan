@@ -1,0 +1,1222 @@
+#!/usr/bin/env python3
+"""vorwatch-imagescan: scan a container image saved with `docker save image -o image.tar`.
+
+  vorwatch-imagescan IMAGE.tar [--list] [--dockerfile PATH]
+
+Layers are read as streams; the image is not unpacked and nothing from it is run. Docker is not needed here.
+(Lockfiles and RPM databases only are copied to a private temporary folder to be read.)
+System packages: Debian/Ubuntu (dpkg), Alpine (apk), RPM (sqlite, ndb and Berkeley DB databases).
+Fedora and Amazon Linux advisories come from their repositories' updateinfo, off by default: vorwatch-cloud on rpm-advisories.
+CentOS system packages are not checked.
+Language packages: lockfiles, installed npm, Python, Ruby and PHP packages, JARs, Go binaries, .NET deps.json.
+zstd layers need the zstd tool (PATH, or VORWATCH_ZSTD).
+--list prints the packages and makes no outside call. Otherwise package names and versions go to api.osv.dev,
+under the same switches as vorwatch-libscan (os-cve, library-cve, offline) and are recorded.
+--dockerfile says which instruction (or the base image) brought each package in.
+FIND lines match vorwatch-libscan. ADVICE: the version that clears the listed fixes. LINK: where a package came from.
+"""
+import bz2
+import contextlib
+import gzip
+import hashlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import lzma
+import os
+import posixpath
+import re
+import shutil
+import sqlite3
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.parse
+import zipfile
+from xml.etree import ElementTree
+
+sys.dont_write_bytecode = True
+_l = importlib.machinery.SourceFileLoader("nx", os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-nxcommon"))
+nx = importlib.util.module_from_spec(importlib.util.spec_from_loader("nx", _l))
+_l.exec_module(nx)
+cloud = nx.cloud
+libscan = nx.load("vorwatch-libscan")
+
+MAX_FILE = 32 * 1024 * 1024
+MAX_DB = 512 * 1024 * 1024        # RPM databases and JARs
+MAX_BINARY = 1024 * 1024 * 1024
+MAX_KEPT = 2048 * 1024 * 1024     # total bytes parsed; the bytes themselves are not kept
+MAX_MEMBERS = 2000000
+SQL_SECONDS = 20
+MAX_LAYER = 16 * 1024 * 1024 * 1024
+RPM_NAMES = ("Packages", "Packages.db", "rpmdb.sqlite", "rpmdb.sqlite-wal")
+ARCHIVES = (".jar", ".war", ".ear")
+ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+GO_MAGIC = b"\xff Go buildinf:"
+RPM_FAMILY = ("Rocky", "AlmaLinux", "Red Hat", "openSUSE", "SUSE", "openEuler", "Mageia", "Fedora", "Amazon Linux")
+REPO_FAMILY = ("Fedora:", "Amazon Linux:")   # advisories from the distribution's own repository, not OSV
+SLE_MODULES = ("Basesystem", "Server Applications", "Web and Scripting", "Containers", "Development Tools", "Python 3",
+               "Legacy", "Public Cloud", "Desktop Applications", "Package Hub")
+
+
+def wanted(path):
+    base = posixpath.basename(path)
+    folder = posixpath.dirname(path)
+    return (path in ("etc/os-release", "usr/lib/os-release", "var/lib/dpkg/status", "lib/apk/db/installed",
+                     "usr/lib/apk/db/installed", "etc/alpine-release", "etc/debian_version")
+            or base == "copyright" and re.match(r"^usr/share/doc/[^/]+/copyright$", path) is not None
+            or path.startswith("var/lib/dpkg/status.d/") and not base.endswith(".md5sums")
+            or path.startswith(("var/lib/rpm/", "usr/lib/sysimage/rpm/")) and base in RPM_NAMES
+            or base in libscan.LOCKNAMES and "node_modules/" not in path
+            or base == "package.json" and re.search(r"(^|/)node_modules/(@[^/]+/)?[^/]+/package\.json$", path) is not None
+            or base == "METADATA" and folder.endswith(".dist-info")
+            or base == "PKG-INFO" and folder.endswith(".egg-info") or base.endswith(".egg-info")
+            or base.endswith(".gemspec") and re.search(r"(^|/)specifications(/default)?$", folder) is not None
+            or base == "installed.json" and folder.endswith("vendor/composer")
+            or base.endswith(".deps.json")
+            or base.lower().endswith(ARCHIVES))
+
+
+def norm(name):
+    return posixpath.normpath("/" + name).lstrip("/")
+
+
+# ---------------------------------------------------------------- RPM databases
+LICENCES = {}     # {(ecosystem or "OS", name): licence} as the image states it
+SOURCE_OF = {}    # installed system package -> the source package it is listed under
+
+
+def licence(eco, name, value):
+    if isinstance(value, dict):
+        value = value.get("type")
+    if isinstance(value, list):
+        value = " OR ".join(str(v.get("type") if isinstance(v, dict) else v) for v in value)
+    if isinstance(name, str) and isinstance(value, str) and value.strip() and value.strip() != "UNKNOWN":
+        LICENCES.setdefault((eco, name), nx.vwp.clean(value).strip()[:100])
+
+
+def rpm_header(blob):
+    """(name, epoch:version-release, source name) of one stored RPM header"""
+    count, _size = struct.unpack_from(">II", blob, 0)
+    start = 8 + 16 * count
+    if count > 100000 or start > len(blob):
+        raise ValueError("bad header")
+    tags = {}
+    for i in range(count):
+        tag, kind, offset, _n = struct.unpack_from(">IIII", blob, 8 + 16 * i)
+        if tag in (1000, 1001, 1002, 1014, 1044) and kind == 6:
+            at = start + offset
+            tags[tag] = blob[at:blob.index(b"\0", at)].decode("utf-8", "replace")
+        elif tag == 1003 and kind == 4:
+            tags[tag] = struct.unpack_from(">I", blob, start + offset)[0]
+    name, version, rel = tags.get(1000), tags.get(1001), tags.get(1002)
+    if not name or name == "gpg-pubkey":
+        return name, "", ""
+    if not (version and rel):
+        raise ValueError("header without a version")
+    full = "%s-%s" % (version, rel)
+    if tags.get(1003):
+        full = "%d:%s" % (tags[1003], full)
+    source = tags.get(1044, "")
+    source = source[:-8].rsplit("-", 2)[0] if source.endswith(".src.rpm") else ""
+    licence("OS", source or name, tags.get(1014))
+    return name, full, source
+
+
+def rpm_sqlite(data, wal):
+    with tempfile.TemporaryDirectory() as tmp:
+        target = os.path.join(tmp, "rpmdb.sqlite")
+        for suffix, content in (("", data), ("-wal", wal)):
+            if content:
+                with open(target + suffix, "wb") as f:
+                    f.write(content)
+        db = sqlite3.connect(target)
+        try:
+            # the database is attacker made: a view or computed column named Packages could run for ever
+            deadline = time.monotonic() + SQL_SECONDS
+            db.set_progress_handler(lambda: time.monotonic() > deadline, 10000)
+            kind = db.execute("SELECT type, sql FROM sqlite_master WHERE name = 'Packages' COLLATE NOCASE").fetchall()
+            if len(kind) != 1 or kind[0][0] != "table" or "VIRTUAL" in kind[0][1].upper() \
+                    or re.search(r"(?i)\b(AS|GENERATED)\b", kind[0][1]):
+                raise ValueError("Packages is not a plain table")
+            for (blob,) in db.execute("SELECT CASE WHEN length(blob) <= ? THEN blob END FROM Packages", (MAX_FILE,)):
+                yield bytes(blob) if isinstance(blob, bytes) else b""
+        finally:
+            db.close()
+
+
+def rpm_ndb(data):
+    magic, _version, _generation, pages = struct.unpack_from("<4sIII", data, 0)
+    if magic != b"RpmP" or not 0 < pages <= 2048:
+        raise ValueError("not an ndb database")
+    for at in range(32, min(pages * 4096, len(data)) - 15, 16):
+        magic, index, block, _blocks = struct.unpack_from("<4sIII", data, at)
+        if magic != b"Slot":
+            raise ValueError("bad ndb slot")
+        if not index:
+            continue
+        magic, owner, _generation, length = struct.unpack_from("<4sIII", data, block * 16)
+        if magic != b"BlbS" or owner != index or block * 16 + 16 + length > len(data):
+            raise ValueError("bad ndb blob")
+        yield data[block * 16 + 16:block * 16 + 16 + length]
+
+
+def rpm_bdb(data):
+    """values of a Berkeley DB hash file; package headers are stored on overflow pages"""
+    for end in "<>":
+        if struct.unpack_from(end + "I", data, 12)[0] == 0x061561:
+            break
+    else:
+        raise ValueError("not a Berkeley DB hash database")
+    walked = 0
+    size, last = struct.unpack_from(end + "I", data, 20)[0], struct.unpack_from(end + "I", data, 32)[0]
+    if size not in (512, 1024, 2048, 4096, 8192, 16384, 32768, 65536) or (last + 1) * size > len(data):
+        raise ValueError("the database is cut short")
+    for number in range(1, last + 1):
+        page = number * size
+        entries, kind = struct.unpack_from(end + "H", data, page + 20)[0], data[page + 25]
+        if kind not in (2, 13):
+            continue
+        for i in range(1, entries, 2):   # key, value, key, value
+            at = page + struct.unpack_from(end + "H", data, page + 26 + 2 * i)[0]
+            if data[at] != 3:            # an off-page value
+                continue
+            following, length = struct.unpack_from(end + "II", data, at + 4)
+            parts, seen = [], set()
+            while following and following <= last and following not in seen:
+                seen.add(following)
+                walked += 1
+                if walked > 4 * last:
+                    raise ValueError("overflow pages are shared")
+                over = following * size
+                following = struct.unpack_from(end + "I", data, over + 16)[0]
+                used = struct.unpack_from(end + "H", data, over + 22)[0] if following == 0 else size - 26
+                parts.append(data[over + 26:over + 26 + used])
+            blob = b"".join(parts)
+            if len(blob) < length:
+                raise ValueError("a record is cut short")
+            yield blob[:length]
+
+
+def rpm_packages(path, data, wal, notes):
+    base = posixpath.basename(path)
+    out, bad = [], 0
+    try:
+        blobs = rpm_sqlite(data, wal) if base == "rpmdb.sqlite" else (rpm_ndb if base == "Packages.db" else rpm_bdb)(data)
+        total = 0
+        for blob in blobs:
+            total += len(blob)
+            if total > 2 * len(data) + len(wal or b""):   # records that share pages would be read over and over
+                raise ValueError("the records are larger than the file")
+            try:
+                name, version, source = rpm_header(blob)
+            except (ValueError, struct.error):
+                bad += 1
+                continue
+            if version:
+                out.append(("OS", name, version, source))
+    except (ValueError, struct.error, IndexError, sqlite3.Error) as e:
+        notes.add("RPM database %s could not be read (%s), so system packages were not checked" % (path, str(e)[:60]))
+        return out
+    if bad or not out:
+        notes.add("RPM database %s: %d record(s) unreadable, %d package(s) read" % (path, bad, len(out)))
+    return out
+
+
+# ---------------------------------------------------------------- language packages
+def jar_packages(data, depth, out, limit):
+    """Maven coordinates from pom.properties, nested JARs included; returns how many JARs had none"""
+    unnamed, found = 0, False
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        for info in z.infolist():
+            name = info.filename
+            pom = name.startswith("META-INF/maven/") and name.endswith("/pom.properties")
+            nested = depth < 3 and name.lower().endswith(ARCHIVES)
+            if not (pom or nested):
+                continue
+            limit[0] -= info.file_size
+            if info.file_size > MAX_DB or limit[0] < 0:
+                raise ValueError("a JAR expands past the limit")
+            if pom:
+                p = dict(re.findall(r"(?m)^(\w+)=(.*?)\r?$", z.read(info).decode("utf-8", "replace")))
+                if all(p.get(k) for k in ("groupId", "artifactId", "version")):
+                    out.append(("Maven", p["groupId"] + ":" + p["artifactId"], p["version"], ""))
+                    found = True
+            else:
+                try:
+                    unnamed += jar_packages(z.read(info), depth + 1, out, limit)
+                except zipfile.BadZipFile:
+                    unnamed += 1
+    return unnamed + (not found)
+
+
+def uvarint(data, at):
+    value = shift = 0
+    while shift < 35:
+        value |= (data[at] & 0x7f) << shift
+        at += 1
+        if data[at - 1] < 0x80:
+            return value, at
+        shift += 7
+    raise ValueError("bad length")
+
+
+def go_list(version, info):
+    if len(info) >= 33 and info[-17:-16] == b"\n":
+        info = info[16:-16]   # sentinels around the module list
+    out = [("Go", "stdlib", (version[2:].split() or [""])[0], "")]
+    deps = []
+    for text in info.decode("utf-8", "replace").split("\n"):
+        f = text.split("\t")
+        if f[0] in ("mod", "dep") and len(f) >= 3:
+            deps.append((f[1], f[2]))
+        elif f[0] == "=>" and len(f) >= 3 and deps:
+            deps[-1] = (f[1], f[2])
+    return out + [("Go", n, v[1:], "") for n, v in deps if re.match(r"^v\d", v)]
+
+
+def go_modules(head, stream):
+    """packages of a Go binary, "old" before Go 1.18, None if it is not one; `head` is what was already read"""
+    buf = head + stream.read(1 << 20)
+    old = None
+    while True:
+        at = buf.find(GO_MAGIC)
+        if at >= 0:
+            buf = buf[at:]
+            buf += stream.read(max(0, (1 << 20) - len(buf)))
+            if len(buf) > 33 and buf[15] & 2:
+                try:
+                    n, pos = uvarint(buf, 32)
+                    version = buf[pos:pos + n].decode("ascii")
+                    n, pos = uvarint(buf, pos + n)
+                    if version.startswith("go") and n <= 4 << 20:
+                        buf += stream.read(max(0, pos + n - len(buf)))
+                        return go_list(version, buf[pos:pos + n])
+                except (ValueError, IndexError):
+                    pass
+            elif len(buf) > 33 and buf[14] in (4, 8) and buf[15] in (0, 1):
+                old = "old"
+            buf = buf[1:]
+            continue
+        block = stream.read(1 << 20)
+        if not block:
+            return old
+        buf = buf[-len(GO_MAGIC):] + block
+
+
+def stanzas(data):
+    for block in re.split(r"\n\s*\n", data.decode("utf-8", "replace").replace("\r\n", "\n")):
+        yield dict(re.findall(r"(?m)^([A-Za-z][\w\-]*):[ \t]*(.*)$", block))
+
+
+def parse(path, data, notes, tmp):
+    """[(ecosystem or "OS", name, version, source name)] of one file"""
+    base = posixpath.basename(path)
+    out = []
+    try:
+        if path == "var/lib/dpkg/status" or path.startswith("var/lib/dpkg/status.d/") or path.endswith("lib/apk/db/installed"):
+            for s in stanzas(data):
+                if path.endswith("installed"):
+                    name, version = s.get("o") or s.get("P"), s.get("V")
+                else:
+                    if s.get("Status") and not s["Status"].endswith(" installed"):
+                        continue
+                    name, version = s.get("Package"), s.get("Version")
+                    m = re.match(r"^(\S+)(?:\s+\((\S+)\))?", s.get("Source", ""))
+                    if m:   # OSV lists Debian and Ubuntu advisories under the source package
+                        name, version = m.group(1), m.group(2) or version
+                if name and version:
+                    out.append(("OS", name, version, ""))
+                    SOURCE_OF[s.get("Package") or s.get("P")] = name
+                    licence("OS", name, s.get("L"))
+        elif base in libscan.PARSERS:
+            target = os.path.join(tmp, base)   # only a known name in our own folder
+            with open(target, "wb") as f:
+                f.write(data)
+            out = [(e, n, v, "") for e, n, v in libscan.PARSERS[base](target)]
+        elif base == "copyright" and path.startswith("usr/share/doc/"):
+            text = data.decode("utf-8", "replace")
+            found = [x.rstrip() for x in re.findall(r"(?m)^License:[ \t]*(\S[^\n]*)", text)] \
+                or re.findall(r"/usr/share/common-licenses/([A-Za-z0-9.+\-]*[A-Za-z0-9+])", text)
+            licence("copyright", path.split("/")[3], " AND ".join(sorted(set(found))[:6]))
+        elif base == "package.json":
+            j = json.loads(data.decode("utf-8-sig"))
+            if isinstance(j.get("name"), str) and isinstance(j.get("version"), str):
+                out.append(("npm", j["name"], j["version"], ""))
+                licence("npm", j["name"], j.get("license") or j.get("licenses"))
+        elif base in ("METADATA", "PKG-INFO") or base.endswith(".egg-info"):
+            head = data.decode("utf-8", "replace").replace("\r\n", "\n").split("\n\n")[0]
+            name, version = re.search(r"(?m)^Name: (\S+)", head), re.search(r"(?m)^Version: (\S+)", head)
+            if name and version:
+                out.append(("PyPI", name.group(1), version.group(1), ""))
+                stated = re.search(r"(?m)^License(?:-Expression)?: (.{1,80})$", head) \
+                    or re.search(r"(?m)^Classifier: License :: (?:OSI Approved :: )?(.+)$", head)
+                licence("PyPI", name.group(1), stated and stated.group(1))
+        elif base.endswith(".gemspec"):
+            m = re.match(r"^(.+?)-(\d+(?:\.[0-9A-Za-z]+)*)(?:-[A-Za-z][\w\-.]*)?\.gemspec$", base)
+            if m:
+                out.append(("RubyGems", m.group(1), m.group(2), ""))
+        elif base == "installed.json":
+            j = json.loads(data.decode("utf-8-sig"))
+            for p in j.get("packages", []) if isinstance(j, dict) else j:
+                if p.get("name") and p.get("version"):
+                    out.append(("Packagist", p["name"], str(p["version"]).lstrip("v"), ""))
+                    licence("Packagist", p["name"], p.get("license"))
+        elif base.endswith(".deps.json"):
+            for key, meta in (json.loads(data.decode("utf-8-sig")).get("libraries") or {}).items():
+                if meta.get("type") == "package" and "/" in key:
+                    name, version = key.split("/", 1)
+                    out.append(("NuGet", name, version, ""))
+        elif base.lower().endswith(ARCHIVES):
+            if jar_packages(data, 0, out, [MAX_DB * 2]) and not any(n.startswith("some JARs") for n in notes):
+                notes.add("some JARs carry no Maven coordinates and were not checked (first: %s)" % path)
+    except (ValueError, AttributeError, TypeError, KeyError, zipfile.BadZipFile, NotImplementedError, RuntimeError) as e:
+        notes.add("%s could not be read (%s)" % (path, type(e).__name__))
+    return out
+
+
+# ---------------------------------------------------------------- layers
+class Capped:
+    """the output of a decompressor, stopped before it can run for ever"""
+    def __init__(self, stream):
+        self.stream, self.left = stream, MAX_LAYER
+
+    def seekable(self):
+        return True
+
+    def tell(self):
+        return self.stream.tell()
+
+    def seek(self, pos, whence=0):
+        ahead = pos - self.stream.tell() if whence == 0 else pos
+        if ahead > self.left:
+            raise ValueError("a layer expands past the limit")
+        self.left -= max(ahead, 0)
+        return self.stream.seek(pos, whence)
+
+    def read(self, n=-1):
+        if n is None or n < 0 or n > MAX_DB + (1 << 20):
+            raise ValueError("a layer asks for more memory than the limit")   # e.g. a huge tar name header
+        data = self.stream.read(n)
+        self.left -= len(data)
+        if self.left < 0:
+            raise ValueError("a layer expands past the limit")
+        return data
+
+
+def layer_members(fileobj):
+    """(tar, member) for one layer, whatever its compression"""
+    head = fileobj.read(4)
+    fileobj.seek(0)
+    if head != ZSTD_MAGIC:
+        opener = gzip.GzipFile if head[:2] == b"\x1f\x8b" else bz2.BZ2File if head[:3] == b"BZh" \
+            else lzma.LZMAFile if head == b"\xfd7zX" else None
+        inner = (opener(fileobj=fileobj) if opener is gzip.GzipFile else opener(fileobj)) if opener else fileobj
+        try:
+            with tarfile.open(fileobj=Capped(inner), mode="r:") as t:
+                for m in t:
+                    yield t, m
+                    t.members = []   # tarfile keeps every header otherwise
+        except tarfile.ReadError:   # Python 3.14 reports a cut-short or oversized header this way
+            raise ValueError("a layer could not be read")
+        return
+    tool = shutil.which(os.environ.get("VORWATCH_ZSTD") or "zstd")
+    if not tool:
+        raise ValueError("a layer is zstd compressed and no zstd tool was found")
+    with tempfile.TemporaryDirectory() as tmp:
+        packed = os.path.join(tmp, "layer.zst")
+        with open(packed, "wb") as f:
+            shutil.copyfileobj(fileobj, f, 1 << 20)
+        proc = subprocess.Popen([tool, "-d", "-c", "-q", packed], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                stdin=subprocess.DEVNULL)
+        try:
+            out = Capped(proc.stdout)
+            try:
+                with tarfile.open(fileobj=out, mode="r|") as t:
+                    for m in t:
+                        yield t, m
+                        t.members = []
+            except tarfile.ReadError:
+                raise ValueError("a zstd layer could not be decompressed")
+            while out.read(1 << 20):
+                pass
+            if proc.wait(timeout=120):
+                raise ValueError("a zstd layer could not be decompressed")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.stdout.close()
+            proc.wait()
+
+
+def read_layer(fileobj, files, notes, budget, tmp):
+    """apply one layer to {path: [packages] or os-release bytes}; returns what it wrote"""
+    added, databases, exact, below = {}, {}, set(), set()
+    for t, m in layer_members(fileobj):
+        budget[0] -= 1
+        if budget[0] < 0:
+            raise ValueError("the image holds more files than the limit")
+        path = norm(m.name)
+        folder, base = posixpath.dirname(path), posixpath.basename(path)
+        if base == ".wh..wh..opq":
+            below.add(folder)
+        elif base.startswith(".wh."):
+            target = posixpath.join(folder, base[4:])
+            exact.add(target)
+            below.add(target)
+        elif m.isfile() and wanted(path):
+            database = base in RPM_NAMES and "rpm" in folder
+            limit = MAX_DB if database or base.lower().endswith(ARCHIVES) else MAX_FILE
+            if m.size > limit or budget[1] - m.size < 0:
+                notes.add("%s is too large, so it was not checked" % path)
+                continue
+            budget[1] -= m.size
+            data = t.extractfile(m).read()
+            if database:
+                databases[path] = data
+            elif path.endswith(("os-release", "etc/alpine-release", "etc/debian_version")):
+                added[path] = data
+            else:
+                added[path] = parse(path, data, notes, tmp)
+        elif not m.isdir():
+            exact.add(path)     # replaced by a link or an unrelated file
+            below.add(path)
+            if m.isfile() and m.mode & 0o111 and 1024 <= m.size <= MAX_BINARY:
+                stream = t.extractfile(m)
+                head = stream.read(4)
+                if head == b"\x7fELF" or head[:2] == b"MZ" or head in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"):
+                    modules = go_modules(head, stream)
+                    if modules == "old":
+                        notes.add("%s was built with Go older than 1.18 and was not read" % path)
+                    elif modules:
+                        added[path] = modules
+    for path, data in databases.items():
+        if not path.endswith("-wal"):
+            added[path] = rpm_packages(path, data, databases.get(path + "-wal"), notes)
+    if exact or below:   # once per layer: a pass per removed file is far too slow on large images
+        for p in list(files):
+            parts = p.split("/")
+            if p in exact or "" in below or any("/".join(parts[:i]) in below for i in range(1, len(parts))):
+                del files[p]
+    files.update(added)
+    return added
+
+
+def keys_of(value):
+    return [] if isinstance(value, bytes) else [entry[:3] for entry in value]
+
+
+def read_image(path):
+    """(files of the final filesystem, image name, notes, {package: layer that brought it}, (history, layers))"""
+    files, notes, budget = {}, set(), [MAX_MEMBERS, MAX_KEPT]
+    origin, present, history = {}, set(), []
+    with tarfile.open(path, mode="r:*") as image:
+        def open_member(name):
+            member = image.getmember(name)
+            for _ in range(8):   # docker save links identical layers
+                if not (member.issym() or member.islnk()):
+                    return image.extractfile(member)
+                target = member.linkname if member.islnk() else posixpath.join(posixpath.dirname(member.name), member.linkname)
+                member = image.getmember(norm(target))
+            raise ValueError("the image has a loop of links")
+        def read_json_member(name):
+            data = open_member(name).read(MAX_FILE + 1)
+            if len(data) > MAX_FILE:
+                raise ValueError("%s is too large" % name[:80])
+            return json.loads(data)
+        try:
+            manifest = read_json_member("manifest.json")
+        except KeyError:
+            raise ValueError("no manifest.json: this is not a `docker save` file")
+        if len(manifest) > 1:
+            notes.add("the file holds %d images; only the first was checked (save one at a time)" % len(manifest))
+        entry = manifest[0]
+        try:
+            history = read_json_member(entry["Config"]).get("history") or []
+        except (KeyError, ValueError, AttributeError):
+            pass
+        if len(entry["Layers"]) > 1000:
+            raise ValueError("the image lists more layers than the limit")
+        with tempfile.TemporaryDirectory() as tmp:
+            libscan.CONFINE = tmp      # a pom.xml or props file from the image must not pull in files of this machine
+            for number, layer in enumerate(entry["Layers"]):
+                added = read_layer(open_member(layer), files, notes, budget, tmp)
+                if added:
+                    for value in added.values():
+                        for key in keys_of(value):
+                            if key not in present:
+                                origin[key] = number
+                present = {key for value in files.values() for key in keys_of(value)}
+    return files, (entry.get("RepoTags") or ["image"])[0], notes, origin, (history, len(entry["Layers"]))
+
+
+def release(files):
+    data = files.get("etc/os-release") or files.get("usr/lib/os-release") or b""
+    info = dict(re.findall(r'(?m)^(\w+)="?([^"\r\n]*)"?', data.decode("utf-8", "replace")))
+    ident, version = info.get("ID", ""), info.get("VERSION_ID", "")
+    if not data:    # no os-release at all: the distribution's own version file
+        for name, path in (("alpine", "etc/alpine-release"), ("debian", "etc/debian_version")):
+            m = re.match(rb"\s*(\d+(?:\.\d+)*)", files.get(path) or b"")
+            if m:
+                ident, version = name, m.group(1).decode()
+    if ident in ("wolfi", "chainguard"):
+        return ident.capitalize()
+    major = version.split(".")[0]
+    if ident == "debian" and version:
+        return "Debian:" + major
+    if ident == "ubuntu" and version:
+        return "Ubuntu:%s%s" % (version, ":LTS" if re.match(r"^\d*[02468]\.04$", version) else "")
+    if ident == "alpine" and version:
+        return "Alpine:v" + ".".join(version.split(".")[:2])
+    names = {"rocky": "Rocky Linux", "almalinux": "AlmaLinux", "rhel": "Red Hat", "mageia": "Mageia"}
+    if ident in names and version:
+        return "%s:%s" % (names[ident], major)
+    if ident == "opensuse-leap" and version:
+        return "openSUSE:Leap " + version
+    if ident == "opensuse-tumbleweed":
+        return "openSUSE:Tumbleweed"
+    if ident == "sles" and re.match(r"^1[25]\.\d$", version):
+        return "SUSE:Linux Enterprise Server %s SP%s" % (major, version.split(".")[1])
+    if ident == "sles" and re.match(r"^1[6-9]\.\d$", version):
+        return "SUSE:Linux Enterprise Server " + version
+    if ident == "sl-micro" and version:
+        return "SUSE:Linux Micro " + version
+    if ident == "sle-micro" and version:
+        return "SUSE:Linux Enterprise Micro " + version
+    if ident == "fedora" and version.isdigit():
+        return "Fedora:" + version
+    if ident == "amzn" and version in ("2", "2023"):
+        return "Amazon Linux:" + version
+    if ident == "openeuler" and version:
+        sp = re.search(r"\((LTS(?:-SP\d+)?)\)", info.get("VERSION", ""))
+        return "openEuler:%s%s" % (version, "-" + sp.group(1) if sp else "")
+    return ""
+
+
+def packages(files, notes):
+    """{(ecosystem, name, version): (where, source name)}"""
+    out, eco, unknown = {}, release(files), False
+    for path, value in sorted(files.items()):
+        if isinstance(value, bytes):
+            continue
+        for e, name, version, source in value:
+            if e == "OS":
+                if not eco:
+                    unknown = True
+                    continue
+                e = eco
+            out[(e, name, version)] = (path, source)
+    if unknown:
+        data = files.get("etc/os-release") or files.get("usr/lib/os-release") or b""
+        notes.add(libscan.CENTOS_WARNING if re.search(rb'(?m)^ID="?centos\b', data)
+                  else "the distribution was not recognised, so its system packages were not checked")
+    if eco.startswith("SUSE:Linux Enterprise Server 1") and " SP" in eco:
+        notes.add("SUSE advisories are asked for the server, LTSS and common module channels only")
+    if eco.startswith("Red Hat:"):
+        notes.add("Red Hat advisories are asked for the BaseOS and AppStream repositories only")
+    return out
+
+
+# ---------------------------------------------------------------- the packages of this server (vorwatch-libscan --system)
+HOST_IDS = ("alpine", "rocky", "almalinux", "rhel")
+APK_DB = ("/lib/apk/db/installed", "/usr/lib/apk/db/installed")
+
+
+def host_packages(ident, run):
+    """([(name, version, source name)], the tool that upgrades them), read from this server"""
+    if ident == "alpine":
+        named = os.environ.get("VORWATCH_APK_DB")
+        path = named or next((p for p in APK_DB if os.path.isfile(p)), None)
+        if not path:
+            raise ValueError("the apk package database was not found")
+        with open(path, "rb") as f:
+            rows = [(s.get("P"), s.get("V"), s.get("o") or "") for s in stanzas(f.read(MAX_FILE))]
+        tool = "apk"
+    else:
+        code, out, err = run(["rpm", "-qa", "--qf",
+                              "%{NAME}\\t%|EPOCH?{%{EPOCH}:}:{}|%{VERSION}-%{RELEASE}\\t%{SOURCERPM}\\n"])
+        if code:
+            raise ValueError("`rpm -qa` failed: %s" % (err or out).strip()[:120])
+        rows = []
+        for text in out.splitlines():
+            name, version, source = (text.split("\t") + ["", ""])[:3]
+            if name != "gpg-pubkey":
+                rows.append((name, version, source[:-8].rsplit("-", 2)[0] if source.endswith(".src.rpm") else ""))
+        tool = "dnf"
+    rows = [r for r in rows if r[0] and r[1]]
+    if not rows:
+        raise ValueError("no installed packages could be read")
+    return rows, tool
+
+
+def host_scan(info, run):
+    """FIND, STAT, NOTE and ERR lines for this server. Anything not checked is an ERR, never silence."""
+    ident = info.get("ID", "")
+    label = " ".join(x for x in (ident, info.get("VERSION_ID", "")) if x)
+    out, found = [], {}
+    try:
+        eco = release({"etc/os-release": "".join('%s="%s"\n' % kv for kv in info.items()).encode()})
+        if not eco:
+            raise ValueError("the release number is not known")
+        rows, tool = host_packages(ident, run)
+        for name, version, source in rows:
+            found[(eco, name, version)] = (tool, source)
+        notes, printed = set(), io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            lookup(found, notes, {}, "this server")
+    except Exception as e:   # includes offline and a failed self-test
+        return ["ERR\tsystem packages of %s were NOT checked: %s" % (label, str(e)[:240])]
+    unfixed, unread = set(), 0
+    for text in printed.getvalue().splitlines():
+        p = text.split("\t")
+        if p[0] != "FIND":
+            continue
+        if p[6] in ("no fix listed", "see advisory"):
+            unfixed.add((p[2], p[4]))
+        else:
+            unread += p[6] == "detail not fetched"
+            out.append("\t".join([p[0], label] + p[2:]))
+    checked = not any("not checked" in n.lower() for n in notes)
+    if checked:
+        out.insert(0, "STAT\t%s\t%d\tOSV.dev (installed packages asked)" % (label, len(found)))
+    if unfixed:
+        out.append("NOTE\t%d advisory match(es) have no fixed version listed yet, so there is nothing to upgrade to" % len(unfixed))
+    if unread:
+        notes.add("the detail of %d finding(s) was not fetched, so their fixed versions are not known" % unread)
+    if eco.startswith("Red Hat:"):
+        out.append("NOTE\tRed Hat advisories are asked for the BaseOS and AppStream repositories only")
+    return out + ["ERR\t%s" % n for n in sorted(notes)]
+
+
+# ---------------------------------------------------------------- versions
+def cmp(a, b):
+    return (a > b) - (a < b)
+
+
+def dpkg_part(a, b):
+    def order(c):
+        return -1 if c == "~" else 0 if not c or c.isdigit() else ord(c) if c.isalpha() else ord(c) + 256
+    while a or b:
+        while (a and not a[0].isdigit()) or (b and not b[0].isdigit()):
+            d = cmp(order(a[:1]), order(b[:1]))
+            if d:
+                return d
+            a, b = a[1:], b[1:]
+        x, y = re.match(r"\d*", a).group(), re.match(r"\d*", b).group()
+        d = cmp(int(x or 0), int(y or 0))
+        if d:
+            return d
+        a, b = a[len(x):], b[len(y):]
+    return 0
+
+
+def rpm_part(a, b):
+    token = r"~|\^|\d+|[A-Za-z]+"
+    x, y = re.findall(token, a), re.findall(token, b)
+    for i in range(max(len(x), len(y))):
+        p, q = x[i] if i < len(x) else None, y[i] if i < len(y) else None
+        if p == q:
+            continue
+        if p == "~" or q == "~":
+            return -1 if p == "~" else 1
+        if p == "^" or q == "^":
+            if p is None or q is None:
+                return -1 if p is None else 1
+            return -1 if p == "^" else 1
+        if p is None or q is None:
+            return -1 if p is None else 1
+        if p.isdigit() != q.isdigit():
+            return 1 if p.isdigit() else -1
+        d = cmp(int(p), int(q)) if p.isdigit() else cmp(p, q)
+        if d:
+            return d
+    return 0
+
+
+def evr(v):
+    epoch, _, rest = v.rpartition(":")
+    upstream, dash, rel = rest.rpartition("-")
+    return (int(epoch) if epoch.isdigit() else 0), (upstream if dash else rest), (rel if dash else "")
+
+
+def apk_key(v):
+    m = re.match(r"^(\d+(?:\.\d+)*)([a-z]?)((?:_[a-z]+\d*)*)(?:-r(\d+))?$", v)
+    if not m:
+        raise ValueError("not an apk version")
+    rank = {"alpha": -4, "beta": -3, "pre": -2, "rc": -1, "cvs": 1, "svn": 2, "git": 3, "hg": 4, "p": 5}
+    suffixes = [(rank.get(n, 0), int(d or 0)) for n, d in re.findall(r"_([a-z]+)(\d*)", m.group(3))]
+    return [int(n) for n in m.group(1).split(".")], m.group(2), suffixes + [(0, 0)], int(m.group(4) or 0)
+
+
+def loose_key(v):
+    """semver, and close enough for PyPI, Maven and RubyGems release numbers"""
+    v = re.sub(r"\+.*$", "", v.strip().lstrip("v")).lower()
+    m = re.match(r"^(?:(\d+)!)?(\d+(?:\.\d+)*)[.\-_]?(.*)$", v)
+    if not m:
+        raise ValueError("not a version")
+    numbers = [int(n) for n in m.group(2).split(".")]
+    while len(numbers) > 1 and not numbers[-1]:
+        numbers.pop()
+    tail = m.group(3)
+    parts = [(1, int(t), "") if t.isdigit() else (0, 0, {"a": "alpha", "b": "beta", "c": "rc"}.get(t, t))
+             for t in re.findall(r"\d+|[a-z]+", tail)]
+    if not tail or tail in ("final", "release", "ga", "jre", "android"):
+        stage, parts = 0, []
+    elif re.match(r"^(post|sp)", tail):
+        stage = 1
+    else:
+        stage = -2 if parts and parts[0][2] == "dev" else -1
+    return int(m.group(1) or 0), numbers, stage, parts
+
+
+def compare(eco, a, b):
+    if eco.startswith(("Debian", "Ubuntu")):
+        x, y = evr(a), evr(b)
+        return cmp(x[0], y[0]) or dpkg_part(x[1], y[1]) or dpkg_part(x[2], y[2])
+    if eco.startswith("Alpine"):
+        return cmp(apk_key(a), apk_key(b))
+    if eco.startswith(RPM_FAMILY):
+        x, y = evr(a), evr(b)
+        return cmp(x[0], y[0]) or rpm_part(x[1], y[1]) or (rpm_part(x[2], y[2]) if x[2] and y[2] else 0)
+    return cmp(loose_key(a), loose_key(b))
+
+
+def pick(eco, versions, sign):
+    """the newest (sign 1) or oldest (sign -1) of the versions"""
+    best = versions[0]
+    for v in versions[1:]:
+        if compare(eco, v, best) == sign:
+            best = v
+    return best
+
+
+def fixed_for(detail, eco, name, version):
+    """the fixes of the ranges that hold this version: (text for the FIND line, lowest fix or None)"""
+    def same(n):
+        return re.sub(r"[-_.]+", "-", n.lower()) if eco.startswith("PyPI") else n.lower()
+    listed, holding = False, []
+    for a in detail.get("affected") or []:
+        pk = a.get("package") or {}
+        if same(pk.get("name", "")) != same(name) or pk.get("ecosystem", eco) != eco:
+            continue
+        for rng in a.get("ranges") or []:
+            if rng.get("type") == "GIT":
+                continue
+            low = None
+            for ev in rng.get("events") or []:
+                if "introduced" in ev:
+                    low = ev["introduced"]
+                    continue
+                if "fixed" in ev:
+                    listed = True
+                    try:
+                        if (low in (None, "0") or compare(eco, version, low) >= 0) and compare(eco, version, ev["fixed"]) < 0:
+                            holding.append(ev["fixed"])
+                    except (ValueError, TypeError):
+                        pass
+                low = None
+    if not holding:
+        return ("see advisory" if listed else "no fix listed"), None
+    holding = sorted(set(holding))
+    try:
+        return ",".join(holding[:3]), pick(eco, holding, -1)
+    except ValueError:
+        return ",".join(holding[:3]), None
+
+
+def asked_as(key, source):
+    """the (ecosystem, name) pairs an advisory may be listed under"""
+    eco, name, _version = key
+    ecos, names = [eco], [name]
+    if eco.startswith("Red Hat:"):
+        ecos = ["Red Hat:enterprise_linux:%s::%s" % (eco.split(":")[1], repo) for repo in ("baseos", "appstream")]
+    m = re.match(r"^SUSE:Linux Enterprise Server (1[25] SP\d)$", eco)
+    if m:   # OSV files SLES advisories under each module and support channel, not under the product alone
+        release_name = m.group(1)
+        ecos = [eco, eco + "-LTSS"]
+        if release_name.startswith("15"):
+            ecos += ["SUSE:Linux Enterprise Module for %s %s" % (module, release_name) for module in SLE_MODULES]
+        else:
+            ecos.append("SUSE:Linux Enterprise Server LTSS Extended Security " + release_name)
+    if source and source != name:
+        names.append(source)
+    return [(e, n) for e in ecos for n in names]
+
+
+# ---------------------------------------------------------------- Dockerfile
+def instructions(text):
+    """[(line number, keyword, rest)] of the final stage; its FROM line comes first"""
+    out, joined, start = [], "", 0
+    for number, raw in enumerate(text.splitlines(), 1):
+        if raw.strip().startswith("#") or not raw.strip():
+            continue
+        start = start or number
+        if raw.rstrip().endswith("\\"):
+            joined += raw.rstrip()[:-1] + " "
+            continue
+        words = (joined + raw).split()
+        if words:
+            if words[0].upper() == "FROM":
+                out = []
+            out.append((start, words[0].upper(), " ".join(words[1:])))
+        joined, start = "", 0
+    return out
+
+
+def matches(created, word, rest):
+    """is this image history entry the result of this Dockerfile instruction"""
+    nop = "#(nop)" in created
+    text = " ".join(re.sub(r"\s*# buildkit\s*$", "", created).replace("#(nop)", " ").split())
+    text = re.sub(r"^(?:RUN )?\|\d+ (?:[^\s=]+=\S* )*?(?=/bin/sh)", "" if nop else "RUN ", text)
+    text = re.sub(r"^RUN RUN ", "RUN ", text)
+    text = re.sub(r"^(?:RUN )?/bin/sh -c ", "" if nop else "RUN ", text)
+    made, _, args = text.partition(" ")
+    if made.upper() != word:
+        return False
+    if word == "RUN":
+        args = re.sub(r"^/bin/sh -c ", "", args)
+        plain = re.sub(r"^(--\S+ )+", "", rest)
+        return plain.startswith("[") or args == plain
+    if word in ("COPY", "ADD"):   # the classic builder records a hash for the source; the destination is kept
+        return bool(args and rest) and args.split()[-1].rstrip("/") == rest.split()[-1].strip('"]').rstrip("/")
+    return True
+
+
+def linkage(dockerfile, history, layers, notes):
+    """{layer number: where it came from}"""
+    with open(dockerfile, encoding="utf-8-sig", errors="replace") as f:
+        steps = instructions(f.read(1 << 20))
+    if len([h for h in history if not h.get("empty_layer")]) != layers or not steps or steps[0][1] != "FROM":
+        notes.add("the Dockerfile could not be linked: it has no FROM line or the image history does not describe its layers")
+        return {}
+    found, at = {}, len(history) - 1
+    for number, word, rest in reversed(steps[1:]):
+        for i in range(at, -1, -1):
+            if matches(history[i].get("created_by", ""), word, rest):
+                found[i], at = (number, word, rest), i - 1
+                break
+        else:
+            if word in ("RUN", "COPY", "ADD"):
+                notes.add("Dockerfile line %d does not match the image history (another build of it?)" % number)
+    if not any(word in ("RUN", "COPY", "ADD") for _n, word, _r in found.values()):
+        notes.add("the Dockerfile does not match this image, so packages were not linked")
+        return {}
+    first, out, layer = min(found), {}, 0
+    for i, h in enumerate(history):
+        if h.get("empty_layer"):
+            continue
+        if i in found:
+            number, word, rest = found[i]
+            out[layer] = "Dockerfile:%d %s %s" % (number, word, rest[:100])
+        elif i < first:
+            out[layer] = "base image %s (Dockerfile:%d)" % ((steps[0][2].split() or ["?"])[0], steps[0][0])
+        else:
+            out[layer] = "a layer the Dockerfile does not explain"
+        layer += 1
+    return out
+
+
+# ---------------------------------------------------------------- Fedora and Amazon Linux repositories
+def repo_get(url, sent):
+    """through vorwatch-cloud: switch, offline mode and ledger; no redirects"""
+    return cloud.call("rpm-advisories", url, sent, raw=True, timeout=60)
+
+
+def repo_url(eco, get):
+    family, version = eco.split(":")
+    sent = "nothing about packages: advisory list for %s %s requested" % (family, version)
+    if family == "Fedora":
+        return "https://dl.fedoraproject.org/pub/fedora/linux/updates/%d/Everything/x86_64/" % int(version), sent
+    mirrors = "https://cdn.amazonlinux.com/%s/core/%s/x86_64/mirror.list" % (
+        ("2", "latest") if version == "2" else ("al2023", "mirrors/latest"))
+    base = get(mirrors, sent).decode("ascii").split()[0].rstrip("/") + "/"
+    if not base.startswith("https://cdn.amazonlinux.com/") or ".." in base:
+        raise ValueError("the Amazon Linux mirror list points somewhere unexpected")
+    return base, sent
+
+
+def unpack(name, data):
+    if name.endswith(".gz"):
+        out = gzip.GzipFile(fileobj=io.BytesIO(data)).read(MAX_DB + 1)
+    elif name.endswith(".xz"):
+        out = lzma.LZMAFile(io.BytesIO(data)).read(MAX_DB + 1)
+    elif name.endswith(".bz2"):
+        out = bz2.BZ2File(io.BytesIO(data)).read(MAX_DB + 1)
+    elif name.endswith(".zst"):
+        try:
+            from compression import zstd
+            out = zstd.ZstdFile(io.BytesIO(data)).read(MAX_DB + 1)
+        except ImportError:
+            tool = shutil.which(os.environ.get("VORWATCH_ZSTD") or "zstd")
+            if not tool:
+                raise ValueError("the advisory list is zstd compressed and no zstd tool was found")
+            out = subprocess.run([tool, "-d", "-c", "-q"], input=data, capture_output=True, check=True,
+                                 timeout=120).stdout
+    else:
+        out = data
+    if len(out) > MAX_DB:
+        raise ValueError("the advisory list expands past the limit")
+    if b"<!DOCTYPE" in out[:4096] or b"<!ENTITY" in out:
+        raise ValueError("the advisory list declares XML entities")
+    return out
+
+
+def updateinfo(xml):
+    """{package name: [(fixed version, advisory id, severity, CVEs)]} of the security updates"""
+    out = {}
+    for update in ElementTree.fromstring(xml).iter("update"):
+        if update.get("type") != "security":
+            continue
+        ident = (update.findtext("id") or "").strip()
+        sev = libscan.severity_name((update.findtext("severity") or "").strip())
+        text = " ".join([update.findtext("title") or "", update.findtext("description") or ""]
+                        + [" ".join(r.attrib.values()) for r in update.iter("reference")])
+        cves = ",".join(sorted(set(re.findall(r"CVE-\d{4}-\d{4,}", text))))
+        for p in update.iter("package"):
+            name, version, rel = p.get("name"), p.get("version"), p.get("release")
+            if not (ident and name and version and rel) or p.get("arch") == "src":
+                continue
+            epoch = p.get("epoch")
+            fixed = "%s-%s" % (version, rel)
+            if epoch and epoch != "0":
+                fixed = epoch + ":" + fixed
+            entry = (fixed, ident, sev, cves)
+            if entry not in out.setdefault(name, []):
+                out[name].append(entry)
+    if not out:
+        raise ValueError("self-test failed: the advisory list holds no security update")
+    return out
+
+
+def repo_advisories(eco, get):
+    base, sent = repo_url(eco, get)
+    repo = "{http://linux.duke.edu/metadata/repo}"
+    index = unpack("repomd.xml", get(base + "repodata/repomd.xml", sent))
+    for data in ElementTree.fromstring(index).iter(repo + "data"):
+        if data.get("type") == "updateinfo":
+            href = data.find(repo + "location").get("href")
+            digest = data.findtext(repo + "checksum") or ""
+            if not re.match(r"^repodata/[\w.\-]+$", href):
+                raise ValueError("the repository index names an unexpected file")
+            body = get(base + href, sent)
+            if hashlib.sha256(body).hexdigest() != digest:
+                raise ValueError("the advisory list does not match its checksum")
+            return updateinfo(unpack(href, body))
+    raise ValueError("the repository publishes no advisory list")
+
+
+def repo_lookup(found, keys, notes, links, get=None):
+    for eco in sorted({k[0] for k in keys}):
+        mine = [k for k in keys if k[0] == eco]
+        try:
+            table = repo_advisories(eco, get or repo_get)
+        except Exception as e:   # includes switched off and offline
+            notes.add("%d system package(s) of %s were not checked: %s" % (len(mine), eco, str(e)[:120]))
+            continue
+        line("OK", "self-test")
+        if eco == "Amazon Linux:2":
+            notes.add("Amazon Linux 2 extras repositories were not checked, only core")
+        for key in mine:
+            _e, name, version = key
+            hits = [a for a in table.get(name, []) if compare(eco, version, a[0]) < 0]
+            for fixed, vid, sev, cves in sorted(hits, key=lambda a: a[1]):
+                line("FIND", eco, name, version, vid, sev, fixed, found[key][0], cves)
+            if hits:
+                line("ADVICE", eco, name, version, pick(eco, [a[0] for a in hits], 1),
+                     "upgrade to this or later: covers %d of %d advisories" % (len(hits), len(hits)))
+                if key in links:
+                    line("LINK", eco, name, version, links[key])
+
+
+# ---------------------------------------------------------------- advisories
+SEEN = set()      # (name, version, advisory id or CVE) already printed
+
+
+def lookup(found, notes, links, origin="a container image"):
+    """print FIND, ADVICE and LINK lines; only kinds whose switch is on are sent"""
+    base = os.environ.get("VORWATCH_OSV_BASE")
+    if base:
+        if urllib.parse.urlsplit(base).hostname not in cloud.LOOPBACK:
+            raise ValueError("VORWATCH_OSV_BASE may only point at this machine")
+        libscan.OSV = base
+    items = []
+    silent = [k for k in found if k[0] in libscan.NO_ADVISORIES]
+    if silent:
+        notes.add("%d Conan package(s) were not checked: OSV publishes no advisories for them" % len(silent))
+    repo = [k for k in sorted(found) if k[0].startswith(REPO_FAMILY)]
+    if repo:
+        repo_lookup(found, repo, notes, links)
+    for service, is_lib in (("os-cve", False), ("library-cve", True)):
+        mine = [k for k in sorted(found) if (k[0] in libscan.ECOSYSTEMS) == is_lib and k not in repo and k not in silent]
+        ok, why = cloud.allowed(service)
+        if mine and not ok:
+            notes.add("%d %s package(s) were not checked: %s" % (len(mine), "library" if is_lib else "system", why))
+        elif mine:
+            cloud.record(service, "api.osv.dev", "%d package names and versions from %s" % (len(mine), origin))
+            items += mine
+    if not items:
+        return
+    if not libscan.post("/query", {"package": {"name": "lodash", "ecosystem": "npm"}, "version": "4.17.15"}).get("vulns"):
+        raise ValueError("self-test failed: no advisories for the lodash 4.17.15 canary")
+    print("OK\tself-test")
+    # OSV answers "nothing" for a release it does not know, so each SUSE release must first show it has advisories
+    probed = ("SUSE:", "openSUSE:", "Alpine:", "Rocky Linux:", "AlmaLinux:", "Red Hat:")
+    for eco in sorted({k[0] for k in items if k[0].startswith(probed)}):
+        probe = [{"package": {"name": name, "ecosystem": e}, "version": "0"}
+                 for e, name in asked_as((eco, "curl", "0"), "openssl-3" if "SUSE" in eco else "openssl")]
+        if not any((r or {}).get("vulns") for r in libscan.post("/querybatch", {"queries": probe}).get("results", [])):
+            notes.add("OSV has no advisories for %s, so its system packages were NOT checked" % eco)
+            items = [k for k in items if k[0] != eco]
+    hits = {}
+    asked = [(k, pair, None) for k in items for pair in asked_as(k, found[k][1])]
+    for _ in range(10):   # OSV pages long answers
+        more = []
+        for i in range(0, len(asked), 500):
+            chunk = asked[i:i + 500]
+            queries = [dict({"package": {"name": name, "ecosystem": eco}, "version": k[2]},
+                            **({"page_token": token} if token else {})) for k, (eco, name), token in chunk]
+            results = libscan.post("/querybatch", {"queries": queries}, timeout=60).get("results", [])
+            if len(results) != len(chunk):
+                raise ValueError("OSV returned %d results for %d packages" % (len(results), len(chunk)))
+            for (key, pair, _t), r in zip(chunk, results):
+                for v in (r or {}).get("vulns", []):
+                    pairs = hits.setdefault(key, {}).setdefault(v["id"], [])
+                    if pair not in pairs:
+                        pairs.append(pair)
+                if (r or {}).get("next_page_token"):
+                    more.append((key, pair, r["next_page_token"]))
+        asked = more
+        if not asked:
+            break
+    if asked:
+        notes.add("some advisory lists were too long and are incomplete")
+    details, limit = {}, int(os.environ.get("VORWATCH_LIB_MAX_DETAIL") or 500)
+    for key in sorted(hits):
+        eco, name, version = key
+        needed, total = [], 0
+        for vid in sorted(hits[key]):
+            if vid not in details and len(details) < limit and re.match(r"^[\w\-.:]+$", vid):
+                try:
+                    details[vid] = libscan.get("/vulns/" + vid)
+                except Exception:
+                    details[vid] = None
+            d = details.get(vid)
+            if d and d.get("withdrawn"):
+                continue
+            row, fix = ("UNRATED", "detail not fetched", ""), None
+            if d:
+                text = "no fix listed"
+                for pair_eco, pair_name in hits[key][vid]:
+                    got = fixed_for(d, pair_eco, pair_name, version)
+                    if got[1] or text == "no fix listed":
+                        text, fix = got
+                    if fix:
+                        break
+                row = (libscan.sev_of(d), text,
+                       ",".join(a for a in (d.get("aliases") or []) + (d.get("upstream") or []) if a.startswith("CVE-")))
+            total += 1
+            SEEN.update((name, version, i) for i in [vid] + row[2].split(","))
+            if fix:
+                needed.append(fix)
+            line("FIND", eco, name, version, vid, row[0], row[1], found[key][0], row[2])
+        if needed:
+            left = total - len(needed)
+            line("ADVICE", eco, name, version, pick(eco, needed, 1),
+                 "upgrade to this or later: covers %d of %d advisories%s" % (
+                     len(needed), total, "; %d have no usable fix listed" % left if left else ""))
+        if total and key in links:
+            line("LINK", eco, name, version, links[key])
+
+
+def add_trivy(path, files, found, notes):
+    """packages and advisories an installed Trivy sees in the same file; packages new to Vorwatch are added to found"""
+    engines = nx.load("vorwatch-engines")
+    packages_seen, vulns, note = engines.trivy_inventory(path, "image")
+    system = release(files)
+    mine = {engines.same_package(e, n, v) for e, n, v in found}
+    added = 0
+    for p in packages_seen:
+        eco = system if p["eco"] == "OS" else p["eco"]
+        if eco and engines.same_package(eco, p["name"], p["version"]) not in mine:
+            found[(eco, p["name"], p["version"])] = (p["where"] + " (found by trivy)", "")
+            added += 1
+        if eco and p["licence"]:
+            LICENCES.setdefault(("OS" if p["eco"] == "OS" else eco, p["name"]), p["licence"])
+    if packages_seen or note:
+        line("STAT", "trivy", len(packages_seen), "%d package(s) Vorwatch had not listed%s" % (added, "; " + note if note else ""))
+    return [dict(v, eco=system if v["eco"] == "OS" else v["eco"]) for v in vulns]
+
+
+def trivy_only(vulns):
+    """print the advisories only Trivy reported"""
+    for v in vulns:
+        ids = [v["id"]] + v["aliases"]
+        if v["eco"] and not any((v["name"], v["version"], i) in SEEN for i in ids):
+            SEEN.update((v["name"], v["version"], i) for i in ids)
+            line("FIND", v["eco"], v["name"], v["version"], v["id"], v["sev"], v["fix"], v["where"] + " (found by trivy)",
+                 ",".join(i for i in ids if i.startswith("CVE-")))
+
+
+def line(*parts):
+    print("\t".join(nx.vwp.clean(p) for p in parts))
+
+
+def main(argv):
+    only_list = "--list" in argv
+    rest = [a for a in argv if a != "--list"]
+    dockerfile = None
+    if "--dockerfile" in rest:
+        at = rest.index("--dockerfile")
+        if at + 1 >= len(rest):
+            sys.stderr.write(__doc__)
+            return 2
+        dockerfile = rest[at + 1]
+        del rest[at:at + 2]
+    if len(rest) != 1:
+        sys.stderr.write(__doc__)
+        return 2
+    notes = set()
+    try:
+        files, image, notes, origin, (history, layers) = read_image(rest[0])
+        found = packages(files, notes)
+        vulns = add_trivy(rest[0], files, found, notes)
+        links = {}
+        if dockerfile:
+            try:
+                where = linkage(dockerfile, history, layers, notes)
+            except OSError as e:
+                notes.add("the Dockerfile could not be read (%s)" % e.strerror)
+                where = {}
+            system = release(files)
+            for (eco, name, version), layer in origin.items():
+                if layer in where:
+                    links[(system if eco == "OS" else eco, name, version)] = where[layer]
+        for eco in sorted({k[0] for k in found}):
+            line("STAT", eco, sum(1 for k in found if k[0] == eco), "in " + image)
+        if not found:
+            notes.add("no package list was found in the image, so nothing was checked")
+        if only_list:
+            for key, (where_found, _source) in sorted(found.items()):
+                line("PKG", *key, where_found)
+                if key in links:
+                    line("LINK", *key, links[key])
+        elif found:
+            lookup(found, notes, links)
+        if not only_list:
+            trivy_only(vulns)
+    except Exception as e:   # a crash must never look like "nothing found"
+        notes.add("the image scan did not finish: %s: %s" % (type(e).__name__, str(e)[:120]))
+    for note in sorted(notes):
+        line("ERR", note)
+    return 2 if notes else 0
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # file, advisory and model text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

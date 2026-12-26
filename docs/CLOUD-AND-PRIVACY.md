@@ -1,0 +1,101 @@
+# Cloud and privacy
+
+Vorwatch has no telemetry and no Vorwatch server. Nothing is sent to its authors. Some checks call other services. This page lists them.
+
+## Controls
+
+```bash
+vorwatch cloud list               # what is on, what is sent, to whom
+sudo vorwatch cloud off NAME      # turn one off
+sudo vorwatch cloud offline on    # block all of them
+vorwatch cloud ledger             # what was called
+```
+
+Switches are stored in `/etc/vorwatch/cloud.conf`. `VORWATCH_OFFLINE=true` in `vorwatch.conf` also blocks them. If the switch file exists but cannot be read, calls are blocked. Recorded calls go to `outbound.jsonl` in the data folder.
+
+## On by default
+
+Several of these do nothing until you give a key or address.
+
+| Name | To | What is sent |
+|---|---|---|
+| `os-cve` | api.osv.dev | OS package names and versions |
+| `library-cve` | api.osv.dev | Library names and versions |
+| `kev` | www.cisa.gov | Nothing, a list is downloaded |
+| `eol` | endoflife.date | Names of installed products and Docker images looked up |
+| `node-releases` | nodejs.org | Nothing, a list is downloaded |
+| `blocklist` | raw.githubusercontent.com or your address | Nothing, a list is downloaded |
+| `crowdsec` | admin.api.crowdsec.net | Your key and list id, only if set |
+| `trusted-ranges` | your address | Nothing, a list is downloaded, only if set |
+| `cloudflare-edge` | api.cloudflare.com | Your token and zone id, only if set |
+| `token-verify` | api.cloudflare.com | The watched token, only if set |
+| `ip-reputation` | api.abuseipdb.com | Visitor IP addresses from your web log, only with a key |
+| `email` | api.resend.com | Alert or report text and recipients, only if set |
+| `webhook` | your webhook | Alert text and server name, only if set |
+| `ui-forward` | your webhook, Slack or Telegram | Finding titles and file paths, only if set up |
+
+## Off until you turn them on
+
+| Name | To | What is sent |
+|---|---|---|
+| `cpan-advisories` | raw.githubusercontent.com | Nothing: the CPAN Security Advisory list (Artistic-2.0) is downloaded |
+| `cocoapods-specs` | cdn.jsdelivr.net | Names and versions of public pods in `Podfile.lock`; matched pods' repository names then go to api.osv.dev |
+| `maven-central` | repo.maven.apache.org or `VORWATCH_MAVEN_URL` | Names and versions of Maven parent and BOM files that are not on this machine |
+| `registry-pull` | the registry you name, and hosts it signs you in or serves files from | Image name, and your registry sign-in if you set one |
+| `signature-verify` | the image registry and Sigstore, through your cosign | Image name or signature data |
+| `discord`, `teams`, `ntfy` | your own webhook or server | Redacted alert text and the name you chose |
+| `pagerduty` | events.pagerduty.com | Redacted urgent alert text and the name you chose |
+| `signed-webhook`, `google-chat` | your own address | Redacted alert text and the name you chose |
+| `jira`, `github-issues` | your Jira site; api.github.com | Redacted alert text as tickets, and your token |
+| `key-check` | the provider that issued each key | A key found in your files, to its own provider only (see below) |
+| `engine-modules` | the module sources named in your Terraform files | Requests for the remote modules, made by your own Trivy |
+| `rpm-advisories` | dl.fedoraproject.org or cdn.amazonlinux.com | Nothing about your packages, an advisory list is downloaded when you scan such an image |
+| `pr-comment` | your code host (GitHub or GitLab) | Your token and a summary with problem titles and file paths, only with `ci --comment` or `ci --annotate` |
+| `hetzner-fw` | api.hetzner.cloud | Your token, read only |
+| `do-fw` | api.digitalocean.com | Your token, read only |
+| `hetzner-account`, `do-account` | api.hetzner.cloud, api.digitalocean.com | Your token; servers, droplets and databases are read (`vorwatch-cloudapi`, not tried live) |
+| `aws-api`, `azure-api`, `gcp-api` | amazonaws.com, management.azure.com, googleapis.com | Your read-only key or token; resources are listed and read, no vendor CLI (`vorwatch-cloudapi`; AWS and Azure have connected live, with most rules untested on real resources; the Google Cloud API connects) |
+| `syslog` | a collector on another machine | Alert and finding text, server name |
+| `slack` | hooks.slack.com | Alert text, server name |
+| `telegram` | api.telegram.org | Alert text, server name |
+| `alert-webhook` | your second webhook | Alerts as JSON, server name |
+| `aws-posture`, `azure-posture`, `gcp-posture` | your cloud provider, through its CLI | Your CLI sign-in; resources are listed and read |
+| `epss` | api.first.org | CVE ids found on this server |
+| `k8s-live` | your cluster, through `kubectl` | Read requests with your sign-in |
+| `cf-posture` | api.cloudflare.com | Your token and zone id |
+| `ct` | crt.sh, api.certspotter.com | Your domain names |
+| `licences` | api.deps.dev | Names and versions of packages with no known licence (`sbom --online`) |
+| `dns-mail` | your DNS resolver | Your domain names |
+| `ai` | a model on this machine | One finding, redacted |
+| `ai-remote` | a model on another machine | One finding, redacted (needs `ai` on too) |
+| `ai-code` | a model on this machine | Your source code, comments and recognised secrets removed, only with `ai-scan --send` |
+| `ai-code-remote` | a model on another machine, over https | The same (needs `ai-code` on too) |
+
+Redaction is pattern based. Run `vorwatch cloud explain FINDINGS --dry-run` to see the text first.
+
+## Code sent by `ai-scan`
+
+Comments, recognised secrets, email addresses and IP addresses are removed by pattern. Heredocs, strings over more than one line, statements that give a secret-like name a written value, and lines that still look secret are withheld. For a model on another machine every string of 4 characters or more is also replaced (`VORWATCH_AI_STRINGS=keep` turns that off). Patterns can miss things, and the rest of your code is sent as it is. Look first with `vorwatch ai-scan FOLDER --show FILE`. A model on another machine is subject to that provider's terms. A local server can itself forward to a remote one; Vorwatch cannot see that. The estimated cost uses your prices (`VORWATCH_AI_PRICE_IN`, `VORWATCH_AI_PRICE_OUT`, USD per million tokens) or, for a preview only, assumed ones. Sending to a model on another machine needs both prices. Set a limit with your provider too.
+
+## Not listed by `vorwatch cloud`
+
+- Requests to your own servers: `probe`, `fleet` over SSH, certificate checks and admin address checks. Offline mode still stops `fleet` and probes of other machines.
+- `vorwatch engines install` downloads release files from GitHub and PyPI (pip then fetches Checkov's dependencies from your package index) only when you run it. Offline mode blocks it; each download is recorded.
+- Scanners you installed yourself (`gitleaks`, `trivy`, `hadolint`, `checkov`, `semgrep`, `opengrep`) are started with downloads and usage reports switched off where they have such a switch. They are separate programs, so Vorwatch cannot block their network use. Trivy is kept from Terraform with remote modules unless you turn on `engine-modules` (listed above); each such run is recorded. Turn them all off with `VORWATCH_APP_EXTERNAL=false`.
+- Cloud CLIs may contact their vendor to sign in.
+
+## What stays on the server
+
+The data folder holds baselines, alerts and findings, including file paths and addresses. It also holds copies of `/etc/passwd` and `/etc/shadow` taken by `baseline` for change detection (mode 600). Treat the folder as sensitive.
+
+## Signed webhook and tickets (off by default)
+
+Set up in `vorwatch.conf`, then `vorwatch cloud on signed-webhook|google-chat|jira|github-issues`.
+
+- **Signed webhook:** check `X-Vorwatch-Signature` (`sha256=` HMAC of `X-Vorwatch-Timestamp`, a dot, and the body) and refuse old timestamps.
+- **Tickets:** urgent alerts (all with `VORWATCH_NOTIFY_LEVEL=all`), one per alert, at most 5 new ones a run. Filed ones are kept in `tickets.json` and searched for by label first. A closed ticket is not reopened or raised again.
+- **GitHub Issues:** a public repository is refused. GitHub was run live on a test repository, Jira Cloud live with made-up scan data; Jira Data Center was not tried.
+
+## Live key check (off by default)
+
+`vorwatch cloud on key-check`, then `vorwatch keycheck` (`--dry-run` sends nothing). It sends each found GitHub, Slack, Hugging Face, DigitalOcean, npm, SendGrid, GitLab, Stripe, OpenAI, Anthropic, OpenRouter, Groq, Replicate, Linear, Notion, Figma, Postman, Brevo or Pulumi key to that provider's read-only identity or scopes request, and records the call without the key. The provider may log the request. Do not turn it on where keys belong to self-hosted copies of these services.

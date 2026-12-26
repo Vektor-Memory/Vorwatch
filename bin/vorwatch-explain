@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""vorwatch-explain: what a code rule means, with a bad and a fixed example.
+
+  vorwatch explain                 the list of rules
+  vorwatch explain sqli            one rule (the name, or the [lang-rule] tag shown in a finding)
+"""
+import re
+import sys
+
+# rule -> (what it means, file type, bad, fixed)
+RULES = {
+    "sqli": ("Text from a request becomes part of a database query, so a visitor can change the query.", "py",
+             "name = request.args.get('name')\ncur.execute(\"select * from users where name = '\" + name + \"'\")",
+             "name = request.args.get('name')\ncur.execute('select * from users where name = ?', (name,))"),
+    "nosqli": ("Request text is run inside a database $where script.", "js",
+               "const min = req.query.min;\nitems.find({ $where: `this.price > ${min}` });",
+               "const min = Number(req.query.min);\nitems.find({ price: { $gt: min } });"),
+    "injection": ("Request text reaches a shell, so a visitor can add commands.", "js",
+                  "const { exec } = require('child_process');\nexec(`ping -c 1 ${req.query.host}`);",
+                  "const { execFile } = require('child_process');\nexecFile('ping', ['-c', '1', '--', req.query.host]);"),
+    "code": ("Request text is run as program code.", "js",
+             "const sum = eval(req.query.expr);",
+             "const sum = JSON.parse(req.query.expr);"),
+    "pathtraver": ("A request chooses a file path, so ../ can reach other files.", "py",
+                   "name = request.args.get('file')\nopen('/srv/reports/' + name)",
+                   "name = secure_filename(request.args.get('file'))\nopen('/srv/reports/' + name)"),
+    "xpathi": ("Request text becomes part of an XPath query.", "py",
+               "who = request.args.get('who')\ntree.xpath(\"//user[@name='\" + who + \"']\")",
+               "who = request.args.get('who')\ntree.xpath('//user[@name=$who]', who=who)"),
+    "ldapi": ("Request text becomes part of an LDAP filter.", "py",
+              "uid = request.args.get('uid')\nconn.search('o=corp', '(uid=' + uid + ')')",
+              "uid = escape_filter_chars(request.args.get('uid'))\nconn.search('o=corp', '(uid=' + uid + ')')"),
+    "xss": ("Request text is sent back as HTML, so a crafted link can run script for a visitor.", "py",
+            "q = request.args.get('q')\nreturn '<p>' + q + '</p>'",
+            "q = request.args.get('q')\nreturn '<p>' + escape(q) + '</p>'"),
+    "redirect": ("A request chooses where to send the visitor, so your link can lead anywhere.", "js",
+                 "res.redirect(req.query.next);",
+                 "const pages = { home: '/', account: '/account' };\nres.redirect(pages[req.query.next] || '/');"),
+    "ssrf": ("A request chooses the address your server calls, including internal ones.", "py",
+             "url = request.args.get('url')\nrequests.get(url)",
+             "page = ALLOWED.get(request.args.get('page'))\nif page:\n    requests.get(page)"),
+    "ssti": ("Request text is compiled as a template, which can run code.", "py",
+             "greeting = request.args.get('g')\nrender_template_string('Hello ' + greeting)",
+             "greeting = request.args.get('g')\nrender_template_string('Hello {{ g }}', g=greeting)"),
+    "deserialization": ("Request data is turned back into objects, which can run code.", "py",
+                        "data = request.args.get('data')\nobj = pickle.loads(data)",
+                        "data = request.args.get('data')\nobj = json.loads(data)"),
+    "xxe": ("The XML reader follows outside references, which can read your files.", "py",
+            "parser = etree.XMLParser(resolve_entities=True)\netree.fromstring(body, parser)",
+            "parser = etree.XMLParser(resolve_entities=False, no_network=True)\netree.fromstring(body, parser)"),
+    "trustbound": ("Unchecked request text is kept in the session and trusted later.", "py",
+                   "session['role'] = request.args.get('role')",
+                   "session['role'] = lookup_role(current_user)"),
+    "weakrand": ("A secret value comes from a predictable random source.", "py",
+                 "token = str(random.random())",
+                 "token = secrets.token_urlsafe(32)"),
+    "hash": ("MD5 and SHA-1 can be forged. Passwords need a slow hash.", "py",
+             "digest = hashlib.md5(password).hexdigest()",
+             "digest = hashlib.scrypt(password, salt=salt, n=2**14, r=8, p=1).hex()"),
+    "securecookie": ("The cookie may travel over plain HTTP.", "py",
+                     "resp.set_cookie('session', sid, secure=False)",
+                     "resp.set_cookie('session', sid, secure=True, httponly=True, samesite='Lax')"),
+    "tls": ("Certificate checks are off, so anyone in between can pose as the server.", "py",
+            "requests.get(url, verify=False)",
+            "requests.get(url, timeout=10)"),
+    "jwt": ("A token is accepted without checking who signed it.", "py",
+            "claims = jwt.decode(token, options={'verify_signature': False})",
+            "claims = jwt.decode(token, key, algorithms=['HS256'])"),
+    "debug": ("The debugger is reachable from the network and can run code.", "py",
+              "app.run(host='0.0.0.0', debug=True)",
+              "app.run(host='127.0.0.1')"),
+    "sshkey": ("Unknown SSH host keys are accepted, so the far end is not proven.", "py",
+               "import paramiko\nclient.set_missing_host_key_policy(paramiko.AutoAddPolicy())",
+               "import paramiko\nclient.load_system_host_keys()"),
+    "tempfile": ("A temporary name can be taken by someone else before you open it.", "py",
+                 "path = tempfile.mktemp()",
+                 "handle, path = tempfile.mkstemp()"),
+    "env-compare": ("A secret from the environment is compared without checking that it is set. Unset, a missing key can match.", "js",
+                    "if (req.headers.key !== process.env.ADMIN_KEY) return res.sendStatus(401);",
+                    "const want = process.env.ADMIN_KEY;\nif (!want || req.headers.key !== want) return res.sendStatus(401);"),
+    "admin": ("An admin route shows no sign of checking who is asking.", "js",
+              "app.get('/admin/users', (req, res) => res.json(all()));",
+              "app.get('/admin/users', requireAdmin, (req, res) => res.json(all()));"),
+    "webhook": ("A webhook acts on a message without proving who sent it.", "js",
+                "app.post('/webhook', (req, res) => { pay(req.body); res.end(); });",
+                "app.post('/webhook', (req, res) => {\n  const event = stripe.webhooks.constructEvent(req.body, req.headers['stripe-signature'], secret);\n  pay(event); res.end();\n});"),
+    "pollution": ("Request keys can change every object in the program.", "js",
+                  "obj[req.query.key][req.query.sub] = req.query.value;",
+                  "const store = new Map();\nstore.set(`${req.query.key}.${req.query.sub}`, req.query.value);"),
+    "include": ("A request chooses which file is included and run.", "php",
+                "include $_GET['page'];",
+                "$pages = ['home' => 'home.php', 'help' => 'help.php'];\ninclude $pages[$_GET['page']] ?? 'home.php';"),
+    "buffer": ("Input is copied into a fixed space with no size limit.", "c",
+               "char name[16];\nstrcpy(name, argv[1]);",
+               "char name[16];\nsnprintf(name, sizeof name, \"%s\", argv[1]);"),
+    "format": ("Input is used as the format string.", "c",
+               "printf(argv[1]);",
+               "printf(\"%s\", argv[1]);"),
+    "unsafe-call": ("gets() cannot be told how much room there is.", "c",
+                    "char line[64];\ngets(line);",
+                    "char line[64];\nfgets(line, sizeof line, stdin);"),
+    "hardcoded-secret": ("A password or key written in the code is known to everyone who can read it.", "py",
+                         'db_password = "' + 'Zq8vLm2pTr"',
+                         'db_password = os.environ["DB_PASSWORD"]'),
+    "unsafe-config": ("The reader builds any type named in the data.", "cs",
+                      "var settings = new JsonSerializerSettings { TypeNameHandling = TypeNameHandling.All };",
+                      "var settings = new JsonSerializerSettings { TypeNameHandling = TypeNameHandling.None };"),
+    "pipe-shell": ("A download runs straight in a shell, so whatever arrives is executed.", "sh",
+                   "curl -s https://example.com/install.sh | sh",
+                   "curl -sfo install.sh https://example.com/install.sh\necho \"$EXPECTED  install.sh\" | sha256sum -c && sh install.sh"),
+    "perms": ("Any user on the machine can change these files.", "sh",
+              "chmod -R 777 /srv/app",
+              "chmod -R u=rwX,g=rX,o= /srv/app"),
+    "zipslip": ("A file name inside an archive can point outside the folder you unpack into.", "java",
+                "File out = new File(dir, entry.getName());",
+                "File out = new File(dir, entry.getName()).getCanonicalFile();\nif (!out.toPath().startsWith(dir.toPath())) throw new IOException();"),
+    "path-prefix": ("A folder check by text start also lets in a neighbour folder with the same first letters.", "py",
+                    "if os.path.realpath(p).startswith(base):\n    open(p)",
+                    "if os.path.realpath(p).startswith(base + os.sep):\n    open(p)"),
+    "path-archive": ("An archive can write files outside the folder you unpack it into.", "py",
+                     "tarfile.open(upload).extractall(folder)",
+                     "tarfile.open(upload).extractall(folder, filter=\"data\")"),
+    "path-filter": ("Removing ../ once can leave another ../ behind.", "py",
+                    "name = name.replace('../', '')",
+                    "path = os.path.realpath(os.path.join(base, name))\nif not path.startswith(base + os.sep):\n    raise ValueError(name)"),
+}
+# names used by other parts of the scan for the same thing
+ALIASES = {"sql": "sqli", "command": "injection", "file": "pathtraver", "unsafe-load": "deserialization",
+           "markup-xss-maybe": "xss", "zipslip-maybe": "zipslip",
+           "path-prefix-maybe": "path-prefix", "path-filter-maybe": "path-filter", "weak-hash": "hash", "weak-crypto": "hash", "crypto": "hash"}
+LANGS = ("php", "go", "ruby", "java", "kotlin", "scala", "csharp", "swift", "rust", "c", "cpp", "shell", "dart",
+         "erb", "haml", "twig", "ejs", "vue", "powershell", "batch", "perl", "lua", "r", "julia", "tcl", "groovy", "vbnet",
+         "vbscript", "asp", "objc", "elixir", "erlang", "clojure", "sql", "fsharp", "ocaml", "haskell", "nim", "crystal",
+         "apex", "solidity", "cfml", "pascal", "gdscript", "zig")
+
+
+def find(name):
+    """the rule name inside what was typed: sqli, java-sql, [php-include]"""
+    name = name.strip().strip("[]").lower()
+    for lang in LANGS:
+        if name.startswith(lang + "-"):
+            name = name[len(lang) + 1:]
+            break
+    name = ALIASES.get(name, name)
+    return name if name in RULES else None
+
+
+def show(rule):
+    meaning, _, bad, good = RULES[rule]
+    indent = lambda text: re.sub(r"(?m)^", "    ", text)
+    return "%s\n  %s\n\n  Bad:\n%s\n\n  Fixed:\n%s" % (rule, meaning, indent(bad), indent(good))
+
+
+def main(args):
+    if not args or args[0] in ("--help", "-h"):
+        print(__doc__)
+        for rule in sorted(RULES):
+            print("  %-16s %s" % (rule, RULES[rule][0]))
+        return 0
+    rule = find(args[0])
+    if len(args) != 1 or not rule:
+        print("no explanation for that name (see the list: vorwatch explain)", file=sys.stderr)
+        return 2
+    print(show(rule))
+    return 0
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

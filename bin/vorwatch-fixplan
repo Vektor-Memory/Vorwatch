@@ -1,0 +1,448 @@
+#!/usr/bin/env python3
+"""vorwatch-fixplan: a fix plan per lockfile or project, from the library scan and OSV.dev
+(or the offline database when VORWATCH_OSV_DB is set).
+
+Usage: vorwatch-libscan | vorwatch-fixplan
+
+It only prints. It runs no command and writes no file. For each vulnerable package it gives the lowest OSV
+"fixed" version that OSV itself reports no advisory for, the command to run, and whether the package is a
+direct or a transitive dependency. Anything OSV could not be asked about is "not checked", never "safe".
+Exit 2 when something was not checked (here or in the library scan), or the scan did not finish.
+"""
+import importlib.machinery
+import importlib.util
+import io
+import contextlib
+import json
+import os
+import re
+import shlex
+import sys
+
+sys.dont_write_bytecode = True
+_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-libscan")
+_loader = importlib.machinery.SourceFileLoader("vw_libscan_fp", _path)
+libscan = importlib.util.module_from_spec(importlib.util.spec_from_loader("vw_libscan_fp", _loader))
+_loader.exec_module(libscan)
+
+MAX_ROUNDS, MAX_CANDIDATES = 4, 40
+
+# A name or version goes into a command only if it matches in full. None may start with "-".
+NAMES = {
+    "npm": r"(?:@[a-z0-9~][a-z0-9._~\-]*/)?[A-Za-z0-9~][A-Za-z0-9._~\-]*",
+    "PyPI": r"[A-Za-z0-9](?:[A-Za-z0-9._\-]*[A-Za-z0-9])?",
+    "Go": r"[A-Za-z0-9][A-Za-z0-9._~\-]*(?:/[A-Za-z0-9_][A-Za-z0-9._~\-]*)*",
+    "crates.io": r"[A-Za-z0-9_][A-Za-z0-9_\-]*",
+    "Packagist": r"[a-z0-9][a-z0-9_.\-]*/[a-z0-9][a-z0-9_.\-]*",
+    "RubyGems": r"[A-Za-z0-9_][A-Za-z0-9_.\-]*",
+    "NuGet": r"[A-Za-z0-9_][A-Za-z0-9_.\-]*",
+    "Maven": r"[A-Za-z0-9_][\w.\-]*:[A-Za-z0-9_][\w.\-]*",
+}
+VERSION = r"[0-9][0-9A-Za-z.+\-!_]{0,80}"
+
+
+def safe_name(eco, name):
+    return bool(eco in NAMES and re.fullmatch(NAMES[eco], name, re.ASCII))
+
+
+def safe_version(version):
+    return bool(re.fullmatch(VERSION, version, re.ASCII))
+
+
+RANK = {"dev": -5, "a": -4, "alpha": -4, "b": -3, "beta": -3, "m": -3, "milestone": -3, "pre": -2, "preview": -2,
+        "rc": -2, "c": -2, "cr": -2, "snapshot": -1, "post": 1, "sp": 1, "p": 1, "patch": 1}
+
+
+def order(version):
+    """sort key: release numbers, then pre-release < release < post-release"""
+    v = version.lower().lstrip("v").split("+")[0]
+    epoch = 0
+    if "!" in v:
+        head, v = v.split("!", 1)
+        epoch = int(head) if head.isdigit() else 0
+    m = re.match(r"\d+(?:\.\d+)*", v)
+    nums = [int(x) for x in m.group(0).split(".")] if m else []
+    while nums and nums[-1] == 0:
+        nums.pop()
+    tail = []
+    for t in re.findall(r"\d+|[a-z]+", v[m.end():] if m else v):
+        if t.isdigit():
+            tail.append((0, int(t)))
+        elif t in RANK:
+            tail.append((RANK[t], 0))
+        elif t not in ("final", "ga", "release", "jre", "android"):
+            tail.append((-2, 0))      # an unknown word is read as a pre-release
+    return (epoch, tuple(nums), tuple(tail + [(0, -1)]))
+
+
+def same_name(eco, a, b):
+    if eco == "PyPI":
+        a, b = (re.sub(r"[-_.]+", "-", x) for x in (a, b))
+    return a.lower() == b.lower()
+
+
+def fixed_versions(detail, eco, name):
+    out = set()
+    for a in detail.get("affected") or []:
+        pk = a.get("package") or {}
+        if str(pk.get("ecosystem", eco)).split(":")[0] != eco or not same_name(eco, str(pk.get("name", "")), name):
+            continue
+        for rng in a.get("ranges") or []:
+            if rng.get("type") != "GIT":
+                out.update(str(e["fixed"]) for e in rng.get("events") or [] if "fixed" in e)
+    return {v.lstrip("v") for v in out}
+
+
+def load_cache():
+    """read only: the scan's advisory cache saves lookups"""
+    try:
+        with libscan.open(libscan.CACHE, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+class NotChecked(Exception):
+    pass
+
+
+class Offline:
+    """the offline OSV database (VORWATCH_OSV_DB), asked in place of OSV.dev"""
+
+    def __init__(self, folder):
+        self.folder, self.db, self.records = folder, libscan.offline_db(), {}
+
+    def versions(self, eco, name, versions):
+        """{version: advisory ids, or None when it cannot be told}. Their records are kept in self.records."""
+        out = {}
+        try:
+            con, _ = self.db.open_db(self.folder, eco)
+            try:
+                for v in versions:
+                    rows, unsure = self.db.lookup(con, eco, name, v)
+                    self.records.update((r["id"], r) for r in rows)
+                    out[v] = None if unsure else {r["id"] for r in rows}
+            finally:
+                con.close()
+        except Exception as e:
+            why = str(e) if isinstance(e, self.db.Unusable) else type(e).__name__
+            raise NotChecked("offline database %s" % why)
+        return out
+
+
+def resolve(eco, name, current, ids, cache, local=None):
+    """-> (safe version or None, ids it leaves open, ids with no fixed version). Raises NotChecked."""
+    known, fixes, asked = {}, {}, {}
+    if local:
+        local.versions(eco, name, [current])
+        cache = local.records
+
+    def detail(vid):
+        if vid not in known:
+            d = cache.get(vid)
+            if not d:
+                if local:
+                    raise NotChecked("advisory not in the offline database")
+                if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:\-]*", vid):
+                    raise NotChecked("odd advisory id")
+                try:
+                    d = libscan.get("/vulns/" + vid)
+                except Exception as e:
+                    raise NotChecked("OSV not reached (%s)" % type(e).__name__)
+            known[vid] = d
+            fixes[vid] = fixed_versions(d, eco, name)
+        return known[vid]
+
+    ids = [i for i in ids if not detail(i).get("withdrawn")]
+    nofix = {i for i in ids if not fixes[i]}
+    for _ in range(MAX_ROUNDS):
+        want = sorted({v for s in fixes.values() for v in s
+                       if safe_version(v) and order(v) > order(current) and v not in asked}, key=order)[:MAX_CANDIDATES]
+        if not want:
+            break
+        prefix = "v" if eco == "Go" else ""
+        if local:
+            found = local.versions(eco, name, [prefix + v for v in want])
+            asked.update((v, found[prefix + v]) for v in want)
+            for v in want:
+                for vid in asked[v] or ():
+                    detail(vid)
+            continue
+        try:
+            res = libscan.post("/querybatch", {"queries": [
+                {"package": {"name": name, "ecosystem": eco}, "version": prefix + v} for v in want]}, timeout=60)
+            res = res["results"]
+            if len(res) != len(want):
+                raise ValueError("short answer")
+        except Exception as e:
+            raise NotChecked("OSV not reached (%s)" % type(e).__name__)
+        for v, r in zip(want, res):
+            r = r or {}
+            asked[v] = None if r.get("next_page_token") else {x["id"] for x in r.get("vulns", [])}
+            for vid in asked[v] or ():
+                if detail(vid).get("withdrawn"):
+                    asked[v] = asked[v] - {vid}
+    # first a version with no advisory at all; else one that only leaves those nobody has fixed
+    nofix |= {i for i in known if not fixes[i] and not known[i].get("withdrawn")}
+    for allowed in (set(), nofix):
+        for v in sorted(asked, key=order):
+            if asked[v] is not None and asked[v] <= allowed:
+                return v, asked[v], nofix
+    if local and None in asked.values():
+        raise NotChecked("offline database could not compare every version")
+    return None, set(ids), nofix
+
+
+def _read(folder, name):
+    try:
+        with libscan.open(os.path.join(folder, name), encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def _toml_at(folder, name):
+    path = os.path.join(folder, name)
+    if not os.path.isfile(path):
+        return None
+    with contextlib.redirect_stdout(io.StringIO()):
+        return libscan._toml(path) or None
+
+
+def _listed(eco, name, specs):
+    for spec in specs:
+        m = re.match(r"\s*([A-Za-z0-9_.@/\-]+)", str(spec))
+        if m and same_name(eco, m.group(1), name):
+            return True
+    return False
+
+
+def relation(eco, name, version, path):
+    """'direct', 'transitive' or 'unknown': never guessed when the project's own file is missing"""
+    folder, base = os.path.split(path)
+    try:
+        if base in ("package-lock.json", "npm-shrinkwrap.json"):
+            pkgs = json.loads(_read(folder, base)).get("packages")
+            if pkgs:
+                for key, meta in pkgs.items():
+                    if "node_modules/" in key:
+                        continue      # the project itself and its workspaces
+                    deps = {k for s in ("dependencies", "devDependencies", "optionalDependencies")
+                            for k in (meta.get(s) or {})}
+                    if name in deps:
+                        for at in ((key + "/" if key else "") + "node_modules/" + name, "node_modules/" + name):
+                            if at in pkgs:
+                                if pkgs[at].get("version") == version:
+                                    return "direct"
+                                break
+                return "transitive"
+        if base in ("package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb"):
+            d = json.loads(_read(folder, "package.json"))
+            if any(name in (d.get(s) or {}) for s in ("dependencies", "devDependencies", "optionalDependencies")):
+                return "direct"
+            return "unknown" if d.get("workspaces") or os.path.isfile(os.path.join(folder, "pnpm-workspace.yaml")) else "transitive"
+        if base == "go.mod":
+            for line in _read(folder, base).splitlines():
+                m = re.match(r"\s*(?:require\s+)?(\S+)\s+v\d\S*", line)
+                if m and m.group(1) == name:
+                    return "transitive" if "// indirect" in line else "direct"
+        if base == "packages.lock.json":
+            for tfm in json.loads(_read(folder, base)).get("dependencies", {}).values():
+                if name in tfm:
+                    return "direct" if tfm[name].get("type") == "Direct" else "transitive"
+        if base == "Gemfile.lock":
+            block = re.search(r"(?m)^DEPENDENCIES\n((?:  .*\n?)+)", _read(folder, base).replace("\r", ""))
+            if block:
+                return "direct" if _listed(eco, name, block.group(1).replace("!", "").splitlines()) else "transitive"
+        if base == "composer.lock":
+            d = json.loads(_read(folder, "composer.json"))
+            return "direct" if name in {**(d.get("require") or {}), **(d.get("require-dev") or {})} else "transitive"
+        if base in ("poetry.lock", "uv.lock", "pdm.lock"):
+            d = _toml_at(folder, "pyproject.toml")
+            if d:
+                project, tool = d.get("project") or {}, d.get("tool") or {}
+                poetry = tool.get("poetry") or {}
+                specs = list(project.get("dependencies") or [])
+                for g in list((project.get("optional-dependencies") or {}).values()) + list((d.get("dependency-groups") or {}).values()):
+                    specs += g
+                specs += list(poetry.get("dependencies") or {}) + list(poetry.get("dev-dependencies") or {})
+                for g in (poetry.get("group") or {}).values():
+                    specs += list(g.get("dependencies") or {})
+                for g in (tool.get("pdm") or {}).get("dev-dependencies", {}).values():
+                    specs += g
+                if _listed(eco, name, specs):
+                    return "direct"
+                return "unknown" if (tool.get("uv") or {}).get("workspace") else "transitive"
+        if base == "Pipfile.lock":
+            d = _toml_at(folder, "Pipfile")
+            if d:
+                return "direct" if _listed(eco, name, list(d.get("packages") or {}) + list(d.get("dev-packages") or {})) else "transitive"
+        if base == "Cargo.lock":
+            d = _toml_at(folder, "Cargo.toml")
+            if d and not d.get("workspace"):
+                specs = []
+                for t in [d] + list((d.get("target") or {}).values()):
+                    for s in ("dependencies", "dev-dependencies", "build-dependencies"):
+                        for k, v in (t.get(s) or {}).items():
+                            specs.append(v.get("package", k) if isinstance(v, dict) else k)
+                return "direct" if name in specs else "transitive"
+        if base.endswith(".txt"):
+            text = _read(folder, base)
+            if re.search(r"autogenerated by (?:pip-compile|uv)|by pip-compile", text):
+                return "unknown"
+            return "direct"
+        if base in ("package.json", "pyproject.toml", "packages.config") or base.endswith(("proj",)):
+            return "direct"
+    except Exception:
+        pass
+    return "unknown"
+
+
+def command(eco, name, current, safe, path, rel):
+    """-> (command or None, note). Every name and version is checked, then quoted."""
+    if not (safe_name(eco, name) and safe_version(safe) and safe_version(current)):
+        return None, "no command: the name or version has characters that are not safe in a shell"
+    folder, base = os.path.split(path)
+    q = shlex.quote
+    direct, argv, note = rel == "direct", None, ""
+    override = None
+    if eco == "npm":
+        tool = {"yarn.lock": "yarn", "pnpm-lock.yaml": "pnpm", "bun.lock": "bun", "bun.lockb": "bun"}.get(base, "npm")
+        if direct:
+            argv = [tool, "install" if tool == "npm" else "add", "%s@%s" % (name, safe)]
+        else:
+            key = {"yarn": "resolutions", "pnpm": "pnpm.overrides"}.get(tool, "overrides")
+            override = 'add %s to "%s" in package.json, then run' % (json.dumps({name: safe}), key)
+            argv = [tool, "install"]
+    elif eco == "PyPI":
+        pin, floor = "%s==%s" % (name, safe), "%s>=%s" % (name, safe)
+        if base == "poetry.lock":
+            argv = ["poetry", "add", floor] if direct else ["poetry", "update", name]
+        elif base == "uv.lock":
+            argv = ["uv", "add", floor] if direct else ["uv", "lock", "--upgrade-package", pin]
+        elif base == "pdm.lock":
+            argv = ["pdm", "add", floor] if direct else ["pdm", "update", name]
+        elif base == "Pipfile.lock":
+            argv = ["pipenv", "install", pin] if direct else ["pipenv", "upgrade", name]
+        elif base.endswith(".txt"):
+            override = "set %s in %s, then run" % (pin, base)
+            argv = ["python3", "-m", "pip", "install", "-r", base]
+    elif eco == "Go" and name not in ("stdlib", "toolchain"):
+        argv = ["go", "get", "%s@v%s" % (name, safe)]
+        note = "then: go mod tidy"
+    elif eco == "crates.io":
+        argv = ["cargo", "update", "-p", "%s@%s" % (name, current), "--precise", safe]
+        if direct:
+            note = "if Cargo.toml does not allow it: cargo add %s" % q("%s@%s" % (name, safe))
+    elif eco == "Packagist":
+        argv = ["composer", "require", "%s:^%s" % (name, safe)] if direct else ["composer", "update", name, "--with-all-dependencies"]
+    elif eco == "RubyGems":
+        argv = ["bundle", "update", "--conservative", name]
+        if direct:
+            note = "if the Gemfile does not allow %s, change it first" % safe
+    elif eco == "NuGet":
+        argv = ["dotnet", "add", "package", name, "--version", safe]
+        if not direct:
+            note = "this adds a direct reference that pins the package"
+    if not argv:
+        return None, "no command: set %s to %s in %s" % (name, safe, libscan.field(base))
+    text = " ".join(q(a) for a in argv)
+    if folder and os.path.isabs(path):
+        text = "cd %s && %s" % (q(folder), text)
+    if override:
+        text = "%s: %s" % (override, text)
+    if not direct and argv[1] in ("update", "upgrade", "install") and eco in ("PyPI", "Packagist", "RubyGems") and not override:
+        note = "check that the result is %s or later; the parent package may hold it back" % safe
+    return text, note
+
+
+def all_sources(findings):
+    """the scan keeps one file per name and version: find the other lockfiles that hold it too"""
+    where = {k: set(v["src"]) for k, v in findings.items()}
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            locks = libscan.walk_lockfiles()
+            seen = {p for s in where.values() for p in s}
+            if seen & {libscan.field(p) for p in locks}:
+                for p in locks:
+                    for key in libscan.parse_file(p):
+                        if key in where:
+                            where[key].add(libscan.field(p))
+    except Exception:
+        print("NOT CHECKED: other lockfiles with the same packages could not be listed")
+    return where
+
+
+def main(stream=None):
+    findings, problems, complete = {}, [], False
+    for line in stream or sys.stdin:
+        f = line.rstrip("\r\n").split("\t")
+        if f[0] == "FIND" and len(f) >= 8:
+            v = findings.setdefault((f[1], f[2], f[3]), {"ids": [], "src": set()})
+            v["ids"].append(f[4])
+            v["src"].add(re.sub(r" \(found by trivy\)$", "", f[7]))
+        elif f[0] in ("ERR", "GAP"):
+            problems.append(libscan.field(" ".join(f[1:])))
+        elif f[:2] == ["OK", "complete"]:
+            complete = True
+    bad = bool(problems) or not complete
+    for p in problems:
+        print("NOT CHECKED (from the scan): %s" % p)
+    if not complete:
+        print("NOT CHECKED: the library scan did not finish, so this plan is incomplete")
+
+    folder = os.environ.get("VORWATCH_OSV_DB", "")
+    local = Offline(folder) if folder else None    # nothing is then asked of any service
+    where, cache, plans = all_sources(findings), {} if local else load_cache(), {}
+    for (eco, name, ver), v in sorted(findings.items()):
+        try:
+            result = resolve(eco, name, ver, list(dict.fromkeys(v["ids"])), cache, local)
+        except NotChecked as e:
+            result, bad = str(e), True
+        for src in where[(eco, name, ver)]:
+            plans.setdefault(src, []).append((eco, name, ver, v["ids"], result))
+
+    for src in sorted(plans):
+        print("\n== %s" % libscan.field(src))
+        for eco, name, ver, ids, result in plans[src]:
+            rel = relation(eco, name, ver, src) if os.path.isfile(src) else "unknown"
+            head = libscan.field("%s %s [%s, %s]" % (name, ver, eco, {"unknown": "direct or transitive not known"}.get(rel, rel)))
+            if isinstance(result, str):
+                print("  %s\n    not checked: %s" % (head, libscan.field(result)))
+                continue
+            safe, left, nofix = result
+            if safe is None:
+                why = "no fix listed for %s" % ", ".join(sorted(nofix)) if nofix else "no listed fixed version is free of advisories"
+                print("  %s\n    NO FIX: %s" % (head, libscan.field(why)))
+                continue
+            major = order(safe)[1][:1] != order(ver)[1][:1]
+            print("  %s\n    minimum safe: %s%s" % (head, libscan.field(safe), " (major version change)" if major else ""))
+            if left:
+                print("    STILL OPEN, no fix listed: %s" % libscan.field(", ".join(sorted(left))))
+            if os.path.isfile(src):
+                text, note = command(eco, name, ver, safe, src, rel)
+            else:
+                text, note = None, "no command: not from a project file"
+            if text:
+                print("    run: %s" % libscan.field(text))
+            if note:
+                print("    note: %s" % libscan.field(note))
+    if not plans:
+        print("no vulnerable package to plan for" + (" in what was checked" if bad else ""))
+    print("\nNothing was run or changed.")
+    return 2 if bad else 0
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    if set(sys.argv[1:]) & {"--help", "-h"}:
+        print(__doc__)
+        sys.exit(0)
+    try:
+        sys.exit(main())
+    except Exception as e:
+        print("NOT CHECKED: the fix plan crashed: %s" % type(e).__name__)
+        sys.exit(2)

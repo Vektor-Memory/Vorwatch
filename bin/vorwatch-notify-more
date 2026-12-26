@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""vorwatch-notify-more: alerts (standard input, one per line) to a signed webhook, Google Chat, Jira and GitHub Issues.
+
+  vorwatch-notify-more [--test]
+  vorwatch-libscan | vorwatch-notify-more --from-libscan [FOLDER]    (CI) one alert per library finding at
+      VORWATCH_LIB_MIN_SEVERITY (HIGH) or above; only findings in files under FOLDER (default: here), with paths from there
+  vorwatch cloud on signed-webhook|google-chat|jira|github-issues      each is off until you do this
+
+  VORWATCH_SIGNED_WEBHOOK_URL, VORWATCH_SIGNED_WEBHOOK_SECRET (16 characters or more)
+      header X-Vorwatch-Signature: sha256=HMAC(secret, X-Vorwatch-Timestamp + "." + body)
+  VORWATCH_GOOGLE_CHAT_WEBHOOK_URL
+  VORWATCH_JIRA_URL, VORWATCH_JIRA_PROJECT, VORWATCH_JIRA_TOKEN
+      VORWATCH_JIRA_EMAIL for Jira Cloud (leave unset for a Data Center token); VORWATCH_JIRA_ISSUE_TYPE (default Task)
+  VORWATCH_GITHUB_ISSUES_REPO (owner/name, private only), VORWATCH_GITHUB_ISSUES_TOKEN
+
+VORWATCH_NOTIFY_LEVEL: urgent (default) or all. Alert text is redacted before it leaves and every call is recorded first.
+Tickets: one for each alert, at most 5 new ones a run. Sending alerts never closes a ticket; `vorwatch ticket-close` does, when you run it.
+--test sends a test message; for Jira and GitHub it only looks up a ticket and creates nothing.
+"""
+import base64
+import hashlib
+import hmac
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import socket
+import sys
+import time
+import urllib.error
+import urllib.parse
+
+sys.dont_write_bytecode = True
+_l = importlib.machinery.SourceFileLoader("vwc", os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-cloud"))
+vwc = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwc", _l))
+_l.exec_module(vwc)
+
+# the same kinds the urgent email sends (bin/vorwatch check_urgent_and_notify): new root sign-ins and nginx
+# floods too; those three are matched where their own alert starts, not anywhere in text an attacker chose
+URGENT = re.compile(r"CRITICAL|threat blocklist|KNOWN-BAD IP|Critical file hash|Rootkit scan|Known Exploited"
+                    r"|^NEW-ROOT-SIGNIN:|^High request volume from |^Path-scanning pattern from "
+                    r"|^LOG-WATCH: (?:.* [|] )?Log: root signed in over SSH with a password from [0-9a-fA-F.:%]+(?: |$)")
+JSON = {"Content-Type": "application/json", "User-Agent": "vorwatch", "Accept": "application/json"}
+MAX_TICKETS = 5
+
+
+def env(name):
+    return os.environ.get(name, "").strip()
+
+
+def is_home(folder):
+    folder = folder.replace("\\", "/").rstrip("/")
+    return folder == "/root" or folder.rsplit("/", 2)[-2:-1] in (["home"], ["Users"])
+
+
+def short_path(where, root=None):
+    """where a finding is, without the folders above the project: they can name users, customers or hosts"""
+    path, parts = where.replace("\\", "/"), None
+    if root:
+        top = os.path.abspath(root).replace("\\", "/").rstrip("/") + "/"
+        if path.startswith(top):
+            parts = path[len(top):].split("/")
+    if parts is None and os.path.isabs(where):
+        folder = os.path.dirname(where)
+        while os.path.dirname(folder) != folder:
+            if os.path.exists(os.path.join(folder, ".git")):   # inside a repository: from its top
+                parts = os.path.relpath(where, folder).replace("\\", "/").split("/")
+                if not is_home(folder):
+                    parts.insert(0, os.path.basename(folder))
+                break
+            folder = os.path.dirname(folder)
+    if parts is None:   # no repository to measure from: the folder and the file at most
+        parts = [p for p in path.split("/") if p][-2:]
+        if path.startswith("/") and is_home(os.path.dirname(path)):
+            parts = parts[-1:]
+    return "/".join(p if re.fullmatch(r"[\w.@+\-() ]+", p) and p not in (".", "..") and vwc.redact(p) == p
+                    else "[redacted]" for p in parts)[-200:]
+
+
+def clean(line, root=None):
+    line = re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", " ", line)
+    m = re.match(r"(.*LIB-VULN-WATCH: .*) - found in (.+?)( \(found by trivy\))?$", line)
+    if m:   # the path is shortened on its own; the general redaction would remove all of it
+        tail = " - found in " + short_path(m.group(2), root) + (m.group(3) or "")
+        line = vwc.redact(m.group(1))[:500 - len(tail)] + tail
+    else:
+        line = vwc.redact(line)[:500]
+    return line.replace("](", "] (")
+
+
+def from_libscan(text, root):
+    """raw vorwatch-libscan output to ready alerts, and why the scan was not complete (or None)"""
+    rank = {"LOW": 1, "MEDIUM": 2, "MODERATE": 2, "HIGH": 3, "CRITICAL": 4}
+    least = rank.get(env("VORWATCH_LIB_MIN_SEVERITY").upper() or "HIGH", 3)
+    rows = [l.rstrip("\r").split("\t") for l in text.split("\n") if l]
+    top = os.path.abspath(root).replace("\\", "/").rstrip("/") + "/"
+    alerts = []
+    for r in rows:
+        # only files of this project: packages installed on the build machine are not the project's
+        if r[0] == "FIND" and len(r) >= 8 and rank.get(r[5], least) >= least and r[7].replace("\\", "/").startswith(top):
+            cves = " [%s]" % r[8] if len(r) > 8 and r[8] else ""
+            line = clean("LIB-VULN-WATCH: %s %s %s has %s (%s), fixed in %s%s - found in %s"
+                         % (r[1], r[2], r[3], r[4], r[5], r[6], cves, r[7]), root)
+            alerts.append((line, line))   # the label comes from the short path, so it is the same on every runner
+    why = None
+    if any(r[0] == "ERR" for r in rows):
+        why = "the scan reported an error"
+    elif ["OK", "complete"] not in rows:
+        why = "the scan did not finish"
+    elif any(r[0] == "GAP" for r in rows):
+        print("note: the scan left something unchecked (GAP)")
+    return alerts, why
+
+
+def signed_webhook(name, alerts):
+    url, secret = env("VORWATCH_SIGNED_WEBHOOK_URL"), env("VORWATCH_SIGNED_WEBHOOK_SECRET")
+    if not url and not secret:
+        return None
+    if not url or len(secret) < 16:
+        raise vwc.Setup("set the address and a secret of 16 characters or more")
+    body = {"source": "vorwatch", "name": name, "alerts": [a for _, a in alerts[:50]], "total": len(alerts)}
+    stamp = str(int(time.time()))
+    # vwc.call sends json.dumps(body).encode(), so these are the signed bytes
+    mac = hmac.new(secret.encode(), (stamp + "." + json.dumps(body)).encode(), hashlib.sha256).hexdigest()
+    vwc.deliver("signed-webhook", url, "%d redacted alert(s)" % len(alerts),
+             dict(JSON, **{"X-Vorwatch-Timestamp": stamp, "X-Vorwatch-Signature": "sha256=" + mac}), body, raw=True)
+    return "sent"
+
+
+def google_chat(name, alerts):
+    url = env("VORWATCH_GOOGLE_CHAT_WEBHOOK_URL")
+    if not url:
+        return None
+    text = "Vorwatch on %s\n%s" % (name, "\n".join(a for _, a in alerts))
+    # Google Chat reads <...> as links and mentions
+    if len(text) > 3500:
+        text = text[:3400] + "\n(cut: not all %d alerts fit; see the report on the server)" % len(alerts)
+    vwc.deliver("google-chat", url, "%d redacted alert(s)" % len(alerts), JSON,
+             {"text": text.replace("<", "(").replace(">", ")")[:3500]}, raw=True)
+    return "sent"
+
+
+# ---------------------------------------------------------------- tickets
+
+def state_path():
+    return os.path.join(os.path.dirname(os.path.abspath(vwc.ledger_path())), "tickets.json")
+
+
+def filed():
+    try:
+        with open(state_path(), encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (FileNotFoundError, ValueError):
+        return {}   # the tracker is asked as well, so a lost file does not make duplicates
+
+
+def remember(key, ref):
+    data = filed()
+    data[key] = ref
+    path = state_path()
+    fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    os.replace(path + ".tmp", path)
+
+
+def fingerprint(name, raw):
+    """the same alert, whenever it is raised, gives the same label"""
+    text = re.sub(r"\b\d{4}-\d\d-\d\d(?:[ T]\d\d:\d\d(?::\d\d)?Z?)?", "", raw)
+    return "vorwatch-" + hashlib.sha256((name + "\0" + " ".join(text.split())).encode("utf-8", "replace")).hexdigest()[:20]
+
+
+def tickets(service, name, alerts, find, create, test):
+    if test:
+        find("vorwatch-test")
+        return "reached; no ticket is created by --test"
+    state, made, seen, left = filed(), 0, 0, []
+    held = "pending:" + service   # alerts over the limit wait here, redacted: they may never be raised again
+    todo = dict((label, text) for label, text in state.get(held, []))
+    todo.update((fingerprint(name, raw), text) for raw, text in alerts)
+    for label, text in todo.items():
+        key = service + ":" + label
+        if key in state:
+            seen += 1
+            continue
+        ref = find(label)
+        if ref is None:
+            if made >= MAX_TICKETS:
+                left.append([label, text])
+                continue
+            ref = create(label, ("Vorwatch on %s: %s" % (name, text))[:200],
+                         "%s\n\nServer: %s\nRaised by Vorwatch, which only alerts and has changed nothing." % (text, name))
+            made += 1
+        else:
+            seen += 1
+        state[key] = ref
+        remember(key, ref)
+    if left or held in state:
+        remember(held, left[-200:])
+    more = ", %d left for a later run" % len(left) if left else ""
+    if len(left) > 200:
+        more += " (only the newest 200 are kept)"
+    return "%d new ticket(s), %d already filed%s" % (made, seen, more)
+
+
+def jira(name, alerts, test=False):
+    base, project, token = env("VORWATCH_JIRA_URL").rstrip("/"), env("VORWATCH_JIRA_PROJECT"), env("VORWATCH_JIRA_TOKEN")
+    if not base and not token:
+        return None
+    if not base or not token or not re.match(r"^[A-Z][A-Z0-9_]{1,19}$", project):
+        raise ValueError
+    email = env("VORWATCH_JIRA_EMAIL")
+    auth = "Basic " + base64.b64encode(("%s:%s" % (email, token)).encode()).decode() if email else "Bearer " + token
+    headers = dict(JSON, Authorization=auth)
+    # Cloud (with an e-mail) and Data Center search at different addresses
+    search = "/rest/api/3/search/jql" if email else "/rest/api/2/search"
+
+    def find(label):
+        query = urllib.parse.urlencode({"jql": 'project = "%s" AND labels = "%s"' % (project, label),
+                                        "maxResults": 1, "fields": "labels"})
+        answer = vwc.deliver("jira", base + search + "?" + query, "a label, to find an existing ticket", headers)
+        found = answer["issues"]   # an answer without the list is a failure, never "no ticket"
+        return str(found[0].get("key") or found[0]["id"]) if found else None
+
+    def create(label, title, text):
+        answer = vwc.call("jira", base + "/rest/api/2/issue", "1 redacted alert as a ticket", headers, {"fields": {
+            "project": {"key": project}, "issuetype": {"name": env("VORWATCH_JIRA_ISSUE_TYPE") or "Task"},
+            "summary": title, "description": "{noformat}%s{noformat}" % text.replace("{", "(").replace("}", ")"),
+            "labels": ["vorwatch", label]}})
+        return str(answer["key"])
+
+    return tickets("jira", name, alerts, find, create, test)
+
+
+def github_issues(name, alerts, test=False):
+    repo, token = env("VORWATCH_GITHUB_ISSUES_REPO"), env("VORWATCH_GITHUB_ISSUES_TOKEN")
+    if not repo and not token:
+        return None
+    api = env("VORWATCH_GITHUB_API_BASE") or "https://api.github.com"
+    if not token or not re.match(r"^[A-Za-z0-9\-]+/(?!\.+$)[\w.\-]+$", repo) or \
+            urllib.parse.urlsplit(api).hostname not in vwc.LOOPBACK + ("api.github.com",):
+        raise ValueError
+    headers = dict(JSON, Authorization="Bearer " + token, Accept="application/vnd.github+json")
+    url = "%s/repos/%s" % (api, repo)
+    # security alerts must never become public issues
+    if vwc.deliver("github-issues", url, "a check that the repository is private", headers).get("private") is not True:
+        return "not sent: the repository is not private"
+
+    def find(label):
+        found = vwc.deliver("github-issues", url + "/issues?state=all&per_page=1&labels=" + label,
+                         "a label, to find an existing issue", headers)
+        if not isinstance(found, list):
+            raise ValueError
+        return str(found[0]["number"]) if found else None
+
+    def create(label, title, text):
+        fence = "~~~~"
+        answer = vwc.call("github-issues", url + "/issues", "1 redacted alert as an issue", headers,
+                          {"title": title.replace("@", "(at)"), "labels": ["vorwatch", label],
+                           "body": "%s\n%s\n%s" % (fence, text.replace("~", "-"), fence)})
+        return str(answer["number"])
+
+    return tickets("github-issues", name, alerts, find, create, test)
+
+
+CHANNELS = (("signed-webhook", signed_webhook), ("google-chat", google_chat), ("jira", jira),
+            ("github-issues", github_issues))
+
+
+def lock():
+    """one run at a time may file tickets; held until this process ends"""
+    try:
+        import fcntl
+    except ImportError:   # Windows: the tracker is still asked before each new ticket
+        return True
+    os.makedirs(os.path.dirname(state_path()), exist_ok=True)
+    handle = open(state_path() + ".lock", "a")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    return handle
+
+
+def main(argv):
+    scan = argv[:1] == ["--from-libscan"] and len(argv) <= 2
+    if not scan and argv not in ([], ["--test"]):
+        sys.stderr.write(__doc__)
+        return 2
+    test, incomplete = argv == ["--test"], None
+    if scan:
+        alerts, incomplete = from_libscan(sys.stdin.buffer.read().decode("utf-8", "replace"),
+                                          argv[1] if len(argv) == 2 else os.getcwd())
+        if incomplete:
+            sys.stderr.write("vorwatch-notify-more: %s; tickets may be missing\n" % incomplete)
+    else:
+        if test:
+            os.environ["VORWATCH_RETRY_WAITS"] = ""
+            lines = ["CRITICAL: test message from Vorwatch"]
+        else:
+            lines = [l for l in sys.stdin.buffer.read().decode("utf-8", "replace").split("\n") if l.strip()]
+            if env("VORWATCH_NOTIFY_LEVEL") != "all":
+                lines = [l for l in lines if URGENT.search(l)]
+        alerts = [(l, clean(l)) for l in lines]   # raw text only names the ticket label; it is never sent
+    if not alerts:
+        return 1 if incomplete else 0
+    name = re.sub(r"[^\w .-]", "", env("VORWATCH_NOTIFY_NAME") or socket.gethostname())[:60] or "server"
+    failed, held = 1 if incomplete else 0, None
+    for service, send in CHANNELS:
+        ok, why = vwc.allowed(service)
+        if not ok:
+            vwc.note(service, None)
+            if test:
+                print("%s: %s" % (service, why))
+            continue
+        try:
+            if service in ("jira", "github-issues"):
+                held = held or lock()
+                if not held:
+                    print("%s: another run is filing tickets" % service)
+                    continue
+                done = send(name, alerts, test)
+            else:
+                done = send(name, alerts)
+            if done is None:
+                if test:
+                    print("%s: not set up" % service)
+                continue
+            vwc.note(service, None)
+            print("%s: %s" % (service, done))
+        except Exception as e:   # one channel failing must not stop the others
+            # only the kind of error: library messages can quote the address, which holds a secret
+            why = vwc.failure(e)
+            vwc.note(service, why)
+            sys.stderr.write("vorwatch-notify-more: %s failed (%s); check its settings\n" % (service, why))
+            failed = 1
+    return failed
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

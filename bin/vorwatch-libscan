@@ -3,24 +3,47 @@
 
 Prints tab-separated lines on stdout:
   STAT  <ecosystem>  <packages scanned>  <sources>
+  GAP   <file: what in it could not be checked>
   FIND  <ecosystem>  <name>  <version>  <advisory id>  <severity>  <fixed in>  <where>  <cve aliases>
   ERR   <message>            (the scan or its self-test did not work; never silent)
   OK    self-test            (canary advisory lookup worked)
 
+With --system: security updates for the system packages of an RPM host (Fedora, Amazon Linux, SUSE), asked of
+the host's own dnf, yum or zypper from their local cache only. It makes no outside call.
+
 Environment:
+  VORWATCH_OSV_DB      folder made by vorwatch-osvdb; when set, libraries are looked up there, not online
   VORWATCH_LIB_ROOTS   folders to search for lockfiles (default: /home /opt /srv /var/www)
   VORWATCH_LIB_DEPTH   max folder depth (default 7)
   VORWATCH_LIB_CACHE   advisory detail cache file (JSON)
   VORWATCH_LIB_MAX_DETAIL  max new advisory lookups per run (default 200)
+  VORWATCH_MAVEN_REPOS  Maven/Gradle cache folders for parent and BOM files (default: ~/.m2 and ~/.gradle)
+  VORWATCH_MAVEN_URL   Maven mirror, used only when the maven-central service is on
 """
+import ast
+import concurrent.futures
+import configparser
+import io
+import stat
+import urllib.parse
+import importlib.util
+import importlib.machinery
 import json
+import math
 import os
 import re
+import shutil
 import subprocess
 import sys
+import time
 import urllib.request
+import zipfile
+from xml.etree import ElementTree
 
-ROOTS = os.environ.get("VORWATCH_LIB_ROOTS", "/home /opt /srv /var/www").split()
+sys.dont_write_bytecode = True   # no cache folder beside the installed scripts
+
+_named = os.environ.get("VORWATCH_LIB_ROOTS", "/home /opt /srv /var/www")
+ROOTS = [_named] if os.path.isdir(_named) else _named.split()
 DEPTH = int(os.environ.get("VORWATCH_LIB_DEPTH", "7"))
 CACHE = os.environ.get("VORWATCH_LIB_CACHE", os.path.expanduser("~/.vorwatch-osv-detail.json"))
 MAX_DETAIL = int(os.environ.get("VORWATCH_LIB_MAX_DETAIL", "200"))
@@ -30,38 +53,117 @@ GLOBAL_NPM = ["/usr/local/lib/node_modules", "/usr/lib/node_modules"]
 OSV = "https://api.osv.dev/v1"
 
 
+
+def _offline_check(url):
+    """offline mode also applies when this helper is run on its own"""
+    if urllib.parse.urlsplit(url).hostname in ("127.0.0.1", "::1", "localhost"):
+        return
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-cloud")
+    if not os.path.isfile(path):
+        if os.environ.get("VORWATCH_OFFLINE", "").lower() in ("true", "1", "yes", "on"):
+            raise OSError("offline mode is on")
+        return
+    loader = importlib.machinery.SourceFileLoader("vwc_off", path)
+    cloud = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwc_off", loader))
+    loader.exec_module(cloud)
+    if cloud.offline(cloud.settings()[0]):
+        raise OSError("offline mode is on")
+
+
 def post(path, body, timeout=40):
     req = urllib.request.Request(OSV + path, data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"}, method="POST")
+    _offline_check(req.full_url)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode())
 
 
 def get(path, timeout=20):
+    _offline_check(OSV + path)
     with urllib.request.urlopen(OSV + path, timeout=timeout) as r:
         return json.loads(r.read().decode())
 
 
 LOCKNAMES = {"package-lock.json", "npm-shrinkwrap.json", "requirements.txt", "yarn.lock", "pnpm-lock.yaml",
              "go.mod", "Cargo.lock", "composer.lock", "Gemfile.lock", "poetry.lock", "uv.lock",
-             "Pipfile.lock", "gradle.lockfile", "packages.lock.json"}
+             "Pipfile.lock", "gradle.lockfile", "packages.lock.json",
+             "pom.xml", "Directory.Packages.props", "pyproject.toml", "pdm.lock", "packages.config",
+             "bun.lock", "bun.lockb", "pubspec.lock", "mix.lock", "conan.lock", "Package.resolved", "pylock.toml",
+             "build.sbt.lock", "Manifest.toml", "gems.locked"}
+PROJECT_FILES = (".csproj", ".fsproj", ".vbproj")
 
 
-def walk_lockfiles():
-    out = []
+MAX_INPUT = 64 * 1024 * 1024
+CONFINE = None      # set by the image scan: the parsers may then read only inside this folder
+
+
+def open(path, mode="r", *args, **kw):
+    """Reads in this helper take plain files of a sane size only. Scanned folders belong to other users, who can
+    plant a pipe (hangs) or a link to /dev/zero (fills memory) under any lockfile name."""
+    if any(c in mode for c in "wax+"):
+        return io.open(path, mode, *args, **kw)
+    if CONFINE and not os.path.realpath(path).startswith(os.path.realpath(CONFINE) + os.sep):
+        raise OSError("outside the folder being read")
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError("not a plain file")
+        if info.st_size > MAX_INPUT:
+            raise OSError("larger than %d MB" % (MAX_INPUT >> 20))
+        return io.open(fd, mode, *args, **kw)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def field(value):
+    """names, versions and paths come from scanned files: they must not add lines or columns to the output"""
+    return re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+", " ", str(value))
+
+
+def gap(path, names, why):
+    """entries of a file that was read but could not be checked: never silently dropped"""
+    if names:
+        names = sorted(set(names))
+        print("GAP\t%s: %d %s (%s%s)" % (field(path), len(names), why, field(", ".join(names[:5])),
+                                        ", ..." if len(names) > 5 else ""))
+
+
+def parse_file(path):
+    """one damaged or hostile file is reported and never ends the whole scan"""
+    try:
+        found = PARSERS[os.path.basename(path)](path)
+        return {tuple(key): src for key, src in found.items() if all(isinstance(x, str) for x in key)}
+    except Exception as e:
+        print("ERR\tcould not read %s: %s" % (field(path), type(e).__name__))
+        return {}
+
+
+def walk_lockfiles(notes=None):
+    """manifest and lock files under the roots; what was passed over is added to notes"""
+    out, deep, named, unread = [], [], [], []
     for root in ROOTS:
         if not os.path.isdir(root):
             continue
         base_depth = root.rstrip("/").count("/")
-        for d, dirs, files in os.walk(root):
+        for d, dirs, files in os.walk(root, onerror=lambda e: unread.append(str(e.filename))):
             if d.count("/") - base_depth >= DEPTH:
+                deep += [os.path.join(d, x) for x in dirs if x not in SKIP_DIRS]
                 dirs[:] = []
+            named += [os.path.join(d, x) for x in dirs if any(s in x for s in SKIP_SUBSTR)]
             dirs[:] = [x for x in dirs if x not in SKIP_DIRS and not any(s in x for s in SKIP_SUBSTR)]
             if any(s in d for s in SKIP_SUBSTR):
                 continue
             for f in files:
-                if f in LOCKNAMES:
+                if is_manifest(d, f):
                     out.append(os.path.join(d, f))
+    if notes is not None:
+        for found, why in ((unread, "folder(s) could not be read"),
+                           (deep, "folder(s) more than %d levels down were not searched (raise VORWATCH_LIB_DEPTH)" % DEPTH),
+                           (named, "folder(s) that look like backups were not searched")):
+            if found:
+                notes.append("%d %s, first: %s" % (len(found), why, field(sorted(found)[0])))
     return out
 
 
@@ -70,7 +172,7 @@ def npm_from_lock(path):
     try:
         data = json.load(open(path, encoding="utf-8"))
     except Exception as e:
-        print("ERR\tcould not read %s: %s" % (path, str(e)[:60]))
+        print("ERR\tcould not read %s: %s" % (field(path), field(e)[:60]))
         return pk
     pkgs = data.get("packages")
     if isinstance(pkgs, dict):
@@ -92,15 +194,36 @@ def npm_from_lock(path):
     return pk
 
 
+PIN = re.compile(r"^\s*([A-Za-z0-9_.\-]+)\s*(?:\[[^\]]*\])?\s*===?\s*([0-9][\w.\-+!]*)\s*(?:;.*)?$")
+
+
+def requirement(line, path, pk, missed):
+    """one Python requirement: an exact pin is a package; anything else is listed with its range, never a made-up version"""
+    m = PIN.match(line)
+    if m:
+        pk[("PyPI", m.group(1), m.group(2))] = path
+        return
+    m = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9_.\-]*)\s*(?:\[[^\]]*\])?\s*([^;]*)", line)
+    rest = m.group(2).strip() if m else ""
+    if not m or rest and rest[0] not in "<>=!~@(":
+        missed.append("an entry that is a path or URL")     # never printed: a URL can hold a password
+    elif rest.startswith("@"):
+        missed.append("%s (from a URL)" % m.group(1))
+    else:
+        missed.append("%s %s" % (m.group(1), rest or "(any version)"))
+
+
 def pypi_from_requirements(path):
-    pk = {}
+    pk, missed = {}, []
     try:
-        for line in open(path, encoding="utf-8", errors="replace"):
-            m = re.match(r"^\s*([A-Za-z0-9_.\-]+)\s*==\s*([A-Za-z0-9_.\-+!]+)\s*(?:;.*)?(?:#.*)?$", line)
-            if m:
-                pk[("PyPI", m.group(1), m.group(2))] = path
+        text = _text(path)
+        for line in re.sub(r"\\\r?\n", " ", text).splitlines():
+            line = re.sub(r"(^|\s)#.*$", "", line).split(" --")[0].strip()
+            if line and not line.startswith("-"):
+                requirement(line, path, pk, missed)
     except Exception as e:
-        print("ERR\tcould not read %s: %s" % (path, str(e)[:60]))
+        print("ERR\tcould not read %s: %s" % (field(path), field(e)[:60]))
+    gap(path, missed, "requirements not checked, no exact version written")
     return pk
 
 
@@ -126,22 +249,68 @@ def pip_installed():
     for py in ("python3",):
         try:
             r = subprocess.run([py, "-m", "pip", "list", "--format=json", "--disable-pip-version-check"],
-                               capture_output=True, text=True, timeout=60)
+                               cwd=os.path.abspath(os.sep),  # never import from the folder we were started in
+                               capture_output=True, text=True, errors="replace", timeout=60)
             if r.returncode == 0 and r.stdout.strip():
                 for p in json.loads(r.stdout):
                     pk[("PyPI", p["name"], p["version"])] = "pip (installed)"
-        except Exception:
+            elif r.returncode != 0 and "No module named pip" not in r.stderr:
+                print("GAP\tpip list failed (exit code %d), so packages installed with pip may be missing" % r.returncode)
+        except FileNotFoundError:
             pass
+        except Exception as e:
+            print("GAP\tpip list did not finish (%s), so packages installed with pip may be missing" % type(e).__name__)
     return pk
+
+
+def _toml_lite(path):
+    """enough of a lock file or pyproject.toml for Python before 3.11: tables, name/version strings and string lists"""
+    out, table, key, items = {}, None, None, None
+    for line in open(path, encoding="utf-8", errors="replace"):
+        s = line.strip()
+        if items is not None:
+            items.extend(a or b for a, b in re.findall(r'"((?:[^"\\]|\\.)*)"|\'([^\']*)\'', s.split(" #")[0]))
+            if re.sub(r'"[^"]*"|\'[^\']*\'', "", s).count("]"):
+                items = None
+            continue
+        m = re.match(r"^\[\[?\s*([^\]]+?)\s*\]\]?\s*(?:#.*)?$", s)
+        if m:
+            name = m.group(1).replace('"', "")
+            if s.startswith("[["):
+                table = {}
+                out.setdefault(name, []).append(table)
+            elif name.startswith("package.") and out.get("package"):
+                table = out["package"][-1].setdefault(name[8:], {})
+            else:
+                table = out
+                for part in name.split("."):
+                    table = table.setdefault(part, {})
+            continue
+        m = re.match(r'^"?([\w.\-]+)"?\s*=\s*(.*)$', s)
+        if not m or not isinstance(table, dict):
+            continue
+        key, value = m.group(1), m.group(2)
+        if value.startswith(("\"", "'")):
+            table[key] = value[1:].split(value[0])[0]
+        elif value.startswith("{"):
+            table[key] = dict(re.findall(r'(\w+)\s*=\s*"([^"]*)"', value)) or dict.fromkeys(re.findall(r"(\w+)\s*=", value))
+        elif value.startswith("["):
+            found = table[key] = [a or b for a, b in re.findall(r'"((?:[^"\\]|\\.)*)"|\'([^\']*)\'', value)]
+            if not re.sub(r'"[^"]*"|\'[^\']*\'', "", value).count("]"):
+                items = found
+    return out
 
 
 def _toml(path):
     try:
-        import tomllib
+        try:
+            import tomllib
+        except ImportError:
+            return _toml_lite(path)
         with open(path, "rb") as f:
             return tomllib.load(f)
     except Exception as e:
-        print("ERR\tcould not read %s: %s" % (path, str(e)[:60]))
+        print("ERR\tcould not read %s: %s" % (field(path), field(e)[:60]))
         return {}
 
 
@@ -159,7 +328,7 @@ def yarn_lock(path):
                     if part.startswith("__metadata"):
                         continue
                     if "@" in part[1:]:
-                        names.append(part.rsplit("@", 1)[0])
+                        names.append(part.rsplit("@", 1)[0].split("@npm:")[-1])   # an alias: the real package
             else:
                 m = re.match(r'^\s+version:?\s+"?([^"\s]+)"?\s*$', line)
                 if m and names:
@@ -167,7 +336,7 @@ def yarn_lock(path):
                         pk[("npm", n, m.group(1))] = path
                     names = []
     except Exception as e:
-        print("ERR\tcould not read %s: %s" % (path, str(e)[:60]))
+        print("ERR\tcould not read %s: %s" % (field(path), field(e)[:60]))
     return pk
 
 
@@ -181,7 +350,7 @@ def pnpm_lock(path):
             if m and line.rstrip().endswith(":"):
                 pk[("npm", m.group(1), m.group(2))] = path
     except Exception as e:
-        print("ERR\tcould not read %s: %s" % (path, str(e)[:60]))
+        print("ERR\tcould not read %s: %s" % (field(path), field(e)[:60]))
     return pk
 
 
@@ -191,17 +360,17 @@ def go_mod(path):
     try:
         for line in open(path, encoding="utf-8", errors="replace"):
             s = line.split("//")[0].strip()
-            if s.startswith("require ("):
+            if re.match(r"require\s*\($", s):
                 inblock = True
                 continue
             if inblock and s == ")":
                 inblock = False
                 continue
-            m = re.match(r"^(?:require\s+)?(\S+)\s+v(\d\S*)$", s) if (inblock or s.startswith("require ")) else None
+            m = re.match(r"^(?:require\s+)?(\S+)\s+v(\d\S*)$", s) if (inblock or re.match(r"require\s", s)) else None
             if m:
                 pk[("Go", m.group(1), m.group(2))] = path
     except Exception as e:
-        print("ERR\tcould not read %s: %s" % (path, str(e)[:60]))
+        print("ERR\tcould not read %s: %s" % (field(path), field(e)[:60]))
     return pk
 
 
@@ -222,7 +391,7 @@ def composer_lock(path):
                 if p.get("name") and p.get("version"):
                     pk[("Packagist", p["name"], str(p["version"]).lstrip("v"))] = path
     except Exception as e:
-        print("ERR\tcould not read %s: %s" % (path, str(e)[:60]))
+        print("ERR\tcould not read %s: %s" % (field(path), field(e)[:60]))
     return pk
 
 
@@ -234,7 +403,7 @@ def gemfile_lock(path):
             if m:
                 pk[("RubyGems", m.group(1), m.group(2))] = path
     except Exception as e:
-        print("ERR\tcould not read %s: %s" % (path, str(e)[:60]))
+        print("ERR\tcould not read %s: %s" % (field(path), field(e)[:60]))
     return pk
 
 
@@ -259,7 +428,7 @@ def pipfile_lock(path):
                 if v:
                     pk[("PyPI", n, v)] = path
     except Exception as e:
-        print("ERR\tcould not read %s: %s" % (path, str(e)[:60]))
+        print("ERR\tcould not read %s: %s" % (field(path), field(e)[:60]))
     return pk
 
 
@@ -271,7 +440,7 @@ def gradle_lock(path):
             if m:
                 pk[("Maven", m.group(1) + ":" + m.group(2), m.group(3))] = path
     except Exception as e:
-        print("ERR\tcould not read %s: %s" % (path, str(e)[:60]))
+        print("ERR\tcould not read %s: %s" % (field(path), field(e)[:60]))
     return pk
 
 
@@ -284,14 +453,429 @@ def nuget_lock(path):
                 if meta.get("resolved") and meta.get("type") != "Project":
                     pk[("NuGet", n, meta["resolved"])] = path
     except Exception as e:
-        print("ERR\tcould not read %s: %s" % (path, str(e)[:60]))
+        print("ERR\tcould not read %s: %s" % (field(path), field(e)[:60]))
+    return pk
+
+
+def _xml(path, data=None, quiet=False):
+    """the root element without namespaces, or None. A file that declares entities is not opened."""
+    try:
+        if data is None:
+            with open(path, "rb") as f:
+                data = f.read(5000000)
+        if b"<!DOCTYPE" in data or b"<!ENTITY" in data or b"\0" in data:   # UTF-16 would hide the words
+            raise ValueError("it declares a document type")
+        root = ElementTree.fromstring(data)
+    except Exception as e:
+        if not quiet:
+            print("ERR\tcould not read %s: %s" % (field(path), field(e)[:60]))
+        return None
+    for el in root.iter():
+        if isinstance(el.tag, str):
+            el.tag = el.tag.rsplit("}", 1)[-1]
+    return root
+
+
+def _fill(value, props):
+    for _ in range(5):
+        value = re.sub(r"\$[{(]([\w.\-]+)[})]", lambda m: props.get(m.group(1), m.group(0)), value)
+    return value.strip()
+
+
+# ---------------------------------------------------------------- Maven: parents, properties, managed versions, BOMs
+# Only files are read: the project, ~/.m2 and the Gradle cache, and (if "maven-central" is switched on) POM files
+# fetched from Maven Central. Maven, Gradle and project code are never run.
+MAVEN_URL = "https://repo.maven.apache.org/maven2"
+MAX_FETCH = 500
+_WORD = re.compile(r"^(?!\.)[\w.\-+]+$")     # a coordinate may become part of a folder or web address
+_INDEX, _POMS, _MODELS = {}, {}, {}
+_fetched = [0]
+
+
+def _coords(el, props=None):
+    return tuple(_fill(el.findtext(t) or "", props or {}) for t in ("groupId", "artifactId", "version"))
+
+
+def _project_index(path):
+    """{(groupId, artifactId): [(version, pom path)]} of every pom.xml of the project this one belongs to"""
+    folder = top = os.path.dirname(os.path.abspath(path))
+    for _ in range(8):
+        folder = os.path.dirname(folder)
+        if CONFINE and not os.path.realpath(folder).startswith(os.path.realpath(CONFINE) + os.sep):
+            break
+        if os.path.isfile(os.path.join(folder, "pom.xml")):
+            top = folder
+    if top not in _INDEX:
+        index = _INDEX[top] = {}
+        for d, dirs, files in os.walk(top):
+            if d[len(top):].count(os.sep) >= 8:
+                dirs[:] = []
+            dirs[:] = sorted(x for x in dirs if x not in SKIP_DIRS)
+            root = _xml(os.path.join(d, "pom.xml"), quiet=True) if "pom.xml" in files else None
+            if root is None:
+                continue
+            parent = root.find("parent")
+            g, a, v = _coords(root)
+            if parent is not None:
+                g, v = g or _coords(parent)[0], v or _coords(parent)[2]
+            index.setdefault((g, a), []).append((v, os.path.join(d, "pom.xml")))
+    return _INDEX[top]
+
+
+def _local_repos(path):
+    """Maven and Gradle caches: VORWATCH_MAVEN_REPOS, or those of this user and of the home the project is in"""
+    given = os.environ.get("VORWATCH_MAVEN_REPOS")
+    if given is not None:
+        repos = [r for r in given.split(os.pathsep) if r]
+    else:
+        homes = [os.path.expanduser("~")]
+        folder = os.path.dirname(os.path.abspath(path))
+        while folder != os.path.dirname(folder):
+            homes.append(folder)
+            folder = os.path.dirname(folder)
+        repos = [os.path.join(h, *tail) for h in homes
+                 for tail in ((".m2", "repository"), (".gradle", "caches", "modules-2", "files-2.1"))]
+    if CONFINE:     # an image is read by what is in it, never by this machine's caches
+        repos = [r for r in repos if os.path.realpath(r).startswith(os.path.realpath(CONFINE) + os.sep)]
+    return [r for r in repos if os.path.isdir(r)]
+
+
+def _cached_files(g, a, v, repos):
+    name = "%s-%s.pom" % (a, v)
+    for repo in repos:
+        yield os.path.join(repo, *(g.split(".") + [a, v, name]))       # Maven layout
+        gradle = os.path.join(repo, g, a, v)                            # Gradle: group/name/version/hash/file
+        if os.path.isdir(gradle):
+            for digest in sorted(os.listdir(gradle)):
+                yield os.path.join(gradle, digest, name)
+
+
+def _cloud():
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-cloud")
+    loader = importlib.machinery.SourceFileLoader("vwc_mvn", path)
+    cloud = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwc_mvn", loader))
+    loader.exec_module(cloud)
+    return cloud
+
+
+def _fetch_pom(g, a, v):
+    """the POM from Maven Central, or None. Off unless switched on; every request is recorded first."""
+    if v.endswith("-SNAPSHOT"):
+        return None
+    saved = os.path.join(os.path.dirname(os.path.abspath(CACHE)), "vorwatch-poms", g, a, v + ".pom")
+    try:
+        cloud = _cloud()
+        if not cloud.allowed("maven-central")[0]:
+            return None
+        if os.path.isfile(saved) and not os.path.islink(saved):
+            with io.open(saved, "rb") as f:
+                return f.read(5000000)
+        if _fetched[0] >= MAX_FETCH:
+            if _fetched[0] == MAX_FETCH:
+                _fetched[0] += 1
+                print("ERR\tstopped after %d Maven Central requests; some versions were not looked up" % MAX_FETCH)
+            return None
+        _fetched[0] += 1
+        base = (os.environ.get("VORWATCH_MAVEN_URL") or MAVEN_URL).rstrip("/")
+        url = "/".join([base] + [urllib.parse.quote(x) for x in g.split(".") + [a, v, "%s-%s.pom" % (a, v)]])
+        data = cloud.call("maven-central", url, "POM file of %s:%s:%s" % (g, a, v), raw=True)
+    except Exception as e:
+        if getattr(e, "code", None) != 404:
+            print("ERR\tMaven Central lookup of %s failed: %s" % (field("%s:%s:%s" % (g, a, v)), field(e)[:60]))
+        return None
+    try:
+        os.makedirs(os.path.dirname(saved), exist_ok=True)
+        with io.open(saved + ".tmp", "wb") as f:
+            f.write(data)
+        os.replace(saved + ".tmp", saved)
+    except OSError:
+        pass
+    return data
+
+
+def _find_pom(g, a, v, path):
+    """(root, file path) of the POM with these coordinates, or (None, None)"""
+    for version, found in _project_index(path).get((g, a), ()):
+        if version == v or "${" in version + v:
+            root = _xml(found, quiet=True)
+            if root is not None:
+                return root, found
+    if not all(_WORD.match(x) for x in (g, a, v)):
+        return None, None
+    repos = _local_repos(path)
+    key = (g, a, v, tuple(repos))
+    if key not in _POMS:
+        _POMS[key] = (None, None)
+        for found in _cached_files(g, a, v, repos):
+            root = _xml(found, quiet=True) if os.path.isfile(found) else None
+            if root is not None:
+                _POMS[key] = (root, found)
+                break
+        else:
+            data = _fetch_pom(g, a, v)
+            root = _xml("%s:%s:%s" % (g, a, v), data) if data else None
+            if root is not None:
+                _POMS[key] = (root, path)
+    return _POMS[key]
+
+
+def _model(root, path, missing, seen=()):
+    """one POM with what it inherits, not yet filled in: (properties, managed, imports, all parents found)"""
+    props, managed, imports, complete = {}, {}, [], True
+    parent = root.find("parent")
+    if parent is not None:
+        g, a, v = _coords(parent)
+        above, where = None, None
+        rel = parent.findtext("relativePath")
+        rel = "../pom.xml" if rel is None else rel.strip()
+        if rel:
+            up = os.path.normpath(os.path.join(os.path.dirname(path), rel))
+            if os.path.isdir(up):
+                up = os.path.join(up, "pom.xml")
+            there = _xml(up, quiet=True) if os.path.isfile(up) and up != os.path.normpath(path) else None
+            if there is not None:
+                grand = there.find("parent")
+                tg, ta, tv = _coords(there)
+                if grand is not None:
+                    tg, tv = tg or _coords(grand)[0], tv or _coords(grand)[2]
+                if (tg, ta) == (g, a) and (tv == v or "${" in tv + v):
+                    above, where = there, up
+        if above is None:
+            above, where = _find_pom(g, a, v, path)
+        if above is not None and (g, a, v) not in seen and len(seen) < 12:
+            props, managed, imports, complete = _model(above, where, missing, seen + ((g, a, v),))
+            props, managed, imports = dict(props), dict(managed), list(imports)
+        else:
+            missing.add("%s:%s:%s" % (g, a, v))
+            complete = False
+        props["project.parent.version"] = v
+    for tag in ("groupId", "artifactId", "version"):
+        value = root.findtext(tag) or (parent.findtext(tag) if parent is not None and tag != "artifactId" else None)
+        if value:
+            props["project." + tag] = props["pom." + tag] = value.strip()
+    for el in root.iterfind("properties/*"):
+        props[el.tag] = (el.text or "").strip()
+    own = []
+    for d in root.iterfind("dependencyManagement/dependencies/dependency"):
+        g, a, v = ((d.findtext(t) or "").strip() for t in ("groupId", "artifactId", "version"))
+        if (d.findtext("scope") or "").strip() == "import":
+            own.append((g, a, v))
+        else:
+            managed[(g, a)] = v
+    names = {(g, a) for g, a, _v in own}
+    return props, managed, own + [i for i in imports if i[:2] not in names], complete
+
+
+def _effective(root, path, missing, seen=()):
+    """(properties, {(groupId, artifactId): managed version}, certain). Written versions win over imported BOMs and an
+    earlier BOM wins over a later one, so once a parent or BOM is missing, later imports could be wrong: unused."""
+    props, managed, imports, certain = _model(root, path, missing)
+    table = {(_fill(g, props), _fill(a, props)): _fill(v, props) for (g, a), v in managed.items()}
+    for raw in imports:
+        g, a, v = (_fill(x, props) for x in raw)
+        key = (g, a, v, path if "-SNAPSHOT" in v else "")
+        if key in seen or len(seen) > 12:
+            continue
+        cache = (g, a, v, os.path.dirname(path), tuple(_local_repos(path)))
+        if cache not in _MODELS:
+            bom, where = _find_pom(g, a, v, path)
+            lost = set()
+            got = _effective(bom, where, lost, seen + (key,)) if bom is not None else None
+            if bom is None:
+                lost.add("%s:%s:%s" % (g, a, v))
+            _MODELS[cache] = (got, lost)
+        got, lost = _MODELS[cache]
+        missing.update(lost)
+        if certain and got:
+            for name, version in got[1].items():
+                table.setdefault(name, version)
+        certain = certain and bool(got) and got[2]
+    return props, table, certain
+
+
+def deps_json(path):
+    """a .NET build's <app>.deps.json: the NuGet packages it was built with"""
+    pk = {}
+    with open(path, encoding="utf-8-sig") as f:
+        for key, meta in json.load(f)["libraries"].items():
+            name, _, version = key.partition("/")
+            if version and meta.get("type") == "package":
+                pk[("NuGet", name, version)] = path
+    return pk
+
+
+def pom_xml(path):
+    """the dependencies a pom.xml names with a version that can be worked out from POM files (not their own dependencies)"""
+    pk = {}
+    root = _xml(path)
+    if root is None:
+        return pk
+    missing = set()
+    props, managed, _certain = _effective(root, path, missing)
+    found = list(root.iterfind("dependencies/dependency")) + list(root.iterfind("profiles/profile/dependencies/dependency"))
+    found += list(root.iterfind("build/plugins/plugin/dependencies/dependency"))
+    own = props.get("project.groupId")
+    missed = []
+    for d in found:
+        g, a, v = _coords(d, props)
+        v = v or managed.get((g, a), "")
+        exact = re.match(r"^\[([^,\]]+)\]$", v)
+        v = exact.group(1) if exact else v
+        if g and a and re.match(r"^\d[\w.\-+]*$", v) and not (g == own and v == props.get("project.version")):
+            pk[("Maven", g + ":" + a, v)] = path
+        elif not (g == own and v in ("", props.get("project.version"))):
+            missed.append("%s:%s" % (g, a))
+    why = "dependencies not checked, no exact version on disk"
+    if missing:
+        why += "; parent or BOM files not available: %s%s (`vorwatch cloud on maven-central` fetches released ones)" % (
+            field(", ".join(sorted(missing)[:3])), ", ..." if len(missing) > 3 else "")
+    gap(path, missed, why)
+    return pk
+
+
+def _above(folder, name):
+    for _ in range(12):
+        path = os.path.join(folder, name)
+        if os.path.isfile(path):
+            return path
+        up = os.path.dirname(folder)
+        if up == folder:
+            return None
+        folder = up
+
+
+def _msbuild(path, props, versions, seen, refs=None):
+    """collect properties and central package versions from a project or props file and what it imports by a plain path"""
+    if path in seen or len(seen) > 20:
+        return None
+    seen.add(path)
+    root = _xml(path)
+    if root is None:
+        return None
+    here = os.path.dirname(os.path.abspath(path)) + os.sep
+    for el in root.iter():
+        if el.tag == "Import":
+            target = el.get("Project", "").replace("$(MSBuildThisFileDirectory)", here).replace("\\", "/")
+            target = os.path.normpath(os.path.join(here, _fill(target, props)))
+            if "$" not in target and os.path.isfile(target):
+                _msbuild(target, props, versions, seen, refs)
+        elif el.tag == "PropertyGroup":
+            for p in el:
+                if isinstance(p.tag, str) and p.text:
+                    props[p.tag] = _fill(p.text, props)
+        elif el.tag == "PackageReference" and refs is not None:
+            refs.append(el)
+        elif el.tag in ("PackageVersion", "GlobalPackageReference"):
+            name = el.get("Include") or el.get("Update")
+            if name:
+                versions[name.lower()] = (name, el.get("Version") or el.findtext("Version") or "")
+    return root
+
+
+def _nuget_version(value, props):
+    v = _fill(value or "", props)
+    exact = re.match(r"^\[\s*([^,\]]+?)\s*\]$", v)
+    v = exact.group(1) if exact else v
+    return v if re.match(r"^\d+(\.\d+){1,3}([\-+][\w.\-+]+)?$", v) else None
+
+
+def _nuget_context(folder, refs=None):
+    props, versions, seen = {}, {}, set()
+    for name in ("Directory.Build.props", "Directory.Packages.props"):
+        path = _above(folder, name)
+        if path:
+            _msbuild(path, props, versions, seen, refs)
+    return props, versions, seen
+
+
+def packages_props(path):
+    pk = {}
+    props, versions, seen = _nuget_context(os.path.dirname(os.path.abspath(path)))
+    _msbuild(os.path.abspath(path), props, versions, seen)
+    missed = []
+    for name, value in versions.values():
+        v = _nuget_version(value, props)
+        if v:
+            pk[("NuGet", name, v)] = path
+        else:
+            missed.append(name)
+    gap(path, missed, "packages not checked, no exact version on disk")
+    return pk
+
+
+def project_file(path):
+    """PackageReference entries of a .csproj/.fsproj/.vbproj; a packages.lock.json beside it says more"""
+    pk = {}
+    folder = os.path.dirname(os.path.abspath(path))
+    if os.path.isfile(os.path.join(folder, "packages.lock.json")):
+        return pk
+    refs = []      # from the project and from the props files it takes in
+    props, versions, seen = _nuget_context(folder, refs)
+    _msbuild(os.path.abspath(path), props, versions, seen, refs)
+    missed = []
+    for el in refs:
+        name = el.get("Include")
+        if not name:
+            continue
+        value = el.get("VersionOverride") or el.get("Version") or el.findtext("Version") or versions.get(name.lower(), ("", ""))[1]
+        v = None if "$" in name or ";" in name else _nuget_version(value, props)
+        if v:
+            pk[("NuGet", name, v)] = path
+        else:
+            missed.append(name)
+    gap(path, missed, "packages not checked, no exact version on disk")
+    return pk
+
+
+def packages_config(path):
+    pk = {}
+    root = _xml(path)
+    missed = []
+    for el in root.iter("package") if root is not None else ():
+        name, v = el.get("id"), _nuget_version(el.get("version"), {})
+        if name and v:
+            pk[("NuGet", name, v)] = path
+        elif name:
+            missed.append(name)
+    gap(path, missed, "packages not checked, no exact version")
+    return pk
+
+
+def pyproject(path):
+    """exact pins (==) in pyproject.toml, only where no lock file beside it gives the real versions"""
+    pk = {}
+    folder = os.path.dirname(os.path.abspath(path))
+    # a uv workspace keeps one lock file at its top
+    if any(os.path.isfile(os.path.join(folder, n)) for n in ("poetry.lock", "uv.lock", "Pipfile.lock", "pdm.lock")) or _above(folder, "uv.lock"):
+        return pk
+    d = _toml(path)
+    project, poetry = d.get("project") or {}, (d.get("tool") or {}).get("poetry") or {}
+    lines = list(project.get("dependencies") or [])
+    for group in list((project.get("optional-dependencies") or {}).values()) + list((d.get("dependency-groups") or {}).values()):
+        lines += group
+    missed = ["(dependencies are dynamic)"] if "dependencies" in (project.get("dynamic") or []) and not poetry else []
+    for line in lines:
+        if isinstance(line, str):
+            requirement(line, path, pk, missed)
+    groups = [poetry.get("dependencies"), poetry.get("dev-dependencies")] + [g.get("dependencies") for g in (poetry.get("group") or {}).values()]
+    for group in groups:
+        for name, spec in (group or {}).items():
+            v = spec.get("version") if isinstance(spec, dict) else spec
+            m = re.match(r"^\s*(?:==\s*)?([0-9]+(?:\.[0-9]+){2}[\w.\-+!]*)\s*$", v) if isinstance(v, str) else None
+            if m and name != "python":
+                pk[("PyPI", name, m.group(1))] = path
+            elif name != "python":
+                missed.append("%s %s" % (name, v if isinstance(v, str) else "(no version written)"))
+    gap(path, missed, "dependencies not checked, not pinned to one version and no lock file")
     return pk
 
 
 def dist_infos():
     """Python packages found as *.dist-info folders under the roots (virtualenvs, site-packages)."""
     pk = {}
-    roots = list(ROOTS) + ["/usr/local/lib", os.path.expanduser("~/.local/lib")]
+    roots = list(ROOTS)
+    if not os.environ.get("VORWATCH_PAR_NO_PIP"):       # set by CI scans: the project only, not this machine
+        roots += ["/usr/local/lib", os.path.expanduser("~/.local/lib")]
     for root in roots:
         if not os.path.isdir(root):
             continue
@@ -320,24 +904,396 @@ def dist_infos():
     return pk
 
 
-PARSERS = {
+def _text(path):
+    with open(path, encoding="utf-8-sig", errors="replace") as f:
+        return f.read()
+
+
+def bun_lock(path):
+    text = re.sub(r'("(?:[^"\\]|\\.)*")|,(?=\s*[}\]])', lambda m: m.group(1) or "", _text(path))   # trailing commas
+    pk = {}
+    for entry in (json.loads(text).get("packages") or {}).values():
+        if isinstance(entry, list) and entry and isinstance(entry[0], str):
+            name, _, version = entry[0].rpartition("@")
+            if name and re.match(r"^\d", version):
+                pk[("npm", name, version)] = path
+    return pk
+
+
+def bun_lockb(path):
+    if not os.path.isfile(os.path.join(os.path.dirname(path), "bun.lock")):
+        gap(path, ["bun.lockb"], "binary lockfile not read (save it as text: bun install --save-text-lockfile)")
+    return {}
+
+
+def pubspec_lock(path):
+    pk, name, source = {}, None, ""
+    for line in _text(path).splitlines():
+        m = re.match(r"^  (\w+):\s*$", line)
+        if m:
+            name, source = m.group(1), ""
+            continue
+        m = re.match(r'^    (source|version):\s*"?([^"\s]+)"?\s*$', line)
+        if m and name and m.group(1) == "source":
+            source = m.group(2)
+        elif m and name and source == "hosted":
+            pk[("Pub", name, m.group(2))] = path
+    return pk
+
+
+def mix_lock(path):
+    return {("Hex", m.group(1), m.group(2)): path
+            for m in re.finditer(r'\{:hex,\s*:"?(\w+)"?,\s*"([^"\s]+)"', _text(path))}
+
+
+def conan_lock(path):
+    data = json.loads(_text(path))
+    refs = [r for key in ("requires", "build_requires", "python_requires") for r in data.get(key) or []]
+    refs += [n.get("ref") for n in ((data.get("graph_lock") or {}).get("nodes") or {}).values()]
+    pk = {}
+    for ref in refs:
+        m = re.match(r"^([\w.+\-]+)/([\w.+\-]+)(?=[@#%]|$)", ref if isinstance(ref, str) else "")
+        if m:
+            pk[("ConanCenter", m.group(1), m.group(2))] = path
+    return pk
+
+
+def package_resolved(path):
+    data = json.loads(_text(path))
+    pk, loose = {}, []
+    for pin in data.get("pins") or (data.get("object") or {}).get("pins") or []:
+        where = str(pin.get("location") or pin.get("repositoryURL") or "")
+        name = re.sub(r"^(?:[a-z+]+://)?(?:[^@/]+@)?", "", where).replace(":", "/").rstrip("/")
+        name = name[:-4] if name.endswith(".git") else name
+        version = (pin.get("state") or {}).get("version")
+        if name and version:
+            pk[("SwiftURL", name, version)] = path
+        else:
+            loose.append(str(pin.get("identity") or pin.get("package") or where))
+    gap(path, loose, "pinned to a branch or commit, so not checked")
+    return pk
+
+
+def pylock(path):
+    return {("PyPI", p["name"], p["version"]): path
+            for p in _toml(path).get("packages") or [] if p.get("name") and p.get("version")}
+
+
+def sbt_lock(path):
+    return {("Maven", "%s:%s" % (d["org"], d["name"]), d["version"]): path
+            for d in json.loads(_text(path)).get("dependencies") or [] if d.get("org") and d.get("name") and d.get("version")}
+
+
+def julia_manifest(path):
+    """standard library entries carry no version of their own and are left out"""
+    pk, name = {}, None
+    for line in _text(path).splitlines():
+        m = re.match(r"^\[\[(?:deps\.)?([\w.]+)\]\]", line)
+        if m:
+            name = m.group(1)
+            continue
+        m = re.match(r'^version\s*=\s*"([^"+]+)', line)
+        if m and name:
+            pk[("Julia", name, m.group(1))] = path
+    return pk
+
+
+# ---------------------------------------------------------------- manifests with no lock file beside them
+# Read as text only: setup.py, Gradle and project code are never run. A version is reported only when the file
+# writes it; everything else is listed as a GAP with what is written (a range, or a name alone).
+REQUIREMENTS = re.compile(r"^(?:requirements(?:[-_.][\w.\-]+)?|[\w.\-]+[-_.]requirements)\.txt$", re.I)
+NPM_LOCKS = ("package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb")
+PY_LOCKS = ("poetry.lock", "uv.lock", "Pipfile.lock", "pdm.lock")
+GRADLE = (".gradle", ".gradle.kts")
+
+
+def is_manifest(folder, name):
+    if name in LOCKNAMES or name.endswith(PROJECT_FILES) or name.endswith(GRADLE + (".versions.toml", ".egg", ".deps.json")):
+        return True
+    if REQUIREMENTS.match(name) or name.endswith(".txt") and os.path.basename(folder) == "requirements":
+        return True
+    if name == "PKG-INFO":     # an installed package; a source tree's own egg-info is the project itself
+        return folder.endswith((".egg-info", "EGG-INFO")) and ("site-packages" in folder or "dist-packages" in folder)
+    return name in ("package.json", "setup.py", "setup.cfg")
+
+
+def _locked(folder, names):
+    """a lock file here or above, up to the top of the checkout, says what is really installed"""
+    for _ in range(12):
+        if any(os.path.isfile(os.path.join(folder, n)) for n in names):
+            return True
+        up = os.path.dirname(folder)
+        if up == folder or os.path.exists(os.path.join(folder, ".git")):
+            return False
+        folder = up
+    return False
+
+
+def package_json(path):
+    pk, missed = {}, []
+    if _locked(os.path.dirname(os.path.abspath(path)), NPM_LOCKS):
+        return pk
+    d = json.loads(_text(path))
+    for section in ("dependencies", "devDependencies", "optionalDependencies"):
+        for name, spec in (d.get(section) or {}).items():
+            spec = str(spec).strip()
+            alias = re.match(r"^npm:(@?[^@]+)@(.*)$", spec)
+            name, spec = (alias.group(1), alias.group(2)) if alias else (name, spec)
+            exact = re.match(r"^=?\s*v?(\d+\.\d+\.\d+(?:-[\w.\-]+)?(?:\+[\w.\-]+)?)$", spec)
+            if exact:
+                pk[("npm", name, exact.group(1))] = path
+            elif not spec.startswith(("file:", "link:", "workspace:", "portal:", ".")):
+                missed.append("%s %s" % (name, "(from a URL)" if ":" in spec or "/" in spec else spec or "(any version)"))
+    gap(path, missed, "dependencies not checked, a range and no lock file")
+    return pk
+
+
+def setup_py(path):
+    pk, missed = {}, []
+    if _locked(os.path.dirname(os.path.abspath(path)), PY_LOCKS):
+        return pk
+    text = _text(path)
+    if "_requires" not in text and "extras_require" not in text:
+        return pk
+    try:
+        if len(text) > 1000000:
+            raise ValueError("too large")
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        gap(path, ["setup.py"], "file not understood, so its dependencies are not checked")
+        return pk
+    named = {t.id: n.value for n in tree.body if isinstance(n, ast.Assign) for t in n.targets if isinstance(t, ast.Name)}
+
+    def take(node, what):
+        if isinstance(node, ast.Name):
+            node = named.get(node.id, node)
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            for item in node.elts:
+                take(item, what)
+        elif isinstance(node, ast.Dict):
+            for item in node.values:
+                take(item, what)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            for line in node.value.splitlines():
+                if line.strip():
+                    requirement(line.strip(), path, pk, missed)
+        else:
+            missed.append("%s (built by code)" % what)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and getattr(node.func, "id", getattr(node.func, "attr", "")) == "setup":
+            for kw in node.keywords:
+                if kw.arg in ("install_requires", "extras_require", "setup_requires", "tests_require"):
+                    take(kw.value, kw.arg)
+    gap(path, missed, "dependencies not checked, no exact version written")
+    return pk
+
+
+def setup_cfg(path):
+    pk, missed = {}, []
+    if _locked(os.path.dirname(os.path.abspath(path)), PY_LOCKS):
+        return pk
+    cfg = configparser.ConfigParser(interpolation=None, strict=False)
+    cfg.read_string(_text(path))
+    values = [(k, cfg.get("options", k, fallback="")) for k in ("install_requires", "setup_requires", "tests_require")]
+    values += list(cfg.items("options.extras_require")) if cfg.has_section("options.extras_require") else []
+    for key, value in values:
+        for line in value.splitlines():
+            line = re.sub(r"(^|\s)#.*$", "", line).strip()
+            if line.startswith(("file:", "attr:")):
+                missed.append("%s (taken from another file)" % key)
+            elif line:
+                requirement(line, path, pk, missed)
+    gap(path, missed, "dependencies not checked, no exact version written")
+    return pk
+
+
+def _maven_entry(pk, missed, path, group, artifact, version):
+    """a Maven package only if all three parts are written out and the version is one version"""
+    known = lambda x: bool(x) and re.match(r"^[\w.\-]+$", x)
+    if known(group) and known(artifact) and version and re.match(r"^\d[\w.\-+]*(?<!\+)$", version):
+        pk[("Maven", group + ":" + artifact, version)] = path
+    else:
+        missed.append("%s:%s" % (group, artifact))
+
+
+def gradle_build(path):
+    """coordinates a Gradle script writes out, with $names filled from the same file and gradle.properties"""
+    pk, missed = {}, []
+    folder = os.path.dirname(os.path.abspath(path))
+    if _locked(folder, ("gradle.lockfile",)):
+        return pk
+    text = re.sub(r'''("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|//[^\n]*|/\*.*?(\*/|\Z)''',
+                  lambda m: m.group(1) or (m.group(0) if m.group(2) == "" else " "),     # a comment never closed is left as it is
+                  _text(path), flags=re.S)
+    values = {}
+
+    def put(name, value):     # two different values (an if and its else) means: not known
+        values[name] = value if values.get(name, value) == value else None
+
+    for m in re.finditer(r'''(?m)^[^\S\n]*(?:(?:def|val|var|String)\s+|(?:project\.|rootProject\.)?ext\.)?([A-Za-z_]\w*)\s*=\s*(['"])([^'"\n$]*)\2\s*;?\s*$''', text):
+        put(m.group(1), m.group(3))
+    for m in re.finditer(r'''(?ms)^[^\S\n]*(?:ext\.)?(\w+)\s*\+?=\s*\[[ \t]*$(.*?)^\s*\]''', text):
+        for e in re.finditer(r'''(?m)^[^\S\n]*(\w+)\s*:\s*(['"])([^'"\n$]*)\2\s*,?\s*$''', m.group(2)):
+            put(m.group(1) + "." + e.group(1), e.group(3))
+    for m in re.finditer(r'''(?m)^[^\S\n]*(\w+)\[\s*['"](\w+)['"]\s*\]\s*=\s*(.+?)\s*$''', text):
+        literal = re.match(r'''^(['"])([^'"$]*)\1$''', m.group(3))
+        put(m.group(1) + "." + m.group(2), literal.group(2) if literal else None)
+    at = folder
+    for _ in range(12):
+        props = os.path.join(at, "gradle.properties")
+        if os.path.isfile(props):
+            for m in re.finditer(r"(?m)^[^\S\n]*([\w.]+)\s*[=:]\s*(\S+)\s*$", _text(props)):
+                values.setdefault(m.group(1), m.group(2))
+        if os.path.exists(os.path.join(at, ".git")) or os.path.dirname(at) == at:
+            break
+        at = os.path.dirname(at)
+
+    def fill(s):
+        def one(m):
+            name = re.sub(r"^(?:rootProject\.|project\.)?(?:ext\.)?", "", m.group(1) or m.group(2))
+            return values.get(name) or m.group(0)
+        return re.sub(r"\$\{([\w.]+)\}|\$([A-Za-z_]\w*(?:\.\w+)*)", one, s)
+
+    for m in re.finditer(r'''(['"])([A-Za-z][\w.\-]*):([^:\s'"/\\]+):((?:\d|\$)[^:\s'"@]*)(?::[\w.\-]+)?(?:@\w+)?\1''', text):
+        quote, group, artifact, version = m.groups()
+        if quote == '"':
+            artifact, version = fill(artifact), fill(version)
+        _maven_entry(pk, missed, path, group, artifact, version)
+    for m in re.finditer(r'''\bgroup\s*[:=]\s*['"]([^'"\n]+)['"]\s*,\s*name\s*[:=]\s*['"]([^'"\n]+)['"]\s*,\s*version\s*[:=]\s*(['"]?)([^'",\s)]+)''', text):
+        group, artifact, quote, version = m.groups()
+        _maven_entry(pk, missed, path, group, artifact, fill(version) if quote else values.get(version))
+    # a name with no version: it comes from a platform or BOM that is not read here
+    for m in re.finditer(r'''(?m)^[^\S\n]*(?:api|implementation|compileOnly|runtimeOnly|annotationProcessor|classpath|test\w*)\s*\(?\s*(['"])([A-Za-z][\w.\-]*:[\w.\-]+)\1''', text):
+        missed.append(m.group(2))
+    gap(path, missed, "Gradle dependencies not checked, no exact version written here (a gradle.lockfile gives them all)")
+    gap(path, re.findall(r'''(?m)^[^\S\n]*id\s*\(?\s*['"]([\w.\-]+)['"]\s*\)?\s*version\b''', text), "Gradle build plugins not checked")
+    return pk
+
+
+def version_catalog(path):
+    """gradle/libs.versions.toml, line by line (Python before 3.11 has no TOML reader)"""
+    pk, missed, versions, libraries, table = {}, [], {}, [], ""
+    if _locked(os.path.dirname(os.path.abspath(path)), ("gradle.lockfile",)):
+        return pk
+    for line in _text(path).splitlines():
+        line = re.sub(r'''("[^"]*"|'[^']*')|#.*''', lambda m: m.group(1) or "", line).strip()
+        if line.startswith("["):
+            table = line.strip("[] ")
+            if table.startswith("libraries."):
+                missed.append(table[10:])
+            continue
+        m = re.match(r'''^["']?([\w.\-]+)["']?\s*=\s*(.+)$''', line)
+        if not m:
+            continue
+        if table == "versions":
+            versions[m.group(1)] = m.group(2).strip("\"'") if m.group(2)[0] in "\"'" else None
+        elif table == "libraries":
+            libraries.append(m.groups())
+    for alias, value in libraries:
+        keys = {k: v for k, _q, v in re.findall(r'''([\w.]+)\s*=\s*(["'])([^"']*)\2''', value)}
+        if value[0] in "\"'":
+            parts = value.strip("\"'").split(":")
+        else:
+            parts = keys.get("module", "%s:%s" % (keys.get("group", ""), keys.get("name", ""))).split(":")
+            ref = keys.get("version.ref") or (re.search(r'''\bref\s*=\s*["']([^"']+)''', value) or [None, None])[1]
+            parts.append(versions.get(ref) if ref else keys.get("version"))
+        if len(parts) >= 2 and parts[0] and parts[1]:
+            _maven_entry(pk, missed, path, parts[0], parts[1], parts[2] if len(parts) > 2 else None)
+        else:
+            missed.append(alias)
+    gap(path, missed, "catalog libraries not checked, no exact version written")
+    return pk
+
+
+def egg(path):
+    """a zipped Python egg names itself in EGG-INFO/PKG-INFO"""
+    with open(path, "rb") as f, zipfile.ZipFile(f) as z:
+        with z.open("EGG-INFO/PKG-INFO") as info:
+            return _pkg_info(info.read(1000000).decode("utf-8", "replace"), path)
+
+
+def pkg_info(path):
+    return _pkg_info(_text(path), path)
+
+
+def _pkg_info(text, path):
+    head = re.split(r"\r?\n\r?\n", text)[0]
+    name, version = (re.search(r"(?m)^%s:[ \t]*(\S+)" % k, head) for k in ("Name", "Version"))
+    return {("PyPI", name.group(1), version.group(1)): path} if name and version else {}
+
+
+OTHER_MANIFESTS = {"package.json": package_json, "setup.py": setup_py, "setup.cfg": setup_cfg, "PKG-INFO": pkg_info}
+OTHER_ENDINGS = (((".deps.json",), deps_json), (PROJECT_FILES, project_file), (GRADLE, gradle_build), ((".versions.toml",), version_catalog),
+                 ((".egg",), egg), ((".txt",), pypi_from_requirements))
+
+
+_l = importlib.machinery.SourceFileLoader("vwml", os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-morelocks"))
+_more = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwml", _l))
+_l.exec_module(_more)
+LOCKNAMES.update(_more.NAMES)
+
+
+class _Parsers(dict):
+    def __missing__(self, name):
+        """names not listed below: an image scan asks `name in PARSERS` and keeps its own readers for these"""
+        if name in OTHER_MANIFESTS:
+            return OTHER_MANIFESTS[name]
+        for endings, parser in OTHER_ENDINGS:
+            if name.endswith(endings):
+                return parser
+        raise KeyError(name)
+
+
+PARSERS = _Parsers({
+    **{n: (lambda f: lambda p: f(p, _text, gap))(f) for n, f in _more.READERS.items()},
+    "pom.xml": pom_xml, "Directory.Packages.props": packages_props, "pyproject.toml": pyproject,
     "package-lock.json": npm_from_lock, "npm-shrinkwrap.json": npm_from_lock,
     "requirements.txt": pypi_from_requirements, "yarn.lock": yarn_lock, "pnpm-lock.yaml": pnpm_lock,
-    "go.mod": go_mod, "Cargo.lock": cargo_lock, "composer.lock": composer_lock, "Gemfile.lock": gemfile_lock,
+    "go.mod": go_mod, "Cargo.lock": cargo_lock, "composer.lock": composer_lock, "Gemfile.lock": gemfile_lock, "gems.locked": gemfile_lock,
     "poetry.lock": poetry_like, "uv.lock": poetry_like, "Pipfile.lock": pipfile_lock,
-    "gradle.lockfile": gradle_lock, "packages.lock.json": nuget_lock,
-}
-ECOSYSTEMS = ("npm", "PyPI", "Go", "crates.io", "Packagist", "RubyGems", "Maven", "NuGet")
+    "gradle.lockfile": gradle_lock, "packages.lock.json": nuget_lock, "pdm.lock": poetry_like,
+    "packages.config": packages_config, "bun.lock": bun_lock, "bun.lockb": bun_lockb, "pubspec.lock": pubspec_lock,
+    "mix.lock": mix_lock, "conan.lock": conan_lock, "Package.resolved": package_resolved, "pylock.toml": pylock,
+    "build.sbt.lock": sbt_lock, "Manifest.toml": julia_manifest,
+})
+ECOSYSTEMS = ("npm", "PyPI", "Go", "crates.io", "Packagist", "RubyGems", "Maven", "NuGet", "Pub", "Hex", "SwiftURL", "ConanCenter", "Julia") + _more.ECOSYSTEMS
+
+
+NO_ADVISORIES = ("ConanCenter",) + _more.NO_ADVISORIES    # asking would read as "nothing found"
+
+
+def cvss3_level(vector):
+    """level of a CVSS 3.x vector by the published base score formula; None if it is not one"""
+    try:
+        m = dict(x.split(":", 1) for x in vector.split("/"))
+        if not m["CVSS"].startswith("3."):
+            return None
+        changed = m["S"] == "C"
+        imp = {"H": 0.56, "L": 0.22, "N": 0.0}
+        left = (1 - imp[m["C"]]) * (1 - imp[m["I"]]) * (1 - imp[m["A"]])
+        iss = 1 - left
+        impact = 7.52 * (iss - 0.029) - 3.25 * (iss - 0.02) ** 15 if changed else 6.42 * iss
+        pr = {"N": 0.85, "L": 0.68 if changed else 0.62, "H": 0.5 if changed else 0.27}[m["PR"]]
+        easy = (8.22 * {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.2}[m["AV"]] * {"L": 0.77, "H": 0.44}[m["AC"]]
+                * pr * {"N": 0.85, "R": 0.62}[m["UI"]])
+        score = 0.0 if impact <= 0 else min((1.08 if changed else 1) * (impact + easy), 10)
+    except (KeyError, ValueError):
+        return None
+    score = math.ceil(round(score * 100000) / 10000) / 10
+    return "CRITICAL" if score >= 9 else "HIGH" if score >= 7 else "MODERATE" if score >= 4 else "LOW"
 
 
 def sev_of(detail):
+    if str(detail.get("id", "")).startswith("MAL-"):   # known malware usually carries no rating
+        return "CRITICAL"
     s = (detail.get("database_specific") or {}).get("severity")
     if s:
         return str(s).upper()
     for e in detail.get("severity") or []:
         sc = str(e.get("score", ""))
         if sc.startswith("CVSS:"):
-            return "RATED-CVSS"
+            return cvss3_level(sc) or "RATED-CVSS"
     for a in detail.get("affected") or []:
         s = (a.get("ecosystem_specific") or {}).get("severity") or (a.get("database_specific") or {}).get("severity")
         if s:
@@ -358,26 +1314,292 @@ def fixed_of(detail, eco, name):
     return ",".join(sorted(set(fixed))[:3]) or "no fix listed"
 
 
-def main():
-    # self-test: a known-vulnerable canary must come back with advisories, or the scan cannot be trusted
+# ---------------------------------------------------------------- system packages of an RPM host
+CENTOS_WARNING = ("CentOS publishes no security advisory data that can be matched to installed packages (CentOS Stream has no "
+                  "errata, CentOS Linux is past end of life), so system packages were NOT checked. Red Hat advisories do "
+                  "not apply reliably to CentOS. This is not a clean result.")
+RPM_CACHES = ("/var/cache/dnf", "/var/cache/libdnf5", "/var/cache/yum", "/var/cache/zypp/raw")
+NEVRA = re.compile(r"^(.+)-((?:\d+:)?[^-:]+-[^-]+)\.(?:x86_64|aarch64|noarch|i686|armv7hl|ppc64le|s390x)$")
+ADVISORY = re.compile(r"^(?:FEDORA(?:-EPEL)?-\d{4}-\w+|ALAS\w*-\d{4}-\d+)$")
+
+
+def os_release(path=None):
+    info = {}
+    with open(path or os.environ.get("VORWATCH_OS_RELEASE") or "/etc/os-release", encoding="utf-8") as f:
+        for line in f:
+            if "=" in line:
+                k, v = line.rstrip("\n").split("=", 1)
+                info[k] = v.strip("\"'")
+    return info
+
+
+def run_tool(argv):
+    """(exit code, stdout, stderr) of a read-only package manager command"""
+    r = subprocess.run(argv, capture_output=True, text=True, errors="replace", cwd=os.path.abspath(os.sep),
+                       env=dict(os.environ, LC_ALL="C", LANG="C"), timeout=180)
+    return r.returncode, r.stdout, r.stderr
+
+
+def asked(run, argv):
+    code, out, err = run(argv)
+    if code:
+        raise ValueError("`%s` failed with code %d: %s" % (" ".join(argv), code, (err or out).strip()[:120]))
+    return out
+
+
+def dnf_rows(out):
+    """[(advisory or CVE id, severity, package name, fixed version)]"""
+    rows = []
+    for text in out.splitlines():
+        words = text.split()
+        ident = next((w for w in words if ADVISORY.match(w) or re.match(r"^CVE-\d{4}-\d+$", w)), None)
+        package = next((m for m in map(NEVRA.match, words) if m), None)
+        if not (ident and package):
+            continue
+        sev = next((w.split("/")[0] for w in words
+                    if w.split("/")[0].lower() in ("critical", "important", "moderate", "medium", "low")), "")
+        rows.append((ident, severity_name(sev), package.group(1), package.group(2)))
+    return rows
+
+
+def severity_name(text):
+    """vendor words on the scale the alerts use"""
+    return {"critical": "CRITICAL", "important": "HIGH", "moderate": "MODERATE", "medium": "MODERATE",
+            "low": "LOW"}.get(text.lower(), "UNRATED")
+
+
+def dnf_system(run, tool):
+    """(findings, advisories known). Cache only: -C never downloads."""
+    base = [tool, "-C", "-q", "updateinfo", "list"]
+    if tool == "yum":   # Amazon Linux 2
+        pending, every, cves = base + ["security"], base + ["security", "all"], base + ["cves"]
+    else:
+        pending = base + ["--security"]
+        every, cves = pending + ["--all"], pending + ["--with-cve"]
+    rows = dnf_rows(asked(run, pending))
+    known = len(rows) or len(dnf_rows(asked(run, every)))
+    if not known:
+        raise ValueError("the local %s cache holds no security advisory data (run `%s makecache` as the user that "
+                         "runs Vorwatch)" % (tool, tool))
+    by_package = {}
+    if rows:
+        code, out, _ = run(cves)
+        for ident, _sev, name, fixed in dnf_rows(out) if not code else []:
+            if ident.startswith("CVE-"):
+                by_package.setdefault((name, fixed), set()).add(ident)
+    have = {}
+    for text in asked(run, ["rpm", "-qa", "--qf", "%{NAME}\\t%|EPOCH?{%{EPOCH}:}:{}|%{VERSION}-%{RELEASE}\\n"]).splitlines():
+        name, _, version = text.partition("\t")
+        have[name] = version
+    finds = {(name, have.get(name, "?"), ident, sev, fixed, ",".join(sorted(by_package.get((name, fixed), ()))))
+             for ident, sev, name, fixed in rows if not ident.startswith("CVE-")}
+    return sorted(finds), known
+
+
+def zypper_table(out):
+    rows = [[c.strip() for c in text.split("|")] for text in out.splitlines() if text.count("|") >= 4]
+    return rows[1:] if rows else []
+
+
+def zypper_system(run):
+    base = ["zypper", "--non-interactive", "--no-refresh"]
+    known = len(zypper_table(asked(run, base + ["patches"])))
+    if not known:
+        raise ValueError("zypper knows of no patches here (the repositories were never refreshed, or this is a rolling "
+                         "release with no patch data such as Tumbleweed)")
+    pending = [r for r in zypper_table(asked(run, base + ["list-patches", "--category", "security"]))
+               if len(r) > 3 and r[2] == "security"]
+    cves = {}
+    if pending:
+        code, out, _ = run(base + ["list-patches", "--cve"])
+        for r in zypper_table(out) if not code else []:
+            if len(r) > 2 and r[1].startswith("CVE-"):
+                cves.setdefault(r[2], set()).add(r[1])
+    return [(r[1], "", r[1], severity_name(r[3]), "apply with zypper patch", ",".join(sorted(cves.get(r[1], ()))))
+            for r in pending], known
+
+
+def cache_age_days(folders=RPM_CACHES):
+    newest = 0
+    for folder in folders:
+        for d, _dirs, files in os.walk(folder):
+            if "repomd.xml" in files:
+                try:
+                    newest = max(newest, os.path.getmtime(os.path.join(d, "repomd.xml")))
+                except OSError:
+                    pass
+    return int((time.time() - newest) / 86400) if newest else None
+
+
+def image_scanner():
+    """vorwatch-imagescan reads Alpine and RPM package lists and compares their versions; it is used for this server too"""
+    loader = importlib.machinery.SourceFileLoader("vwimage", os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-imagescan"))
+    image = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwimage", loader))
+    loader.exec_module(image)
+    return image
+
+
+def system_scan(info, run=run_tool, which=shutil.which, age=cache_age_days):
+    """lines like the library scan's. Anything that cannot be checked is an ERR, never silence."""
+    ident = info.get("ID", "")
+    label = " ".join(x for x in (ident or "unknown system", info.get("VERSION_ID", "")) if x)
+    if ident == "centos":
+        return ["ERR\t" + CENTOS_WARNING]
     try:
-        r = post("/query", {"package": {"name": "lodash", "ecosystem": "npm"}, "version": "4.17.15"})
-        if not r.get("vulns"):
-            print("ERR\tself-test failed: OSV.dev returned no advisories for the lodash 4.17.15 canary")
-            return
-        print("OK\tself-test")
+        if ident in ("fedora", "amzn"):
+            tool = next((t for t in ("dnf", "yum") if which(t)), None)
+            if not tool:
+                raise ValueError("neither dnf nor yum was found")
+            finds, known = dnf_system(run, tool)
+        elif ident in ("sles", "sled", "sle-micro", "sl-micro") or ident.startswith("opensuse"):
+            tool = "zypper"
+            if not which(tool):
+                raise ValueError("zypper was not found (on an immutable system patches are applied by another tool)")
+            finds, known = zypper_system(run)
+        elif ident in ("alpine", "rocky", "almalinux", "rhel"):
+            return image_scanner().host_scan(info, run)
+        else:
+            return ["ERR\tsystem packages of %s were NOT checked: this system is not supported" % label]
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        return ["ERR\tsystem packages of %s were NOT checked: %s" % (label, str(e)[:240])]
+    out = ["STAT\t%s\t%d\t%s local cache (security advisories known)" % (label, known, tool)]
+    out += ["\t".join(["FIND", label, name, version, vid, sev, fixed, tool, cve])
+            for name, version, vid, sev, fixed, cve in finds]
+    days = age()
+    if days is None or days > int(os.environ.get("VORWATCH_RPM_MAX_AGE_DAYS") or 7):
+        out.append("ERR\tthe %s advisory cache is %s, so newer advisories may be missing (refresh it: %s)" % (
+            tool, "of unknown age" if days is None else "%d days old" % days,
+            "zypper refresh" if tool == "zypper" else tool + " makecache"))
+    return out
+
+
+def trivy_added(pk):
+    """add what an installed Trivy lists in the same folders; returns the advisories it reported itself"""
+    loader = importlib.machinery.SourceFileLoader("vweng", os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-engines"))
+    if not os.path.isfile(loader.path):
+        return []
+    engines = importlib.util.module_from_spec(importlib.util.spec_from_loader("vweng", loader))
+    loader.exec_module(engines)
+    vulns, total, added, notes = [], 0, 0, set()
+    mine = {engines.same_package(e, n, v) for e, n, v in pk}
+    for root in [r for r in ROOTS if os.path.isdir(r)][:10]:
+        packages, found, note = engines.trivy_inventory(root, "fs")
+        notes.add(note)
+        total += len(packages)
+        vulns += found
+        for p in packages:
+            key = engines.same_package(p["eco"], p["name"], p["version"])
+            if p["eco"] in ECOSYSTEMS and key not in mine:
+                mine.add(key)
+                added += 1
+                pk[(p["eco"], p["name"], p["version"])] = os.path.join(root, p["where"]) + " (found by trivy)"
+    notes.discard("")
+    if total or notes:
+        print("STAT\ttrivy\t%d\t%d package(s) Vorwatch had not listed%s" % (total, added, "".join("; " + field(n) for n in sorted(notes))))
+    return [dict(v, where=os.path.join(root, v["where"])) for v in vulns if v["eco"] in ECOSYSTEMS]
+
+
+# purl type -> OSV ecosystem. Operating system packages are not matched from a purl.
+PURL_ECO = {"npm": "npm", "pypi": "PyPI", "golang": "Go", "cargo": "crates.io", "composer": "Packagist", "gem": "RubyGems",
+            "maven": "Maven", "nuget": "NuGet", "pub": "Pub", "hex": "Hex", "swift": "SwiftURL", "julia": "Julia",
+            "cran": "CRAN", "hackage": "Hackage", "conan": "ConanCenter", "cpan": "CPAN", "cocoapods": "CocoaPods"}
+
+
+def purl_package(purl):
+    """(ecosystem, name, version), or None"""
+    m = re.match(r"^pkg:([a-z]+)/([^?#]+)@([^?#@/]+)(?:[?#].*)?$", str(purl))
+    eco = m and PURL_ECO.get(m.group(1))
+    if not eco:
+        return None
+    name, version = urllib.parse.unquote(m.group(2)).strip("/"), urllib.parse.unquote(m.group(3))
+    if eco == "Maven":
+        name = name.replace("/", ":")
+    elif eco == "PyPI":
+        name = re.sub(r"[-_.]+", "-", name).lower()
+    elif eco == "CPAN":
+        name = name.split("/")[-1].replace("::", "-")    # pkg:cpan/AUTHOR/Dist-Name
+    return eco, name, version
+
+
+def sbom_packages(path):
+    """packages of a CycloneDX JSON file, nested components included; None when it cannot be used"""
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            doc = json.load(f)
+        if doc.get("bomFormat") != "CycloneDX":
+            raise ValueError("not CycloneDX JSON")
+        pk, missed, todo = {}, [], list(doc.get("components") or [])
+        while todo:
+            c = todo.pop()
+            if not isinstance(c, dict):
+                missed.append("?")
+                continue
+            todo += c.get("components") or []
+            found = purl_package(c.get("purl"))
+            if found:
+                pk[found] = path
+            elif c.get("type") != "file":
+                missed.append(str(c.get("name")))
     except Exception as e:
-        print("ERR\tOSV.dev could not be reached (%s)" % str(e)[:80])
+        print("ERR\tthe SBOM %s was not read (%s: %s)" % (field(path), type(e).__name__, field(e)[:60]))
+        return None
+    gap(path, missed, "component(s) with no usable package address, not checked")
+    return pk
+
+
+def main():
+    sbom = None
+    if "--sbom" in sys.argv[1:]:
+        at = sys.argv.index("--sbom")
+        if len(sys.argv) != at + 2:
+            print("ERR\tusage: --sbom FILE (CycloneDX JSON); nothing was checked")
+            return
+        sbom = sys.argv[at + 1]
+    if "--system" in sys.argv[1:]:
+        try:
+            info = os_release()
+        except OSError:
+            info = {}
+        print("\n".join(system_scan(info)))
         return
-
+    local = os.environ.get("VORWATCH_OSV_DB", "")
+    if local:
+        os.environ["VORWATCH_OFFLINE"] = "true"    # nothing below may ask an outside service
     pk = {}
-    locks = walk_lockfiles()
+    notes = []
+    if sbom:
+        pk = sbom_packages(sbom)
+        if pk is None:
+            return
+    locks = [] if sbom else walk_lockfiles(notes)
+    for note in notes:
+        print("GAP\t%s" % note)
     for p in locks:
-        pk.update(PARSERS[os.path.basename(p)](p))
-    pk.update(npm_global())
-    pk.update(pip_installed())
-    pk.update(dist_infos())
+        pk.update(parse_file(p))
+    if not sbom:
+        if not os.environ.get("VORWATCH_PAR_NO_PIP"):   # this machine's own packages
+            pk.update(npm_global())
+            pk.update(pip_installed())
+        pk.update(dist_infos())
 
+    # self-test: a known-vulnerable canary must come back with advisories, or the scan cannot be trusted.
+    # Not asked when every package is a CPAN one: OSV.dev is then not used
+    down = False
+    if not local and not (pk and all(k[0] == "CPAN" for k in pk)):
+        try:
+            r = post("/query", {"package": {"name": "lodash", "ecosystem": "npm"}, "version": "4.17.15"})
+            if r.get("vulns"):
+                print("OK\tself-test")
+            else:
+                print("ERR\tself-test failed: OSV.dev returned no advisories for the lodash 4.17.15 canary")
+                down = True
+        except Exception as e:
+            print("ERR\tOSV.dev could not be reached (%s)" % str(e)[:80])
+            down = True
+        if down and not any(k[0] == "CPAN" for k in pk):
+            return
+
+    theirs = [] if sbom or local or down else trivy_added(pk)    # trivy may fetch its own data
     by_eco = {}
     for (eco, name, ver), src in pk.items():
         by_eco.setdefault(eco, []).append((name, ver, src))
@@ -386,10 +1608,29 @@ def main():
         srcs = len({s for _, _, s in by_eco.get(eco, [])})
         print("STAT\t%s\t%d\t%d source(s)" % (eco, n, srcs))
     if not pk:
+        if sbom:
+            print("ERR\tthe SBOM lists no package that can be looked up, so nothing was checked")
         return
 
-    items = [(eco, name, ver, src) for (eco, name, ver), src in pk.items()]
+    items = [(eco, name, ver, src) for (eco, name, ver), src in pk.items() if eco not in NO_ADVISORIES + ("CPAN",)]
+    perl = [(eco, name, ver, src) for (eco, name, ver), src in pk.items() if eco == "CPAN"]   # OSV refuses this name
+    for eco in NO_ADVISORIES:
+        if eco != "CocoaPods" and by_eco.get(eco):
+            print("GAP\t%s: %d package(s) listed but not checked (OSV publishes no advisories for them)" % (eco, len(by_eco[eco])))
     hits = []  # (eco,name,ver,src,[ids])
+    records = {}
+    pods = [(name, ver, src) for name, ver, src in by_eco.get("CocoaPods", [])]
+    perl_hits, perl_records = cpan_scan(perl)
+    broken = down      # what was found is still listed, but the scan is not called complete
+    if down:
+        items = []
+    if local:
+        hits, records, checked = offline_hits(local, items)
+        if items and not checked:
+            if not perl_hits:
+                return
+            broken = True
+        items = []
     for i in range(0, len(items), 500):
         chunk = items[i:i + 500]
         try:
@@ -397,52 +1638,272 @@ def main():
                 {"package": {"name": n, "ecosystem": e}, "version": v} for e, n, v, _ in chunk]}, timeout=60)
         except Exception as e:
             print("ERR\tbatch query failed (%s)" % str(e)[:80])
-            return
+            broken = True
+            if not (hits or perl_hits):
+                return
+            break
         results = res.get("results", [])
         if len(results) != len(chunk):
             print("ERR\tOSV.dev returned %d results for %d packages" % (len(results), len(chunk)))
-            return
+            broken = True
+            if not (hits or perl_hits):
+                return
+            break
         for it, rr in zip(chunk, results):
             ids = [v["id"] for v in (rr or {}).get("vulns", [])]
+            token = (rr or {}).get("next_page_token")
+            try:
+                for _ in range(10):   # OSV pages long answers; a later page can hold the malware entry
+                    if not token:
+                        break
+                    page = post("/querybatch", {"queries": [{"package": {"name": it[1], "ecosystem": it[0]},
+                                "version": it[2], "page_token": token}]}, timeout=60).get("results", [])[0] or {}
+                    ids += [v["id"] for v in page.get("vulns", [])]
+                    token = page.get("next_page_token")
+            except Exception as e:
+                print("ERR\tbatch query failed (%s)" % str(e)[:80])
+                broken = True
+                if not (hits or perl_hits):
+                    return
+                break
+            if token:
+                print("ERR\t%s has more advisories than were read" % field(it[1]))
             if ids:
                 hits.append((it[0], it[1], it[2], it[3], ids))
 
+    hits += pod_scan(pods, bool(local), down)
+
     try:
-        cache = json.load(open(CACHE))
+        cache = {} if local else json.load(open(CACHE))
     except Exception:
         cache = {}
-    new_lookups = 0
-    for eco, name, ver, src, ids in hits:
-        for vid in ids:
-            if vid in cache or new_lookups >= MAX_DETAIL:
-                continue
-            try:
-                cache[vid] = get("/vulns/" + vid)
-                new_lookups += 1
-            except Exception:
-                pass
+    if local:
+        cache = records
+    else:
+        fetch_details(cache, hits)
     try:
-        slim = {k: {kk: v.get(kk) for kk in ("id", "aliases", "withdrawn", "database_specific", "severity", "affected")}
+        if local:
+            raise OSError("the online cache is left as it is")
+        slim = {k: {kk: v.get(kk) for kk in ("id", "aliases", "withdrawn", "database_specific", "severity", "affected", "references", "_at")}
                 for k, v in cache.items()}
         with open(CACHE, "w") as f:
             json.dump(slim, f)
     except Exception:
         pass
 
-    for eco, name, ver, src, ids in sorted(hits):
+    seen, bare = set(), set()
+    cache = dict(cache, **perl_records)
+    for eco, name, ver, src, ids in sorted(hits + perl_hits):
         for vid in ids:
             d = cache.get(vid)
+            seen.update((name, ver, i) for i in [vid] + ((d or {}).get("aliases") or []))
             if not d:
-                print("FIND\t%s\t%s\t%s\t%s\tUNRATED\tdetail not fetched\t%s\t" % (eco, name, ver, vid, src))
+                sev = sev_of({"id": vid})
+                bare.add(vid)
+                print("FIND\t%s\t%s\t%s\t%s\t%s\tdetail not fetched\t%s\t" % tuple(map(field, (eco, name, ver, vid, sev, src))))
                 continue
             if d.get("withdrawn"):
                 continue
             cves = ",".join(a for a in (d.get("aliases") or []) if a.startswith("CVE-"))
-            print("FIND\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s" % (
-                eco, name, ver, vid, sev_of(d), fixed_of(d, eco, name), src, cves))
+            print("FIND\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s" % tuple(map(field, (
+                eco, name, ver, vid, sev_of(d), fixed_of(d, eco, POD_REPOS.get((name, ver), name)), src, cves))))
+    only_trivy(theirs, seen)
+    if bare:
+        print("GAP\tdetail of %d advisories was not fetched (limit of %d new lookups a run, or a failed request), so their "
+              "severity, fixed version and CVE are missing; a later run fetches more (VORWATCH_LIB_MAX_DETAIL)" % (len(bare), MAX_DETAIL))
+    if not broken:
+        print("OK\tcomplete")
+
+
+CPANSA_URL = _more.CPANSA_URL
+
+
+def cpansa_bytes():
+    """the CPAN advisory database: your own copy, or the public one when that service is on (kept a day)"""
+    named = os.environ.get("VORWATCH_CPANSA_FILE", "")
+    if named:
+        with open(named, "rb") as f:
+            return f.read(MAX_INPUT), os.path.getmtime(named)
+    saved = os.path.join(os.path.dirname(os.path.abspath(CACHE)), "vorwatch-cpansa.json")
+    cloud = _cloud()
+    ok, why = cloud.allowed("cpan-advisories")
+    if not ok:
+        raise PermissionError(why)
+    if os.path.isfile(saved) and not os.path.islink(saved) and time.time() - os.path.getmtime(saved) < 86400:
+        with open(saved, "rb") as f:
+            return f.read(MAX_INPUT), os.path.getmtime(saved)
+    data = cloud.call("cpan-advisories", CPANSA_URL, "nothing: the advisory list is downloaded", raw=True, timeout=60)
+    try:
+        temp = "%s.%d" % (saved, os.getpid())
+        with io.open(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+            f.write(data)
+        os.replace(temp, saved)
+    except OSError:
+        pass
+    return data, time.time()
+
+
+def cpan_scan(items):
+    """(hits, records) for CPAN distributions. Whatever was not checked is said."""
+    if not items:
+        return [], {}
+    try:
+        data, at = cpansa_bytes()
+        hits, records, unsure = _more.cpan_hits(data, items)
+    except PermissionError as e:
+        print("GAP\tCPAN: %d package(s) listed but not checked (%s; or set VORWATCH_CPANSA_FILE to your own copy)" % (
+            len(items), field(e)[:100]))
+        return [], {}
+    except Exception as e:
+        print("ERR\t%d CPAN package(s) NOT checked: the advisory database could not be used (%s: %s)" % (
+            len(items), type(e).__name__, field(e)[:80]))
+        return [], {}
+    if time.time() - at > 30 * 86400:
+        print("ERR\tyour CPAN advisory database is over 30 days old, so newer advisories may be missing")
+    if unsure:
+        print("ERR\t%d CPAN package(s) not fully checked, version or range could not be compared (%s)" % (
+            len(unsure), field(", ".join(unsure[:5]))))
+    return hits, records
+
+
+def pod_scan(pods, local, down):
+    """hits for public pods whose source repository has a Swift advisory. No pod is ever reported clear."""
+    if not pods:
+        return []
+    why = "OSV.dev could not be used" if down else "the offline database cannot match pods" if local else ""
+    cloud = None if why else _cloud()
+    if cloud:
+        why = cloud.allowed("cocoapods-specs")[1]
+    if why:
+        print("GAP\tCocoaPods: %d package(s) listed but not checked (%s)" % (len(pods), field(why)[:100]))
+        return []
+    mapped, failed = [], 0
+    for name, ver, src in sorted(pods)[:MAX_PODS]:
+        url = (name, ver) in _more.TRUNK and _more.podspec_url(name, ver)
+        if not url:
+            continue
+        try:
+            repo = _more.pod_repo(cloud.call("cocoapods-specs", url, "a public pod name and version", raw=True, timeout=30), ver)
+        except Exception:
+            failed += 1
+            continue
+        if repo:
+            mapped.append((name, ver, src, repo))
+    hits, asked = [], 0
+    for i in range(0, len(mapped), 500):
+        chunk = mapped[i:i + 500]
+        try:
+            results = post("/querybatch", {"queries": [{"package": {"name": r, "ecosystem": "SwiftURL"}, "version": v}
+                                                       for _, v, _, r in chunk]}, timeout=60).get("results", [])
+            if len(results) != len(chunk):
+                raise ValueError("short answer")
+        except Exception as e:
+            print("ERR\tCocoaPods advisory query failed (%s)" % field(e)[:80])
+            break
+        asked += len(chunk)
+        for (name, ver, src, repo), rr in zip(chunk, results):
+            ids = [v["id"] for v in (rr or {}).get("vulns", [])]
+            if ids:
+                POD_REPOS[(name, ver)] = repo
+                hits.append(("CocoaPods", name, ver, src, ids))
+    if failed:
+        print("ERR\t%d pod(s) NOT checked: the podspec could not be read" % failed)
+    print("GAP\tCocoaPods: partial check only. %d of %d pod(s) were compared with Swift advisories by source repository, "
+          "%d matched; the rest were not checked, and no pod is cleared" % (asked, len(pods), len(hits)))
+    return hits
+
+
+MAX_PODS = 300
+POD_REPOS = {}    # (pod, version) -> repository, to read the fixed version
+
+
+def offline_db():
+    """the vorwatch-osvdb helper, as a module"""
+    loader = importlib.machinery.SourceFileLoader("vwdb", os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-osvdb"))
+    db = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwdb", loader))
+    loader.exec_module(db)
+    return db
+
+
+def offline_hits(folder, items):
+    """(hits, records by id, packages checked) from the offline database. What it cannot answer is an ERR."""
+    db = offline_db()
+    by_eco, hits, records, checked = {}, [], {}, 0
+    for it in items:
+        by_eco.setdefault(it[0], []).append(it)
+    for eco, group in sorted(by_eco.items()):
+        try:
+            con, man = db.open_db(folder, eco)
+            try:
+                unsure, found = [], []
+                for _, name, ver, src in group:
+                    rows, unknown = db.lookup(con, eco, name, ver)
+                    if rows:
+                        found.append((eco, name, ver, src, [r["id"] for r in rows]))
+                        records.update((r["id"], r) for r in rows)
+                    if unknown:
+                        unsure.append("%s %s" % (name, ver))
+            finally:
+                con.close()
+        except Exception as e:
+            why = str(e) if isinstance(e, db.Unusable) else type(e).__name__
+            print("ERR\t%d %s package(s) NOT checked: offline database %s" % (len(group), eco, field(why)))
+            continue
+        hits += found
+        checked += len(group)
+        old = db.stale(man)
+        if old:
+            print("ERR\tthe offline %s database %s (run: vorwatch-osvdb sync)" % (eco, old))
+        if unsure:
+            print("ERR\t%d %s package(s) not fully checked, version could not be compared (%s)" % (
+                len(unsure), eco, field(", ".join(unsure[:5]))))
+    if checked:
+        print("OK\tself-test")
+    return hits, records, checked
+
+
+def fetch_details(cache, hits):
+    """put each new advisory in the cache, eight at a time (one at a time was most of a first run), at most MAX_DETAIL"""
+    old = time.time() - 3 * 86400
+    wanted = list(dict.fromkeys(vid for hit in hits for vid in hit[4]))
+    missing = [vid for vid in wanted if vid not in cache]   # new ones first: there is a limit per run
+    missing += [vid for vid in wanted if vid in cache and (cache[vid].get("_at") or 0) < old]
+
+    def one(vid):
+        try:
+            return vid, get("/vulns/" + vid)
+        except Exception:
+            return vid, None
+
+    done = 0
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        while missing and done < MAX_DETAIL:
+            step = min(8, MAX_DETAIL - done)
+            batch, missing = missing[:step], missing[step:]
+            for vid, detail in pool.map(one, batch):
+                if detail is not None:
+                    detail["_at"] = int(time.time())
+                    cache[vid] = detail
+                    done += 1
+
+
+def only_trivy(vulns, seen):
+    for v in vulns:
+        ids = [v["id"]] + v["aliases"]
+        if not any((v["name"], v["version"], i) in seen for i in ids):
+            seen.update((v["name"], v["version"], i) for i in ids)
+            print("FIND\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s" % tuple(map(field, (
+                v["eco"], v["name"], v["version"], v["id"], v["sev"], v["fix"], v["where"] + " (found by trivy)",
+                ",".join(i for i in ids if i.startswith("CVE-"))))))
 
 
 if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # file, advisory and model text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    if set(sys.argv[1:]) & {"--help", "-h"}:
+        print(__doc__)
+        sys.exit(0)
     try:
         main()
     except Exception as e:  # a crash must never look like "nothing found"

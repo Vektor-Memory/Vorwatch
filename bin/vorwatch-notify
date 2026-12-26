@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""vorwatch-notify: send this run's alerts (standard input, one per line) to Slack, Telegram and a JSON webhook.
+
+  vorwatch-notify [--test]
+
+Each channel is off until turned on (vorwatch-cloud on slack|telegram|alert-webhook) and set up:
+  VORWATCH_SLACK_WEBHOOK_URL
+  VORWATCH_TELEGRAM_BOT_TOKEN and VORWATCH_TELEGRAM_CHAT_ID
+  VORWATCH_ALERT_WEBHOOK_URL   (optional VORWATCH_ALERT_WEBHOOK_TOKEN, sent as a Bearer header)
+VORWATCH_NOTIFY_LEVEL: urgent (default) or all. Addresses and tokens are never printed or recorded.
+"""
+import importlib.machinery
+import importlib.util
+import os
+import re
+import socket
+import sys
+import urllib.error
+
+sys.dont_write_bytecode = True
+_l = importlib.machinery.SourceFileLoader("vwc", os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-cloud"))
+vwc = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwc", _l))
+_l.exec_module(vwc)
+
+# the same words the engine treats as urgent for its own webhook
+# the same kinds the urgent email sends (bin/vorwatch check_urgent_and_notify): new root sign-ins and nginx
+# floods too; those three are matched where their own alert starts, not anywhere in text an attacker chose
+URGENT = re.compile(r"CRITICAL|threat blocklist|KNOWN-BAD IP|Critical file hash|Rootkit scan|Known Exploited"
+                    r"|^NEW-ROOT-SIGNIN:|^High request volume from |^Path-scanning pattern from "
+                    r"|^LOG-WATCH: (?:.* [|] )?Log: root signed in over SSH with a password from [0-9a-fA-F.:%]+(?: |$)")
+JSON_HEADERS = {"Content-Type": "application/json", "User-Agent": "vorwatch"}
+
+
+def env(name):
+    return os.environ.get(name, "").strip()
+
+
+def slack(host, alerts, text):
+    url = env("VORWATCH_SLACK_WEBHOOK_URL")
+    if url:
+        # Slack reads <...> as mentions and links, and alert text holds words chosen by attackers
+        safe = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        return url, {"text": safe}, {}
+
+
+def telegram(host, alerts, text):
+    token, chat = env("VORWATCH_TELEGRAM_BOT_TOKEN"), env("VORWATCH_TELEGRAM_CHAT_ID")
+    if token or chat:
+        if not re.match(r"^\d+:[\w\-]+$", token) or not chat:
+            raise vwc.Setup("set both the bot token (number:letters) and the chat id")
+        base = env("VORWATCH_TELEGRAM_API_BASE") or "https://api.telegram.org"
+        if vwc.urllib.parse.urlsplit(base).hostname not in vwc.LOOPBACK + ("api.telegram.org",):
+            raise vwc.Setup("the Telegram address was changed to another host")
+        return "%s/bot%s/sendMessage" % (base, token), {"chat_id": chat, "text": text, "disable_web_page_preview": True}, {}
+
+
+def webhook(host, alerts, text):
+    url, token = env("VORWATCH_ALERT_WEBHOOK_URL"), env("VORWATCH_ALERT_WEBHOOK_TOKEN")
+    if url:
+        return url, {"source": "vorwatch", "host": host, "alerts": alerts[:50], "total": len(alerts)}, \
+            {"Authorization": "Bearer " + token} if token else {}
+
+
+CHANNELS = (("slack", slack), ("telegram", telegram), ("alert-webhook", webhook))
+
+
+def main(argv):
+    if argv not in ([], ["--test"]):
+        sys.stderr.write(__doc__)
+        return 2
+    if argv:
+        os.environ["VORWATCH_RETRY_WAITS"] = ""
+        alerts = ["Test message from Vorwatch"]
+    else:
+        lines = sys.stdin.buffer.read().decode("utf-8", "replace").split("\n")
+        # secrets out first: cutting a line could leave half a key that no rule knows
+        alerts = [re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", l)[:500]
+                  for l in vwc.redact_secrets("\n".join(lines)).split("\n") if l.strip()]
+        if env("VORWATCH_NOTIFY_LEVEL") != "all":
+            alerts = [a for a in alerts if URGENT.search(a)]
+    if not alerts:
+        return 0
+    host = socket.gethostname()
+    text = ("Vorwatch on %s\n%s" % (host, "\n".join(alerts)))[:3500]
+    failed = 0
+    for service, build in CHANNELS:
+        ok, why = vwc.allowed(service)
+        if not ok:
+            vwc.note(service, None)
+            if argv:
+                print("%s: %s" % (service, why))
+            continue
+        try:
+            request = build(host, alerts, text)
+            if not request:
+                print("%s: not set up" % service)
+                continue
+            url, body, extra = request
+            vwc.deliver(service, url, "%d alert(s)" % len(alerts), dict(JSON_HEADERS, **extra), body, raw=True)
+            vwc.note(service, None)
+            print("%s: sent" % service)
+        except Exception as e:   # one channel failing must not stop the others
+            # only the kind of error: library messages can quote the address, which holds a secret
+            why = vwc.failure(e)
+            vwc.note(service, why)
+            sys.stderr.write("vorwatch-notify: %s failed (%s); check its settings\n" % (service, why))
+            failed = 1
+    return failed
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # file, advisory and model text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))
