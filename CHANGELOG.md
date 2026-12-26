@@ -28,6 +28,7 @@ All notable changes to Vörwatch are documented here.
 - Fixed: a quoted secret written over several lines is masked wherever text is redacted.
 - Fixed, upgrades: `vorwatch install` replaces the cron line an older copy wrote for the same data folder (else both ran every time); `install.sh` and `sudo vorwatch` keep using a `~/.vorwatch` an earlier version made, instead of a new empty folder; log rules get `VORWATCH_AUTH_LOG`, `VORWATCH_RULE_LINES` and `VORWATCH_ADDRESS_LABELS`, and `vorwatch fleet` gets `VORWATCH_FLEET` and `VORWATCH_FLEET_KEY`, from the config; file-watch lines are no longer doubled when run as a user.
 - Fixed, false alarms found on real web applications: query builders that hold only their own text, redirects after your own allow-list check, translated labels read as passwords, digests used only as cache keys, images that only build a package. Guessed passwords in tests, examples and man pages move to the extra tier.
+- Fixed: a Go file using MD5, SHA-1, DES, RC4 or `math/rand` for a secret ended the code check for all remaining files.
 
 ## [0.17.0]
 
