@@ -54,7 +54,7 @@ x = risky(y)   # vorwatch:ignore reason it is safe here
 - A reason is required. `[rule-id]` limits it to one rule of yours, or one userflow class.
 - Secrets are never ignored this way, nor any finding next to a line that holds one.
 - Every ignored finding is counted and listed with its reason, so a result is never silently clean.
-- Anyone who can edit the code can write the comment. `VORWATCH_IGNORE_COMMENTS=false` disregards them all.
+- Anyone who can edit the code can write the comment. `VORWATCH_IGNORE_COMMENTS=false` disregards them all. The server monitor (`vorwatch check`) does so unless you set it to `true`.
 
 ## Propagators
 
