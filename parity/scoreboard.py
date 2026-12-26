@@ -127,7 +127,7 @@ def packed_secrets(b):
     key = fake_key()
     line = "aws_access_key_id = %s\n" % key
     z, t = io.BytesIO(), io.BytesIO()
-    with zipfile.ZipFile(z, "w") as f:
+    with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED) as f:
         f.writestr("settings.ini", line)
     with tarfile.open(fileobj=t, mode="w:gz") as f:
         info = tarfile.TarInfo("settings.ini")
@@ -199,6 +199,7 @@ def images(b):
         out = b.vw("image", tar, ok=(0, 1, 2))[1]
         need(not re.search(r"(?m)^ERR", out), "%s: the scan reported an error" % image)
         notes.append("%s %d" % (image, len(re.findall(r"(?m)^FIND", out))))
+    need(any(not n.endswith(" 0") for n in notes), "no finding in any of three old images")
     return "real images, findings: " + ", ".join(notes)
 
 
@@ -236,7 +237,7 @@ def server_checks(b):
     out = sh(["sudo", "bash", os.path.join(ROOT, "tests", "linux-e2e.sh"), "--sandbox", work, "--new", ROOT],
              ok=(0,), timeout=1200)[1]
     tail = re.findall(r"passed (\d+), failed (\d+), skipped (\d+)", out)
-    need(tail and tail[-1][1] == "0", "the end-to-end run did not report zero failures")
+    need(tail and tail[-1][1] == "0" and int(tail[-1][0]) > 0, "the end-to-end run did not report zero failures")
     return "root end-to-end run: %s passed, %s failed, %s skipped" % tail[-1]
 
 
@@ -244,7 +245,7 @@ def end_of_life(b):
     out = sh([sys.executable, os.path.join(BIN, "vorwatch-eolscan")], env=b.env, ok=(0,))[1]
     errors = re.findall(r"(?m)^ERR\t(.*)$", out)
     need(not errors, "the live end-of-life lookup had an error: " + "; ".join(errors)[:300])
-    need(re.search(r"(?m)^STAT", out), "the end-of-life scan gave no summary line")
+    need(re.search(r"(?m)^STAT\t[1-9]", out), "the end-of-life scan detected no tool")
     return "live end-of-life lookup"
 
 
@@ -258,7 +259,7 @@ def mail_dns(b):
 def subdomains(b):
     b.on("ct")
     out = b.vw("cloud", "ct", ok=(0, 1, 2), env={"VORWATCH_DOMAINS": "example.com"})[1]
-    need(re.search(r"certificates for example\.com: \d+ name", out), "neither certificate source answered")
+    need(re.search(r"certificates for example\.com: [1-9]\d* name", out), "neither certificate source gave a name")
     return "live certificate record lookup"
 
 
@@ -537,7 +538,16 @@ ROWS = [
 ]
 
 
-def run_test(path, done={}):
+def all_skipped(out):
+    """True when a test file ended well but ran nothing"""
+    if re.match(r"(?i)\s*skip(ped)?\b", out) and not re.search(r"(?m)^(ok\b|Ran \d)", out):
+        return True
+    ran = re.search(r"(?m)^Ran (\d+) tests?", out)
+    skipped = re.search(r"(?m)^OK \(.*skipped=(\d+)", out)
+    return bool(ran) and (ran.group(1) == "0" or bool(skipped) and skipped.group(1) == ran.group(1))
+
+
+def run_test(path, done={}, idle=set()):
     """same conditions as tests/run_all.sh: nothing may call out, no CI branch names"""
     if path not in done:
         env = {k: v for k, v in os.environ.items() if k != "GITHUB_BASE_REF" and not k.startswith("CI_")}
@@ -551,6 +561,8 @@ def run_test(path, done={}):
         if rc:
             print("--- %s\n%s" % (path, out[-4000:]))
         done[path] = rc == 0
+        if rc == 0 and all_skipped(out):
+            idle.add(path)
     return done[path]
 
 
@@ -572,6 +584,8 @@ def main():
         if bad:
             broken = True
             grade, why = P, "test failed: " + ", ".join(bad)
+        elif grade in (G, B) and any(t in run_test.__defaults__[1] for t in tests):
+            grade, why = P, "test skipped here: " + ", ".join(t for t in tests if t in run_test.__defaults__[1])
         elif live:
             try:
                 note = live(Box())
