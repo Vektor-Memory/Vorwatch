@@ -33,6 +33,7 @@ class Ruby(fc.Lang):
     scrub = re.compile(r"""\.presence_in\(|\.(?:gsub|delete|tr)!?\(\s*/\[\^(?:a-z|A-Z|0-9|\\w|\\d|_|\\-|-)+\]\+?/\w*\s*,\s*(?:''|"")\s*\)""")
     guards = (
         (re.compile(r"(?:\.include\?|\.member\?|\.key\?|\.exclude\?)\(?\s*(?P<x>@?[a-z_]\w*)\.(?:host|hostname|scheme)\b"), frozenset(("ssrf", "redirect"))),
+        (re.compile(r"(?<![\w.:])(?P<x>@?[a-z_]\w*)\.(?:host|hostname)\s*==(?!=)(?!\s*(?:params|cookies|session|nil|request\.(?!host\b|domain\b))\b)"), frozenset(("ssrf", "redirect"))),
         (re.compile(r"(?:\.include\?|\.member\?|\.key\?|\.has_key\?|\.exclude\?)\(?\s*(?P<x>@?[a-z_]\w*)(?:\.to_s|\.to_sym|\.downcase)?(?![\w.\[(])"), ALL),
         (re.compile(r"(?<![\w.:])(?P<x>@?[a-z_]\w*)(?:\.to_s)?\.in\?\("), ALL),
         (re.compile(r"(?<![\w.:])(?P<x>@?[a-z_]\w*)(?:\.to_s)?(?:\s*(?:=~|!~)\s*|\.match\??\(\s*)/\\A(?:[^/\\]|\\.)*?\\[zZ]/"), ALL),
@@ -60,6 +61,27 @@ require_relative attr_accessor raise lambda proc new""".split())
         reader.shells = set(re.findall(r"(?<![\w.])(\w+)\s*=\s*Shell\.(?:new|cd)\b", text))
         reader.ftps = set(re.findall(r"(?<![\w.])(@?\w+)\s*=\s*Net::FTP\.(?:new|open)\b", text))
         reader.ftps |= set(re.findall(r"\bNet::FTP\.(?:new|open)\b[^\n]*?\bdo\s*\|\s*(\w+)", text))
+        # instance variables that hold a record (Hat.find_by(...), x.things.new(...)): redirect_to @hat goes to its own page
+        # here. One other assignment to the name anywhere in the file (@hat = params[:to]) and it is no longer one
+        reader.records, other = set(), set()
+        lines = text.split("\n")
+        for k, line in enumerate(lines):
+            a = re.match(r"\s*(@[a-z_]\w*)\s*(?:\|\|)?=(?![=~])\s*(.{0,400})", line)
+            if not a:
+                continue
+            rhs = a.group(2)
+            if re.match(r"if\b", rhs) and k + 1 < len(lines):
+                rhs = lines[k + 1][:400]
+            if _RECORD.search(rhs) and not _NOT_RECORD.search(rhs):
+                reader.records.add(a.group(1))
+            elif not re.match(r"nil\b", rhs):
+                other.add(a.group(1))
+        reader.records -= other
+
+    def rewrites(self, reader, code, masked):
+        """a route helper returns this site's own address: what was handed to it no longer chooses the host"""
+        return [(m.start(), fc.closing(masked, m.end() - 1) + 1, frozenset(("redirect",)))
+                for m in _ROUTE_CALL.finditer(masked) if _own_route(reader, None, m)]
 
     def creation(self, value):
         m = re.match(r"\s*(?:\w+::)*([A-Z]\w*)\.new\b(\(?)", value)
@@ -77,7 +99,7 @@ require_relative attr_accessor raise lambda proc new""".split())
         for part in rest.split(","):
             w = re.match(r"\s*[*&]{0,2}(\w+)", part)
             if w:
-                names.append((w.group(1), fc.USER if lambda_handler and w.group(1) == "event" else fc.UNKNOWN))
+                names.append((w.group(1), fc.USER if lambda_handler and w.group(1) == "event" else fc.PARAM))
         return m.group(1), names
 
     def assignment(self, code, masked):
@@ -254,9 +276,52 @@ def _inline(reader, unit, code, masked, m):
     return parts[:1]
 
 
+# a Rails route helper (edit_hat_path(@hat), Routes.title_path @story) or url_for: the address stays on this site,
+# unless it is given its own host. A variable or a method of the program that is only named like one (return_url,
+# user.website_url, def back_path) is not a route helper: _own_route() tells them apart
+_ROUTE_NAME = r"(?:(?P<recv>[A-Za-z_][\w:.]*)\.)?(?P<name>[a-z_]\w*_(?:path|url)|url_for)"
+_ROUTE = re.compile(r"\s*" + _ROUTE_NAME + r"\b(?![?!.\[])")
+_ROUTE_CALL = re.compile(r"(?<![\w.:@$])(?:(?P<recv>[A-Za-z_][\w:.]*)\.)?(?P<name>[a-z_]\w*_path)\(")
+_ROUTES = re.compile(r"(?:^|[.:])(?:\w*[Rr]outes|url_helpers|main_app)$")
+_GIVEN_ADDRESS = re.compile(r"^(?:\w+_)?(?:return|return_to|redirect|redirect_to|next|back|referr?er|target|continue|callback|origin|dest|"
+                            r"destination|forward|external|website|homepage|success|failure|cancel|request|original)_(?:path|url)$")
+
+
+def _own_route(reader, unit, m):
+    recv, name = m.group("recv"), m.group("name")
+    if recv:
+        return bool(_ROUTES.search(recv))
+    if name == "url_for":
+        return name not in reader.local
+    if _GIVEN_ADDRESS.match(name) or name in reader.local or name in reader.units[0].env or unit is not None and name in unit.env:
+        return False
+    return name not in reader.project.index(reader.lang)
+
+
+# a call that hands back a record of the database: any finder (Hat.find_by(...), hats.find(...)), and first, new and
+# the like only on a model or on something an instance variable or the signed-in user holds (@user.hats.new(...))
+_RECORD = re.compile(r"^\s*(?:[@A-Za-z_][\w:]*[^\n#]*?\.(?:find(?!\s*(?:\{|do\b))|find_by!?|find_or_create_by!?|find_or_initialize_by)\b"
+                     r"|(?:[A-Z][\w:]*|@\w+|current_\w+)\b[^\n#]*?\.(?:first!?|last!?|take!?|sole|new|create!?|build)\b"
+                     r"|[a-z_]\w*(?:\.[a-z_]\w*){1,4}\.(?:new|create!?|build)\b)")
+_NOT_RECORD = re.compile(r"^\s*(?:params|request|cookies|session|flash)\b|^\s*(?:::)?(?:URI|Addressable|String|CGI|JSON|Pathname|File|ENV|Array|Hash|"
+                         r"Struct|OpenStruct)\b|\b(?:params|cookies)\b[^\n(]*\.(?:first|last|take)\b")
+_ADDRESS_NAME = re.compile(r"(?i)url|uri\b|link|href|path|location|target|redirect|return|next|refer|origin|dest|back|goto|forward|continue|callback|site|host|domain|\bto\b")
+_OWN_HOST = re.compile(r"\b(?:host|domain|subdomain|protocol)(?::(?!:)|\s*=>)")
+
+
 def _redirect(reader, unit, code, masked, m):
     parts = fc._args(code, masked, m)
     if not parts or re.match(r"\s*[\"']/(?!/)", parts[0][0]) or re.search(r"only_path(?::|\s*=>)\s*true", masked):
+        return []
+    first, fmask = parts[0]
+    route = _ROUTE.match(fmask)
+    if route and _own_route(reader, unit, route) and not _OWN_HOST.search(fmask):
+        return []
+    # redirect_to user: name (a hash of route parts) or redirect_to :back stays on this site too
+    if re.match(r"\s*(?:[a-z_]\w*:(?!:)|:[a-z_]\w*\s*=>|\{)", fmask) and not _OWN_HOST.search(fmask):
+        return []
+    rec = re.match(r"\s*(@[a-z_]\w*)((?:\.[a-z_]\w*)*)\s*$", fmask)
+    if rec and rec.group(1) in getattr(reader, "records", ()) and not _ADDRESS_NAME.search(fmask):
         return []
     return parts[:1]
 

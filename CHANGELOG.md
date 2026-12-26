@@ -4,6 +4,9 @@ All notable changes to Vörwatch are documented here.
 
 ## Unreleased
 
+- Ruby and PHP: fewer false alarms on real applications. Rails redirects to route helpers, records and checked hosts are quiet; SQL text built only from the program's own state (no request input, no function parameter) moves to the extra tier; PHP's own `count()` is no longer read as a method of the class; `in_array(..., true) ? $x : 'word'`, anchored `preg_match` checks that reset the value, `$_FILES[...]['tmp_name']`, `print_r(..., true)` and a driver's own `parent::prepare()` are quiet. Secrets: example and template files, PHP translation arrays and a database's stock password in a test service are not in the default tier.
+- Fixed: `uninstall --purge` as root deleted all of `/etc/vorwatch`, also files Vörwatch did not make. It now deletes its own settings and keeps the rest.
+- PHP: `match` arms and ternary branches are read as results and their tests are not; named arguments, constructor values and framework request getters are followed; a page that prints the Host header moves to the extra tier.
 - Alerts for new root sign-ins by SSH key, su or console (urgent) and first sudo use per account; repeats in a daily summary.
 - Mark lines in rule tests (`expect`, `clean`, `known-miss`); new `vorwatch userflow test`.
 - `vorwatch:ignore` comment with a reason for code findings; counted and listed, never for secrets.

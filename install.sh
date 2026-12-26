@@ -60,6 +60,14 @@ done
 command -v ss >/dev/null 2>&1 || echo "[WARN] ss is missing, so ports and connections are not checked and the baseline will hold no ports. Install the iproute2 package first, then run this again."
 command -v crontab >/dev/null 2>&1 || echo "[WARN] crontab is missing, so checks cannot be scheduled. Install cron (cronie on Fedora and Alpine-like systems) first, then run this again."
 command -v python3 >/dev/null 2>&1 || echo "[WARN] python3 is missing, so most checks cannot run. Install python3 first, then run this again."
+# the checks read /home, /root, /opt, /srv and /var/www: a git copy of Vorwatch there brings test files that are unsafe
+# on purpose, and every one of them shows as a finding about this server (the npm package has no such files)
+if [ -d "$SCRIPT_DIR/parity/fixtures" ] || [ -d "$SCRIPT_DIR/tests" ]; then
+  case "$SCRIPT_DIR/" in
+    /home/*|/root/*|/opt/*|/srv/*|/var/www/*)
+      echo "[WARN] This copy of Vorwatch is in $SCRIPT_DIR, a folder the checks read. Its test files are unsafe on purpose, so your report would list them as findings. Move it first (sudo mv $SCRIPT_DIR /usr/local/src/Vorwatch), then run install.sh from there." ;;
+  esac
+fi
 
 FILES="vorwatch vorwatch-apicheck vorwatch-hostaudit vorwatch-exclude vorwatch-explain vorwatch-malware vorwatch-newthings vorwatch-agentaudit vorwatch-aiscan vorwatch-appscan vorwatch-artifactscan vorwatch-attackpath vorwatch-ci vorwatch-cicheck vorwatch-cloud vorwatch-cloudapi vorwatch-cloudposture vorwatch-cvehistory vorwatch-cflow vorwatch-coderules vorwatch-coderules-more vorwatch-confscan vorwatch-csflow vorwatch-context vorwatch-dataclass vorwatch-deprisk vorwatch-dkim vorwatch-engines vorwatch-eolscan vorwatch-export vorwatch-firewall vorwatch-fleetview vorwatch-flowcore vorwatch-gcommon vorwatch-goflow vorwatch-phpflow vorwatch-rbflow vorwatch-iacrules vorwatch-tplrules vorwatch-iam vorwatch-imagescan vorwatch-inventory vorwatch-javaflow vorwatch-jsflow vorwatch-ktflow vorwatch-k8s vorwatch-langrules vorwatch-libscan vorwatch-markup vorwatch-mcp vorwatch-notify vorwatch-notify-more vorwatch-nxcommon vorwatch-ociscan vorwatch-onboard vorwatch-pcommon vorwatch-policy vorwatch-prcomment vorwatch-projects vorwatch-probe vorwatch-pull vorwatch-sigverify vorwatch-quantum vorwatch-review vorwatch-rules vorwatch-runtime vorwatch-sarif vorwatch-sbom vorwatch-schedule vorwatch-secrets2 vorwatch-taint vorwatch-tracee vorwatch-triage vorwatch-verify vorwatch-web vorwatch-webprobe vorwatch-notify-chat vorwatch-exporter vorwatch-check vorwatch_state.py vorwatch-keycheck vorwatch-bundle vorwatch-attest vorwatch-slim vorwatch-checks vorwatch-doctor vorwatch-patterns vorwatch-cloudrules vorwatch-cloudrules.json vorwatch-behave vorwatch-xfile vorwatch-deepsecrets vorwatch-reach vorwatch-gobin vorwatch-ticketclose vorwatch-morelocks vorwatch-openvex vorwatch-userflow vorwatch-ignore vorwatch-osvdb vorwatch-fixplan"
 for f in $FILES; do

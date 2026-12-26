@@ -157,12 +157,27 @@ def shape_hits(appscan, text, fixed_only=False):
     return sorted(hits.items())
 
 
-def binary_head(path):
+BINARY_TEXT_MAX = 32 * 1024 * 1024
+PRINTABLE = bytes(range(32, 127)) + b"\t\n\r"
+
+
+def binary_head(path, errors=None):
     """the start of a file the text reader set aside as binary, as Latin-1, so fixed key formats can still be searched:
-    one planted NUL byte must not make a credentials file unread"""
+    one planted NUL byte must not make a credentials file unread. A file over 1 MB that is text but for a few bytes
+    (a planted NUL) is read to 32 MB, and a longer one is said: padding must not move a key past the part read."""
     try:
         with open(path, "rb") as f:
-            return f.read(vwg.vwp.MAX_READ).decode("latin-1")
+            data = f.read(vwg.vwp.MAX_READ + 1)
+            if len(data) > vwg.vwp.MAX_READ and len(data.translate(None, PRINTABLE)) * 20 < len(data):
+                data += f.read(BINARY_TEXT_MAX - len(data) + 1)
+                if len(data) > BINARY_TEXT_MAX:
+                    data = data[:BINARY_TEXT_MAX]
+                    if errors is not None:
+                        errors.append(("secrets", "%s is text with a byte that marks it binary and is larger than 32 MB, "
+                                       "so only its start was searched for keys" % path))
+            else:
+                data = data[:vwg.vwp.MAX_READ]
+            return data.decode("latin-1")
     except OSError:
         return ""
 
@@ -220,10 +235,11 @@ def repo_secrets(folder, out_dir):
                 run.errors.append(("libraries", "%s could not be read as JSON, so its packages were not checked" % path))
             sample = vwg.vwp.NONPROD_PATH.search(os.path.relpath(path, folder).replace("\\", "/"))
             text = run.read(path, "secrets")
-            hits = shape_hits(appscan, text) if text is not None else shape_hits(appscan, binary_head(path), True)
+            hits = shape_hits(appscan, text) if text is not None \
+                else shape_hits(appscan, binary_head(path, run.errors), True)
             text = text or ""
             rows = text.split("\n") if sample else []
-            docs = None
+            docs = every = None
             for n, kind in hits:
                 long_line = kind.endswith(" (on a very long line)")
                 kind = kind.replace(" (on a very long line)", "")
@@ -234,6 +250,10 @@ def repo_secrets(folder, out_dir):
                     # a docstring or doc comment quotes examples (RFC 6749 does): listed LOW in the extra tier
                     docs = vwg.vwp.doc_lines(path, text) if docs is None else docs
                     low = long_line or n in docs
+                if kind == "password in a URL" and not low and hasattr(vwg.vwp, "local_default_url"):
+                    # postgres://postgres:postgres@localhost in a Makefile or CI job: a local test database, LOW extra tier
+                    every = text.split("\n") if every is None else every
+                    low = vwg.vwp.local_default_url(every[n - 1] if n <= len(every) else "")
                 # test, fixture, document and example files: ranked low; weak or made-up values are extra tier
                 sev = "LOW" if low or sample and kind == "private key" else appscan.secret_severity(kind, os.path.relpath(path, folder))
                 run.find("secrets", sev, "%s:%d" % (path, n), "looks like it contains %s" % kind,
@@ -277,7 +297,12 @@ def changed_files(folder, since):
         since = base_ref()
         if not since:
             found, problem = changed_files(folder, "HEAD")
-            return (found, problem) if found or problem else changed_files(folder, "HEAD~1")
+            if found or problem:
+                return found, problem
+            # a push of several commits: every commit since the one before the push, not the last one alone
+            # (a commit that is not fetched makes git fail, and the caller then scans the whole repository)
+            before = push_before()
+            return changed_files(folder, before) if before else changed_files(folder, "HEAD~1")
     if since.startswith("-"):
         return None, "%s is not a git revision" % since
     base = git(folder, "merge-base", since, "HEAD")
@@ -382,6 +407,15 @@ def base_ref():
             and default and branch != default:
         return "origin/" + default
     return None
+
+
+def push_before():
+    """the commit a CI push job's branch pointed to before the push (GitHub event "before", GitLab
+    CI_COMMIT_BEFORE_SHA), or None for no push, a new branch (all zeros) or a value that is not a commit id"""
+    sha = os.environ.get("CI_COMMIT_BEFORE_SHA", "")
+    if not sha and os.environ.get("GITHUB_EVENT_NAME") == "push":
+        sha = str(github_event().get("before") or "")
+    return sha if re.fullmatch(r"[0-9a-f]{7,64}", sha) and sha.strip("0") else None
 
 
 def github_event():

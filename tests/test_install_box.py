@@ -115,6 +115,15 @@ vorwatch uninstall --purge; cat /etc/vorwatch/notes.txt
         self.assertIn("Kept /etc/vorwatch: it belongs to", out)
         self.assertIn("notes", out.splitlines()[-1])
 
+    def test_purge_from_a_copy_keeps_what_vorwatch_did_not_make(self):
+        out = self.box(r'''
+mkdir -p /etc/vorwatch/keys; echo 'VORWATCH_EMAIL=' > /etc/vorwatch/vorwatch.conf
+echo notes > /etc/vorwatch/notes.txt; echo k > /etc/vorwatch/keys/k
+bash REPO/bin/vorwatch uninstall --purge; find /etc/vorwatch -type f | sort | tr '\n' ' '
+''')
+        self.assertIn("Kept /etc/vorwatch", out)
+        self.assertEqual("/etc/vorwatch/keys/k /etc/vorwatch/notes.txt", out.splitlines()[-1].strip())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

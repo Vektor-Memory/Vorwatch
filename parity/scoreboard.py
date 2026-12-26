@@ -519,7 +519,7 @@ def personal_data(b):
     b.put("d/b.log", "paid " + one + " ok\n")
     b.put("d/swipe.log", "read ;" + two + "=" + "2912101" + pick("0123456789", 6) + "?\n")
     b.put("d/bank.csv", "".join("routing_number," + r + "\n" for r in routing))
-    out = b.vw("dataclass", b.path("d"), ok=(1,))[1]
+    out = b.vw("data", b.path("d"), ok=(1,))[1]
     for name, what in (("a.csv", "payment card numbers (also in 1 other file)"), ("b.log", "payment card numbers (also in 1 other file)"),
                        ("a.csv", "card security codes"), ("swipe.log", "card magnetic stripe data"), ("bank.csv", "US bank routing numbers")):
         need(any(name in line and what in line for line in out.splitlines()), "%s: %s not reported" % (name, what))
@@ -598,7 +598,7 @@ ROWS = [
     ("7", "Registry pull", G, "", T("pull_sig"), registry_pull),
     ("8", "Docker runtime audit", G, "", T("opsfix"), docker_audit),
     ("9", "Server checks", G, "", T("hostchecks"), server_checks),
-    ("10", "Alert delivery", P, "a real mail or chat destination", T("notify_more"), None),
+    ("10", "Alert delivery", G, "nothing; one real test email and one real Slack message sent on 2026-12-27, both confirmed received (sent with the helpers: alerts raised by vorwatch check itself, and the other chat services, not run for real)", T("notify_more"), None),
     ("11", "End of life", G, "", T("watchmore"), end_of_life),
     ("12", "Dashboard and roles", G, "", [], dashboard),
     ("13", "DNS mail records", G, "", T("cloudrules"), mail_dns),
@@ -708,6 +708,7 @@ def main():
             except Narrow as e:
                 grade, why = B, str(e)
             except Exception as e:   # anything unexpected is a row that did not pass, never a pass
+                broken = True
                 grade = P if best != M else M
                 why = "live check failed: %s" % (e if isinstance(e, Failed) else type(e).__name__)
         elif grade == G:

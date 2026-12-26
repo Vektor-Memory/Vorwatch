@@ -46,21 +46,29 @@ for _k, (_s, _w, _y, _f) in list(INFO.items()):
 
 
 class Value:
-    __slots__ = ("user", "dyn", "built")
+    """user: traced to request input; dyn: not known to be fixed; built: put together into text;
+    arg: the not-fixed part is (or holds) a parameter of the function, so a caller may hand in its own text;
+    own: sent with the request, but not something one visitor can choose for another (the Host header)"""
+    __slots__ = ("user", "dyn", "built", "arg", "own")
 
-    def __init__(self, user=NONE, dyn=NONE, built=NONE):
-        self.user, self.dyn, self.built = user, dyn, built
+    def __init__(self, user=NONE, dyn=NONE, built=NONE, arg=NONE, own=NONE):
+        self.user, self.dyn, self.built, self.arg, self.own = user, dyn, built, arg, own
+
+    def key(self):
+        return self.user, self.dyn, self.built, self.arg, self.own
 
     def __or__(self, o):
-        return Value(self.user | o.user, self.dyn | o.dyn, self.built | o.built)
+        return Value(self.user | o.user, self.dyn | o.dyn, self.built | o.built, self.arg | o.arg, self.own | o.own)
 
     def without(self, cats):
-        return Value(self.user - cats, self.dyn - cats, self.built - cats)
+        return Value(self.user - cats, self.dyn - cats, self.built - cats, self.arg - cats, self.own - cats)
 
 
 FIXED_VALUE = Value()
 UNKNOWN = Value(NONE, RULES)
+PARAM = Value(NONE, RULES, NONE, RULES)    # a function's parameter: not fixed, and a caller chooses it
 USER = Value(RULES, RULES)
+HOST = Value(RULES - {"xss"}, RULES, NONE, NONE, frozenset(("xss",)))      # the site's own address as the request names it
 
 
 class Lang:
@@ -70,6 +78,8 @@ class Lang:
     source = None            # regex over masked code: text that is request input
     unknown = None           # regex: a value that is stored outside the program
     not_source = None        # regex: looks like a source, is not
+    address = None           # regex over code: a source that holds the site's own address (its Host header)
+    asked = None             # regex: a call that may hand back request input but is not known to: like a parameter
     cleaners = ()            # [(regex matching the call or cast up to its "(" or "", set of rules made safe)]
     sinks = ()               # [(rule, regex, picker, mode)]; mode: "user", "audit", "built"
     keywords = frozenset()
@@ -98,6 +108,14 @@ class Lang:
     def rewrites(self, flow, code, masked):
         """[(start, end, rules made safe)] for calls whose safety depends on their literal arguments"""
         return []
+
+    def choose(self, code, masked):
+        """the same text with what only decides between values (the test of a ternary) blanked"""
+        return code, masked
+
+    def setting(self, code, name):
+        """this property is only used here as the program's own setting"""
+        return False
 
     def prepare(self, flow, text):
         pass
@@ -477,6 +495,7 @@ class Reader:
         lang = self.lang
         if lang.scrub and lang.scrub.search(code):
             return FIXED_VALUE
+        code, masked = lang.choose(code, masked)
         code, masked = self.drop_tables(unit, code, masked)
         code, masked, called = self.follow_calls(unit, code, masked)
         removed, cleaned = [], []
@@ -520,16 +539,21 @@ class Reader:
                 nonlocal v
                 if m.group(0) in unit.env:     # the program's own variable of that name
                     return m.group(0)
-                v = v | USER
+                v = v | (HOST if lang.address and lang.address.match(code[m.start():m.end()]) else USER)
                 return "0" * len(m.group(0))
             masked = lang.source.sub(take, masked)
         if lang.unknown and lang.unknown.search(masked):
             v = v | UNKNOWN
+        if lang.asked and lang.asked.search(masked):
+            v = v | PARAM
         for name in lang.names(masked):
             if lang.name == "php" and name not in unit.env and not name.startswith("$this->"):
                 name = name.split("->")[0]      # a property nothing was stored in carries what its object holds
             if name in unit.env:
-                v = v | unit.env[name]
+                held = unit.env[name]
+                if held.arg and not held.user and lang.setting(code, name):
+                    held = Value(held.user, held.dyn, held.built, NONE, held.own)
+                v = v | held
             elif name in self.units[0].env:
                 v = v | self.units[0].env[name]
             elif name not in lang.keywords:
@@ -544,8 +568,11 @@ class Reader:
         if check in v.user or kind in v.user:
             self.found.add((rule, line))
         elif mode == "built" and kind in v.built:
-            self.found.add((rule, line))
-        elif mode in ("audit", "built") and kind in v.dyn:
+            # text built from a parameter: a caller (perhaps in another file) may hand in a visitor's text, so it is
+            # reported; built only from the program's own state (a property, a method's result, a setting) it is
+            # not traced to anyone and goes to the extra tier. Go marks its own fixed struct fields and keeps the rest
+            self.found.add((rule if kind in v.arg or self.lang.name == "go" else rule + "-maybe", line))
+        elif kind in v.own or mode in ("audit", "built") and kind in v.dyn:
             self.found.add((rule + "-maybe", line))
 
     def stored_key(self, unit, m, code, masked):
@@ -587,9 +614,13 @@ class Reader:
         fields = None
         if not recv or recv in ("self", "this", "$this", "static"):
             here = [u for u in self.units if u.name == name]
+            if lang.name == "php" and not recv:
+                here = [u for u in here if not u.cls]     # PHP: a bare name is a plain function, never a method
             if here:
                 same = [u for u in here if u.cls == unit.cls]
-                return self, (same or here)[-1], None
+                # a method of the same object sees what the object holds now (@params given to its constructor)
+                held = {k: v for k, v in unit.env.items() if k.startswith(("@", "$this->")) and v.user} if same else {}
+                return self, (same or here)[-1], held or None
             got = project.lookup(self, name, cls=unit.cls if recv else None, bare=not recv)
             return (got[0], got[1], None) if got else None
         if lang.name == "go" and unit.owner and recv == unit.owner[0] and sep == ".":
@@ -632,9 +663,10 @@ class Reader:
     def arguments(self, unit, code, masked):
         positional, named = [], {}
         for a, am in split_args(code, masked):
-            k = re.match(r"([a-z_]\w*):(?!:)\s*", am)
-            if k and self.lang.name == "ruby":
-                named[k.group(1)] = self.value(unit, a[k.end():], am[k.end():])
+            k = re.match(r"([A-Za-z_]\w*):(?!:)\s*", am.lstrip())
+            if k and self.lang.name in ("ruby", "php"):
+                at = len(am) - len(am.lstrip()) + k.end()
+                named[("$" if self.lang.name == "php" else "") + k.group(1)] = self.value(unit, a[at:], am[at:])
             else:
                 positional.append(self.value(unit, a, am))
         return positional, named
@@ -653,8 +685,10 @@ class Reader:
                 # Ruby calls a method without brackets: a bare name that is one of ours, or Name.method
                 if not ruby:
                     continue
+                # a bare name that is one of our methods and no variable is a call, also when indexed or chained
+                # (filter_params[:q], current_scope.where): only "name:" (a hash key) and "Name::" are not
                 if not recv and (name in unit.env or name in self.units[0].env or name not in self.local
-                                 or masked[m.end():m.end() + 1] in (".", ":", "[")):
+                                 or masked[m.end():m.end() + 1] == ":"):
                     continue
                 if recv and re.match(r"\s*(?:=(?![=~])|\{)", masked[m.end():]):
                     continue
@@ -683,9 +717,9 @@ class Reader:
     def evaluate(self, unit, positional, named, fields, keep=None):
         """run one function with what a caller hands it; its findings go to the project, its value is returned"""
         project = self.project
-        key = (self.path, id(unit), tuple((v.user, v.dyn, v.built) for v in positional),
-               tuple(sorted((k, v.user, v.dyn, v.built) for k, v in named.items())),
-               tuple(sorted((k, v.user) for k, v in (fields or {}).items())))
+        key = (self.path, id(unit), tuple(v.key() for v in positional),
+               tuple((k, named[k].key()) for k in sorted(named)),
+               tuple((k, fields[k].key()) for k in sorted(fields or ())))
         if key in project.memo:
             result, kept = project.memo[key]
         else:
@@ -769,7 +803,9 @@ class Reader:
                         if other[1] <= indent:
                             break
                         follows.append(other[3])
-                    if EXITS.search(masked) or opens and EXITS.search("\n".join(follows)):
+                    # a failed check that leaves, or that sets the name back to a fixed word, before going on
+                    reset = re.compile(r"\s*%s\s*=(?![=~])\s*(?:'[^'$#\n]*'|\"[^\"$#\\\n]*\"|\d+)\s*;?\s*$" % re.escape(name))
+                    if EXITS.search(masked) or opens and (EXITS.search("\n".join(follows)) or any(reset.match(f) for f in follows)):
                         unit.env[name] = unit.env[name].without(cats)
                 else:
                     old = unit.env[name]
@@ -791,7 +827,7 @@ class Reader:
                 if lang.name == "ruby" and re.match(r"(?:case|if|unless)\b", vmask):
                     v = self.choices(unit, body, at)
                 else:
-                    v = self.value(unit, value, vmask)
+                    v = self.value(unit, *self.with_arms(body, at, value, vmask))
                 for name in names:
                     if lang.name == "php" and not adds and "->" not in name:
                         for key in [k for k in unit.env if k.startswith(name + "->")]:
@@ -869,6 +905,18 @@ class Reader:
             return False
         return bool(re.search(own, value)) and not re.search(own, condition)
 
+    def with_arms(self, body, at, code, masked):
+        """PHP: "$x = match ($y) {" with its arms on the next lines, put back into one text"""
+        if self.lang.name != "php" or not re.match(r"\s*match\s*\(", masked) or "}" in masked:
+            return code, masked
+        arms = []
+        for _, depth, c, m in body[at + 1:at + 200]:
+            if depth <= body[at][1]:
+                break
+            arms.append((c, m))
+        head, tail = ("" if masked.rstrip().endswith("{") else " {") + "\n", "\n}"
+        return tuple(text + head + "\n".join(a[i] for a in arms) + tail for i, text in enumerate((code, masked)))
+
     def choices(self, unit, body, at):
         """the value of case or if used as a value: what the branches give, not what is tested"""
         v, indent = FIXED_VALUE, body[at][1]
@@ -899,8 +947,9 @@ class Reader:
             for name, v in unit.env.items():
                 if unit.cls and name.startswith(("@", "$this->")):
                     held = fields.setdefault(unit.cls, {})
-                    held[name] = held.get(name, FIXED_VALUE) | Value(v.user, v.dyn, v.built)
-        if any(v.user for held in fields.values() for v in held.values()):
+                    held[name] = held.get(name, FIXED_VALUE) | Value(v.user, v.dyn, v.built, v.arg, v.own)
+        # a property set from a parameter is what a caller handed in, also in the other methods of the object
+        if any(v.user or v.arg and self.lang.name != "go" for held in fields.values() for v in held.values()):
             self.fields = fields
             for unit in self.units:
                 self.run_unit(unit)
@@ -1028,7 +1077,7 @@ class Project:
         for path in paths:
             other = asker if path == asker.path else self.reader(asker.lang, path)
             for unit in other.units:
-                if unit.name == name and (go or not cls or unit.cls == cls):
+                if unit.name == name and (go or not cls or unit.cls == cls) and not (bare and asker.lang.name == "php" and unit.cls):
                     found.append((other, unit))
         if len(found) == 1 or found and not only and (cls or package or bare and go):
             return found[0]

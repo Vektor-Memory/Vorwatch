@@ -42,6 +42,7 @@ R = {  # key: (severity, what, why, fix)
     "c-cap": ("HIGH", "a container gets a very powerful capability", "it can escape its limits", "drop SYS_ADMIN and ALL"),
     "c-unconf": ("MEDIUM", "a container security profile is switched off", "one less barrier against escape", "remove the unconfined setting"),
     "c-db": ("HIGH", "a database port is published on all interfaces", "Docker bypasses most host firewalls", "publish as 127.0.0.1:port:port or not at all"),
+    "c-default-pw": ("MEDIUM", "a well-known default password is written into the compose file", "anyone can guess it, so whatever it guards is open to anyone who reaches it", "set a strong password from an env file outside the repository"),
     "c-secret": ("MEDIUM", "a secret is written into the compose file", "anyone who reads the file or repository has it", "use an env file outside the repository"),
     "n-index": ("MEDIUM", "folder listing is on", "visitors can browse files you did not link", "set autoindex off"),
     "n-tls": ("MEDIUM", "old TLS versions are allowed", "they have known weaknesses", "allow only TLSv1.2 and TLSv1.3"),
@@ -90,11 +91,26 @@ SHORT_SECRET = re.compile(r"(?i)(?:^|_)(?:pass|pwd)$")   # DB_PASS, APP_PWD
 NOT_PASSWORD = re.compile(r"(?i)[\"']?(?:/|(?:true|false|yes|no|on|off|\d+)[\"']?$)")
 
 
-def secret_pairs(text, pattern, key):
+# rule keys listed in the extra tier
+OWN_EXTRA = set()
+ROOT = [""]     # the folder being walked
+# a development container, a test or example folder, or a compose file named for development or tests
+DEV_COMPOSE = re.compile(r"(?i)(?:^|/)\.devcontainer/|(?:^|/)(?:docker-)?compose[._\-](?:dev|devel|development|test|tests|ci|local)\.ya?ml$")
+
+
+def dev_only(path, root=""):
+    """judged on the path below the scanned folder, so a folder above it named "tests" does not count"""
+    rel = (os.path.relpath(path, root) if root else os.path.basename(path)).replace("\\", "/")
+    return bool(DEV_COMPOSE.search(rel) or vwp.NONPROD_PATH.search(rel))
+
+
+def secret_pairs(text, pattern, key, stock_key=None):
     for m in re.finditer(pattern, text, re.M):
         if (vwp.SECRET_NAME.search(m.group(1)) or SHORT_SECRET.search(m.group(1)) and not NOT_PASSWORD.match(m.group(2))) and not re.search(r"(?i)(_file|_path|_name|_ttl|_version|_date|_expir\w*|_created|_timeout|_len|_length|_id)$", m.group(1)) \
                 and vwp.literal(m.group(2)):
-            yield key, vwp.line_of(text, m.start())
+            # a well-known default (POSTGRES_PASSWORD: postgres, test123) is a weak password, not a leaked secret
+            stock = stock_key and hasattr(vwp, "stock_password") and vwp.stock_password(m.group(1), m.group(2))
+            yield stock_key if stock else key, vwp.line_of(text, m.start())
 
 
 def uncomment(text, mark="#"):
@@ -208,8 +224,8 @@ def compose(text):
     yield from hits(r"^[ \t]*-[ \t]*[\"']?(?:CAP_)?(?:NET_ADMIN|SYS_MODULE|SYS_PTRACE|SYS_RAWIO|DAC_READ_SEARCH)[\"']?[ \t]*$", _without(text, "cap_drop"), "c-kcap")
     yield from hits(r"^[ \t]*(?:ipc|userns_mode):[ \t]*[\"']?host\b", text, "c-ns")
     yield from hits(r"\b(?:POSTGRES_HOST_AUTH_METHOD[\"']?[ \t]*[:=][ \t]*[\"']?trust\b|(?:MYSQL_ALLOW_EMPTY_PASSWORD|MARIADB_ALLOW_EMPTY_ROOT_PASSWORD|ALLOW_EMPTY_PASSWORD)[\"']?[ \t]*[:=][ \t]*[\"']?(?:yes|true|1)\b)", text, "c-noauth")
-    yield from secret_pairs(text, r"^[ \t]*(?:-[ \t]*)?[\"']?([A-Za-z_]\w*)[\"']?[ \t]*[:=][ \t]*([^\s#]+)", "c-secret")
-    yield from secret_pairs(text, r"[{,][ \t]*[\"']?([A-Za-z_]\w*)[\"']?[ \t]*:[ \t]*[\"']?([^\s,\"'}]+)", "c-secret")   # flow maps
+    yield from secret_pairs(text, r"^[ \t]*(?:-[ \t]*)?[\"']?([A-Za-z_]\w*)[\"']?[ \t]*[:=][ \t]*([^\s#]+)", "c-secret", "c-default-pw")
+    yield from secret_pairs(text, r"[{,][ \t]*[\"']?([A-Za-z_]\w*)[\"']?[ \t]*:[ \t]*[\"']?([^\s,\"'}]+)", "c-secret", "c-default-pw")   # flow maps
 
 
 def blocks(text, head):
@@ -462,6 +478,7 @@ def rendered_charts(run, charts, ours):
 
 
 def scan(run):
+    ROOT[0] = ""
     count, seen = 0, set()
     charts = set()
     ours, infra = [], {"dockerfile": [], "terraform": []}
@@ -501,7 +518,11 @@ def scan(run):
             sev, what, why, fix = R[key]
             if idle and key in ("n-alias", "n-index", "n-tls", "n-tokens", "n-status", "s-root"):
                 sev, why = "LOW", "%s (%s)" % (why, idle)
-            run.find(kind, sev, "%s:%d" % (path, line), what, why, fix, "extra tier (lower precision)" if key in iac.EXTRA else "")
+            extra = key in iac.EXTRA or key in OWN_EXTRA
+            if key == "c-default-pw" and dev_only(path, ROOT[0]):
+                # a stock password in a development or test setup: LOW, extra tier; elsewhere MEDIUM as written
+                sev, extra = "LOW", True
+            run.find(kind, sev, "%s:%d" % (path, line), what, why, fix, "extra tier (lower precision)" if extra else "")
             ours.append((path, line, topic_of(key), len(run.finds) - 1))
 
     for folder, kind in (("/etc/nginx", "nginx"), ("/etc/systemd/system", "systemd")):
@@ -522,6 +543,7 @@ def scan(run):
                     continue
                 visit(path, kind)
     for root in run.roots("config"):
+        ROOT[0] = root
         for d, _, files in run.walk(root, "config"):
             for f in files:
                 visit(os.path.join(d, f))

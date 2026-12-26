@@ -6,6 +6,7 @@ import importlib.machinery
 import importlib.util
 import io
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -123,6 +124,34 @@ class Grading(unittest.TestCase):
                 sb.ROWS, sys.argv = rows, argv
             self.assertEqual(rc, 0)
             self.assertIn("| Z1 | z | partial | not run here:", out.getvalue())
+
+    def run_row(self, live, best=sb.B):
+        """(exit code, text) of a run with one row"""
+        rows, argv = sb.ROWS, sys.argv
+        sb.ROWS, sys.argv = [("Z1", "z", best, "more", [], live)], ["scoreboard.py", "--only", "Z1"]
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                return sb.main(), out.getvalue()
+        finally:
+            sb.ROWS, sys.argv = rows, argv
+
+    def test_a_failed_live_check_fails_the_run(self):
+        def crash(b):
+            raise KeyError("x")
+        for live in (lambda b: b.vw("nosuchcommand", ok=(1,)), lambda b: sb.need(False, "not found"), crash):
+            rc, out = self.run_row(live)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("| Z1 | z | partial | live check failed:", out)
+        self.assertEqual(self.run_row(lambda b: "fine")[0], 0)
+
+    def test_every_command_a_check_runs_exists(self):
+        with open(os.path.join(ROOT, "parity", "scoreboard.py"), encoding="utf-8") as f:
+            used = set(re.findall(r'\.vw\("([a-z-]+)"', f.read()))
+        with open(sb.CLI, encoding="utf-8") as f:
+            known = {n for names in re.findall(r"(?m)^  ([a-z|-]+)\) ", f.read()) for n in names.split("|")}
+        self.assertGreater(len(used), 8)
+        self.assertEqual(sorted(used - known), [])
 
     def test_unknown_only_is_refused(self):
         argv = sys.argv

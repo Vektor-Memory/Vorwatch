@@ -9,14 +9,17 @@ Security monitoring for a Linux server. It looks for early signs of a break-in, 
 Install these first: Linux with bash, coreutils, `ss` (package iproute2), `ps` (procps), `curl`, cron (`crontab`) for scheduled checks (`install.sh` warns at the start when one is missing; without `ss` the baseline holds no ports), and `python3` for most checks. Optional, used if present: Docker, journald, fail2ban, `chkrootkit` or `rkhunter`, gitleaks, trivy, semgrep. More setup detail is in [docs/README.md](docs/README.md).
 
 ```bash
-git clone -b release-0.17.0 https://github.com/Vektor-Memory/Vorwatch.git && cd Vorwatch
+sudo git clone -b release-0.17.0 https://github.com/Vektor-Memory/Vorwatch.git /usr/local/src/Vorwatch
+cd /usr/local/src/Vorwatch
 sudo bash install.sh                            # asks a few questions, offers to start
 sudo vorwatch check && sudo vorwatch report     # run once, read the result
 ```
 
+Keep the copy in `/usr/local/src` (or anywhere outside `/home`, `/root`, `/opt`, `/srv` and `/var/www`). The checks read those folders, and the copy's test files are unsafe on purpose, so there they fill your report with findings that are not about your server. `install.sh` warns when it runs from such a folder.
+
 The first check, and `check --now`, take a few minutes (about 3 in our test containers) and print only a start line; the result is in the report. On a server with no `sudo` where you are root, leave `sudo` out.
 
-It installs on Linux only. Say yes at the end of `install.sh` to record a baseline and add the cron job. The baseline treats whatever is already on the server as normal, so read the sections of your first report and not only the alert counts.
+It installs on Linux only. Say yes at the end of `install.sh` to record a baseline and add the cron job. The baseline treats whatever is already on the server as normal, so read the sections of your first report and not only the alert counts. Root sign-ins are the exception: the first check sends an urgent `NEW-ROOT-SIGNIN` for each way in as root still in the sign-in logs (your own included; ten at most, then one line naming the rest).
 
 Run it as root. Without root it cannot read `/etc/shadow` or see other users' programs. If you use `install.sh --defaults` and then run it as root from cron, give root the config and data folder (`sudo chown -R root:root`), or the scheduled run skips them.
 
@@ -204,15 +207,15 @@ The kit is in [`benchmarks/`](benchmarks). Method and how to rerun: [docs/BENCHM
 ## Upgrade and uninstall
 
 ```bash
-git pull && sudo bash install.sh     # answer N to keep your config
+cd /usr/local/src/Vorwatch && sudo git pull && sudo bash install.sh   # answer N to keep your config
 sudo vorwatch uninstall              # keeps settings and data
 # or, instead:
 sudo vorwatch uninstall --purge      # deletes them too
 ```
 
-Run one of the two. After a plain uninstall the `vorwatch` command is gone; to delete the settings and data later, run `sudo bash bin/vorwatch uninstall --purge` in your Vorwatch folder.
+Run one of the two. After a plain uninstall the `vorwatch` command is gone; to delete the settings and data later, run `sudo bash bin/vorwatch uninstall --purge` in your Vorwatch folder (`/usr/local/src/Vorwatch`).
 
-`--purge` deletes the files Vörwatch made in its data folders. A data folder that also holds files of yours is kept, and it says so.
+`--purge` deletes the files Vörwatch made in its data folders. A data folder, or `/etc/vorwatch`, that also holds files of yours is kept, and it says so.
 
 The npm package `@vektormemory/vorwatch` gives an earlier version until 0.17.0 is released.
 
