@@ -102,6 +102,15 @@ class Purge(unittest.TestCase):
         self.assertTrue(os.path.isdir(beside))
         self.assertEqual(self.cron_text(), self.other)
 
+    def test_purge_deletes_every_file_it_made(self):
+        # files Vorwatch itself writes there used to keep the folder, with a note blaming the user for them
+        d = self.data("vorwatch-data")
+        for n in ("dropper-state.txt.list", "rootkit-last-scan.txt", "fim-held.txt", "once-hostlogs-unread.txt"):
+            with open(os.path.join(d, n), "w") as f:
+                f.write("x\n")
+        r = self.uninstall(d, "--purge")
+        self.assertFalse(os.path.exists(d), r.stdout + r.stderr)
+
     def test_purge_keeps_a_source_checkout(self):
         d = self.data("vorwatch-src")
         os.mkdir(os.path.join(d, ".git"))
@@ -138,7 +147,7 @@ class Purge(unittest.TestCase):
 
     def test_a_folder_vorwatch_makes_is_marked_and_purged(self):
         d = os.path.join(self.t, "vorwatch-new")
-        self.uninstall(d)
+        subprocess.run(["bash", self.script, "status"], env=dict(self.env, VORWATCH_DIR=d), capture_output=True, timeout=60)
         self.assertTrue(os.path.isfile(os.path.join(d, ".vorwatch-data")))
         self.uninstall(d, "--purge")
         self.assertFalse(os.path.exists(d))

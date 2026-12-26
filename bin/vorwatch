@@ -79,6 +79,11 @@ if [ "$(id -u)" = 0 ] && [ "${SUDO_UID:-0}" != 0 ] && ! _writes_system "${2:-}";
     _d=$(sed -n 's/^VORWATCH_DIR="\{0,1\}\([^"#]*\)"\{0,1\}[[:space:]]*$/\1/p' "$CONFIG_FILE" | tail -n 1)
     _d="${_d/#\$HOME/$HOME}"; _d="${_d/#\$\{HOME\}/$HOME}"
   fi
+  # sudo sets HOME to root's: with no folder named and none there, the one an earlier version made for the caller is in use
+  if [ -z "$_d" ] && [ ! -e "$HOME/.vorwatch" ]; then
+    _h=$(getent passwd "$SUDO_UID" | cut -d: -f6)
+    [ -n "$_h" ] && [ -f "$_h/.vorwatch/baseline.txt" ] && _d="$_h/.vorwatch"
+  fi
   _d="${_d:-$HOME/.vorwatch}"
   if [ -d "$_d" ] && [ "$(stat -c %u "$_d" 2>/dev/null)" = "$SUDO_UID" ] && command -v sudo >/dev/null 2>&1; then
     _keep=(); for _v in $(compgen -e VORWATCH_); do _keep+=("$_v=${!_v}"); done
@@ -270,9 +275,12 @@ fi
 export VORWATCH_DIR="$DIR" VORWATCH_LIB_CACHE="${VORWATCH_LIB_CACHE:-$DIR/osv-detail-cache.json}"
 _SELF_DIR="$(dirname "$(readlink -f "$0")")"   # looked up once: a report asks for helpers many times
 # the mark tells uninstall --purge that Vorwatch made this folder
-if [ ! -e "$DIR" ]; then mkdir -p "$DIR" && : > "$DIR/.vorwatch-data"; fi
-[ -O "$DIR" ] && chmod o-rwx "$DIR" 2>/dev/null
-touch "$SEEN_IPS" "$SEEN_DOMAINS" "$LOG"
+# uninstall makes nothing: run with nothing installed it would leave a new data folder behind
+if [ "$_cmd" != uninstall ]; then
+  if [ ! -e "$DIR" ]; then mkdir -p "$DIR" && : > "$DIR/.vorwatch-data"; fi
+  [ -O "$DIR" ] && chmod o-rwx "$DIR" 2>/dev/null
+  touch "$SEEN_IPS" "$SEEN_DOMAINS" "$LOG"
+fi
 
 if [ -t 1 ]; then
   C_RESET=$'\033[0m'; C_BOLD=$'\033[1m'; C_DIM=$'\033[2m'
@@ -440,7 +448,8 @@ run_schedules() {
 # excluded here -- they go to the scheduled digest only.
 check_urgent_and_notify() {
   [ -n "$EMAIL_TO" ] || return
-  [ -n "$RUN_ALERTS" ] || return
+  local pending="$DIR/urgent-pending.txt"
+  [ -n "$RUN_ALERTS" ] || [ -s "$pending" ] || return
   touch "$EMAIL_URGENT_STATE"
   # VORWATCH_URGENT_ALSO: comma separated pieces of alert text, e.g. "HARDENING-WATCH:,PROCESS-WATCH:"
   local URGENT_ALSO=() extra n=0
@@ -482,7 +491,11 @@ check_urgent_and_notify() {
     sent_cats+=("$cat")
   done
 
-  [ -n "$to_send" ] || return 0
+  # urgent lines whose email failed before go out with this one (cooldown does not apply: they were never sent)
+  if [ -s "$pending" ]; then
+    to_send=$(printf '%s\n%s' "$(cat "$pending")" "$to_send" | awk 'NF && !seen[$0]++')$'\n'
+  fi
+  [ -n "${to_send//[$'\n']/}" ] || return 0
   local rc=0
   send_email "Vorwatch URGENT - $(hostname) - possible attack activity" "$to_send" || rc=$?
   # the cooldown starts only once the email has gone: a failed one is tried again on the next check
@@ -492,8 +505,14 @@ check_urgent_and_notify() {
       echo "$cat $now" >> "$EMAIL_URGENT_STATE.tmp"
       mv "$EMAIL_URGENT_STATE.tmp" "$EMAIL_URGENT_STATE"
     done
+  fi
+  if [ "$rc" = 0 ]; then
+    rm -f "$pending"
   elif [ "$rc" = 2 ]; then
-    rm -f "$DIR"/once-*.txt   # so the next check raises them again and the email is retried
+    # kept for the next check's email. Clearing the once-* records instead raised every standing alert again on
+    # every check for as long as the email kept failing (a wrong key fails for good), and lost urgent lines that
+    # come from records that are not once-* (file watch, persistence).
+    _save_state "$pending" "$(printf '%s' "$to_send" | tail -n 200)"
     echo "[$DATE] EMAIL-ERROR: urgent email not sent; it will be tried again on the next check" >> "$LOG"
   fi
   return 0
@@ -674,7 +693,8 @@ cmd_baseline() {
     echo "## file_hashes"
     hash_critical_files
   } > "$BASELINE"
-  rm -f "$DIR"/once-*.txt
+  # the baseline accepts ports and files; sign-ins already reported are not reported again
+  find "$DIR" -maxdepth 1 -name 'once-*.txt' ! -name once-hostlogs.txt -exec rm -f {} + 2>/dev/null
   sudo cat /etc/passwd > "$PASSWD_SNAPSHOT" 2>/dev/null && chmod 600 "$PASSWD_SNAPSHOT"
   sudo cat /etc/shadow > "$SHADOW_SNAPSHOT" 2>/dev/null && chmod 600 "$SHADOW_SNAPSHOT"
   # an empty copy would later look like every account had changed
@@ -843,7 +863,7 @@ check_file_integrity() {
   if [ -n "$changed" ] && [ -n "$bin" ] && command -v python3 >/dev/null 2>&1; then
     detail=$(awk '{print $2}' <<< "$changed" | sort -u | head -n 10 | tr '\n' '\0' | xargs -0 python3 -I "$bin" who --root "${SYS_ROOT:-/}" 2>/dev/null | tr '\n' ' | ')
   fi
-  _alert_once integrity "$changed" "Critical file hash changed since baseline: $(echo "$changed" | tr '\n' ' | ') ${detail:+($detail) }- if you made the change, run: vorwatch baseline"
+  _alert_once integrity "$changed" "Critical file hash changed since baseline: $(echo "$changed" | sed ':a;N;$!ba;s/\n/ | /g') ${detail:+($detail) }- if you made the change, run: vorwatch baseline"
 }
 
 # addresses that never leave your own network (loopback, link-local and the reserved private and shared ranges)
@@ -2366,7 +2386,7 @@ cmd_outside() {   # [aws|azure|gcp|firewall|dkim|list|on|off|offline|ledger|...]
 cmd_fleet() {   # export|view: files you move yourself; otherwise: ask each server over SSH
   case "${1:-}" in export|view) cmd_helper vorwatch-fleetview "$@"; return ;; esac
   if [ "${VORWATCH_OFFLINE:-}" = "true" ] || _cloud is-offline >/dev/null 2>&1; then echo "not run: offline mode is on" >&2; return 2; fi
-  bash "$(dirname "$(readlink -f "$0")")/vorwatch-web" fleet "$@"
+  _with_conf bash "$(dirname "$(readlink -f "$0")")/vorwatch-web" fleet "$@"   # VORWATCH_FLEET and VORWATCH_FLEET_KEY come from the config
 }
 
 _for_people() {   # tab lines from a helper, in words
@@ -2738,7 +2758,8 @@ check_rules() {
     grep -qxF "$today $name $addr" "$state" && continue
     echo "$today $name $addr" >> "$state"
     alert "RULE-WATCH: $name from $addr: $count events within $mins min${lab:+ ($lab)} [$tag] - see 'vorwatch rules --explain $addr'"
-  done < <(VORWATCH_NGINX_LOG="$NGINX_ACCESS_LOG" VORWATCH_RULES="${VORWATCH_RULES:-/etc/vorwatch/rules.conf}" bash "$helper" 2>/dev/null)
+  # with the config's settings (VORWATCH_AUTH_LOG, VORWATCH_RULE_LINES, VORWATCH_ADDRESS_LABELS): the helper reads them from its environment
+  done < <(VORWATCH_NGINX_LOG="$NGINX_ACCESS_LOG" VORWATCH_RULES="${VORWATCH_RULES:-/etc/vorwatch/rules.conf}" _with_conf bash "$helper" 2>/dev/null)
 }
 
 # compare twice, so a program or port that has just started or stopped is not reported
@@ -2837,7 +2858,7 @@ check_file_tree() {
       [ -d "$SYS_ROOT$d" ] || continue
       _fim_list "$SYS_ROOT$d"
     done | LC_ALL=C awk 'match($0, / [ *]/) { p = substr($0, RSTART + 2); n = split(substr($0, 1, RSTART - 1), f, " "); gsub(/\t/, "\\\\t", p)
-              if (n >= 4) print p "\t" f[n-3] " " f[n-2] " " f[n-1] " " (f[n] ~ /^\\?->/ ? f[n] : substr(f[n],1,16)) }' | FIM_RE="$FIM_SKIP" LC_ALL=C awk -F'\t' '$1 !~ ENVIRON["FIM_RE"]' | LC_ALL=C sort)
+              if (n >= 4) print p "\t" f[n-3] " " f[n-2] " " f[n-1] " " (f[n] ~ /^\\?->/ ? f[n] : substr(f[n],1,16)) }' | FIM_RE="$FIM_SKIP" LC_ALL=C awk -F'\t' '$1 !~ ENVIRON["FIM_RE"]' | LC_ALL=C sort -u)
   [ -n "$now" ] || return 0
   now=$(printf '#links\t1\n%s' "$now")   # marks a state that lists links
   if [ -f "$state" ]; then
@@ -2855,7 +2876,13 @@ check_file_tree() {
       all=$(_fim_held_first "$all" "$held" "$(LC_ALL=C grep -cE "$first" <<< "$all")")
       while IFS= read -r line; do [ -n "$line" ] && alert "FILE-WATCH: $line"; done < <(head -n 50 <<< "$all")
       rest=$(tail -n +51 <<< "$all")
-      if [ -n "$rest" ]; then
+      if [ -n "$rest" ] && [ "$(LC_ALL=C grep -c . <<< "$rest")" -gt "${VORWATCH_FIM_LIST_MAX:-450}" ]; then
+        # thousands of changes at once (an unpacked archive, a moved folder) were named 50 a check, for hours:
+        # one summary by folder instead, fewest changes first so a lone file stands out, the full list in a file
+        _save_state "$DIR/fim-more.txt" "$rest"
+        alert "FILE-WATCH: $(LC_ALL=C grep -c . <<< "$rest") more changed files, by folder: $(LC_ALL=C awk '{ '"$_FIM_PATH"'; sub(/\/[^\/]*$/, "", p); c[p]++ } END { for (d in c) print c[d] "\t" d }' <<< "$rest" | LC_ALL=C sort -t "$(printf '\t')" -k1,1n -k2 | head -n 15 | awk -F'\t' '{ printf "%s%s (%s)", (NR > 1 ? ", " : ""), $2, $1 }') - the full list: $DIR/fim-more.txt"
+        rest=""
+      elif [ -n "$rest" ]; then
         alert "FILE-WATCH: $(LC_ALL=C grep -c . <<< "$rest") more changed files, listed on the next checks"
         now=$(_fim_hold_back "$rest" "$state" "$now")
       fi
@@ -2865,29 +2892,44 @@ check_file_tree() {
   if [ -n "$rest" ]; then _save_state "$held" "$(_fim_ages "$rest" "$held")"; else rm -f "$held"; fi
 }
 
-_hostaudit() {   # harden or logs: the helper only reads
+_hostaudit() {   # harden or logs: the helper only reads; 3 when it could not run or (logs) read no log
   local bin; bin=$(_helper_bin vorwatch-hostaudit)
-  [ -n "$bin" ] && command -v python3 >/dev/null 2>&1 || return 0
+  [ -n "$bin" ] && command -v python3 >/dev/null 2>&1 || return 1
   python3 -I "$bin" "$1" --root "${SYS_ROOT:-/}" 2>/dev/null
 }
 
 check_host_logs() {
   [ "${VORWATCH_LOG_RULES:-true}" = "true" ] || return 0
-  local state="$DIR/once-hostlogs.txt" found rc new held=""
-  found=$(_hostaudit logs); rc=$?
-  # nothing readable (no text log and no journal, or a log only root may read): say so once, not every run
-  if [ "$rc" = 3 ]; then
-    _alert_once hostlogs-unread "unread" "LOG-WATCH: no sign-in log could be read (/var/log/auth.log, /var/log/secure or the journal), so SSH, sudo and account log rules are not running. Run the checks as root, or give this account read access to the log."
+  local state="$DIR/once-hostlogs.txt" unread="$DIR/once-hostlogs-unread.txt" found new line shown="" held="" rc=0
+  found=$(_hostaudit logs) || rc=$?
+  if [ "$rc" != 0 ]; then
+    # nothing was read (log moved or unreadable, journal timed out, python3 being upgraded): what was reported
+    # stays reported, or the next check that can read the log would raise it all again.
+    # No text log and no journal, or a log only root may read (3): said once, not every run.
+    if [ "$rc" = 3 ] && [ ! -f "$unread" ]; then
+      alert "LOG-WATCH: no sign-in log could be read (/var/log/auth.log, /var/log/secure or the journal), so SSH, sudo and account log rules are not running. Run the checks as root, or give this account read access to the log"
+      _save_state "$unread" "unread"
+    fi
     return 0
   fi
-  [ "$rc" = 0 ] || return 0   # the helper failed: keep the old state, so nothing is reported twice later
-  _alert_once hostlogs-unread "" ""
+  rm -f "$unread"
   [ -n "$found" ] || { rm -f "$state"; return 0; }
-  new=$(LC_ALL=C comm -23 <(LC_ALL=C sort <<< "$found") <(LC_ALL=C sort "$state" 2>/dev/null))
-  if [ -n "$new" ]; then
-    new=$( { grep -E 'signed in|succeeded' <<< "$new"; grep -vE 'signed in|succeeded' <<< "$new"; } )
-    alert "LOG-WATCH: $(head -n 20 <<< "$new" | tr '\n' '|')"
-    held=$(tail -n +21 <<< "$new")   # not shown yet: not saved, so the next check reports them
+  # new findings, in the helper's order (root sign-ins first). A state written before findings had a log time
+  # knows them without one: those are not reported again.
+  new=$(LC_ALL=C awk 'FILENAME == ARGV[1] { k[$0] = 1; next } { b = $0; sub(/ \(log time [^)]*\)$/, "", b); sub(/ at ([A-Z][a-z][a-z] [ 0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9]|[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[^ ]+)$/, "", b); if (!($0 in k) && !(b in k)) print }' \
+    <(cat "$state" 2>/dev/null) <(printf '%s\n' "$found"))
+  # sign-ins first, so that a flood of other findings cannot push them past the first 20
+  [ -n "$new" ] && new=$( { grep -E 'signed in|succeeded' <<< "$new"; grep -vE 'signed in|succeeded' <<< "$new"; } )
+  # allow.txt is matched against each finding: an entry for one must not hide another reported with it
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    if _allowed "$line"; then echo "[$DATE] ALLOWED: LOG-WATCH: $line" >> "$DIR/allowed.log"; else shown="$shown$line"$'\n'; fi
+  done <<< "$new"
+  if [ -n "$shown" ]; then
+    held=$(tail -n +21 <<< "${shown%$'\n'}")   # not shown yet: not saved, so the next check reports them
+    line=$(head -n 20 <<< "${shown%$'\n'}" | awk '{ printf "%s%s", (NR > 1 ? " | " : ""), $0 }')
+    [ -n "$held" ] && line="$line | and $(grep -c . <<< "$held") more on the next check"
+    alert "LOG-WATCH: $line"
   fi
   _save_state "$state" "$(grep -vxF -f <(printf '%s\n' "$held") <<< "$found")"
 }
@@ -3935,13 +3977,17 @@ cmd_install() {
   self=$(readlink -f "$0")
   command -v crontab >/dev/null 2>&1 || { echo "[FAIL] crontab is not installed, so nothing is scheduled. Install cron (cronie on Fedora and Alpine-like systems) and run this again." >&2; return 1; }
   (
-    crontab -l 2>/dev/null | _cron_lines rest "$self"   # every line that is not this program's stays
+    # every line that is not this program's stays; a line an older copy of vorwatch wrote for this same data folder
+    # (it moved from a git clone to /usr/local/bin, or the other way) goes, or both copies would run every time
+    crontab -l 2>/dev/null | _cron_lines rest "$self" "$CRONLOG"
     echo "$CRON_SCHEDULE $self check >> \"$CRONLOG\" 2>&1"
     if [ -n "$EMAIL_TO" ]; then
       echo "$EMAIL_CRON $self report --range 7d --email >> \"$CRONLOG\" 2>&1"
     fi
   ) | crontab - || { echo "[FAIL] crontab would not take the new schedule, so nothing is scheduled" >&2; return 1; }
   ok "Cron job installed: $CRON_SCHEDULE $self check"
+  crontab -l 2>/dev/null | _cron_lines rest "$self" "$CRONLOG" | grep -qE '^[^#]*vorwatch[^ ]* check' \
+    && warn "Kept other cron lines that run vorwatch check: remove them if they are an older copy (see: crontab -l)"
   # cron has no SUDO_UID, so root's cron skips a config or data folder that belongs to another user
   if [ "$(id -u)" = 0 ]; then
     local f
@@ -3958,13 +4004,15 @@ cmd_install() {
 }
 
 # only the lines `vorwatch install` writes for this very program; own = print them, rest = print all others
-_cron_lines() {   # <own|rest> <program>, crontab on stdin
-  VW_SELF="$2 " awk -v want="$1" '{
+_cron_lines() {   # <own|rest> <program> [cron log: also the lines any copy of vorwatch wrote with this log], crontab on stdin
+  VW_SELF="$2 " VW_LOG="${3:-}" awk -v want="$1" '{
     own = 0; line = $0
     if (line !~ /^[ \t]*#/ && (sub(/^[ \t]*@[a-z]+[ \t]+/, "", line) ||
         sub(/^[ \t]*[^ \t]+[ \t]+[^ \t]+[ \t]+[^ \t]+[ \t]+[^ \t]+[ \t]+[^ \t]+[ \t]+/, "", line))) {
       p = ENVIRON["VW_SELF"]
       if (index(line, p) == 1 && substr(line, length(p) + 1) ~ /^(check|report --range 7d --email) >> "[^"]*" 2>&1$/) own = 1
+      else if (ENVIRON["VW_LOG"] != "" && match(line, /^\/[^ ]*\/vorwatch (check|report --range 7d --email) >> "/) &&
+               substr(line, RLENGTH + 1) == ENVIRON["VW_LOG"] "\" 2>&1") own = 1
     }
     if (own == (want == "own")) print
   }'
@@ -3995,10 +4043,10 @@ _warn_other_crons() {
 # what Vorwatch itself writes in its data folder; anything else there is the user's
 _purge_data() {   # <folder>
   local d="$1" f
-  for f in "$d"/*-state.txt "$d"/*-stamp "$d"/*-stats.txt "$d"/*-alerted.txt "$d"/*-findings.txt "$d"/*-raw.txt "$d"/*-cache.txt \
+  for f in "$d"/*-state.txt "$d"/*-state.txt.list "$d"/fim-held.txt "$d"/*-stamp "$d"/*-stats.txt "$d"/*-alerted.txt "$d"/*-findings.txt "$d"/*-raw.txt "$d"/*-cache.txt \
       "$d"/once-*.txt "$d"/probe-*-*.txt "$d"/cron.log "$d"/cron.log.[0-9]* "$d"/alerts.log "$d"/alerts.log.[0-9]* \
       "$d"/{.vorwatch-data,.token-cf-last,allow.txt,allowed.log,app-extra-tier.txt,app-fixed.txt,app-snapshot.txt,baseline.txt,check.lock} \
-      "$d"/{daily-alert-keys.txt,extra-failed.txt,extra-version,imported-strix.txt,last-check,libs-gaps.txt,newthings-error,agent-state.txt,runtime-in.txt} \
+      "$d"/{daily-alert-keys.txt,rootkit-last-scan.txt,extra-failed.txt,extra-version,imported-strix.txt,last-check,libs-gaps.txt,newthings-error,agent-state.txt,runtime-in.txt} \
       "$d"/{seen-domains.txt,seen-outbound-ips.txt,snapshot_passwd,snapshot_shadow,system-advisories.txt,token-age.txt,tracee-error} \
       "$d"/{trusted-cidrs.txt,checks-disabled.txt,ai-cache.json,ai-findings.json,app-ledger.json,app-scan.json,code-cache.json} \
       "$d"/{confirm.json,cve-history.json,decisions.json,epss-cache.json,file-cache.json,newthings.json,osv-detail-cache.json} \
@@ -4031,7 +4079,9 @@ _purge_dir() {
       if [ "$d" != /etc/vorwatch ] && [ ! -f "$d/.vorwatch-data" ]; then
         warn "Kept $d: it has no .vorwatch-data mark (made by you or an older Vorwatch), so delete it yourself"; return 0
       fi
-      if [ "$d" = /etc/vorwatch ]; then
+      if [ "$d" = /etc/vorwatch ] && [ "$(stat -c %u "$d")" != 0 ]; then
+        warn "Kept $d: it belongs to $(stat -c %U "$d"), not root, so look at what it holds and delete it yourself"
+      elif [ "$d" = /etc/vorwatch ]; then
         if rm -rf -- "$d"; then ok "Deleted $d"; else warn "Could not delete $d"; fi
       elif _purge_data "$d"; then ok "Deleted $d"
       else warn "Kept $d: it still holds files Vorwatch did not make, so look at them and delete it yourself"; fi ;;
@@ -4059,13 +4109,32 @@ cmd_uninstall() {
     if [ -z "$files" ]; then
       warn "No record of an install.sh install, so no program files were removed (npm: npm uninstall -g @vektormemory/vorwatch)"
     else
+      local share=/usr/local/share/vorwatch listed_share=false
       while IFS= read -r f; do
-        case "$f" in /usr/local/bin/*/*) ;; /usr/local/bin/vorwatch|/usr/local/bin/vorwatch[-_]*) rm -f -- "$f" ;; esac
+        case "$f" in
+          */../*|*/..) ;;
+          /usr/local/bin/*/*) ;; /usr/local/bin/vorwatch|/usr/local/bin/vorwatch[-_]*) rm -f -- "$f" ;;
+          "$share"/*) listed_share=true; [ -L "$share" ] || rm -f -- "$f" ;;
+        esac
       done <<< "$files"
       rm -f /usr/local/bin/__pycache__/vorwatch_state.*
       rmdir /usr/local/bin/__pycache__ 2>/dev/null
-      rm -rf /usr/local/share/vorwatch
-      rm -f /etc/logrotate.d/vorwatch /etc/vorwatch/installed.sha256
+      if [ "$listed_share" = true ] && [ ! -L "$share" ]; then
+        # only what install.sh put there: rules or checks someone added stay
+        rm -f -- "$share/installed-files"
+        rmdir "$share"/ci-templates "$share"/checks-examples "$share"/rules "$share" 2>/dev/null
+        [ -e "$share" ] && warn "Kept $share: it holds files Vorwatch did not install (see: ls -R $share)"
+      else
+        rm -rf "$share"   # an install from before the list named these files
+      fi
+      # log rotation changed by hand is kept, as install.sh keeps it
+      if [ -f /etc/logrotate.d/vorwatch ] && [ -f /etc/vorwatch/logrotate.sha256 ] \
+         && [ "$(sha256sum < /etc/logrotate.d/vorwatch)" != "$(cat /etc/vorwatch/logrotate.sha256)" ]; then
+        warn "Kept /etc/logrotate.d/vorwatch: it was changed after install, so delete it yourself"
+      else
+        rm -f /etc/logrotate.d/vorwatch
+      fi
+      rm -f /etc/vorwatch/installed.sha256
       ok "Program files, shared files and log rotation removed"
     fi
   elif [ -e /usr/local/bin/vorwatch ]; then
@@ -4077,9 +4146,21 @@ cmd_uninstall() {
       f=$(getent passwd "$SUDO_USER" | cut -d: -f6)
       [ -n "$f" ] && { _purge_dir "$f/.vorwatch"; _purge_dir "$f/vorwatch"; }
     fi
-    if [ "$installed" = true ]; then _purge_dir /etc/vorwatch; fi
+    # also after a plain uninstall, when no install.sh copy is left whose settings these are
+    if [ "$installed" = true ] || { [ "$(id -u)" = 0 ] && [ ! -e /usr/local/bin/vorwatch ] \
+         && [ ! -e /usr/local/share/vorwatch/installed-files ] && [ ! -e /etc/vorwatch/installed.sha256 ]; }; then
+      _purge_dir /etc/vorwatch
+    fi
   else
-    echo "Kept your settings (/etc/vorwatch) and data ($DIR). To delete them too: sudo vorwatch uninstall --purge"
+    local kept=""
+    [ -d /etc/vorwatch ] && kept="settings (/etc/vorwatch)"
+    [ -d "$DIR" ] && kept="${kept:+$kept and }data ($DIR)"
+    if [ -n "$kept" ] && [ "$installed" = true ]; then
+      # this program is gone now: the purge has to come from a copy of Vorwatch
+      echo "Kept your $kept. To delete them too, from a copy of Vorwatch: sudo bash bin/vorwatch uninstall --purge"
+    elif [ -n "$kept" ]; then
+      echo "Kept your $kept. To delete them too: sudo vorwatch uninstall --purge"
+    fi
   fi
   return 0
 }
@@ -4336,7 +4417,7 @@ case "${1:-help}" in
   data)      shift; cmd_helper vorwatch-dataclass "$@" ;;
   rules)     shift
              case "${1:-}" in test|run) exec python3 "$(dirname "$(readlink -f "$0")")/vorwatch-coderules" rules "$@" ;; esac
-             VORWATCH_NGINX_LOG="$NGINX_ACCESS_LOG" exec bash "$(dirname "$(readlink -f "$0")")/vorwatch-rules" "$@" ;;
+             VORWATCH_NGINX_LOG="$NGINX_ACCESS_LOG" _with_conf bash "$(dirname "$(readlink -f "$0")")/vorwatch-rules" "$@"; exit $? ;;
   status)    shift; cmd_status "$@" ;;
   install)   shift; cmd_install "$@" ;;
   uninstall) shift; cmd_uninstall "$@" ;;

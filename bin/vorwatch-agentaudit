@@ -22,6 +22,12 @@ import os
 import re
 import stat
 import sys
+import urllib.parse
+
+try:
+    import tomllib
+except ImportError:   # Python before 3.11: the line reader below
+    tomllib = None
 
 sys.dont_write_bytecode = True
 
@@ -39,7 +45,30 @@ NT = _newthings()
 SHELLS = {"sh", "bash", "zsh", "dash", "fish", "cmd", "powershell", "pwsh"}
 SECRET_NAME = re.compile(r"(?i)(passw|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|authorization|cookie)")
 SECRET_VALUE = re.compile(r"(?:\b(?:sk-|sk_live_|ghp_|gho_|ghs_|github_pat_|glpat-|xox[abprs]-|npm_|AKIA|AIza)[A-Za-z0-9_\-]{12,}|\bBearer\s+[A-Za-z0-9_\-.=]{16,})")
+# a password inside an address (postgres://app:PASSWORD@db) or a Basic sign-in written out
+CRED_URL = re.compile(r"(?i)\b[a-z][a-z0-9+.\-]*://[^/@\s:]+:[^/@\s$]{4,}@")
+BASIC = re.compile(r"(?i)\bBasic\s+[A-Za-z0-9+/=]{12,}")
 NOT_SECRET = re.compile(r"(?i)^(|true|false|none|null|\$.*|%.*%|<.*>|x+|\*+|your[_-].*|change[_-]?me|(file:)?[/~].*|[a-z]:[\\/].*)$")
+
+
+def shown_name(value, limit):
+    """a server, setting or header name as it may be printed: a key pasted in as a name stays hidden"""
+    text = re.sub(r"\s+", " ", NT.clean(value)).strip()
+    text = SECRET_VALUE.sub("[value hidden]", text)
+    return re.sub(r"[A-Za-z0-9_+/=]{32,}", lambda m: "[value hidden]" if re.search(r"\d", m.group()) and re.search(r"[A-Za-z]", m.group()) else m.group(), text)[:limit]
+
+
+def host_of(url):
+    """the machine a plain http or ws address goes to, as a client reads it, or None"""
+    try:
+        parts = urllib.parse.urlsplit(url.strip())
+        return parts.hostname if parts.scheme.lower() in ("http", "ws") else None
+    except ValueError:
+        return "an address that cannot be read"
+
+
+def local(host):
+    return host == "localhost" or bool(re.match(r"^(127\.\d+\.\d+\.\d+|::1)$", host or ""))
 
 
 def base(word):
@@ -49,6 +78,9 @@ def base(word):
 def is_broad(word, home):
     w = str(word).split("=", 1)[-1] if str(word).startswith("-") else str(word)
     w = w.replace("\\", "/")
+    if w.startswith("/"):   # /home/.. and /. are the whole disk too
+        w = os.path.normpath(w).replace("\\", "/")
+        w = "/" if w.startswith("//") else w
     w = w.rstrip("/") or ("/" if w else "")
     return (w in ("/", "~", "$HOME", "${HOME}", "%USERPROFILE%", "/home", "/root", "/etc", "/Users")
             or bool(re.match(r"^([A-Za-z]:|/home/[^/]+|/Users/[^/]+|[A-Za-z]:/Users(/[^/]+)?)$", w))
@@ -58,7 +90,8 @@ def is_broad(word, home):
 def secret(name, value):
     if not isinstance(value, str) or NOT_SECRET.match(value.strip()) or "${" in value:
         return False
-    return bool(SECRET_VALUE.search(value) or (SECRET_NAME.search(str(name)) and len(value.strip()) >= 8))
+    return bool(SECRET_VALUE.search(value) or CRED_URL.search(value) or BASIC.search(value)
+                or (SECRET_NAME.search(str(name)) and len(value.strip()) >= 8))
 
 
 def inspect(entry, home):
@@ -94,24 +127,24 @@ def inspect(entry, home):
     if entry.get("alwaysAllow") or entry.get("autoApprove") or entry.get("trust") is True:
         found.append("tools are approved in advance")
     url = str(entry.get("url") or entry.get("serverUrl") or entry.get("httpUrl") or "")
-    m = re.match(r"(?i)^(?:http|ws)://(?:[^/@]*@)?(\[[^\]]*\]|[^/:?#]+)", url)
-    if m and not re.match(r"(?i)^(localhost|127\.\d+\.\d+\.\d+|\[::1\])$", m.group(1)):
+    # also an address given to a bridge such as mcp-remote; read the way a client reads it, so #@localhost is no cover
+    if any(h is not None and not local(h) for h in [host_of(url)] + [host_of(w) for w in words if re.match(r"(?i)\s*(http|ws)://", w)]):
         found.append("uses plain http to another machine")
     keys = set()
     for field in ("env", "headers", "http_headers"):
         table = entry.get(field)
         for k, v in table.items() if isinstance(table, dict) else ():
             if secret(k, v):
-                keys.add(NT.clean(k)[:60])
+                keys.add(shown_name(k, 60))
     for i, w in enumerate(words):
         flag, eq, value = w.partition("=")
         if eq and secret(flag, value):
             keys.add("an argument")
         elif i and words[i - 1].startswith("-") and SECRET_NAME.search(words[i - 1]) and secret(words[i - 1], w):
             keys.add("an argument")
-        elif SECRET_VALUE.search(w):
+        elif SECRET_VALUE.search(w) or CRED_URL.search(w) or BASIC.search(w):
             keys.add("an argument")
-    if re.match(r"(?i)^[a-z]+://[^/@]+:[^/@]+@", url) or re.search(r"(?i)[?&](api_?key|key|token|secret)=[^&$]{8,}", url):
+    if re.match(r"(?i)^[a-z]+://[^/@]+:[^/@]+@", url) or BASIC.search(url) or re.search(r"(?i)[?&](api_?key|key|token|secret)=[^&$]{8,}", url):
         keys.add("the address")
     elif SECRET_VALUE.search(url):
         keys.add("the address")
@@ -121,37 +154,44 @@ def inspect(entry, home):
 
 
 def toml_entries(path):
-    """[mcp_servers.NAME] and its .env table, one setting per line"""
+    """[mcp_servers.NAME] and its .env table. tomllib reads every form (inline tables, quoted names); without it,
+    or if the file is not valid TOML, one setting per line"""
+    text = NT.read_plain(path, 1 << 20, "utf-8")
+    if tomllib:
+        try:
+            table = tomllib.loads(text).get("mcp_servers")
+            return table if isinstance(table, dict) else {}
+        except (ValueError, RecursionError):
+            pass
     out, name, sub = {}, None, None
     pending = ""
-    with open(path, encoding="utf-8", errors="replace") as f:
-        for line in f.read(1 << 20).splitlines():
-            s = line.strip()
-            if pending:
-                s = pending + " " + ("" if s.startswith("#") else s)
-                pending = ""
-            if re.match(r"args\s*=\s*\[", s) and not re.search(r"\]\s*(#.*)?$", s) and len(s) < 20000:
-                pending = s
-                continue
-            if s.startswith("["):
-                m = re.match(r'^\[\s*mcp_servers\s*\.\s*(?:"([^"]+)"|([A-Za-z0-9_\-]+))(?:\.(env|http_headers))?\s*\]', s)
-                name, sub = (m.group(1) or m.group(2), m.group(3)) if m else (None, None)
-                if name:
-                    out.setdefault(name, {})
-                continue
-            m = re.match(r'^"?([A-Za-z0-9_\-]+)"?\s*=\s*(.+)$', s)
-            if not name or not m:
-                continue
-            key, value = m.group(1), m.group(2)
-            strings = [a or b for a, b in re.findall(r'"((?:[^"\\]|\\.)*)"|\'([^\']*)\'', value)]
-            if sub:
-                out[name].setdefault(sub, {})[key] = strings[0] if strings else ""
-            elif key == "args":
-                out[name][key] = strings
-            elif key in ("command", "url"):
-                out[name][key] = strings[0] if strings else ""
-            elif key in ("env", "http_headers"):
-                out[name][key] = {a: b for a, b in re.findall(r'"?([A-Za-z0-9_\-]+)"?\s*=\s*"([^"]*)"', value)}
+    for line in text.splitlines():
+        s = line.strip()
+        if pending:
+            s = pending + " " + ("" if s.startswith("#") else s)
+            pending = ""
+        if re.match(r"args\s*=\s*\[", s) and not re.search(r"\]\s*(#.*)?$", s) and len(s) < 20000:
+            pending = s
+            continue
+        if s.startswith("["):
+            m = re.match(r'^\[\s*mcp_servers\s*\.\s*(?:"([^"]+)"|([A-Za-z0-9_\-]+))(?:\.(env|http_headers))?\s*\]', s)
+            name, sub = (m.group(1) or m.group(2), m.group(3)) if m else (None, None)
+            if name:
+                out.setdefault(name, {})
+            continue
+        m = re.match(r'^"?([A-Za-z0-9_\-]+)"?\s*=\s*(.+)$', s)
+        if not name or not m:
+            continue
+        key, value = m.group(1), m.group(2)
+        strings = [a or b for a, b in re.findall(r'"((?:[^"\\]|\\.)*)"?|\'([^\']*)\'', value)]
+        if sub:
+            out[name].setdefault(sub, {})[key] = strings[0] if strings else ""
+        elif key == "args":
+            out[name][key] = strings
+        elif key in ("command", "url"):
+            out[name][key] = strings[0] if strings else ""
+        elif key in ("env", "http_headers"):
+            out[name][key] = {a: b for a, b in re.findall(r'"?([A-Za-z0-9_\-]+)"?\s*=\s*"([^"]*)"', value)}
     return out
 
 
@@ -175,6 +215,18 @@ def mcp(root):
                 out.add("MCP %s: not read, it links outside the given folder" % shown)
                 continue
             try:
+                st, owner = os.stat(path), os.stat(home).st_uid
+            except OSError:
+                out.add("MCP %s: could not be read, so it was not checked" % shown)
+                continue
+            linked = os.path.realpath(path) != os.path.join(os.path.realpath(home), rel)
+            if os.name == "posix" and st.st_uid != owner and (linked or st.st_uid != 0):
+                if linked:
+                    # as root, a link to another account's settings would show that account's servers here
+                    out.add("MCP %s: not read, it links to a file of another account" % shown)
+                    continue
+                out.add("MCP %s: another account owns this file and can change it" % shown)
+            try:
                 if path.endswith(".toml"):
                     tables = [toml_entries(path)] if os.path.isfile(path) else []
                 else:
@@ -183,15 +235,20 @@ def mcp(root):
                     tables += [p.get("mcpServers") for p in (d.get("projects") or {}).values() if isinstance(p, dict)]
                 servers, secrets = 0, False
                 for table in tables:
-                    for name, entry in (table or {}).items():
+                    # a damaged table is skipped, not the whole file
+                    for name, entry in table.items() if isinstance(table, dict) else ():
                         servers += 1
                         for what in inspect(entry, shown_home) if isinstance(entry, dict) else ():
                             secrets = secrets or what.startswith("plain-text secret")
-                            out.add("MCP server %s (%s, %s): %s" % (NT.clean(name)[:80], tool, shown, what))
-                if os.name == "posix" and servers:
-                    mode = os.stat(path).st_mode
+                            out.add("MCP server %s (%s, %s): %s" % (shown_name(name, 80), tool, shown, what))
+                if os.name == "posix":
+                    mode = st.st_mode
+                    folder = os.stat(os.path.dirname(path)).st_mode
+                    # an empty settings file too: another account could add a server to it
                     if mode & stat.S_IWOTH:
                         out.add("MCP %s: any account can change this file" % shown)
+                    elif folder & stat.S_IWOTH and not folder & stat.S_ISVTX:
+                        out.add("MCP %s: any account can replace this file (its folder is open to all)" % shown)
                     if secrets and mode & stat.S_IROTH:
                         out.add("MCP %s: any account can read this file and its secrets" % shown)
             except (OSError, ValueError, AttributeError, TypeError, RecursionError):
@@ -211,7 +268,7 @@ AGENTS = tuple((n, re.compile(p, re.I)) for n, p in (
     ("ComfyUI", r"\bcomfyui\b"),
     ("LangServe or LangGraph server", r"\blanggraph\s+(dev|up)\b|\blangserve\b"),
     ("HexStrike tool server", r"\bhexstrike[_-](server|mcp)\b"),
-    ("MCP server or gateway", r"\b(mcp-proxy|supergateway|mcpo|mcp-server-[\w-]+|server-(filesystem|everything|shell))\b|--transport[= ](sse|streamable-http)\b"),
+    ("MCP server or gateway", r"\b(mcp-proxy|supergateway|mcpo|mcp-server-[\w-]+|server-(filesystem|everything|shell))\b|--transport[= ](sse|streamable-http|http)\b"),
 ))
 # used only when the program cannot be read or is Docker's port forwarder
 AGENT_PORTS = {11434: "Ollama"}

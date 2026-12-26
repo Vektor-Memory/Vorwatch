@@ -20,6 +20,8 @@ STRING = r"""(?P<str>\'\'\'[\s\S]*?(?:\'\'\'|\Z)|\"\"\"[\s\S]*?(?:\"\"\"|\Z)|'(?
 DIRECTIVE = re.compile(r"vorwatch:ignore(?![\w-])(?:\[(?P<rule>[\w.-]+)\])?[ \t:-]*(?P<reason>[^\n]*?)[ \t]*(?:\*/)?[ \t]*$")
 SECRETISH = re.compile(r"(?i)secret|password|passwd|credential|private.key|token|api.?key")
 ASSIGNED = re.compile(r"(?i)(?:password|passwd|secret|token|api_?key|private_?key)\w*['\"]?\s*(?::=|=>|[:=])\s*['\"][^'\"]{6,}")
+# a line end that some languages or editors count and others do not: line numbers could point at another line
+ODD_ENDS = re.compile("\r(?!\n)|[\u2028\u2029\x85]")
 TOKEN = re.compile(r"(?:sk-|sk_live_|ghp_|gho_|ghs_|github_pat_|glpat-|xox[abprs]-|npm_|AKIA|AIza)[A-Za-z0-9_\-]{12,}")
 MAX_BYTES = 2000000
 
@@ -36,13 +38,22 @@ def secret_line(line):
             module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
             loader.exec_module(module)
             sys.modules[loader.name] = module
-        return bool(list(module.secret_kinds(line)))
+        if list(module.secret_kinds(line)):
+            return True
+        more = sys.modules.get("vw_ignore_secrets2")
+        if more is None:
+            loader = importlib.machinery.SourceFileLoader("vw_ignore_secrets2", os.path.join(os.path.dirname(source), "vorwatch-secrets2"))
+            more = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+            loader.exec_module(more)
+            sys.modules[loader.name] = more
+        return any(rx.search(line) for _, rx in more.TOKENS + more.OTHER)
     except Exception:          # cannot tell: the finding stays
         return True
 
 
 def directives(text, ext):
-    """{line: (rule or None, reason)} for the lines a comment covers"""
+    """{line: (rule or None, reason)} for the lines a comment covers. The comment must start with the word: one that only
+    mentions it covers nothing. A rule list that is not one [rule-id] is kept with no reason, so it is refused."""
     marks = ([r"#[^\n]*"] if ext in HASH + (".php",) else []) + ([r"//[^\n]*", r"/\*[\s\S]*?(?:\*/|\Z)"] if ext in SLASH + (".php",) else [])
     if not marks:
         return {}
@@ -53,18 +64,22 @@ def directives(text, ext):
         start = text.count("\n", 0, m.start()) + 1
         for n, part in enumerate(m.group().split("\n")):
             d = DIRECTIVE.search(part)
-            if d:
-                line = start + n
-                before = text[text.rfind("\n", 0, m.start()) + 1:m.start()]
-                alone = n == 0 and not before.strip() and "\n" not in m.group()
-                out[line + 1 if alone else line] = (d.group("rule"), d.group("reason").strip())
+            if not d or part[:d.start()].strip(" \t#/*!") != "":
+                continue
+            line = start + n
+            before = text[text.rfind("\n", 0, m.start()) + 1:m.start()]
+            end = text.find("\n", m.end())
+            after = text[m.end():len(text) if end < 0 else end]
+            alone = n == 0 and not before.strip() and not after.strip() and "\n" not in m.group()
+            reason = d.group("reason").strip()
+            out[line + 1 if alone else line] = (d.group("rule"), "" if reason.startswith("[") else reason)
     return out
 
 
 class Ignores:
     def __init__(self):
         self.files, self.done, self.refused = {}, [], []
-        self.on = os.environ.get("VORWATCH_IGNORE_COMMENTS", "").lower() != "false"
+        self.on = os.environ.get("VORWATCH_IGNORE_COMMENTS", "").strip().lower() not in ("false", "0", "no", "off")
 
     def covers(self, where, what, rule=None):
         """True when the finding at "path:line" is set aside; kept in self.done, or why not in self.refused"""
@@ -75,14 +90,18 @@ class Ignores:
             self.files[path] = ({}, [])
             try:
                 if os.path.getsize(path) <= MAX_BYTES:
-                    with open(path, encoding="utf-8", errors="replace") as f:
-                        text = f.read()
+                    with open(path, encoding="utf-8", errors="replace", newline="") as f:
+                        text = f.read().replace("\r\n", "\n")
                     if "vorwatch:ignore" in text:
-                        self.files[path] = (directives(text, os.path.splitext(path)[1].lower()), text.split("\n"))
+                        odd = ODD_ENDS.search(text)
+                        self.files[path] = (None if odd else directives(text, os.path.splitext(path)[1].lower()), text.split("\n"))
             except OSError:
                 pass
         found, lines = self.files[path]
         line = int(number)
+        if found is None:
+            self.refused.append("%s %s (the file has carriage returns or line separators that end lines differently in other tools)" % (where, what))
+            return False
         if line not in found:
             return False
         only, reason = found[line]
@@ -105,5 +124,9 @@ class Ignores:
         if self.done:
             out.append("%d finding(s) ignored by comment" % len(self.done))
             out += ["ignored: " + x for x in self.done[:50]]
+        if self.refused:
+            out.append("%d ignore comment(s) not honoured" % len(self.refused))
         out += ["ignore comment not honoured: " + x for x in self.refused[:50]]
+        if len(self.done) > 50 or len(self.refused) > 50:
+            out.append("more ignored or refused findings are counted above but not listed")
         return out

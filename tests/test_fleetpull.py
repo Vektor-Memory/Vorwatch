@@ -135,6 +135,36 @@ class Pull(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("quiet: not collected", r.stderr)
 
+    def test_silent_host_does_not_hold_the_fleet_page(self):
+        # `vorwatch fleet` (the 24-hour page) had no limit: one silent server held the run, and cron runs piled up
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        with open(os.path.join(d, "ssh"), "w", newline="\n") as f:
+            f.write("#!/bin/sh\nexec sleep 30\n")
+        os.chmod(os.path.join(d, "ssh"), 0o755)
+        conf = os.path.join(d, "fleet.conf")
+        with open(conf, "w", newline="\n") as f:
+            f.write("quiet u@host\n")
+        env = dict(os.environ, PATH=d + os.pathsep + os.environ["PATH"], VORWATCH_FLEET=conf, VORWATCH_FLEET_TIMEOUT="2")
+        r = subprocess.run(["bash", WEB, "fleet", os.path.join(d, "page.html")], env=env, capture_output=True, text=True, timeout=20)
+        self.assertIn("quiet: did not answer", r.stderr)
+        with open(os.path.join(d, "page.html"), encoding="utf-8") as f:
+            self.assertIn("did not answer", f.read())
+
+    def test_html_drops_control_bytes(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        os.makedirs(os.path.join(d, "data"))
+        with open(os.path.join(d, "data", "alerts.log"), "w", encoding="utf-8") as f:
+            f.write("[2026-12-26 10:00:00] [ALERT] SSH: login from \x1b]0;x\x07\x1b[2J\x08 203.0.113.9\n")
+        env = dict(os.environ, HOME=d, VORWATCH_DIR=os.path.join(d, "data"), VORWATCH_CONFIG=os.path.join(d, "none"))
+        subprocess.run(["bash", WEB, "html", os.path.join(d, "r.html"), "--range", "all"], env=env, cwd=d,
+                       capture_output=True, text=True, timeout=120)
+        with open(os.path.join(d, "r.html"), "rb") as f:
+            page = f.read()
+        self.assertIn(b"203.0.113.9", page)
+        self.assertEqual([c for c in page if c < 32 and c not in (9, 10)], [])
+
 
 if __name__ == "__main__":
     unittest.main()
