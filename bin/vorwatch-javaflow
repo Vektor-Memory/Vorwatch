@@ -888,6 +888,7 @@ PATH_STATIC = {"Paths": {"get"}, "Path": {"of"}, "Files": {"newInputStream", "ne
 WRITERS = {"print", "println", "printf", "format", "write", "append"}
 ANNOTATED = {"RequestParam", "PathVariable", "RequestBody", "RequestHeader", "CookieValue", "QueryParam", "PathParam", "FormParam", "HeaderParam",
              "MatrixParam", "ModelAttribute", "RequestPart"}
+SPRING_MAPPED = {"RequestMapping", "GetMapping", "PostMapping", "PutMapping", "DeleteMapping", "PatchMapping"}
 PLAIN_TYPES = {"String", "StringBuilder", "StringBuffer", "Object", "Scanner", "Math", "Integer", "System", "Runtime", "Cipher", "MessageDigest",
                "Properties", "List", "ArrayList", "LinkedList", "Vector", "Map", "HashMap", "LinkedHashMap", "Hashtable", "TreeMap", "File", "Cookie",
                "Random", "WeakRandom", "SecureRandom", "Statement", "Connection", "PreparedStatement", "CallableStatement", "ResultSet", "HttpSession",
@@ -1081,7 +1082,8 @@ class Flow:
         self.machine = LOCAL | MORE if self.java else LOCAL
 
     def bound_by_web(self, cls, method, ptype, notes):
-        return False                # Java marks each such parameter; see ANNOTATED
+        # Spring binds a plain String parameter of a mapped method to the request with no annotation on it
+        return self.java and ptype == "String" and not notes and bool(SPRING_MAPPED.intersection(method.notes))
 
     def scan_file(self, path, text=None, seconds=4.0):
         """set of (rule, path, line), or None when the file cannot be read as Java"""
@@ -1525,9 +1527,10 @@ class Flow:
             return V()
         if kind == "lambda":
             _, _, names, body = node
+            bind, self.lambda_bind = getattr(self, "lambda_bind", {}), {}
             before = dict(fr.env)
             for n in names:
-                fr.env[n] = V()
+                fr.env[n] = bind.get(n, V())
             saved = fr.returns, fr.exits
             fr.returns, fr.exits = [], []
             self.exec(body, fr)
@@ -1877,7 +1880,15 @@ class Flow:
             target = V()
         else:
             target = self.eval(recv, fr)
+        if self.java and recv is not None and name == "forEach" and len(args) == 1 and args[0][0] == "lambda" and len(args[0][2]) == 1:
+            # the lambda's one parameter takes each element, so a tainted collection taints it
+            item = V(taint=target.all(), const=UNK)
+            for v in (target.items or []) + list((target.map or {}).values()):
+                item = merge(item, v)
+            item.const = UNK
+            self.lambda_bind = {args[0][2][0]: item}
         vals = [self.eval(a, fr) for a in args]
+        self.lambda_bind = {}
         carried = CLEAN
         for v in vals:
             carried |= v.all()
@@ -1916,8 +1927,18 @@ class Flow:
                 return got
         if name in CLEANING or (cls is not None and NUMERIC.match(cls.name)):
             return V()
+        # a setter on a class the scan cannot see keeps its value for the matching getter
+        if recv is not None and target.cls is None and not cls:
+            m = re.match(r"set([A-Z]\w*)$", name)
+            if m and len(vals) == 1:
+                kept = dict(target.flags or {})
+                kept["set:" + m.group(1)] = kept.get("set:" + m.group(1), CLEAN) | carried
+                target.flags = kept
         # anything not known: what went in may come out
         out = V(carried | target.all())
+        m = re.match(r"get([A-Z]\w*)$", name)
+        if m and not vals and recv is not None and target.cls is None and target.flags:
+            out = V(out.taint | target.flags.get("set:" + m.group(1), CLEAN))
         if name in ("read", "readFully") and target.all():
             for v in vals:
                 if v.const is UNK:
@@ -2111,6 +2132,15 @@ class Flow:
                 target.taint |= vals[1].all()
             else:
                 mp[key] = vals[1]
+            return V()
+        if name == "putAll" and len(vals) == 1:
+            src = vals[0]
+            if src.map is not None:
+                for k, v in src.map.items():
+                    mp[k] = v
+                target.taint |= src.taint
+            else:
+                target.taint |= src.all()
             return V()
         if name in ("get", "getOrDefault", "remove", "getProperty"):
             if key in mp:

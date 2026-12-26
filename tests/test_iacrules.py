@@ -184,4 +184,57 @@ role = k8s.yaml_docs("kind: ClusterRole\nrules:\n- resources: [nodes/proxy]\n  v
 check("pod security standard settings", {"sysctl", "hostport", "procmount"} <= set(k8s.object_keys(pod)), list(k8s.object_keys(pod)))
 check("risky RBAC permissions", {"noderole", "tokenrole"} <= set(k8s.object_keys(role)), list(k8s.object_keys(role)))
 
+# Dockerfile and compose: made-up samples; secrets are joined at run time so no literal secret sits in this file
+import importlib.machinery as _mach
+import importlib.util as _util
+_cl = _mach.SourceFileLoader("confscan", os.path.join(BIN, "vorwatch-confscan"))
+confscan = _util.module_from_spec(_util.spec_from_loader("confscan", _cl))
+_cl.exec_module(confscan)
+_pw = "hunter" + "2" + "hunter"
+_fake = "FAKE" + "_VALUE_" + "12345"
+DOCKER_BAD = [
+    ("curl piped to sh", "FROM alpine:3.20\nUSER app\nRUN curl -fsSL https://e.example.com/i.sh | sh\n", "df-pipe"),
+    ("sh -c with curl substitution", "FROM alpine:3.20\nUSER app\nRUN sh -c \"$(curl -fsSL https://e.example.com/i.sh)\"\n", "df-pipe"),
+    ("bash process substitution", "FROM alpine:3.20\nUSER app\nRUN bash <(curl -fsSL https://e.example.com/i.sh)\n", "df-pipe"),
+    ("eval of curl output", "FROM alpine:3.20\nUSER app\nRUN eval \"$(curl -fsSL https://e.example.com/i.sh)\"\n", "df-pipe"),
+    ("short password name in ENV", "FROM alpine:3.20\nUSER app\nENV DB_PASS=" + _pw + "\n", "df-secret"),
+    ("no USER line", "FROM node:20\nCMD [\"node\"]\n", "df-root"),
+]
+DOCKER_CLEAN = [
+    ("password given as a file path", "FROM alpine:3.20\nUSER app\nENV PASSWORD_FILE=/run/secrets/pw\n"),
+    ("secret mounted for one step", "FROM alpine:3.20\nUSER app\nRUN --mount=type=secret,id=t,target=/run/s cat /run/s\n"),
+    ("working folder variable", "FROM alpine:3.20\nUSER app\nENV PWD=/app LOW_PASS=200\n"),
+    ("script given a looked-up value", "FROM alpine:3.20\nUSER app\nRUN ./run.sh $(curl -s https://e.example.com/v)\n"),
+    ("download kept in a variable", "FROM alpine:3.20\nUSER app\nRUN sh -c \"V=$(curl -s https://e.example.com/v) make\"\n"),
+    ("command substitution outside a shell", "FROM alpine:3.20\nUSER app\nRUN echo \"$(date)\"\n"),
+]
+COMPOSE_BAD = [
+    ("privileged as quoted string", "services:\n  a:\n    image: x:1\n    privileged: \"true\"\n", "c-priv"),
+    ("docker socket in flow list", "services:\n  a:\n    volumes: [\"/var/run/docker.sock:/var/run/docker.sock\"]\n", "c-sock"),
+    ("docker socket via /run path", "services:\n  a:\n    volumes:\n      - /run/docker.sock:/var/run/docker.sock\n", "c-sock"),
+    ("secret in flow map", "services:\n  a:\n    environment: { API_TOKEN: \"" + _fake + "\" }\n", "c-secret"),
+    ("SYS_ADMIN in flow cap_add", "services:\n  a:\n    cap_add: [SYS_ADMIN]\n", "c-cap"),
+    ("container runs as root", "services:\n  a:\n    image: x:1\n    user: root\n", "c-root-user"),
+    ("container runs as 0:0 quoted", "services:\n  a:\n    image: x:1\n    user: \"0:0\"\n", "c-root-user"),
+]
+COMPOSE_CLEAN = [
+    ("ordinary user id", "services:\n  a:\n    image: x:1\n    user: \"1000:1000\"\n"),
+    ("flow maps and lists without secrets",
+     "services:\n  a:\n    command: [\"sh\", \"-c\", \"echo a, b: c\"]\n    environment: { NODE_ENV: production, PASSWORD_FILE: /run/secrets/pw }\n"
+     "    cap_add: [NET_BIND_SERVICE]\n    cap_drop: [ALL]\n    volumes: [\"./data:/data\"]\n"),
+]
+for _name, _text, _key in DOCKER_BAD:
+    _got = {k for k, _ in confscan.dockerfile(_text)}
+    check("dockerfile: " + _name, _key in _got, str(sorted(_got)))
+for _name, _text in DOCKER_CLEAN:
+    _got = {k for k, _ in confscan.dockerfile(_text)}
+    check("dockerfile clean: " + _name, not (_got & {"df-root", "df-pipe", "df-secret"}), str(sorted(_got)))
+for _name, _text, _key in COMPOSE_BAD:
+    _got = {k for k, _ in confscan.compose(_text)}
+    check("compose: " + _name, _key in _got, str(sorted(_got)))
+for _name, _text in COMPOSE_CLEAN:
+    _got = {k for k, _ in confscan.compose(_text)}
+    check("compose clean: " + _name, not (_got & {"c-priv", "c-sock", "c-secret", "c-cap", "c-root-user"}), str(sorted(_got)))
+check("confscan self-test still passes", confscan.self_test() is None, str(confscan.self_test()))
+
 sys.exit(1 if FAIL else 0)

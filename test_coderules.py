@@ -21,6 +21,10 @@ BAD = [
     ("injection", "b.js", "eval(req.body.code);"),
     ("injection", "b.py", "h = request.args.get('h')\nsubprocess.run(f'ping {h}', shell=True)"),
     ("injection", "b.py", "eval(request.form['x'])"),
+    ("crypto", "b.py", "from Crypto.Cipher import DES\nc = DES.new(k, DES.MODE_ECB)"),
+    ("crypto", "b.js", "const c = crypto.createCipheriv('aes-128-ecb', key, null);"),
+    ("weakrand", "b.js", "const resetToken = Math.random().toString(36);"),
+    ("weakrand", "b.js", "let session = { id: Math.random() };"),
     ("admin", "c.js", "router.post('/api/admin/delete', async (req, res) => { await wipe(req.body.id); res.end(); });"),
     ("admin", "c.py", "@router.get('/admin/stats')\nasync def stats():\n    return all()"),
     ("webhook", "d.js", "router.post('/stripe-webhook', express.json(), async (req, res) => { await fulfil(req.body); res.sendStatus(200); });"),
@@ -110,6 +114,12 @@ CLEAN += [
     ("e.js", "res.redirect('/u/' + req.query.id)"),
     ("e.js", "const etag = crypto.createHash('md5').update(body)"),
     ("e.js", "fetch('/api/items/' + req.query.id)"),
+    ("e.js", "const jitter = Math.random() * 40;"),
+    ("e.js", "const token = crypto.randomBytes(16).toString('hex');"),
+    ("e.js", "const c = crypto.createCipheriv('aes-256-gcm', key, iv);"),
+    ("e.py", "from Crypto.Cipher import AES\nc = AES.new(k, AES.MODE_GCM, nonce=n)"),
+    ("e.py", "import random\ndelay = random.random() * 3"),
+    ("e.js", "const footPosition = Math.random() * 40;"),
 ]
 failed = 0
 for rule, name, code in BAD:

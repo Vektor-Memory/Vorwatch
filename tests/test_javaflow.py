@@ -61,6 +61,30 @@ class PlainFilesOnly(unittest.TestCase):
         self.assertIn("in 1 Java file(s)", self.run_tool())
 
 
+class MapPutAll(unittest.TestCase):
+    def scan(self, body):
+        src = ("import javax.servlet.http.*;\nimport java.util.*;\nclass A extends HttpServlet {\n"
+               "  public void doGet(HttpServletRequest request, HttpServletResponse response) throws Exception {\n"
+               "    String a = request.getParameter(\"a\");\n    java.sql.Statement st = db().createStatement();\n"
+               + body + "\n  }\n}\n")
+        with tempfile.TemporaryDirectory(prefix="vorwatch-putall-") as tmp:
+            path = os.path.join(tmp, "A.java")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(src)
+            got = jf.scan_file(path, tmp) or ()
+        return sorted(line for rule, _, line in got if rule == "sql")
+
+    def test_tainted_map_put_all_reaches_get(self):
+        self.assertEqual(self.scan('    Map<String, String> m = new HashMap<>();\n'
+                                   '    m.putAll(Map.of("k", a));\n'
+                                   '    st.executeQuery("select " + m.get("k"));'), [9])
+
+    def test_clean_map_put_all_stays_clean(self):
+        self.assertEqual(self.scan('    Map<String, String> m = new HashMap<>();\n'
+                                   '    m.putAll(Map.of("k", "safe"));\n'
+                                   '    st.executeQuery("select " + m.get("k"));'), [])
+
+
 class Tiers(unittest.TestCase):
     def setUp(self):
         path = os.path.join(os.path.dirname(TOOL), "vorwatch-coderules")
