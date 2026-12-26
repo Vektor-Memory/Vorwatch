@@ -88,7 +88,7 @@ class T(unittest.TestCase):
                 f.write(allow)
         script = ('DIR="%s"; DATE=now; LOG="$DIR/alerts.log"; RUN_ALERTS=""; STATE_WRITE_FAILED=""; ACCT_GROUP=""; ATTACK_TAGS=false\n'
                   '_hostaudit() { cat "$DIR/helper.txt"; return %d; }\n' % (self.d + "/data", rc)
-                  + "".join(func(f) for f in ("_save_state", "_allowed", "_account_alert", "alert", "check_host_logs"))
+                  + "".join(func(f) for f in ("_save_state", "_text_hits", "_allowed", "_account_alert", "alert", "check_host_logs"))
                   + 'for i in $(seq %d); do check_host_logs; done; printf "%%s" "$RUN_ALERTS"' % runs)
         with open(self.d + "/data/helper.txt", "w") as f:
             f.write(helper_out)
@@ -122,7 +122,7 @@ class T(unittest.TestCase):
         script = ('DIR="%s"; DATE=now; LOG="$DIR/alerts.log"; EMAIL_TO=x; EMAIL_URGENT_STATE="$DIR/u"; EMAIL_URGENT_COOLDOWN_HOURS=4\n'
                   'STATE_WRITE_FAILED=""\n'
                   'send_email() { printf "%%s\\n" "$2" >> "$DIR/sent.txt"; return "$RC"; }\n' % data
-                  + func("_save_state") + func("check_urgent_and_notify")
+                  + func("_save_state") + func("_text_hits") + func("check_urgent_and_notify")
                   + 'RC=2; RUN_ALERTS="Critical file hash changed since baseline: /etc/ssh/sshd_config"; check_urgent_and_notify\n'
                   + 'RC=0; RUN_ALERTS=""; check_urgent_and_notify\n')
         subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=60)
