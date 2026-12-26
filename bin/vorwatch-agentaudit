@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""vorwatch-agentaudit: risky MCP settings and AI agent APIs open to the network. Read-only; alerts only.
+
+  vorwatch agents [mcp|listen] [--root DIR]
+
+mcp     reads the AI tools' MCP settings: shell or download-and-run commands, sudo, privileged containers,
+        tools approved in advance, access to the whole disk or a home folder, keys written in plain text,
+        plain http to another machine, and settings files other accounts can change or read.
+        Key values, arguments and addresses are never printed.
+listen  reads this server's own socket table (/proc) for AI and agent programs listening on every interface
+        or a public address. Nothing is connected to, here or elsewhere, so a firewall may still block a
+        port and it is not known whether the program asks for a password.
+
+  --root DIR           read DIR/root, DIR/home/* and DIR/proc instead of this machine's
+  VORWATCH_HOME_DIRS   home folders to look in (default: yours, /root and /home/*)
+"""
+import glob
+import importlib.machinery
+import importlib.util
+import ipaddress
+import os
+import re
+import stat
+import sys
+
+sys.dont_write_bytecode = True
+
+
+def _newthings():
+    """the list of settings files and the tolerant JSON reader live in vorwatch-newthings"""
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-newthings")
+    loader = importlib.machinery.SourceFileLoader("vorwatch_newthings", path)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+NT = _newthings()
+SHELLS = {"sh", "bash", "zsh", "dash", "fish", "cmd", "powershell", "pwsh"}
+SECRET_NAME = re.compile(r"(?i)(passw|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|authorization|cookie)")
+SECRET_VALUE = re.compile(r"(?:\b(?:sk-|sk_live_|ghp_|gho_|ghs_|github_pat_|glpat-|xox[abprs]-|npm_|AKIA|AIza)[A-Za-z0-9_\-]{12,}|\bBearer\s+[A-Za-z0-9_\-.=]{16,})")
+NOT_SECRET = re.compile(r"(?i)^(|true|false|none|null|\$.*|%.*%|<.*>|x+|\*+|your[_-].*|change[_-]?me|(file:)?[/~].*|[a-z]:[\\/].*)$")
+
+
+def base(word):
+    return re.sub(r"\.(exe|cmd|bat)$", "", str(word).replace("\\", "/").rsplit("/", 1)[-1].lower())
+
+
+def is_broad(word, home):
+    w = str(word).split("=", 1)[-1] if str(word).startswith("-") else str(word)
+    w = w.replace("\\", "/")
+    w = w.rstrip("/") or ("/" if w else "")
+    return (w in ("/", "~", "$HOME", "${HOME}", "%USERPROFILE%", "/home", "/root", "/etc", "/Users")
+            or bool(re.match(r"^([A-Za-z]:|/home/[^/]+|/Users/[^/]+|[A-Za-z]:/Users(/[^/]+)?)$", w))
+            or w == home.replace("\\", "/"))
+
+
+def secret(name, value):
+    if not isinstance(value, str) or NOT_SECRET.match(value.strip()) or "${" in value:
+        return False
+    return bool(SECRET_VALUE.search(value) or (SECRET_NAME.search(str(name)) and len(value.strip()) >= 8))
+
+
+def inspect(entry, home):
+    """what is wrong with one server entry, in words that carry no value from it"""
+    found = []
+    command = str(entry.get("command") or "")
+    args = entry.get("args") if isinstance(entry.get("args"), list) else []
+    words = command.split() + [str(a) for a in args]
+    names = [base(w) for w in words]
+    line = " ".join(words)
+    if re.search(r"(?i)\b(curl|wget|iwr|irm|Invoke-WebRequest)\b[^|]*\|\s*(sudo\s+)?(sh|bash|zsh|python3?|iex)\b", line):
+        found.append("downloads code and runs it")
+    elif names and names[0] in SHELLS and any(w.lower() in ("-c", "/c", "-command", "-encodedcommand", "-enc") for w in words[1:]):
+        found.append("runs a shell command line")
+    if names and names[0] in ("sudo", "doas"):
+        found.append("runs as administrator")
+    if names and names[0] in ("docker", "podman"):
+        mounts = [w.split("=", 1)[-1] for i, w in enumerate(words) if i and (words[i - 1] in ("-v", "--volume") or w.startswith("--volume="))]
+        mounts += [m.group(2) for w in words for m in [re.search(r"(^|,)(?:source|src)=([^,]+)", w)] if m]
+        if "--privileged" in words or any("docker.sock" in w for w in words):
+            found.append("runs a container with control of the host")
+        if any(is_broad(re.sub(r"(?<!^[A-Za-z]):.*$", "", m), home) for m in mounts):
+            found.append("gives a container the whole disk or a home folder")
+    if "filesystem" in line.lower() and any(is_broad(w, home) for w in words[1:]):
+        found.append("file access to the whole disk or a home folder")
+    if entry.get("alwaysAllow") or entry.get("autoApprove") or entry.get("trust") is True:
+        found.append("tools are approved in advance")
+    url = str(entry.get("url") or entry.get("serverUrl") or entry.get("httpUrl") or "")
+    m = re.match(r"(?i)^(?:http|ws)://(?:[^/@]*@)?(\[[^\]]*\]|[^/:?#]+)", url)
+    if m and not re.match(r"(?i)^(localhost|127\.\d+\.\d+\.\d+|\[::1\])$", m.group(1)):
+        found.append("uses plain http to another machine")
+    keys = set()
+    for field in ("env", "headers", "http_headers"):
+        table = entry.get(field)
+        for k, v in table.items() if isinstance(table, dict) else ():
+            if secret(k, v):
+                keys.add(NT.clean(k)[:60])
+    for i, w in enumerate(words):
+        flag, eq, value = w.partition("=")
+        if eq and secret(flag, value):
+            keys.add("an argument")
+        elif i and words[i - 1].startswith("-") and SECRET_NAME.search(words[i - 1]) and secret(words[i - 1], w):
+            keys.add("an argument")
+        elif SECRET_VALUE.search(w):
+            keys.add("an argument")
+    if re.match(r"(?i)^[a-z]+://[^/@]+:[^/@]+@", url) or re.search(r"(?i)[?&](api_?key|key|token|secret)=[^&$]{8,}", url):
+        keys.add("the address")
+    if keys:
+        found.append("plain-text secret in %s (value hidden)" % ", ".join(sorted(keys)))
+    return found
+
+
+def toml_entries(path):
+    """[mcp_servers.NAME] and its .env table, one setting per line"""
+    out, name, sub = {}, None, None
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f.read(1 << 20).splitlines():
+            s = line.strip()
+            if s.startswith("["):
+                m = re.match(r'^\[mcp_servers\.(?:"([^"]+)"|([A-Za-z0-9_\-]+))(?:\.(env|http_headers))?\]', s)
+                name, sub = (m.group(1) or m.group(2), m.group(3)) if m else (None, None)
+                if name:
+                    out.setdefault(name, {})
+                continue
+            m = re.match(r'^"?([A-Za-z0-9_\-]+)"?\s*=\s*(.+)$', s)
+            if not name or not m:
+                continue
+            key, value = m.group(1), m.group(2)
+            strings = [a or b for a, b in re.findall(r'"((?:[^"\\]|\\.)*)"|\'([^\']*)\'', value)]
+            if sub:
+                out[name].setdefault(sub, {})[key] = strings[0] if strings else ""
+            elif key == "args":
+                out[name][key] = strings
+            elif key in ("command", "url"):
+                out[name][key] = strings[0] if strings else ""
+            elif key in ("env", "http_headers"):
+                out[name][key] = {a: b for a, b in re.findall(r'"?([A-Za-z0-9_\-]+)"?\s*=\s*"([^"]*)"', value)}
+    return out
+
+
+def homes(root):
+    if not root:
+        return NT.homes()
+    return [h for h in [os.path.join(root, "root")] + sorted(glob.glob(os.path.join(glob.escape(root), "home", "*"))) if os.path.isdir(h)]
+
+
+def mcp(root):
+    out = set()
+    for home in homes(root):
+        shown_home = "/" + os.path.relpath(home, root).replace(os.sep, "/") if root else home
+        for rel, tool in NT.MCP_FILES:
+            path = os.path.join(home, rel)
+            shown = NT.clean(shown_home.rstrip("/\\") + "/" + rel)
+            if not os.path.exists(path):
+                continue
+            # a link may point anywhere, also outside --root: as root it would read another account's file
+            if root and not os.path.realpath(path).startswith(os.path.realpath(root) + os.sep):
+                out.add("MCP %s: not read, it links outside the given folder" % shown)
+                continue
+            try:
+                if path.endswith(".toml"):
+                    tables = [toml_entries(path)] if os.path.isfile(path) else []
+                else:
+                    d = NT.load_json(path)
+                    tables = [d.get("mcpServers"), d.get("servers") if rel.endswith("mcp.json") else None]
+                    tables += [p.get("mcpServers") for p in (d.get("projects") or {}).values() if isinstance(p, dict)]
+                servers, secrets = 0, False
+                for table in tables:
+                    for name, entry in (table or {}).items():
+                        servers += 1
+                        for what in inspect(entry, shown_home) if isinstance(entry, dict) else ():
+                            secrets = secrets or what.startswith("plain-text secret")
+                            out.add("MCP server %s (%s, %s): %s" % (NT.clean(name)[:80], tool, shown, what))
+                if os.name == "posix" and servers:
+                    mode = os.stat(path).st_mode
+                    if mode & stat.S_IWOTH:
+                        out.add("MCP %s: any account can change this file" % shown)
+                    if secrets and mode & stat.S_IROTH:
+                        out.add("MCP %s: any account can read this file and its secrets" % shown)
+            except (OSError, ValueError, AttributeError, TypeError, RecursionError):
+                out.add("MCP %s: could not be read, so it was not checked" % shown)
+    return sorted(out)
+
+
+# (name shown, pattern on the program's command line)
+AGENTS = tuple((n, re.compile(p, re.I)) for n, p in (
+    ("Ollama", r"(^|/)ollama(\.exe)?\b.*\b(serve|runner)\b|(^|/)ollama$"),
+    ("vLLM", r"\bvllm\b"),
+    ("llama.cpp server", r"(^|/)llama-server\b|\bllama_cpp\.server\b"),
+    ("LiteLLM proxy", r"(^|/|\s)litellm\b"),
+    ("Open WebUI", r"\bopen[-_]webui\b"),
+    ("LocalAI", r"(^|/)local-ai\b"),
+    ("text-generation server", r"\btext-generation-(launcher|webui)\b"),
+    ("ComfyUI", r"\bcomfyui\b"),
+    ("LangServe or LangGraph server", r"\blanggraph\s+(dev|up)\b|\blangserve\b"),
+    ("HexStrike tool server", r"\bhexstrike[_-](server|mcp)\b"),
+    ("MCP server or gateway", r"\b(mcp-proxy|supergateway|mcpo|mcp-server-[\w-]+|server-(filesystem|everything|shell))\b|--transport[= ](sse|streamable-http)\b"),
+))
+# used only when the program cannot be read or is Docker's port forwarder
+AGENT_PORTS = {11434: "Ollama"}
+
+
+def address(hexed):
+    raw = bytes.fromhex(hexed)
+    if sys.byteorder == "little":   # the kernel prints each 4 bytes as a host number
+        raw = b"".join(raw[i:i + 4][::-1] for i in range(0, len(raw), 4))
+    a = ipaddress.ip_address(raw)
+    return getattr(a, "ipv4_mapped", None) or a
+
+
+def listeners(proc):
+    """{(port, address, socket number)} for listening TCP sockets"""
+    out, read = set(), False
+    for name in ("tcp", "tcp6"):
+        try:
+            with open(os.path.join(proc, "net", name), encoding="ascii", errors="replace") as f:
+                rows = f.read().splitlines()[1:]
+        except OSError:
+            continue
+        read = True
+        for row in rows:
+            part = row.split()
+            if len(part) > 9 and part[3] == "0A":
+                host, port = part[1].split(":")
+                out.add((int(port, 16), address(host), part[9]))
+    return out if read else None
+
+
+def owners(proc, wanted):
+    """{socket number: command line}; only root sees other accounts' programs"""
+    out = {}
+    for pid in os.listdir(proc):
+        if not pid.isdigit():
+            continue
+        fds = os.path.join(proc, pid, "fd")
+        try:
+            names = os.listdir(fds)
+        except OSError:
+            continue
+        for fd in names:
+            try:
+                m = re.match(r"socket:\[(\d+)\]$", os.readlink(os.path.join(fds, fd)))
+            except OSError:
+                continue
+            if m and m.group(1) in wanted:
+                try:
+                    with open(os.path.join(proc, pid, "cmdline"), "rb") as f:
+                        out[m.group(1)] = f.read(4096).replace(b"\0", b" ").decode("utf-8", "replace").strip()
+                except OSError:
+                    pass
+    return out
+
+
+def listen(root):
+    proc = os.path.join(root or os.sep, "proc")
+    socks = listeners(proc)
+    if socks is None:
+        return None
+    public = [s for s in socks if s[1].is_unspecified or s[1].is_global]
+    commands = owners(proc, {s[2] for s in public})
+    out = set()
+    for port, host, inode in public:
+        command = commands.get(inode, "")
+        name = next((n for n, p in AGENTS if p.search(command)), None)
+        if not name and (not command or "docker-proxy" in command):
+            name = AGENT_PORTS.get(port)
+            name = name and name + " (by port number)"
+        if name:
+            where = "every interface" if host.is_unspecified else "a public address"
+            out.add("AGENT-API %s listens on %s, port %d; limit it to 127.0.0.1 or firewall it" % (name, where, port))
+    return sorted(out)
+
+
+def main(args):
+    root = ""
+    if "--root" in args:
+        i = args.index("--root")
+        if i + 1 >= len(args) or not os.path.isdir(args[i + 1]):
+            sys.stderr.write("vorwatch agents: --root needs a folder\n")
+            return 2
+        root, args = os.path.abspath(args[i + 1]), args[:i] + args[i + 2:]
+    if args in (["--help"], ["-h"]):
+        print(__doc__)
+        return 0
+    if args not in ([], ["mcp"], ["listen"]):
+        sys.stderr.write(__doc__)
+        return 2
+    if args != ["listen"]:
+        for line in mcp(root):
+            print(line)
+    if args != ["mcp"]:
+        found = listen(root)
+        if found is None and args == ["listen"]:
+            sys.stderr.write("vorwatch agents: no socket table (/proc/net); listening programs were not checked\n")
+            return 2
+        for line in found or []:
+            print(line)
+    return 0
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

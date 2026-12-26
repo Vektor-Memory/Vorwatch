@@ -8,6 +8,7 @@ All notable changes to Vörwatch are documented here.
 - `vorwatch:ignore` comment with a reason for code findings; counted and listed, never for secrets.
 - SARIF lists ignored findings as suppressed.
 - Propagator records for your own data-flow rules.
+- `vorwatch agents`: risky MCP settings and AI agent APIs open to the network, also in `check`.
 
 ## [0.17.0]
 

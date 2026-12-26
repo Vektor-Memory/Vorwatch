@@ -195,6 +195,7 @@ vorwatch verify watch LIST.json
 
 ## New software, API checks, rule explanations
 
+- `vorwatch agents [mcp|listen] [--root DIR]`: risky MCP settings (shell or download-and-run commands, tools approved in advance, broad file access, plain-text secrets with values hidden, plain http, file permissions) and known AI agent programs listening on every interface or a public address. Read from this machine only; nothing is connected to, so firewalls and passwords are not tested. Also runs in `check` (`VORWATCH_AGENT_WATCH=false` turns it off): the first run records what is there, later runs alert on new findings; alerts only.
 - `vorwatch newthings [--list]`: packages, editor extensions, MCP servers and skills new since last time. Also runs in `check`; alerts only.
 - `vorwatch api-check [--list]`: GET-only checks from your own OpenAPI file, against this machine or hosts you list. Off until `VORWATCH_API_CHECK=true`.
 - `vorwatch explain [RULE]`: a code rule with a bad and a fixed example.
