@@ -24,7 +24,7 @@ MAX_TOKENS = 120000
 REMOTE, PARAM, CLEAN = 2, 1, 0
 EXTRA_PER_FILE = 8
 MAX_WORK = 3000000          # tokens looked at in one file, so that no file can stall a scan
-MAX_DISPATCH = 12                       # functions followed for one call through an object or dictionary
+MAX_DISPATCH = 64                       # functions followed for one call through an object or dictionary; more is said
 MAX_LINKED, MAX_LINK_DEPTH = 40, 3      # imported files read for one file, and how far calls are followed between them
 IMPORT = re.compile(r"""(?m)^[ \t]*(?:import\s+(?:type\s+)?(?P<what>(?:[\w$,*\t ]|\{[^{}]*\})+?)\s+from\s+|(?:export\s+)?(?:const|let|var)\s+(?P<name>\{[^{}=]*\}|[\w$]+)\s*=\s*require\(\s*)['"](?P<path>[^'"\n]{1,200})['"]""")
 
@@ -303,11 +303,13 @@ class Linked:
 
     def __init__(self, path, root=None):
         self.flows, self.depth, self.found = {path: None}, 0, {}
+        self.cut = []           # why a call between files was not followed to the end: the file is then partly checked
         self.root = project_root(path, root)
 
     def flow(self, path):
         if path not in self.flows:
             if len(self.flows) > MAX_LINKED:
+                self.cut.append("calls into more than %d imported files" % MAX_LINKED)
                 return None
             flow = None
             try:
@@ -315,7 +317,9 @@ class Linked:
                 if within(path, self.root) and not os.path.islink(path) and os.path.getsize(path) <= MAX_BYTES:
                     with open(path, encoding="utf-8", errors="replace") as f:
                         flow = Flow(f.read(), path, self)
-            except (OSError, Spent, RecursionError):
+            except (Spent, RecursionError):
+                self.cut.append("an imported file too complex to follow")
+            except OSError:
                 pass
             self.flows[path] = flow
         return self.flows[path]
@@ -341,13 +345,16 @@ def within(path, root):
 
 REEXPORT = re.compile(r"""(?m)^[ \t]*(?:export\s*(?P<what>\*|\{[^}]{0,2000}\})\s*from\s*|(?:module\.)?exports(?:\.(?P<as>[\w$]+))?\s*=\s*require\(\s*)['"](?P<path>[^'"\n]{1,200})['"](?:\s*\)\s*\.(?P<member>[\w$]+))?""")
 EXPORTS = re.compile(r"(?m)^[ \t]*(?:export|module\.exports\s*=)\s*\{(?P<list>[^{}]*)\}(?![ \t]*from\b)")
-MAX_REEXPORT = 5                        # barrel files passed through to reach a definition
+MAX_REEXPORT = 10                       # barrel files passed through to reach a definition; a longer chain is said
 
 
 def find_export(flow, member, seen=None):
     """(flow, function) behind the name a file exports (None: the module itself), following re-exports"""
     seen = set() if seen is None else seen
-    if (flow.path, member) in seen or len(seen) > MAX_REEXPORT * 4:
+    if (flow.path, member) in seen:
+        return None
+    if len(seen) > MAX_REEXPORT * 4:
+        flow.linked.cut.append("a chain of re-exports too long to follow")
         return None
     seen.add((flow.path, member))
     text = re.sub(r"(?ms)^[ \t]*/\*.*?(?:\*/|\Z)", "", flow.text)
@@ -359,7 +366,10 @@ def find_export(flow, member, seen=None):
         return flow, flow.funcs[name]
 
     def step(path, want):
-        other = flow.linked.flow(path) if path and len({p for p, _ in seen}) <= MAX_REEXPORT else None
+        if path and len({p for p, _ in seen}) > MAX_REEXPORT:
+            flow.linked.cut.append("a chain of more than %d re-exports" % MAX_REEXPORT)
+            return None
+        other = flow.linked.flow(path) if path else None
         return find_export(other, want, seen) if other else None
 
     if name != member and name in flow.links:                       # export default run  (run was imported)
@@ -561,6 +571,7 @@ class Flow:
                     self.links[w] = (target, None)
         self.text, self.path = text, path
         self.work = [0]                 # shared with the copies that read ${...}
+        self.cut = []                   # calls through a table too large to follow: said, never a silent miss
         self.t = tokenize(text)
         self.n = len(self.t)
         self.m = pairs(self.t)
@@ -900,6 +911,9 @@ class Flow:
             return NONE
         if len(names) > 1 and names[-1] in ("length", "size"):
             return NONE
+        # a process id is a number: "kill " + child.pid is not shell text from a caller (request data stays as it is)
+        if len(names) > 1 and names[-1] in ("pid", "ppid") and v.level != REMOTE:
+            return NONE
         return v
 
     def value(self, a, b, env):
@@ -1007,6 +1021,11 @@ class Flow:
             names, end = self.dotted(at, q)
             if end == q and len(names) <= 2:
                 out.append(names)
+        if len(out) > MAX_DISPATCH:
+            why = "a call through a table of more than %d functions" % MAX_DISPATCH
+            self.cut.append(why)
+            if self.linked is not None:
+                self.linked.cut.append(why)
         return out[:MAX_DISPATCH]
 
     def chain(self, i, b, env):
@@ -1960,6 +1979,8 @@ def check_file(path, text, linked=None):
     else:
         if isinstance(flow.t, Cut):
             yield "partial", "too long to read to the end", 0
+        elif flow.cut or (linked is not None and linked.cut):
+            yield "partial", "not followed to the end (%s)" % (flow.cut or linked.cut)[0], 0
     for line in sorted(written - {n for r, n in flow.hits if r == "xss"}):
         yield "xss", "markup built without escaping?", line
     aside = ASIDE.search(inside_project(path))

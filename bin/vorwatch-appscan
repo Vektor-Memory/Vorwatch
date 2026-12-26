@@ -77,7 +77,10 @@ exclude = helper("vorwatch-exclude")
 pcommon = helper("vorwatch-pcommon")
 
 MAX_READ = 1024 * 1024
-MAX_PER_CHECK = 100
+# results listed for one check; the rest are counted in one line. VORWATCH_APP_MAX_PER_CHECK=0 lists all: a gate that
+# reads the list (vorwatch ci, with a baseline or decisions) must see a new finding past the first 100 old ones
+_PER_CHECK = os.environ.get("VORWATCH_APP_MAX_PER_CHECK", "").strip()
+MAX_PER_CHECK = int(_PER_CHECK) if _PER_CHECK.isdigit() else 100
 MAX_PROOFS = 60
 CHECKS = ("secrets", "env", "files", "admin", "code", "context", "proof", "rootrun")
 
@@ -143,6 +146,14 @@ CODE_EXT = (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx", ".py")
 APP_MARKERS = ("package.json", "requirements.txt", "pyproject.toml", "setup.py", "Pipfile")
 
 SECRET_NAME = re.compile(r"(SECRET|TOKEN|PASSWORD|PASSWD|(^|_)KEY($|_)|APIKEY|CREDENTIAL)")
+# a name that ends in one of these words holds a setting about a secret (where it is, its type), not the secret:
+# OAUTHLIB_STRICT_TOKEN_TYPE, LP_CREDENTIALS_FILE, JWT_SECRET_PATH
+SETTING_TAIL = re.compile(r"_(?:FILE|PATH|DIR|TYPE|SCOPE|SCOPES|URL|URI|TTL|EXPIRY|EXPIRES|LIFETIME|LENGTH|LEN|SIZE|HEADER|"
+                          r"ENDPOINT|PREFIX|ALGORITHM|ALG|FORMAT|NAME|LOCATION|ENABLED|DISABLED|REQUIRED)$")
+
+
+def secret_env(name):
+    return bool(SECRET_NAME.search(name)) and not SETTING_TAIL.search(name)
 # names the operating system or runtime provides
 BUILTIN_ENV = {"HOME", "PATH", "PWD", "USER", "SHELL", "LANG", "TERM", "TZ", "TMPDIR", "TEMP", "TMP", "HOSTNAME",
                "NODE_ENV", "PORT", "HOST", "DEBUG", "CI", "LOGNAME", "APPDATA", "USERPROFILE"}
@@ -1050,12 +1061,12 @@ def check_env(scan, roots, extra_files, live=None):
             continue
         if not known:
             # a folder that reads no secrets, or that nothing runs, needs no environment
-            if not any(SECRET_NAME.search(v) for v in unset) or (live and live.level(app)[0] == "dormant"):
+            if not any(secret_env(v) for v in unset) or (live and live.level(app)[0] == "dormant"):
                 continue
             scan.err("env", "cannot tell what environment %s gets (no .env, service unit or running program found); add the file to VORWATCH_APP_ENV_FILES" % app)
             continue
         for v in unset:
-            if SECRET_NAME.search(v):
+            if secret_env(v):
                 what = "%s is read with no fallback and nothing sets it" % v
                 scan.find("env", "HIGH", app, what, folder=app)
                 routes = only_web_routes(scan, app, v, mentions.get((app, v), set()))
@@ -1063,7 +1074,7 @@ def check_env(scan, roots, extra_files, live=None):
                     scan.web_only[("env", "HIGH", app, clean(what))] = routes
                 if unused_typescript(scan, app, readers.get((app, v), set())):
                     scan.lower.add(("env", clean(app), what))
-        other = [v for v in unset if not SECRET_NAME.search(v)]
+        other = [v for v in unset if not secret_env(v)]
         if other:
             what = "also unset: %s" % ", ".join(other[:20])
             scan.find("env", "LOW", app, what, folder=app)
@@ -1441,6 +1452,7 @@ def check_cross(scan, roots, cache=None):
     if rows is None:
         if budget < 3:
             scan.cross = "cross-file pass skipped, no time left"
+            gate_gaps(scan, [scan.cross])
             return
         try:
             res = subprocess.run([sys.executable, "-I", path, "--json", "--seconds", str(budget)] + roots,
@@ -1448,6 +1460,7 @@ def check_cross(scan, roots, cache=None):
             rows = json.loads(res.stdout)
         except (OSError, ValueError, subprocess.TimeoutExpired) as e:
             scan.cross = "cross-file pass did not finish (%s)" % type(e).__name__
+            gate_gaps(scan, [scan.cross])
             return
         # a pass cut short by time or size is run again next time
         if cache and not any(row[0] == "ERR" and re.search(r"limit|skipped|partly", row[2]) for row in rows):
@@ -1462,6 +1475,18 @@ def check_cross(scan, roots, cache=None):
             scan.find("code", row[2], row[3], what)
     gaps = [row[2] for row in rows if row[0] == "ERR"]
     scan.cross = "cross-file pass: " + ("; ".join(gaps[:3]) if gaps else "complete")
+    gate_gaps(scan, gaps)
+
+
+def gate_gaps(scan, gaps):
+    """a merge gate (VORWATCH_APP_GATE=true, set by vorwatch ci) must not pass when a follower stopped at a limit: a
+    file padded to reach the time or step limit would otherwise hide what lies past it. A daily server check keeps
+    them in the STAT line only."""
+    if os.environ.get("VORWATCH_APP_GATE", "").strip().lower() != "true":
+        return
+    for gap in gaps:
+        if re.search(r"limit|skipped|partly|did not finish|failed|no time", gap):
+            scan.err("code", "the cross-file pass stopped early: %s" % clean(gap)[:200])
 
 
 def check_external(scan, apps, live):
@@ -2117,7 +2142,7 @@ def scan_all(ledger=""):
             continue
         key = (f[0], tier_of(scan, f, texts))   # the extra tier never takes a default result's place
         count[key] = count.get(key, 0) + 1
-        if count[key] <= MAX_PER_CHECK:   # HIGH sorts before LOW
+        if not MAX_PER_CHECK or count[key] <= MAX_PER_CHECK:   # HIGH sorts before LOW
             shown.append(f)
             if key[1] == "extra":
                 note = scan.notes.get(f)
@@ -2130,7 +2155,7 @@ def scan_all(ledger=""):
         why, fix = advice(f[3])
         out.append("\t".join(("FIND",) + f + (why, fix, clean(scan.notes.get(f) or "-"), clean(scan.tries.get(f) or "-"))))
     for (c, tier), n in count.items():
-        if n > MAX_PER_CHECK:
+        if MAX_PER_CHECK and n > MAX_PER_CHECK:
             out.append("FIND\t%s\tLOW\t-\t%d more %s finding(s) not listed\tonly the first %d are shown\tfix those, then run again\t%s\t-"
                        % (c, n - MAX_PER_CHECK, c, MAX_PER_CHECK, coderules.EXTRA_NOTE if tier == "extra" else "-"))
     out += fixed

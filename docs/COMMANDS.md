@@ -147,7 +147,7 @@ vorwatch verify watch LIST.json
 | `vorwatch ci --staged [FOLDER]` | What the hook runs: secrets in the lines being committed |
 | `vorwatch ci --comment` | Pull or merge request summary with your token in `VORWATCH_COMMENT_TOKEN`; only earlier comments by `VORWATCH_COMMENT_USER` are updated (on GitHub the default is `github-actions[bot]`; set it for another token, and set it on GitLab); off unless given (switch `pr-comment`) |
 | `vorwatch ci --install-hook [FOLDER]` | Git pre-commit hook that stops added secrets |
-| `vorwatch notify --test` | Test Slack, Telegram and the second webhook |
+| `vorwatch notify --test` | Test every chat and ticket channel that is set up (Slack, Telegram, the second webhook and the ones below) |
 | `vorwatch-notify-more --test` | Test the signed webhook and Google Chat; check Jira and GitHub without creating a ticket |
 | `vorwatch-notify-chat --test` | Test Discord, Teams, ntfy and PagerDuty |
 
@@ -219,4 +219,4 @@ None of these run in the scheduled check.
 - `vorwatch triage import-vex` also reads OpenVEX.
 - `vorwatch userflow RECORDS.json FOLDER` adds your sources, sinks and sanitisers for Python, JavaScript/TypeScript, Go, Ruby and PHP. `vorwatch userflow check RECORDS.json` checks the file.
 - `vorwatch userflow test RECORDS.json` runs the marked examples in the file ([rule tests and propagators](RULES.md)).
-- A `vorwatch:ignore reason` comment sets aside one code finding in `app`, `rules run` and `userflow`. A reason is required and secrets are never ignored. Ignored findings are counted and listed; SARIF made from that output marks them as suppressed. `VORWATCH_IGNORE_COMMENTS=false` turns the comments off; the server monitor (`vorwatch check`) and the CI gate (`vorwatch ci`) disregard them unless it is `true`, and the gate always does in a pull or merge request. A file with lone carriage returns or line separators has its comments refused.
+- A `vorwatch:ignore reason` comment sets aside one code finding in `app`, `rules run` and `userflow`. A reason is required and secrets are never ignored. Ignored findings are counted and listed; SARIF made from that output marks them as suppressed. `VORWATCH_IGNORE_COMMENTS=false` turns the comments off; the server monitor (`vorwatch check`) and the CI gate (`vorwatch ci`) disregard them unless it is `true`, and the gate always does in a pull or merge request. A file with lone carriage returns or line separators has its comments refused. In a pull or merge request the gate also disregards a "generated" comment at the top of a file unless the base branch copy already has it, and it names every changed code file that the code rules leave out (test, build or vendored folders, generated or test file names).
