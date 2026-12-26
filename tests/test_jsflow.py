@@ -15,6 +15,19 @@ loader.exec_module(jf)
 
 # (rule expected in the default tier or None for silence, code)
 CASES = {
+    'nested destructuring': ('sqli', "app.get('/a', async (req, res) => {\n  const { query: { id: x = 1 } } = req; db.query('s' + x);\n});\n"),
+    'nested destructured parameter': ('sqli', "app.get('/a', ({ query: { id } }, res) => { db.query('s' + id); });\n"),
+    'destructuring assignment': ('sqli', "app.get('/a', async (req, res) => {\n  let id; ({ id } = req.query); db.query('s' + id);\n});\n"),
+    'typed destructuring': ('sqli', "app.get('/a', async (req, res) => {\n  const { id }: Q = req.query; db.query('s' + id);\n});\n"),
+    'then chain': ('ssrf', "app.get('/a', async (req, res) => {\n  Promise.resolve(req.query.u).then(u => u.trim()).then(v => fetch(v));\n});\n"),
+    'then after a lookup': (None, "app.get('/a', async (req, res) => {\n  Promise.resolve(req.query.u).then(u => 'fixed').then(v => fetch(v));\n});\n"),
+    'then on clean data': (None, "app.get('/a', async (req, res) => {\n  load().then(u => fetch(u));\n});\n"),
+    'for each': ('sqli', "app.get('/a', async (req, res) => {\n  req.body.ids.forEach(i => db.query('s' + i));\n});\n"),
+    'for of': ('sqli', "app.get('/a', async (req, res) => {\n  for (const i of req.body.ids) { db.query('s' + i); }\n});\n"),
+    'for of fixed list': (None, "app.get('/a', async (req, res) => {\n  for (const i of ['a', 'b']) { db.query('s' + i); }\n});\n"),
+    'promise all': ('sqli', "app.get('/a', async (req, res) => {\n  const [x, y] = await Promise.all([req.query.a, one()]); db.query('s' + x);\n});\n"),
+    'promise all other part': (None, "app.get('/a', async (req, res) => {\n  const [x, y] = await Promise.all([req.query.a, one()]); db.query('s' + y);\n});\n"),
+    'server action': ('sqli', "'use server'\nexport async function save(formData) { db.query('s' + formData.get('a')); }\n"),
     "express, through a local function": ("sqli", """
 const q = (id) => `select * from t where id=${id}`;
 app.get('/a', (req, res) => { const s = q(req.query.id); db.query(s); });

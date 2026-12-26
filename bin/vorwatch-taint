@@ -103,6 +103,8 @@ class Module:
                     self.aliases[new] = self.aliases[old]
 
         self.tables, self.picks = dispatch_tables(tree)
+        self.values = named_values(tree)
+        self.compared = {x.left.id for x in ast.walk(tree) if isinstance(x, ast.Compare) and isinstance(x.left, ast.Name)}
 
     @property
     def triple(self):
@@ -139,13 +141,41 @@ def dispatch_tables(tree):
         if name in dicts:
             dicts[name] = dicts[name] + pairs
     tables = {name: d for name, d in dicts.items() if bound.get(name) == 1
-              and any(isinstance(v, (ast.Name, ast.Attribute)) for _, v in d)}
+              and any(isinstance(v, (ast.Name, ast.Attribute, ast.Lambda)) for _, v in d)}
     picks = {}
     for name, value in gets:
         got = subscripted(value)
         if got and got[0] in tables and bound.get(name) == 1:
             picks[name] = got
     return tables, picks
+
+
+def named_values(tree):
+    """{name: lambda or getattr(...)} for names given such a value exactly once"""
+    bound, out = {}, {}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+            bound[n.id] = bound.get(n.id, 0) + 1
+        elif isinstance(n, ast.arg):
+            bound[n.arg] = bound.get(n.arg, 0) + 1
+        if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name) \
+                and (isinstance(n.value, ast.Lambda) or is_getattr(n.value)):
+            out[n.targets[0].id] = n.value
+    return {k: v for k, v in out.items() if bound.get(k) == 1}
+
+
+def is_getattr(node):
+    return (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr"
+            and len(node.args) in (2, 3))
+
+
+def fixed_start(node):
+    """the fixed text a worked-out attribute name begins with:  "do_" + x,  f"do_{x}" """
+    while isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        node = node.left
+    if isinstance(node, ast.JoinedStr) and node.values:
+        node = node.values[0]
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else ""
 
 
 def dict_pairs(node):
@@ -284,20 +314,91 @@ def make_flow(cr, project):
             return super().function(node, outer)
 
         def call(self, node, env):
-            got = subscripted(node.func)
-            if not got and isinstance(node.func, ast.Name):
-                got = self.mod.picks.get(node.func.id)
-            table = self.mod.tables.get(got[0]) if got else None
+            func = node.func
+            if isinstance(func, ast.Name) and func.id in self.mod.values:
+                value = self.mod.values[func.id]
+                if isinstance(value, ast.Lambda):
+                    return self.pick([(self.mod, value)], node, env)
+                func = value
+            if is_getattr(func):
+                chosen = self.attributes(func, env)
+                return super().call(node, env) if not chosen else self.pick(chosen, node, env)
+            if isinstance(func, ast.Lambda):
+                return self.pick([(self.mod, func)], node, env)
+            got = subscripted(func)
+            if not got and isinstance(func, ast.Name):
+                got = self.mod.picks.get(func.id)
+            mod, table = self.mod, None
+            if got:
+                table = mod.tables.get(got[0])
+                name = self.aliases.get(got[0])
+                if table is None and name and got[0] not in env:           # a table imported from another file
+                    found = project.locate(name, self.path)
+                    if found and len(found[1]) == 1:
+                        mod, table = found[0], found[0].tables.get(found[1][0])
+            elif isinstance(func, ast.Subscript) and isinstance(func.value, ast.Dict):
+                got, table = (None, func.slice), dict_pairs(func.value)
             if table is None:
                 return super().call(node, env)
             fixed = isinstance(got[1], ast.Constant)
-            chosen = [v for k, v in table if isinstance(v, (ast.Name, ast.Attribute))
+            chosen = [(mod, v) for k, v in table if isinstance(v, (ast.Name, ast.Attribute, ast.Lambda))
                       and (not fixed or (isinstance(k, ast.Constant) and k.value == got[1].value))]
+            return super().call(node, env) if not chosen else self.pick(chosen, node, env)
+
+        def attributes(self, func, env):
+            """[(module, expression)] that getattr(owner, name) can stand for"""
+            owner, name = func.args[0], func.args[1]
+            made = lambda attr: (self.mod, ast.copy_location(ast.Attribute(value=owner, attr=attr, ctx=ast.Load()), func))
+            if isinstance(name, ast.Constant):
+                return [made(name.value)] if isinstance(name.value, str) else []
+            if isinstance(name, ast.Name) and name.id in self.mod.compared:       # the name is tested first
+                return []
+            value, names = self.ev(owner, env), []
+            if value.kind == "object" and value.cls:
+                names = [n.name for n in value.cls[1].body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+            elif isinstance(owner, ast.Name) and owner.id not in env and (owner.id in self.aliases or owner.id in self.imports):
+                found = project.locate(self.aliases.get(owner.id, owner.id), self.path)
+                if found and not found[1]:
+                    names = [k for k, v in found[0].local.items() if isinstance(v, (ast.FunctionDef, ast.AsyncFunctionDef))]
+            start = fixed_start(name)
+            return [made(n) for n in names if n.startswith(start) and not n.startswith("_")]
+
+        def pick(self, chosen, node, env):
+            """the call made to each function it can be"""
             out = None
-            for func in chosen[:MAX_DISPATCH]:
-                made = super().call(ast.copy_location(ast.Call(func=func, args=node.args, keywords=node.keywords), node), env)
+            for mod, func in chosen[:MAX_DISPATCH]:
+                if isinstance(func, ast.Lambda):
+                    made = self.apply(mod, func, node, env)
+                else:
+                    saved = self.mod, self.imports, self.aliases, self.local, self.path
+                    self.mod, self.path = mod, mod.path
+                    self.imports, self.aliases, self.local = mod.triple
+                    try:
+                        made = cr.Flow.call(self, ast.copy_location(ast.Call(func=func, args=node.args, keywords=node.keywords), node), env)
+                    finally:
+                        self.mod, self.imports, self.aliases, self.local, self.path = saved
                 out = made if out is None else cr.merge(out, made)
-            return super().call(node, env) if out is None else out
+            return out
+
+        def apply(self, mod, func, node, env):
+            if func in self.stack or len(self.stack) >= 5:
+                return cr.Val()
+            args = [self.ev(a, env) for a in node.args]
+            inside = dict(env) if mod is self.mod else {}
+            params = [a.arg for a in func.args.posonlyargs + func.args.args]
+            for i, p in enumerate(params):
+                inside[p] = args[i] if i < len(args) else cr.Val()
+            saved = self.mod, self.imports, self.aliases, self.local, self.path
+            self.chain.append((self.path, node.lineno))
+            self.stack.append(func)
+            self.mod, self.path = mod, mod.path
+            self.imports, self.aliases, self.local = mod.triple
+            try:
+                return self.ev(func.body, inside)
+            finally:
+                self.stack.pop()
+                self.chain.pop()
+                self.mod, self.imports, self.aliases, self.local, self.path = saved
 
         def ev(self, node, env):
             if isinstance(node, ast.Name) and node.id not in env and node.id in self.aliases and self.following < 3:
