@@ -249,7 +249,7 @@ def end_of_life(b):
 def mail_dns(b):
     b.on("dns-mail")
     out = b.vw("cloud", "dns", ok=(0, 1), env={"VORWATCH_MAIL_DOMAINS": "github.com"})[1]
-    need(not re.search(r"(?m)^ERR", out) and "github.com" in out, "the live DNS check had an error")
+    need(not re.search(r"(?m)^ERR", out) and "mail records of github.com" in out, "the live DNS check had an error")
     return "live SPF and DMARC lookup"
 
 
