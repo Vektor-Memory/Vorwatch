@@ -9,6 +9,11 @@ All notable changes to Vörwatch are documented here.
 - SARIF lists ignored findings as suppressed.
 - Propagator records for your own data-flow rules.
 - `vorwatch agents`: risky MCP settings and AI agent APIs open to the network, also in `check`.
+- Fixed, agent checks: hostile settings files and swapped-in pipes no longer stall a run; key-shaped names are hidden; more plain-http and TOML forms are seen.
+- Fixed, ignore comments: the CI gate uses them only with `VORWATCH_IGNORE_COMMENTS=true`, never in a pull or merge request, and lists what they set aside; data-flow records only add flow.
+- Fixed, alerts: a failed urgent email is retried without repeating every alert; an allow entry hides only its own finding; over `VORWATCH_FIM_LIST_MAX` (450) further changed files are summarised by folder.
+- Fixed, install: folders another user owns or can write are refused; uninstall keeps files it did not install.
+- Fixed, upgrades: `vorwatch install` replaces the cron line an older copy wrote for the same data folder (else both ran every time); `install.sh` and `sudo vorwatch` keep using a `~/.vorwatch` an earlier version made, instead of a new empty folder; log rules get `VORWATCH_AUTH_LOG`, `VORWATCH_RULE_LINES` and `VORWATCH_ADDRESS_LABELS`, and `vorwatch fleet` gets `VORWATCH_FLEET` and `VORWATCH_FLEET_KEY`, from the config; file-watch lines are no longer doubled when run as a user.
 
 ## [0.17.0]
 
@@ -171,7 +176,7 @@ Held-out halves, default / with `--extra-tier`: OWASP BenchmarkPython 78.8 / 85.
 
 - All Python tests on Windows (Python 3.10) and Ubuntu 24.04 in WSL (Python 3.12, from a Linux folder).
 - Rust tests on Windows: 37 passed.
-- Server sandbox (aarch64): 56 checks passed, including upgrade from 0.16.0 and rollback; the live install and cron were unchanged.
+- Server sandbox (aarch64): 56 checks passed, including upgrade from 0.16.0 and rollback; the live install and cron were unchanged. 0.16.0 was never committed to this repository, so that upgrade cannot be repeated from git.
 - WSL end to end with a packed install in a temporary folder, offline: check, triage, ignore, report, onboard, ci. No outside call was recorded.
 - Cross-file pass on the system Python libraries, 20 s limit: about 305 MB peak memory, most files skipped and reported.
 
@@ -182,7 +187,7 @@ Held-out halves, default / with `--extra-tier`: OWASP BenchmarkPython 78.8 / 85.
 
 ### Not verified
 
-- Installed on one server (aarch64), where it runs from cron. A sandbox run on that server covered the checks, upgrade from 0.16.0 and rollback; `install.sh` and cron were also run in WSL (`tests/linux-e2e.sh`). New-user runs were also made in Ubuntu 24.04 and Debian 12 containers (x86_64). `vorwatch engines install` has not been run on it.
+- Installed on one server (aarch64), where it runs from cron. A sandbox run on that server covered the checks, upgrade from 0.16.0 (not in git history) and rollback; `install.sh` and cron were also run in WSL (`tests/linux-e2e.sh`). New-user runs were also made in Ubuntu 24.04 and Debian 12 containers (x86_64). `vorwatch engines install` has not been run on it.
 - AWS and Azure have connected live, with most rules untested on real resources; Google Cloud connects; Hetzner and DigitalOcean are not tried. No real call to Slack, Telegram, EPSS or OSV was made by hand. Kubernetes ran on a local kind cluster only. No real GitLab or GitHub runner, or VS Code.
 - Container images: the only real one tried was one public Docker Hub image, by registry pull. OCI tars were tried on test files only, registry sign-in on mocks, signature checks with cosign 3.1.7 on Windows against public signed images and release files.
 - TLS and local-socket syslog.

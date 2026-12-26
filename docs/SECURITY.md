@@ -38,7 +38,7 @@ It is not designed to survive an attacker who already has root. Such an attacker
 
 ## Not verified for 0.17.0
 
-- Installed on one server (aarch64), where it runs from cron. Upgrade from 0.16.0 and rollback were run in a sandbox there and in WSL. New-user runs were also made in Ubuntu 24.04 and Debian 12 containers (x86_64).
+- Installed on one server (aarch64), where it runs from cron. Upgrade from 0.16.0 and rollback were run in a sandbox there and in WSL; 0.16.0 is not in git history, so that run cannot be repeated from this repository. New-user runs were also made in Ubuntu 24.04 and Debian 12 containers (x86_64).
 - The dashboard runs on Linux: a static aarch64 build is installed on one server.
 - Tried live: Kubernetes checks on a local kind cluster, the Cloudflare posture check on a real zone, a connection to the Google Cloud API (results not checked), and pull request line notes posted from a PC to a private test repository (not from inside GitHub Actions).
 - Tried live in part: the AWS API check (identity, IAM summary and users, bucket list) and the Azure API check (empty subscription, no errors). Their other rules are untested on real resources. Not tried: Hetzner, DigitalOcean, Slack, Telegram, EPSS, OSV, real GitHub or GitLab runners, an editor, a running Tracee, the Trivy database merge and the Checkov install. Registry pull was tried on one public image only.
