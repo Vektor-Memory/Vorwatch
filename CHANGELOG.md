@@ -10,6 +10,10 @@ All notable changes to Vörwatch are documented here.
 - Fewer false alarms, by cause, checked by hand on ten public projects. Ruby: SQL text another method returns, ternary tests, route parts in `link_to`. PHP: table names held in a property, `generateUrl`, a database layer's `escape()`. Go: prepared statements and query builder conditions. Python: Django's checked host, a query string after an own address, `safe_join`, listed choices and ids in FastAPI routes; a value made by a function that only got the whole request moves to the extra tier. Secrets: labels in translation folders, database addresses in sample and test files and of a CI job itself.
 - Current GitLab token formats (longer, with dots, and the deploy, runner and other prefixes) are found, masked, and read whole by the live key check.
 - Fixed, stalls: thousands of comparison signs in JavaScript, long chains of assignments in eight languages, and thousands of findings in one file no longer take minutes.
+- Fixed, stalls: crafted Go, Java and PHP files no longer hold up a scan.
+- Fixed: secrets in pull request comments and in commands Tracee records are masked.
+- Fixed: a sign-in log too large to read in full raises an urgent alert, as a sign-in may have been missed.
+- `install.sh` warns when a git copy of Vörwatch is in a folder the checks read.
 - Fixed: a DigitalOcean account without databases no longer gives an error in the posture check.
 - Dashboard: pages reuse the results until a file changes, so they open faster.
 - Fixed, dashboard: a scan file over 4 MB was called damaged and its numbers were shown as 0. It is now named as too large and not loaded, with a dash instead of a number.
@@ -214,7 +218,7 @@ Held-out halves, default / with `--extra-tier`: OWASP BenchmarkPython 78.8 / 85.
 ### Not verified
 
 - Installed on one server (aarch64), where it runs from cron. A sandbox run on that server covered the checks, upgrade from 0.16.0 (not in git history) and rollback; `install.sh` and cron were also run in WSL (`tests/linux-e2e.sh`). New-user runs were also made in Ubuntu 24.04 and Debian 12 containers (x86_64). `vorwatch engines install` has not been run on it.
-- AWS and Azure have connected live, with most rules untested on real resources; Google Cloud connects; Hetzner and DigitalOcean are not tried. No real call to Slack, Telegram, EPSS or OSV was made by hand. Kubernetes ran on a local kind cluster only. No real GitLab or GitHub runner, or VS Code.
+- AWS and Azure have connected live, with most rules untested on real resources; Google Cloud connects; Hetzner and DigitalOcean are not tried. One real Slack message and one real test email were sent with the helpers (2026-12-27); no real call to Telegram or EPSS was made. Kubernetes ran on a local kind cluster only. No real GitLab or GitHub runner, or VS Code.
 - Container images: the only real one tried was one public Docker Hub image, by registry pull. OCI tars were tried on test files only, registry sign-in on mocks, signature checks with cosign 3.1.7 on Windows against public signed images and release files.
 - TLS and local-socket syslog.
 - Ranking scores and confidence are judgements, not measured rates.

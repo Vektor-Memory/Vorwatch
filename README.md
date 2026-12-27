@@ -158,7 +158,7 @@ It finds common signs and known problems. It will miss things. It is not a penet
 **Not tried live, or only partly:**
 
 - tickets: created and closed on live GitHub Issues (test repository) and Jira Cloud (made-up scan data). Jira Data Center not tried
-- Slack and Telegram
+- Slack: one real test message only; alerts raised by `vorwatch check` itself were not sent there. Telegram and the other chat services not tried
 - AWS has connected, but several services were refused and are untested. Azure ran on an empty subscription only. The Google Cloud API connects, results unchecked. Hetzner and DigitalOcean not tried
 - Kubernetes: a local test cluster only
 - certificate, DNS and model endpoint checks
