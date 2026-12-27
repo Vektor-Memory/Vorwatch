@@ -82,6 +82,9 @@ class Output(unittest.TestCase):
                 text = f.read()
             if not text.startswith("#!/usr/bin/env python3") or "\nif __name__ == \"__main__\"" not in text:
                 continue
+            if "bf.main(" in text:                    # the guard is in the main() these readers share
+                with open(os.path.join(BIN, "vorwatch-blockflow"), encoding="utf-8") as f:
+                    text = f.read()
             if "reconfigure(" not in text:
                 missing.append(name)
         self.assertEqual(missing, [])
