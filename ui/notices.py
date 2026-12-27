@@ -2,6 +2,7 @@
 """python3 ui/notices.py TARGET OUT.txt  - the licence texts of everything linked into vorwatch-ui for one Rust target.
 
 Reads the crate sources cargo already fetched. Stops when a licence is not on the list below or a crate carries no text."""
+import html
 import json
 import os
 import re
@@ -58,10 +59,16 @@ def main(target, out):
                 body.append("---- %s\n%s\n" % (where, text))
     root = subprocess.run(["rustc", "--print", "sysroot"], cwd=HERE, stdout=subprocess.PIPE, check=True, text=True).stdout.strip()
     docs = os.path.join(root, "share", "doc", "rust")
-    rust = [f for f in ("COPYRIGHT", "LICENSE-MIT", "LICENSE-APACHE") if os.path.isfile(os.path.join(docs, f))]
-    if len(rust) < 3:
-        wrong.append("the Rust standard library's licence texts are not in %s" % docs)
-    body += ["---- Rust standard library: %s\n%s\n" % (f, read(os.path.join(docs, f))) for f in rust]
+    rust = ["COPYRIGHT-library.html"] + ["licenses/%s.txt" % n for n in ("MIT", "Apache-2.0", "LLVM-exception", "BSD-2-Clause", "ISC", "Unicode-3.0")]
+    lost = [f for f in rust if not os.path.isfile(os.path.join(docs, f))]
+    if lost:
+        wrong.append("the Rust standard library's licence texts are not in %s: %s" % (docs, ", ".join(lost)))
+    else:
+        for f in rust:
+            text = read(os.path.join(docs, f))
+            if f.endswith(".html"):
+                text = re.sub(r"\n\s*\n+", "\n", html.unescape(re.sub(r"<[^>]*>", "", re.sub(r"(?s)<style.*?</style>", "", text))))
+            body.append("---- Rust standard library: %s\n%s\n" % (f, text.strip()))
     if target.endswith("musl"):
         musl = "/usr/share/doc/musl-dev/copyright"
         if os.path.isfile(musl):
