@@ -19,6 +19,7 @@ import sys
 sys.dont_write_bytecode = True   # no cache folder beside the installed scripts
 
 EXTS = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts")
+PAGES = (".vue", ".svelte")             # one file with markup, script and style: only the script is followed
 MAX_BYTES = 600000
 MAX_TOKENS = 120000
 REMOTE, PARAM, CLEAN = 2, 1, 0
@@ -152,6 +153,16 @@ def pairs(toks):
 # ---------------------------------------------------------------- what is input, what cleans, what propagates
 
 REQ_NAMES = ("req", "request", "ctx")
+REQ_TYPES = {"Request", "IncomingMessage", "NextRequest", "NextApiRequest", "FastifyRequest", "ExpressRequest", "HttpRequest", "KoaContext"}
+ROUTER = re.compile(r"(?i)^(?:\w*(?:app|router|routes?|server|fastify))$")
+ROUTE_VERBS = {"get", "post", "put", "patch", "delete", "all", "use"}
+REPLY_STEPS = {"status", "type", "set", "header", "code", "contentType", "cookie", "clearCookie", "append", "vary", "setHeader", "headers"}
+FILE_LIBS = ("fs", "fs/promises", "fs-extra", "graceful-fs")
+FILE_CALL = re.compile(r"^(?:readFile|writeFile|appendFile|open|unlink|rm|rmdir|mkdir|readdir|createReadStream|createWriteStream|access|stat|rename|copyFile|cp|"
+                       r"truncate|symlink|link|chmod|outputFile|remove|emptyDir|ensureDir|ensureFile|copy|move|readJson|readJSON|writeJson|writeJSON|outputJson)(?:Sync)?$")
+HTTP_LIBS = {"axios", "got", "needle", "superagent", "request", "request-promise", "request-promise-native", "node-fetch", "cross-fetch", "undici", "ky", "phin", "bent",
+             "isomorphic-fetch", "make-fetch-happen", "http", "https", "follow-redirects"}
+HTTP_CALL = {"", "default", "get", "post", "put", "delete", "head", "patch", "request", "fetch", "stream", "getBuffer", "http.get", "https.get"}
 REQ_PARTS = {"query", "body", "params", "headers", "cookies", "param", "payload", "nextUrl", "rawBody"}
 LOCATION = re.compile(r"^(?:(?:window|document|self|top)\.)?location\.(?:hash|search|href|pathname)\b|^document\.(?:URL|documentURI|referrer)\b|^window\.name$")
 NEST = {"Query", "Param", "Body", "Headers", "Req", "Request", "Cookies", "UploadedFile"}
@@ -163,9 +174,9 @@ CLEAN_FOR = {
     "ssrf": re.compile(r"^(?:encodeURIComponent)$"),
     "sqli": re.compile(r"(?i)^(?:escape|escapeId|escapeLiteral|escapeIdentifier|quote\w*)$"),
     "cmdi": re.compile(r"(?i)^(?:shellescape|shell_escape|quote|escapeShellArg)$"),
-    "pathtraver": re.compile(r"(?i)^(?:basename|sanitize\w*|sanitizeFilename|parse)$"),
+    "pathtraver": re.compile(r"(?i)^(?:basename|sanitize\w*|sanitizeFilename)$"),
 }
-PROPAGATE = re.compile(r"^(?:String|Array|Object|decodeURI|decodeURIComponent|unescape|atob|btoa|format|join|resolve|normalize|concat|from|assign|values|entries|"
+PROPAGATE = re.compile(r"^(?:String|Array|Object|fromEntries|decodeURI|decodeURIComponent|unescape|atob|btoa|format|join|resolve|normalize|concat|from|assign|values|entries|"
                        r"stringify|parse|merge|template|raw|await|Promise|resolve|render|renderString|renderToString|VMScript)$")
 KEYWORDS = {"if", "for", "while", "switch", "catch", "with", "function", "return", "typeof", "new", "await", "yield", "void", "delete", "in", "of",
             "instanceof", "else", "do", "try", "finally", "throw", "const", "let", "var", "class", "extends", "super", "import", "export",
@@ -181,6 +192,7 @@ ASIDE = re.compile(r"(?i)(?:^|/)(?:__tests__|__mocks__|tests?|spec|e2e|fixtures|
 # the page's own address: going there again is not a redirect somebody else chooses
 OWN_ADDRESS = re.compile(r"^(?:(?:window|document|self|top) \. )?location (?:\. href )?(?:$|\. (?:replace \( /|split \( '[#?]' \) \[ 0 \]))"
                          r"|^(?:(?:window|document|self|top) \. )?location \. href$")
+OWN_PART = re.compile(r"^(?:(?:window|document|self|top) \. )?location \. (?:pathname|origin|protocol)\b")      # an address that begins with this page's own
 OWN_URL = r"new\s+URL\(\s*(?:(?:window|document|self|top)\.)?location(?:\.href)?\s*\)"
 MESSAGES = re.compile(r"(?i)socket|^wss?$|^io$")
 PROCESS_HANDLE = re.compile(r"(?i)^(?:p|cp|ps|proc|process|subprocess|child|kid|spawned|forked|worker|task|runner|server|daemon)\d*$|(?:child|proc|process|worker|spawn|fork|daemon|server)\w*$")
@@ -260,6 +272,7 @@ class Spent(Exception):
 
 
 EACH = {"then", "forEach", "map", "flatMap", "filter", "find"}
+NOW = EACH | {"replace", "replaceAll", "each", "reduce", "some", "every", "sort"}       # these run the callback they are given before they return
 VERBS = {"GET", "POST", "PUT", "PATCH", "DELETE"}
 
 
@@ -273,11 +286,11 @@ class Name(str):
 
 
 class Val:
-    """level, and the sink kinds this value has already been made safe for"""
-    __slots__ = ("level", "safe")
+    """level, and the sink kinds this value has already been made safe for; req: it is the request object itself"""
+    __slots__ = ("level", "safe", "req")
 
-    def __init__(self, level=CLEAN, safe=frozenset()):
-        self.level, self.safe = level, safe
+    def __init__(self, level=CLEAN, safe=frozenset(), req=False):
+        self.level, self.safe, self.req = level, safe, req
 
     def __or__(self, other):
         if not other.level:
@@ -291,13 +304,16 @@ class Val:
 
 
 NONE = Val()
+REQUEST = Val(req=True)
+SHOWN = Val(PARAM, frozenset(("cmdi", "codeinj", "sqli", "redirect", "ssrf", "pathtraver")))      # text the page already shows: plain text, until it is put back in as markup
 
 
 class Func:
-    __slots__ = ("name", "params", "start", "end", "decor", "ret")
+    __slots__ = ("name", "params", "start", "end", "decor", "ret", "reads")
 
     def __init__(self, name, params, start, end, decor):
         self.name, self.params, self.start, self.end, self.decor = name, params, start, end, decor
+        self.reads = None               # does its own code read the address bar?
 
 
 HEIRS = {}                              # project folder -> {name: [(file, class that extends or implements it)]}
@@ -644,6 +660,8 @@ class Flow:
         self.imports = set(re.findall(r"""(?:require\(\s*|from\s+|import\s+)['"]([@\w./:-]+)['"]""", text))
         self.funcs, self.by_start = {}, {}
         self.fed = set()                # starts of callbacks whose arguments arrive from outside
+        self.held = []                  # (token, names, name, value before, value inside) of checks that hold up to that token
+        self.routes = set()             # starts of the callbacks given to app.get('/path', ...)
         self.shell_modules, self.shell_funcs = {"cp", "child_process", "shell", "shelljs", "sh"}, set()
         self.find_shell_names()
         self.find_functions()
@@ -722,9 +740,13 @@ class Flow:
     def fed_by(self, start, env):
         """value handed to the callback whose parameters begin at start: x.then(cb), list.forEach(cb)"""
         k = self.heads.get(start, 0) - 1
-        if self.v(k) == "async":
+        while self.v(k) in ("async", "function"):
             k -= 1
-        if self.v(k) != "(" or self.v(k - 1) not in EACH or self.v(k - 2) not in (".", "?."):
+        if self.v(k) == "," and self.t[k - 1].k == "re" and self.v(k - 2) == "(" and self.v(k - 3) in ("replace", "replaceAll"):
+            k -= 2
+        elif self.v(k) != "(" or self.v(k - 1) not in EACH:
+            return NONE
+        if self.v(k - 2) not in (".", "?."):
             return NONE
         dot = j = k - 2
         while j > 0 and dot - j < 200:
@@ -1135,11 +1157,35 @@ class Flow:
             event, method, target = event[1:-1], self.v(k - 3), self.v(k - 5) or ""
             if (method == "on" and (event == "entry" or MESSAGES.search(target))) or (method == "addEventListener" and event == "message"):
                 self.fed.add(start)
+        if params and self.routed(k):
+            self.routes.add(start)
         f = Func(name, params, start, end, set(decor))
         self.by_start[start] = f
         self.heads[start], self.starts[head] = head, start
         if name:
             self.funcs.setdefault(name, f)
+
+    def routed(self, k):
+        """is the function whose parameters follow token k the handler in app.get('/path', [middleware,] handler)?"""
+        if self.v(k) != ",":
+            return False
+        for _ in range(12):                                 # back over the arguments before it
+            k -= 1
+            if self.v(k) in (")", "]", "}") and k in self.m:
+                k = self.m[k]
+            elif self.v(k) == "(":
+                break
+        else:
+            return False
+        path = self.v(k + 1) or ""
+        return self.t[k + 1].k == "str" and path[1:2] in ("/", "*") and self.v(k - 1) in ROUTE_VERBS and self.v(k - 2) == "." and bool(ROUTER.match(self.v(k - 3) or ""))
+
+    def reads_address(self, f):
+        """a function that takes nothing from its caller but reads the page's address itself"""
+        if f.reads is None:
+            f.reads = f.end - f.start < 600 and self.t is not None and any(
+                t.k == "id" and t.v in ("location", "documentURI", "referrer", "URL") for t in self.main[0][f.start:f.end])
+        return f.reads
 
     # ------------------------------------------------ values
 
@@ -1159,10 +1205,19 @@ class Flow:
         if head in ("this", "window") and len(names) > 1 and ".".join(names[:2]) in env:
             return env[".".join(names[:2])]
         if LOCATION.search(".".join(names)):
+            # "own": the page's whole address. Going there again is no redirect; a part cut out of it may be
+            return Val(REMOTE, frozenset(("own",)) if names[-1] in ("href", "URL", "documentURI") else frozenset())
+        if "$route" in names[:2] and names[-1] != "$route" and names[names.index("$route") + 1] in ("query", "params", "hash", "fullPath"):
+            return Val(REMOTE)                                                # vue: this.$route.query
+        if len(names) > 1 and env.get("\0route:" + head) and names[1] in ("query", "params", "hash", "asPath"):
             return Val(REMOTE)
         if len(names) > 1 and env.get("\0req:" + head):
-            if names[1] == "request" and len(names) > 2 and names[2] in REQ_PARTS:   # koa: ctx.request.body
+            if names[1] in ("request", "req") and len(names) > 2 and names[2] in REQ_PARTS | {"header"}:   # koa: ctx.request.body, hono: c.req.query()
                 return Val(REMOTE)
+            if names[1] in ("file", "files") and names[-1] in ("originalname", "originalFilename", "name") and len(names) > 2:
+                return Val(REMOTE)
+            if names[1] == "path":
+                return Val(REMOTE, frozenset(("redirect", "ssrf", "xss")))
             if names[1] in REQ_PARTS:
                 if len(names) > 2 and names[1] == "headers" and names[2] in ("host",):
                     return Val(PARAM)
@@ -1307,7 +1362,7 @@ class Flow:
             if self.v(j) == "(" and j in self.m:
                 close = self.m[j]
                 parts = self.split(j + 1, close)
-                args = [NONE if x in self.by_start else self.value(x, y, env) for x, y in parts]
+                args = [NONE if x in self.by_start else self.given(x, y, env) for x, y in parts]
                 if names == ["Promise"] and self.v(i - 1) == "new" and parts:
                     args[0] = self.resolved(parts[0][0], parts[0][1], env)      # new Promise(resolve => resolve(x))
                 got = self.picked_at(names, j)
@@ -1317,6 +1372,15 @@ class Flow:
                     kept = self.t[j + 1].v[3:].split("]")[0]                # everything but these characters is removed
                     if not re.search(r"""[<>"'`;&|$\\ /]""", kept.replace("\\w", "").replace("\\-", "-").replace("\\.", ".").replace("\\s", " ")):
                         val = Val(val.level, val.safe | frozenset(CLEAN_FOR))
+                if val.level and len(names) == 2 and names[0] == "path" and names[1] in ("join", "resolve", "normalize") and self.v(j + 1) in ("'/'", '"/"') and (
+                        self.v(j + 2) == ("+" if names[1] == "normalize" else ",")):
+                    val = Val(val.level, val.safe | {"pathtraver"})          # path.join('/', x): no .. is left to climb with
+                if names[-1] == "replace" and val.level and self.t[j + 1].k == "re" and self.t[j + 1].v.startswith("/^") and self.t[j + 1].v.count("\\.\\.") and (
+                        re.search(r"normalize|resolve|join", " ".join(names)) or "\\/" in self.t[j + 1].v and env.get("\0norm:" + names[0])):
+                    val = Val(val.level, val.safe | {"pathtraver"})          # path.normalize(x).replace(/^(\.\.[\/\\])+/, '')
+                if "own" in val.safe and not (names[-1] in ("toString", "String", "trim", "URL", "decodeURI") or names[-1] in ("replace", "replaceAll")
+                                              and not re.match(r"/(?:\^|\(*\.[*+])", self.t[j + 1].v)):
+                    val = Val(val.level, val.safe - {"own"})
                 j = close + 1
             elif self.v(j) == "[" and self.picked_at(names, j):
                 picked, opened = self.picked_at(names, j)
@@ -1336,7 +1400,15 @@ class Flow:
                 continue
             else:
                 break
+        if not val.level and ("dataset" in names[1:-1] or names[-1] == "value" and {"getElementById", "querySelector"} & set(names)):
+            val = SHOWN
         return val, j
+
+    def given(self, x, y, env):
+        """the value of one argument; the request object handed on as a whole is marked as that"""
+        if y == x + 1 and self.t[x].k == "id" and env.get("\0req:" + self.t[x].v):
+            return REQUEST
+        return self.value(x, y, env)
 
     def picked_at(self, names, j):
         """(functions, index of the call's bracket) for  H[key](  H.key(  and  f( after f = H[key]"""
@@ -1379,8 +1451,15 @@ class Flow:
                 return Val(out.level, out.safe | {kind}) if out.level else NONE
         if last in CLEAN_ANY:
             return NONE
+        if names == ["path", "parse"]:
+            return Val(joined.level, joined.safe | {"pathtraver"}) if joined.level else NONE
+        if not receiver.level and (last == "getAttribute" or (names[0][:1] in ("$", "(") or names[0] == "jQuery") and (
+                last in ("attr", "data", "prop") and len(args) == 1 or last in ("val", "text") and not args)):
+            return SHOWN
+        if len(names) == 2 and last == "exec" and joined.level and names[0] not in self.shell_modules:
+            return joined                                   # regex.exec(input): the parts it found
         kinds = frozenset(k for k, rx in CLEAN_FOR.items() if rx.match(last))
-        if last == "get" and len(names) > 1:
+        if last in ("get", "getAll") and len(names) > 1:
             base = ".".join(names[:-1])
             if base.endswith("searchParams") or env.get("\0usp:" + base):
                 return Val(REMOTE)
@@ -1450,7 +1529,7 @@ class Flow:
 
     def run_imported(self, far, args):
         other, f = far
-        if self.linked.depth >= MAX_LINK_DEPTH or not any(a.level == REMOTE for a in args):
+        if self.linked.depth >= MAX_LINK_DEPTH or not (any(a.level == REMOTE or a.req for a in args) or other.reads_address(f)):
             return NONE
         kept = other.hits, other.memo, other.depth
         other.hits, other.memo, other.depth = {}, {}, 0
@@ -1466,16 +1545,22 @@ class Flow:
 
     def run(self, f, args, env):
         """follow a function of this file with these argument values; returns what it returns"""
-        key = (f.start, tuple((a.level, a.safe) for a in args))
+        key = (f.start, tuple((a.level, a.safe, a.req) for a in args))
         if key in self.memo:
             return self.memo[key]
         self.memo[key] = NONE
-        if self.depth >= 3 or not any(a.level for a in args):
+        if self.depth >= 3 or not (any(a.level or a.req for a in args) or self.reads_address(f)):
             return NONE
         inside = {k: v for k, v in env.items() if k.startswith("\0req:")}
         for n, (names, _, _) in enumerate(f.params):
             for name in names:
                 inside[name] = args[n] if n < len(args) else NONE
+                inside.pop("\0req:" + name, None)
+                if inside[name].req:
+                    if f.params[n][2]:                      # function ({ query }) called with the request
+                        inside[name] = Val(REMOTE) if name.key in REQ_PARTS else NONE
+                    else:
+                        inside["\0req:" + name] = True
         here = (self.t, self.n, self.m, self.by_start)          # a call inside ${...} reads the file's tokens again
         self.t, self.n, self.m, self.by_start = self.main
         self.depth += 1
@@ -1501,6 +1586,8 @@ class Flow:
                         inside[name], inside["\0req:" + name] = NONE, True
                     else:
                         inside[name] = NONE if decor & {"ParseIntPipe", "ParseBoolPipe", "ParseUUIDPipe"} else Val(REMOTE)
+                elif not destructured and k == 0 and (f.start in self.routes or (self.typed(name, f.start) or ("", "", ""))[2] in REQ_TYPES):
+                    inside[name], inside["\0req:" + name] = NONE, True
                 elif not destructured and name in REQ_NAMES and (k == 0 or name == "ctx"):
                     inside[name], inside["\0req:" + name] = NONE, True
                 elif not destructured and k == 0 and len(f.params) > 1 and names[1] in ("res", "response", "reply"):
@@ -1520,7 +1607,7 @@ class Flow:
 
     def hit(self, rule, detail, val, line):
         level = val.to({"injection": "cmdi", "codeinj": "codeinj", "nosqli": "sqli", "code": "codeinj"}.get(rule, rule)) if isinstance(val, Val) else val
-        if not level:
+        if not level or rule == "redirect" and isinstance(val, Val) and "own" in val.safe:
             return
         if level == PARAM:
             detail += "?"
@@ -1530,12 +1617,27 @@ class Flow:
 
     def body(self, a, b, env, func=None):
         """read statements of [a, b) in order; returns the value returned"""
+        outer, self.held = self.held, []        # the checks around this code end elsewhere in the file
+        try:
+            return self.statements(a, b, env, func)
+        finally:
+            self.release(b)
+            self.held = outer
+
+    def release(self, i):
+        while self.held and self.held[-1][0] <= i:
+            _, names, name, before, inside = self.held.pop()
+            if names.get(name) is inside:
+                names[name] = before
+
+    def statements(self, a, b, env, func):
         returned, i = NONE, a
         expr_body = func is not None and self.v(a - 1) == "=>"
         if expr_body:
             returned = self.value(a, b, env)
         while i < b:
             self.spend()
+            self.release(i)
             t = self.t[i]
             f = self.by_start.get(i)
             if f is not None and f is not func:
@@ -1543,11 +1645,16 @@ class Flow:
                     self.walked.add(f.start)
                     if len(self.walked) < 3000:
                         inside = self.open(f, env)
-                        given = self.fed_by(f.start, env)
-                        if given.level and f.params:
-                            for name in f.params[0][0]:
-                                inside[name] = given
+                        self.feed(f, inside, env)
                         self.gave[f.start] = self.body(f.start, f.end, inside, f)
+                        self.bring_out(f, inside, env)
+                elif self.depth and self.called_now(f):
+                    inside = dict(env)
+                    for names, _, _ in f.params:
+                        inside.update((name, NONE) for name in names)
+                    self.feed(f, inside, env)
+                    self.gave[f.start] = self.body(f.start, f.end, inside, f)
+                    self.bring_out(f, inside, env)
                 i = max(i + 1, f.end)
                 continue
             if t.k == "tpl":
@@ -1582,6 +1689,33 @@ class Flow:
                     self.sinks(["()"] + names, j, i, env)
             i += 1
         return returned
+
+    def called_now(self, f):
+        """list.forEach(cb), text.replace(re, cb): the callback runs here"""
+        k = self.heads.get(f.start, 0) - 1
+        while self.v(k) in ("async", "function"):
+            k -= 1
+        while k > 0 and self.v(k) not in ("(", ")", "}", ";"):       # replace(/x/, cb)
+            k -= 1
+        return self.v(k) == "(" and self.v(k - 1) in NOW and self.v(k - 2) in (".", "?.")
+
+    def feed(self, f, inside, env):
+        given = self.fed_by(f.start, env)
+        if given.level and f.params:
+            every = self.v(self.heads.get(f.start, 0) - 1) == "," or self.v(self.heads.get(f.start, 0) - 2) == ","
+            for names, _, _ in f.params if every else f.params[:1]:  # replace(re, (all, a, b) => ...): each part of the text
+                for name in names:
+                    inside[name] = given
+
+    def bring_out(self, f, inside, env):
+        """what a callback that runs at once stored in a variable of the code around it"""
+        if not self.called_now(f):
+            return
+        own = {n for names, _, _ in f.params for n in names}
+        own.update(self.v(k + 1) for k in range(f.start, f.end) if self.v(k) in ("const", "let", "var"))
+        for name, v in inside.items():
+            if name in env and isinstance(v, Val) and v.level and name not in own and isinstance(env[name], Val):
+                env[name] = env[name] | v
 
     def stops(self, c):
         """does the statement after this condition leave: return, throw, continue, next(), process.exit()?"""
@@ -1623,6 +1757,10 @@ class Flow:
                 out += [(env["\0rel:" + m.group(1)], ("pathtraver",)), (m.group(1), ("pathtraver",))]
         for rx in (r"(?:^|\|\| )%s \. (?:includes|indexOf) \( (?:'\.\.'|\"\.\.\")" % name, r"(?:^|\|\| )/(?:\\\.){2}/\w* \. test \( %s \)" % name):
             out += [(m.group(1), ("pathtraver",)) for m in re.finditer(rx, s)]
+        # a path of this site: starts with one slash and not with two
+        for m in re.finditer(r"(?:^|\|\| )! %s \. startsWith \( ['\"]/['\"] \)" % name, s):
+            if re.search(r"(?:^|\|\| )%s \. startsWith \( ['\"]//['\"] \)" % re.escape(m.group(1)), s):
+                out.append((m.group(1), ("redirect",)))
         # the host of an address is one of the known ones
         for rx in (r"(?:^|\|\| )! [\w$]+ \. (?:includes|has) \( %s \. (?:hostname|host|origin) \)" % name,
                    r"(?:^|\|\| )%s \. (?:hostname|host|origin) !==? ['\"A-Z]" % name):
@@ -1643,11 +1781,26 @@ class Flow:
             env[m.group(1)] = NONE
         for m in re.finditer(r"(?:\] \. (?:includes|indexOf)) \( ([A-Za-z_$][\w$]*) \)", s):
             env[m.group(1)] = NONE
+        for m in re.finditer(r"(?:^|&& )([A-Za-z_$][\w$]*) \. (?:startsWith \( ([^()]*)|indexOf \( [^()]* \) ===? 0)", s):    # if (full.startsWith(ROOT)) { ... }
+            v = env.get(m.group(1), NONE)
+            if v.level and env.get("\0norm:" + m.group(1)) and "||" not in s:
+                self.hold(c, env, m.group(1), Val(v.level, v.safe | {"pathtraver"}))
+        for m in re.finditer(r"(?:^|&& |\( )([A-Za-z_$][\w$]*) (?:\[ 0 \] ===? |\. charAt \( 0 \) ===? |\. startsWith \( )['\"]/['\"]", s):   # a path of this site
+            name = re.escape(m.group(1))
+            v = env.get(m.group(1), NONE)
+            if v.level and "||" not in s and re.search(r"(?<![\w$.] )(?<![\w$])(?:%s (?:\[ 1 \]|\. charAt \( 1 \)) !==? ['\"]/|! %s \. startsWith \( ['\"]//)" % (name, name), s):
+                self.hold(c, env, m.group(1), Val(v.level, v.safe | {"redirect"}))
         found = self.checked(s, env)
         if found and self.stops(c):
             for name, kinds in found:
                 v = env.get(name, NONE)
                 env[name] = Val(v.level, v.safe | frozenset(kinds)) if kinds and v.level else NONE
+
+    def hold(self, c, env, name, inside):
+        """a check that is true only in the statement or block after it"""
+        end = self.m[c + 1] if self.v(c + 1) == "{" and c + 1 in self.m else self.expr_end(c + 1, self.n)
+        self.held.append((end, env, name, env[name], inside))
+        env[name] = inside
 
     def pushed(self, names, j, env):
         """list.push(input) on a list that began empty: the list now holds input"""
@@ -1770,6 +1923,9 @@ class Flow:
                 made, j = self.dotted(head, end)
                 if made[-1] == "URLSearchParams" or (made[-1] == "URL" and val.level):
                     env["\0usp:" + name] = True
+                if made[-1] in ("useSearchParams", "useRoute", "useRouter") and self.v(j) == "(":
+                    env["\0usp:" + name] = made[-1] == "useSearchParams"
+                    env["\0route:" + name] = made[-1] != "useSearchParams"
                 if self.v(rhs) in ("new", "await") or self.v(j) == "(":
                     self.kind[name] = ".".join(made)
 
@@ -1847,7 +2003,7 @@ class Flow:
     def own_address(self, a, b):
         """the page's own address, or one made from it with only the query, the path or the fragment changed"""
         text = " ".join(x.v for x in self.t[a:b])
-        if OWN_ADDRESS.match(text):
+        if OWN_ADDRESS.match(text) or OWN_PART.match(text):
             return True
         m = re.match(r"([A-Za-z_$][\w$]*)(?: \. (?:href|toString \( \)))?$", text)
         if not m:
@@ -1879,6 +2035,9 @@ class Flow:
                 val = self.value(a, b, env)
             if not (self.t[a].k in ("str", "tpl") and re.match(r"['\"]?(?:https?://[^/\x00'\"]+)?/(?!/)|[?#]", self.t[a].v.strip("'\""))) and not self.own_address(a, b):
                 self.hit("redirect", "location", val, line)
+        elif re.fullmatch(r"\w+\.(?:response\.)?body", target) and env.get("\0req:" + self.v(k)) and self.has("koa") and self.v(a) not in ("{", "["):
+            if self.HTMLISH.search(self.built(a, b)) and not re.search(r"text/plain", self.text):
+                self.hit("xss", "response", val, line)
         elif target.endswith(".escape") and re.search(r"(?i)mustache|handlebars|template|_", target):
             src = " ".join(x.v for x in self.t[a:b])
             if re.match(r"(?:function )?\( ?(\w+)[^)]*\) (?:=> )?(?:\{ return \1 ;? ?\}|\1)$", src):
@@ -1945,6 +2104,12 @@ class Flow:
         if not args or (self.v(self.m[j] + 1) == "{" and not self.t[self.m[j] + 1].nl) or self.v(start - 1) in ("function", "*"):
             return
         x, y = args[0]
+        if head == "()" and last in ("send", "end", "write", "redirect", "sendFile", "download"):
+            steps = self.reply_steps(start)
+            if steps:                                       # res.status(404).send(...)
+                head, names = steps[0], [steps[0], last]
+                if re.search(r"text/plain|json", " ".join(steps[1:])):
+                    return
         first = NONE if x in self.by_start else self.value(x, y, env)
         fixed = all(t.k in ("str", "num") or t.v == "+" for t in self.t[x:y])
         base = names[-2] if len(names) > 1 else ""
@@ -2007,6 +2172,8 @@ class Flow:
                 self.hit("injection", "shell", arg(1) | self.outside(second[0], second[1], env), line)
             elif first.level == REMOTE:          # running the program a wrapper was given is ordinary code
                 self.hit("injection", "shell", first, line)
+            elif second and re.search(r"\bshell : (?:true|['\"])", self.options(*args[-1])) and arg(1).level == REMOTE:
+                self.hit("injection", "shell", arg(1), line)
 
         # ---- database
         if last in ("query", "execute", "raw", "$queryRawUnsafe", "$executeRawUnsafe", "unsafe") and len(names) > 1 and (
@@ -2014,6 +2181,11 @@ class Flow:
             sql = self.SQLISH.search(self.built(x, y))
             if sql or first.level == REMOTE:
                 self.hit("sqli", "query", first | self.outside(x, y, env), line)
+        elif len(names) > 1 and first.level == REMOTE and (
+                last in ("query", "execute", "raw", "all", "get", "run", "each", "exec", "prepare", "any", "one", "none", "many", "oneOrNone", "manyOrNone", "literal")
+                and self.SQLISH.search(self.built(x, y))                       # a whole statement, whatever the handle is called
+                or last in ("whereRaw", "orWhereRaw", "havingRaw", "orderByRaw", "groupByRaw", "joinRaw", "fromRaw") or last == "literal" and re.search(r"(?i)sequelize|^db$", base)):
+            self.hit("sqli", "query", first, line)
 
         # ---- responses, redirects, pages
         if last in ("send", "write", "end") and base in ("res", "response", "reply") or (head in ("res", "response", "reply") and last in ("send", "write", "end")):
@@ -2033,7 +2205,22 @@ class Flow:
             if not re.match(r"(?:/(?![/\\\x00])|https?://[^/\x00]+/|[?#])", self.built(*target).strip("'\"")):
                 self.hit("redirect", "redirect", self.value(target[0], target[1], env), line)
 
+        elif last in ("assign", "replace") and base == "location" and head in ("location", "window", "document", "self", "top"):
+            if not (self.t[x].k in ("str", "tpl") and re.match(r"['\"]?(?:https?://[^/\x00'\"]+)?/(?!/)|[?#]", self.t[x].v.strip("'\""))) and not self.own_address(x, y):
+                self.hit("redirect", "location", first if first.level == REMOTE else NONE, line)
+        elif last == "Response" and self.v(start - 1) == "new" and second and re.search(r"text/html", self.options(*second)):
+            self.hit("xss", "response", first if first.level == REMOTE else NONE, line)
+        elif last == "html" and len(names) == 2 and env.get("\0req:" + head):       # hono: c.html(...)
+            self.hit("xss", "response", first, line)
+
         # ---- outgoing requests
+        lib = self.library(names) if self.v(start - 1) != "new" else None
+        if lib and lib[0] in HTTP_LIBS and lib[1] in HTTP_CALL and first.level == REMOTE:
+            url = (x, y)
+            if self.v(x) == "{" and x in self.m:
+                url = next(((p + 2 if q > p + 1 else p, q) for p, q in self.split(x + 1, self.m[x]) if self.v(p) in ("url", "uri", "hostname", "host", "baseURL")), None)
+            if url and not re.match(r"(?:https?://[^/\x00]+/|/(?!/))", self.built(*url).strip("'\"")):
+                self.hit("ssrf", "request", self.value(url[0], url[1], env), line)
         if ((len(names) == 1 and last in ("fetch", "got", "axios", "needle", "request")) or (base in ("axios", "got", "needle", "superagent", "http", "https")
                 and last in ("get", "post", "put", "delete", "head", "patch", "request"))):
             url = (x, y)
@@ -2085,7 +2272,11 @@ class Flow:
             self.hit("xxe", "noent", first if first.level == REMOTE else PARAM, line)
 
         # ---- files
-        if (head in ("fs", "fsp", "fsPromises") or (len(names) == 1 and self.has("fs", "fs/promises", "node:fs", "node:fs/promises"))) and re.match(
+        if lib and lib[0] in FILE_LIBS and FILE_CALL.match(lib[1].split(".")[-1]):
+            self.hit("pathtraver", "file", first if first.level == REMOTE else NONE, line)
+            if len(args) > 1 and re.match(r"(?:rename|copy|cp|move|link|symlink)", lib[1].split(".")[-1]):
+                self.hit("pathtraver", "file", arg(1) if arg(1).level == REMOTE else NONE, line)
+        elif (head in ("fs", "fsp", "fsPromises") or (len(names) == 1 and self.has("fs", "fs/promises", "node:fs", "node:fs/promises"))) and re.match(
                 r"(?:readFile|writeFile|appendFile|open|unlink|rm|rmdir|mkdir|readdir|createReadStream|createWriteStream|access|stat)(?:Sync)?$", last):
             if first.level == REMOTE:          # a function opening the path it was given is ordinary code
                 self.hit("pathtraver", "file", first, line)
@@ -2099,6 +2290,12 @@ class Flow:
         # ---- DOM, jQuery, Angular, React
         if last == "insertAdjacentHTML" and len(args) > 1:
             self.hit("xss", "insertAdjacentHTML", arg(1), line)
+        elif base in ("bootbox", "Swal", "swal") and last in ("alert", "confirm", "dialog", "prompt", "fire"):
+            text = (x, y)                                   # these dialogs take their message as HTML
+            if self.v(x) == "{" and x in self.m:
+                text = next(((p + 2, q) for p, q in self.split(x + 1, self.m[x]) if self.v(p) in ("message", "html") and q > p + 2), None)
+            if text and (base == "bootbox" or self.v(x) == "{"):
+                self.hit("xss", "dialog", self.value(text[0], text[1], env), line)
         elif base == "document" and last in ("write", "writeln"):
             v = NONE
             for k in range(len(args)):
@@ -2136,14 +2333,25 @@ class Flow:
             f = self.funcs.get(last) if len(names) == 1 or (len(names) == 2 and head == "this") else None
             far = [] if f else self.reached(names, j - 1) if head != "()" else self.fars(names, j - 1) if len(names) == 2 else []
             if f or far:
-                given = [arg(k) for k in range(len(args))]
-                if any(v.level == REMOTE for v in given):
+                given = [NONE if p in self.by_start else self.given(p, q, env) for p, q in args]
+                if any(v.level == REMOTE or v.req for v in given):
                     for one in far or [(self, f)]:
                         self.run(one[1], given, env) if one[0] is self else self.run_imported(one, given)
         jq = self.v(start - 1) == "." and self.jquery_before(start) or head.startswith("$") and len(names) > 1
         if jq and last in ("html", "append", "prepend", "after", "before", "replaceWith", "appendTo", "insertBefore", "insertAfter", "wrap", "wrapAll", "wrapInner"):
             if not (x in self.by_start or (last.endswith(("To", "Before", "After")) and self.v(x) in ("$", "jQuery"))):
                 self.hit("xss", "jQuery", first, line)
+
+    def reply_steps(self, start):
+        """[res, the arguments of each step] for res.status(404).type('html').send( that ends at start, else None"""
+        k, said = start - 2, []
+        for _ in range(8):
+            if self.v(k) == ")" and k in self.m and self.v(self.m[k] - 1) in REPLY_STEPS and self.v(self.m[k] - 2) in (".", "?."):
+                said.append(" ".join(t.v for t in self.t[self.m[k]:k]))
+                k = self.m[k] - 3
+            else:
+                return [self.v(k)] + said if said and self.v(k) in ("res", "response", "reply", "ctx") else None
+        return None
 
     def command(self, value, x, y, line):
         """text handed to a shell. A command put together from fixed words and an argument of this code is reported
@@ -2227,8 +2435,19 @@ _m = importlib.machinery.SourceFileLoader("markup", os.path.join(os.path.dirname
 markup = importlib.util.module_from_spec(importlib.util.spec_from_loader("markup", _m))
 _m.exec_module(markup)
 
+def script_only(path, text):
+    """the <script> blocks of a .vue or .svelte file, each on its own lines; any other file as it is"""
+    if not path.endswith(PAGES):
+        return text
+    out, at = [], 0
+    for m in re.finditer(r"(?is)<script\b[^>]*>(.*?)(?:</script\s*>|\Z)", text):
+        out += [re.sub(r"[^\n]", " ", text[at:m.start(1)]), m.group(1)]
+        at = m.end(1)
+    return "".join(out + [re.sub(r"[^\n]", " ", text[at:])])
+
+
 def worth_reading(path, text):
-    if not path.endswith(EXTS) or len(text) > MAX_BYTES or not (JS_WORDS.search(text) or any(p in text for p in SPEC_PACKAGES)):
+    if not path.endswith(EXTS + PAGES) or len(text) > MAX_BYTES or not (JS_WORDS.search(text) or any(p in text for p in SPEC_PACKAGES)):
         return False
     # minified or generated: skipped. The middle line length decides, so one long comment or string added to a
     # hand-written file cannot make it look minified and drop its findings.
@@ -2262,7 +2481,10 @@ def check_file(path, text, linked=None):
     """yield (rule, detail, line)"""
     if not worth_reading(path, text):
         return
-    written = {n for _, n in markup.scan(text, path)}     # markup put together without escaping
+    if path.endswith(PAGES):
+        written, text = set(), script_only(path, text)    # the markup of these files has its own reader
+    else:
+        written = {n for _, n in markup.scan(text, path)} # markup put together without escaping
     try:
         flow = Flow(text, path, linked)
     except (Spent, RecursionError):

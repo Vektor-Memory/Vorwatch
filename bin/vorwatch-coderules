@@ -274,6 +274,10 @@ WEB = {"flask", "django", "fastapi", "starlette", "bottle", "pyramid", "sanic", 
 FASTAPI_SAFE = {"int", "float", "bool", "UUID", "UUID1", "UUID3", "UUID4", "UUID5", "UUID7", "date", "datetime", "Decimal", "Enum", "Literal"}   # a number, id or fixed choice: no text to inject
 FASTAPI_SERVICE = {"Request", "Response", "BackgroundTasks", "WebSocket", "Session", "Settings"}  # the framework or the app, not the client
 WEB_ONLY = {"args", "form", "values", "cookies", "GET", "POST", "COOKIES", "query_params"}      # no other "request" object has these
+QUERY_ONLY = {"query", "match_info", "rel_url", "forms", "params"}      # aiohttp and bottle: read only where one of them is imported
+TORNADO_INPUT = {"get_argument", "get_arguments", "get_query_argument", "get_query_arguments", "get_body_argument", "get_body_arguments", "get_cookie"}
+EVENT_PARTS = ("queryStringParameters", "multiValueQueryStringParameters", "pathParameters", "headers", "body", "rawQueryString")      # an AWS Lambda behind a web address
+HTTP_CLIENTS = re.compile(r"(?:requests\.(?:Session|session)|httpx\.(?:Async)?Client|aiohttp\.ClientSession)$")
 PATH_PROBES = ("exists", "is_file", "is_dir", "stat", "iterdir")
 
 
@@ -502,6 +506,8 @@ AT_CALL = {"pathtraver": "pathtraver-call-maybe"}
 
 
 class Flow:
+    bases = frozenset()      # base classes of the class being read
+
     def __init__(self, tree, path=""):
         self.hits, self.depth, self.following, self.path = set(), 0, 0, path
         self.imports, self.aliases, self.local = module_of(tree)
@@ -536,7 +542,9 @@ class Flow:
             if not self.following:
                 self.function(st, env)
         elif isinstance(st, ast.ClassDef):
+            outer, self.bases = self.bases, {dotted(b).rsplit(".", 1)[-1] for b in st.bases}
             self.block(st.body, dict(env))
+            self.bases = outer
         elif isinstance(st, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
             if st.value is None:
                 return env
@@ -554,6 +562,8 @@ class Flow:
                 value = value.items[0]
             if "<returns>" in env:
                 env["<returns>"].append(value)
+            elif st.value is not None and env.get("<page>") and value.raw() and not value.hs and not isinstance(value.items, dict):
+                self.hit("xss", "response", st)
             if st.value is not None and env.get("<route>") and "flask" in self.imports and value.dirty() and not value.hs and not isinstance(value.items, dict):
                 self.hit("xss", "response", st)
             return None
@@ -654,7 +664,11 @@ class Flow:
             env[arg.arg] = Val(tainted=bool(in_url) or sent, kind=kind)
             if kind is None and not (in_url or sent):
                 env[arg.arg] = self.declared(arg, defaults.get(arg.arg)) or env[arg.arg]
+        if len(positional) == 2 and positional[0].arg == "event" and positional[1].arg in ("context", "_context", "_", "ctx") and "handler" in node.name.lower():
+            env["event"] = Val(items={k: Val(tainted=True) for k in EVENT_PARTS})
         env["<route>"] = route
+        env["<page>"] = any(isinstance(d, ast.Call) and any(k.arg == "response_class" and dotted(k.value).endswith("HTMLResponse") for k in d.keywords)
+                            for d in node.decorator_list)
         env["<function>"] = node.name
         self.depth += 1
         self.block(node.body, env)
@@ -802,6 +816,14 @@ class Flow:
             return Val(kind="request" if node.id == "request" else None)
         if isinstance(node, ast.Attribute):
             value = self.ev(node.value, env)
+            if isinstance(node.value, ast.Name) and node.value.id == "self" and not value.kind:
+                if node.attr == "request" and self.bases and self.imports & WEB:
+                    return Val(kind="request")                      # a class-based view, a tornado handler
+                if node.attr in ("path", "headers", "rfile") and self.bases & {"BaseHTTPRequestHandler", "SimpleHTTPRequestHandler"}:
+                    return Val(tainted=True, prefix="/_" if node.attr == "path" else None)
+            if value.kind == "request" and (node.attr in QUERY_ONLY and self.imports & {"aiohttp", "bottle"} or
+                                            node.attr == "filename" and isinstance(node.value, (ast.Name, ast.Subscript)) and value.dirty()):
+                return Val(tainted=True)
             if value.kind == "request":
                 route = env.get("<route>")
                 fixed = FIXED_PATH and node.attr == "path" and route and not re.search(r"[<{]", route)
@@ -953,6 +975,12 @@ class Flow:
             return Val(prefix="/_")                             # Flask's: values are encoded into the path or the query
         if name in ("redirect", "flask.redirect", "quart.redirect", "django.shortcuts.redirect"):
             return Val(weak=any(v.weak for v in every))         # judged as a redirect above; its page escapes the address
+        if last in TORNADO_INPUT and "tornado" in self.imports and dotted(node.func) == "self." + last:
+            return Val(tainted=True)
+        if HTTP_CLIENTS.match(name):
+            return Val(kind="http")
+        if last == "dumps" and name.split(".")[0] in ("json", "simplejson", "ujson", "orjson"):
+            return mix(every, kind="json")
         low = last.lower()
         if last in CLEANERS or ("escape" in low and "unescape" not in low and ("filter" in low or "shell" in low or "dn" in low or name == "re.escape")):
             return Val(weak=any(v.weak for v in every))
@@ -969,6 +997,8 @@ class Flow:
             if last == "replace" and receiver.prefix == "/_" and len(args) > 1 and all(
                     isinstance(v.const, str) and re.match(r"/[^/\\]", v.const) for v in args[:2]):
                 return Val(tainted=True, prefix="/_")           # request.path.replace("/a/", "/b/"): still a path here
+            if last == "replace" and receiver.prefix == "/_" and len(args) > 1 and args[1].const is UNKNOWN and not args[1].dirty():
+                return Val(tainted=True, prefix="/_")           # a part of the path changed for a word the program holds
         if receiver.kind == "request":
             return Val(tainted=True, prefix="/_" if last == "get_full_path" else None)
         if last in ("reverse", "reverse_lazy") and name != "reversed" and "django" in self.imports and (args or kw) and not (
@@ -1061,11 +1091,33 @@ class Flow:
         full = self.aliases.get(top, top).split(".")[0]
         return full in HAND_ON or top not in self.aliases and top not in self.imports
 
+    def pages(self, node, name, last, first, kw):
+        """text sent to a browser as a page by a framework that does not escape it"""
+        full = lambda *names: any(name == n or name.endswith("." + n) for n in names)
+        media = next((v.const for k, v in kw.items() if k in ("mimetype", "content_type", "media_type")), None)
+        body = first
+        if full("HTMLResponse") and self.imports & {"fastapi", "starlette"}:
+            body = kw.get("content", first)
+        elif full("HttpResponse") and "django" in self.imports:
+            body = kw.get("content", first)
+            if media is not None and not TEXT_HTML.search(str(media)):
+                return
+        elif full("web.Response") and "aiohttp" in self.imports and str(media) == "text/html":
+            body = kw.get("text", kw.get("body", first))
+        elif name == "self.write" and "tornado" in self.imports and self.bases and not isinstance(first.items, dict):
+            pass
+        elif full("mark_safe") and "django" in self.imports:
+            pass
+        else:
+            return
+        if body.raw() and not body.hs and body.kind not in ("json", "buffer"):
+            self.hit("xss", last, node)
+
     def sinks(self, node, env, name, last, receiver, first, args, kw):
         second = args[1] if len(args) > 1 else Val()
         method = isinstance(node.func, ast.Attribute)
         flag = lambda key: kw.get(key, Val()).const
-        if name in ("eval", "exec", "os.system", "os.popen", "subprocess.getoutput", "subprocess.getstatusoutput") and first.dirty():
+        if name in ("eval", "exec", "os.system", "os.popen", "subprocess.getoutput", "subprocess.getstatusoutput", "asyncio.create_subprocess_shell") and first.dirty():
             self.hit("injection", name, node)
         elif name in ("subprocess.run", "subprocess.call", "subprocess.Popen", "subprocess.check_output", "subprocess.check_call"):
             command = args[0] if args else kw.get("args", Val())
@@ -1104,6 +1156,13 @@ class Flow:
         if re.match(r"(?:requests|httpx)\.(?:get|post|put|patch|delete|head)$|urllib\.request\.urlopen$", name) and first.dirty():
             if not (first.prefix and re.match(r"https?://[^/]+/", first.prefix)):
                 self.hit("ssrf", name, node)
+        if receiver.kind == "http" and last in ("get", "post", "put", "patch", "delete", "head", "request", "stream"):
+            url = second if last in ("request", "stream") else first
+            if url.raw() and not (url.prefix and re.match(r"https?://[^/]+/", url.prefix)):
+                self.hit("ssrf", name, node)
+        if receiver.kind == "request" and last == "save" and method and first.raw():         # an upload stored under a name the visitor sent
+            self.path_hit(first, "save", node)
+        self.pages(node, name, last, first, kw)
         if name in ("render_template_string", "flask.render_template_string") and first.dirty():
             self.hit("ssti", name, node)
         if re.match(r"(?:c?[Pp]ickle|_pickle|dill|marshal)\.loads?$|jsonpickle\.decode$|yaml\.unsafe_load(?:_all)?$", name) and first.dirty():
@@ -1144,7 +1203,7 @@ class Flow:
 
 
 # every Python rule needs request input, a route, or one of these words: other files are not walked
-PY_GATE = re.compile(r"request|@[\w.]+\.(?:route|get|post|put|patch|delete)\(|hashlib|random|set_cookie|verify|unverified|jwt|debug|AutoAddPolicy|mktemp|\btext\(\s*f[\"']")
+PY_GATE = re.compile(r"request|get_argument|HTTPRequestHandler|def \w*handler\w*\(\s*event\b|@[\w.]+\.(?:route|get|post|put|patch|delete)\(|hashlib|random|set_cookie|verify|unverified|jwt|debug|AutoAddPolicy|mktemp|\btext\(\s*f[\"']")
 
 
 def py_flows(text, path=""):

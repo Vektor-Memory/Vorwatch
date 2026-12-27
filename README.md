@@ -190,6 +190,8 @@ CrossVul Ruby fell from 7.3% when SQL text not traced to a request moved to the 
 
 The OpenSSF row is from earlier code. A rerun on 2026-12-26 (commit c16aa80) flagged 7.8% on the exact line (18.3% with `--extra-tier`), and 9.6% (24.3%) within 5 lines.
 
+A change on 2026-12-27 taught the JavaScript and Python followers many common request shapes. It moved the unseen sets very little: read one labelled file at a time, OpenSSF went from 16 to 18 of 221 CVEs on the exact line (40 to 42 with `--extra-tier`), and the CrossVul JavaScript row stayed the same.
+
 False alarms are common too. On CASTLE, 17 of 100 clean programs were flagged (22 with `--extra-tier`). Of the patched CrossVul files in PHP, Ruby and JavaScript, 6.8% to 13.6% still had a finding (31.1% to 34.9% with `--extra-tier`); these were not checked by hand.
 
 Before the last change, an AI model judged about 95% of the default code findings on projects the rules were not tuned on to be false. The weakest forms have since moved to the extra tier; this has not been judged again. Treat each one as a place to look, not as a confirmed hole.
