@@ -218,6 +218,13 @@ check("Rust: a line rule and the follower are one finding", len(got) == 1 and "m
 
 check("respondText is plain text", not more.scan_text("fun f(call: ApplicationCall) {\n    call.respondText(call.receiveText())\n}", "kotlin"))
 
+# patterns that once could be matched in too many ways
+start = time.process_time()
+KT.LANG.fixed_start("(string:" * 40 + "x", "")
+RS.LANG.guards[-3][0].search("matches!(a," + '""\t' * 40 + "x")
+SC.LANG.not_source.search("parameters(" + '"".withDefault(0)\t' * 40 + "x")
+check("no pattern runs away", time.process_time() - start < 2)
+
 # crafted text ends in time
 for label, mod in (("kotlin", KT), ("rust", RS), ("swift", SW), ("scala", SC)):
     for name, text in (("open brackets", "{" * 30000), ("open strings", "\"${" * 20000), ("open interpolation", "s\"\\(" * 20000), ("open calls", "f(" * 30000),
