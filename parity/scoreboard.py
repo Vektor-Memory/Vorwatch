@@ -527,7 +527,42 @@ def personal_data(b):
                        ("a.csv", "card security codes"), ("swipe.log", "card magnetic stripe data"), ("bank.csv", "US bank routing numbers")):
         need(any(name in line and what in line for line in out.splitlines()), "%s: %s not reported" % (name, what))
     need(not any(v in out for v in [one, two, "cvv=" + code] + routing), "a value was printed")
-    return "made-up repeated cards, security codes, stripe and routing data found, values hidden"
+    # national numbers: the last digits are worked out here, not by the tool under test
+    digits = lambda n: "9" + pick("0123456789", n - 1)
+    weigh = lambda d, weights: sum(int(c) * w for c, w in zip(d, weights))
+
+    def snils():
+        d = digits(9)
+        return "%s-%s-%s %02d" % (d[:3], d[3:6], d[6:], weigh(d, range(9, 0, -1)) % 101 % 100)
+
+    def my_number():
+        d = digits(11)
+        rest = weigh(d, (6, 5, 4, 3, 2, 7, 6, 5, 4, 3, 2)) % 11
+        return d + str(0 if rest < 2 else 11 - rest)
+
+    def ahv():
+        d = "756" + digits(9)
+        d += str(-weigh(d, (1, 3) * 6) % 10)
+        return "%s.%s.%s.%s" % (d[:3], d[3:7], d[7:11], d[11:])
+
+    made = {"snils": ("SNILS", snils), "my_number": ("My Number", my_number), "ahv": ("AHV", ahv)}
+    hidden = []
+    for word, (_, make) in made.items():
+        values = [make() for _ in range(6)]
+        hidden += values
+        wrong = [v[:-1] + str((int(v[-1]) + 1) % 10) for v in values]
+        b.put("ids/%s.csv" % word, word + "\n" + "\n".join(values) + "\n")
+        b.put("wrong/%s.csv" % word, word + "\n" + "\n".join(wrong) + "\n")
+    names = ["%s%s" % (pick("ABCDEFGH", 1), pick("abcdefgh", 9)) for _ in range(6)]
+    hidden += names
+    b.put("ids/patients.sql", "CREATE TABLE patients (id int, first_name text, diagnosis text);\nINSERT INTO patients VALUES " +
+          ", ".join("(%d, '%s', 'asthma')" % (i, n) for i, n in enumerate(names)) + ";\n")
+    out = b.vw("data", b.path("ids"), ok=(1,))[1]
+    for name, what in [(w + ".csv", kind) for w, (kind, _) in made.items()] + [("patients.sql", "names of people"), ("patients.sql", "health data")]:
+        need(any(name in line and what in line for line in out.splitlines()), "%s: %s not reported" % (name, what))
+    need(not any(v in out for v in hidden), "a value was printed")
+    b.vw("data", b.path("wrong"), ok=(0,))
+    return "made-up cards, stripe, routing and national numbers, names and health data in a dump found, wrong check digits quiet, values hidden"
 
 
 # ---------------------------------------------------------------- planted and clean inputs through the real commands
@@ -816,7 +851,7 @@ ROWS = [
     ("G17", "CI and git posture", G, "", T("trivy_pains"), workflow_files),
     ("G18", "Checksum and signature checks", G, "", T("medium"), None),
     ("G19", "Attack paths", P, "root view and Docker containers not yet proven", T("depth"), None),
-    ("G20", "Personal data exposure", B, "more data types", T("dataclass"), personal_data),
+    ("G20", "Personal data exposure", G, "nothing; names, addresses and health words inside running text are not read, only in named columns, keys and dumps; the number types added in 0.17.0 are proven on made-up data only", T("dataclass"), personal_data),
     ("G21", "Passive web checks", B, "checks beyond loopback sites", T("web_real"), None),
     ("G22", "Merge gate, new findings only", G, "", T("policy"), merge_gate),
     ("G23", "SARIF and GitLab reports", G, "", T("devflow"), report_formats),

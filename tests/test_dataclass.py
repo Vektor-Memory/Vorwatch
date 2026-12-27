@@ -1,5 +1,5 @@
 """Made-up data only, generated at run time. python -I test_dataclass.py"""
-import gzip, os, random, sqlite3, subprocess, sys, tempfile, time
+import gzip, hashlib, os, random, re, sqlite3, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOOL = os.path.join(HERE, "..", "bin", "vorwatch-dataclass")
@@ -223,3 +223,152 @@ code, out = run(again)
 rows = [r for r in out.splitlines() if r.startswith("FIND") and "payment card" in r]
 assert len(rows) == len(CARDS) and one not in out and grouped not in out, out
 print("dataclass more types: ok")
+
+
+def run_text(text, hidden=(), ext="csv"):
+    """the FIND lines for one file holding this text; none of the hidden values may be in the output"""
+    folder = tempfile.mkdtemp(prefix="vw-text-")
+    with open(os.path.join(folder, "t." + ext), "w", encoding="utf-8") as f:
+        f.write(text)
+    out = run(folder)[1]
+    assert not any(v in out for v in hidden), "a value was printed"
+    return "\n".join(r for r in out.splitlines() if r.startswith("FIND"))
+
+
+def base58(payload):
+    raw = payload + hashlib.sha256(hashlib.sha256(payload).digest()).digest()[:4]
+    n, out = int.from_bytes(raw, "big"), ""
+    while n:
+        n, r = divmod(n, 58)
+        out = dc.BASE58[r] + out
+    return "1" * (len(raw) - len(raw.lstrip(b"\x00"))) + out
+
+
+# third batch. First the check rules themselves, against the example numbers the issuers' own pages and reference works print
+PRINTED = (
+    (dc.pps, "1234567T", "1234567FA"), (dc.portuguese, "123456789"), (dc.romanian, "1630615123457"), (dc.bulgarian, "7523169263", "7501010010"),
+    (dc.czech, "710319/2745"), (dc.oib, "33392005961"), (dc.baltic, "37605030299"), (dc.swiss, "756.9217.0769.85"), (dc.austrian, "1237 010180"),
+    (dc.snils, "112-233-445 95"), (dc.ukrainian, "1759013776"), (dc.korean, "971013-9019902"), (dc.japanese, "1234 5678 9018"),
+    (dc.taiwanese, "A123456789"), (dc.hkid, "A123456(3)", "G123456(A)"), (dc.israeli, "039337423"), (dc.south_african, "7503305044089", "8001015009087"),
+    (dc.cuil, "20-05536168-2"), (dc.ird, "49-091-850", "35901981", "49098576", "136410132"), (dc.dea, "F91234563"),
+    (dc.vin, "1M8GDM9AXKP042788", "1HGCM82633A004352"), (dc.imei, "490154203237518", "356938035643809"),
+    (dc.wallet, "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", "3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy", "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"),
+)
+for ok, *samples in PRINTED:
+    for v in samples:
+        assert ok(v), (ok.__name__, v)
+        at = max(i for i, c in enumerate(v) if c.isdigit())
+        assert ok is dc.wallet or not ok(v[:at] + str((int(v[at]) + 1) % 10) + v[at + 1:]), (ok.__name__, "changed digit accepted")
+assert not dc.wallet("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNb") and not dc.wallet("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t5")
+assert not dc.ird("136410133") and not dc.ird("9125568")
+
+UP = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+MB = "ACDEFGHJKMNPQRTUVWXY"
+born = lambda: "%02d%02d%02d" % (R.randrange(60, 99), R.randrange(1, 13), R.randrange(1, 29))            # year month day
+day_first = lambda: "%02d%02d%02d" % (R.randrange(1, 29), R.randrange(1, 13), R.randrange(60, 99))
+# kind: the word, a maker of candidates (only those the tool's rule accepts are kept), the same with a wrong check
+THIRD = {
+    "UK National Insurance numbers": ("national_insurance", lambda: "JK" + digits(6) + pick("ABCD")),
+    "UK driving licence numbers": ("driving_licence", lambda: letters(4) + "9" + digits(1) + "05" + "14" + digits(1) + letters(2) + digits(1) + letters(2)),
+    "US Medicare beneficiary numbers": ("mbi", lambda: "3" + pick(MB) + pick(MB) + digits(1) + pick(MB) + pick(MB) + digits(1) + pick(MB) + pick(MB) + digits(2)),
+    "US DEA prescriber numbers": ("dea_number", lambda: "B" + pick(UP) + digits(7)),
+    "Irish PPS numbers": ("pps", lambda: digits(7) + pick("ABCDEFGHIJKLMNOPQRSTUVW")),
+    "Portuguese tax numbers": ("contribuinte", lambda: "2" + digits(8)),
+    "AMKA": ("amka", lambda: day_first() + digits(5)),
+    "CNP": ("cnp", lambda: "1" + born() + digits(6)),
+    "EGN": ("egn", lambda: born() + digits(4)),
+    "Czech and Slovak": ("rodne_cislo", lambda: born() + "/" + digits(4)),
+    "CPR": ("cpr", lambda: day_first() + "-" + digits(4)),
+    "OIB": ("oib", lambda: digits(11)),
+    "Estonian and Lithuanian": ("isikukood", lambda: "3" + born() + digits(4)),
+    "Austrian": ("svnr", lambda: "3" + digits(3) + day_first()),
+    "SNILS": ("snils", lambda: "%s-%s-%s %s" % (digits(3), digits(3), digits(3), digits(2))),
+    "Ukrainian": ("rnokpp", lambda: "3" + digits(9)),
+    "South Korean": ("rrn", lambda: born() + "-1" + digits(6)),
+    "Japanese My Number": ("my_number", lambda: digits(12)),
+    "Thai": ("thai_id", lambda: "3" + digits(12)),
+    "Taiwanese": ("taiwan_id", lambda: pick(UP) + "2" + digits(8)),
+    "Hong Kong": ("hkid", lambda: pick(UP) + digits(6) + "(" + digits(1) + ")"),
+    "MyKad": ("mykad", lambda: born() + "-14-" + digits(4)),
+    "Israeli": ("israeli_id", lambda: digits(9)),
+    "South African": ("id_number", lambda: born() + digits(4) + "08" + digits(1)),
+    "CUIL": ("cuil", lambda: "20-" + digits(8) + "-" + digits(1)),
+    "IRD": ("ird_number", lambda: "1" + pick("01234") + digits(7)),
+    "Indian tax numbers (PAN)": ("pan", lambda: letters(3) + "P" + letters(1) + digits(4) + letters(1)),
+    "vehicle identification": ("vin", lambda: "1HG" + digits(5) + pick(D + "X") + "K" + pick("ABCDEFGH") + digits(6)),
+    "IMEI": ("imei", lambda: "35" + digits(13)),
+    "AHV": ("ahv", lambda: "756.%s.%s.%s" % (digits(4), digits(4), digits(2))),
+}
+NO_CHECK_DIGIT = {"UK National Insurance numbers", "US Medicare beneficiary numbers", "Indian tax numbers (PAN)"}
+table = {k: (rx, ok, w) for k, rx, ok, w in dc.NATIONAL}
+assert len(THIRD) == len(dc.MORE_IDS) + 1
+third, unworded, broken = (tempfile.mkdtemp(prefix="vw-third-") for _ in range(3))
+values = {}
+for part, (head, make) in THIRD.items():
+    kind, = [k for k in table if part in k]
+    rx, ok, word = table[kind]
+    good = values[kind] = built(make, lambda v: rx.fullmatch(v) and ok(v))
+    name = str(len(values)) + ".csv"
+    open(os.path.join(third, name), "w").write("ref," + head + "\n" + "".join("%d,%s\n" % (i, v) for i, v in enumerate(good)))
+    if word:
+        open(os.path.join(unworded, name), "w").write("ref,code\n" + "".join("%d,%s\n" % (i, v) for i, v in enumerate(good)))
+    if part not in NO_CHECK_DIGIT:
+        bad = built(make, lambda v: rx.fullmatch(v) and not ok(v)) if part not in ("CPR", "MyKad", "UK driving licence numbers") else []
+        open(os.path.join(broken, name), "w").write("ref," + head + "\n" + "".join("%d,%s\n" % (i, v) for i, v in enumerate(bad)))
+code, out = run(third)
+rows = [r.split("\t") for r in out.splitlines() if r.startswith("FIND")]
+for i, kind in enumerate(values, 1):
+    got_kinds = [r[4] for r in rows if os.path.basename(r[3]) == "%d.csv" % i]
+    assert got_kinds == ["file holds " + kind], (kind, got_kinds)
+    for shown in (out, run(third, "--json")[1] if i == 1 else ""):
+        assert not any(v in shown or re.sub(r"\W", "", v) in shown for v in sum(values.values(), [])), "a value was printed"
+for folder, why in ((unworded, "no word"), (broken, "wrong check digit")):
+    code, out = run(folder)
+    assert code == 0, (why, out)
+# one passing number is chance unless the word stands close to it
+lone = values["Israeli identity numbers"][0]
+assert "Israeli" in run_text("israeli id: %s\n" % lone)
+assert not run_text("israeli id card design\n" + "x\n" * 200 + "order %s\n" % lone)
+
+wallets = built(lambda: base58(b"\x00" + bytes(R.randrange(256) for _ in range(20))), dc.wallet)
+assert "wallet addresses" in run_text("".join("payout %s\n" % w for w in wallets), wallets)
+assert not run_text("".join("payout %s\n" % (w[:-1] + ("2" if w[-1] != "2" else "3")) for w in wallets))
+
+# columns and keys: the name says what they hold, the values must look the part
+FIRST, LAST = "Ada Brun Cleo Dara Egon Fia Gus Hedy".split(), "Moss Nyland O'Dell Prior Quist Rowe Salt Thorn".split()
+people = [(a, b, "19%d-0%d-1%d" % (60 + i, 1 + i, i), pick(["asthma", "diabetes"]), pick(["Hindu", "Quaker"]), "X" + digits(8), "DL" + digits(9), digits(10),
+           "%d Elm Street" % (10 + i), str(41000 + 7 * i), "81.%d.7.%d" % (20 + i, 30 + i), "51.%d" % (50012 + i)) for i, (a, b) in enumerate(zip(FIRST, LAST))]
+HEAD = "firstName,Last Name,date_of_birth,diagnosis,religion,passport_no,driving_licence_number,bank_account_number,home_address,salary,last_login_ip,latitude".split(",")
+WANT = {"names of people", "birth dates", "health data", "ethnicity, belief or orientation", "passport numbers", "driving licence numbers",
+        "bank account numbers", "postal addresses", "pay and income", "IP addresses", "exact locations"}
+assert WANT == {f[0] for f in dc.FIELDS}
+import json
+as_csv = "\n".join(";".join(r) for r in [HEAD] + people) + "\n"
+as_json = json.dumps([dict(zip(HEAD, r)) for r in people])
+cells = [c for r in people for c in r if len(c) > 5]
+for ext, text in (("csv", as_csv), ("json", as_json), ("jsonl", as_json.replace("}, ", "}\n"))):
+    out = run_text(text, cells, ext)
+    assert {r.split("\t")[4][11:] for r in out.splitlines()} == WANT, (ext, out)
+# each column without people beside it, and with values that are not what the name says
+for at, kind in ((2, "birth"), (3, "health"), (4, "belief"), (7, "bank"), (8, "postal"), (9, "pay"), (10, "IP"), (11, "exact")):
+    assert not run_text("id,%s\n" % HEAD[at] + "".join("%d,%s\n" % (i, r[at]) for i, r in enumerate(people))), kind
+assert run_text("ref,first_name\n" + "".join("%d,field_%d\n" % (i, i) for i in range(9))) == ""
+assert run_text(json.dumps({"form": {"first_name": "First name", "last_name": "Last name", "religion": "Religion", "passport_number": "Passport number"}}), (), "json") == ""
+assert run_text("race,lap\n" + "".join("Grand Prix %d,%d\n" % (i, i) for i in range(9))) == ""
+# the same rows in a database dump: columns named in the statement, by the table, or by COPY
+quoted = lambda r: "(" + ",".join("'" + c.replace("'", "''") + "'" for c in r) + ")"
+made_table = "CREATE TABLE `staff` (\n" + ",\n".join("  `%s` varchar(20) NOT NULL DEFAULT ''" % h for h in HEAD) + ",\n  PRIMARY KEY (`salary`)\n);\n"
+rows_sql = ",\n".join(map(quoted, people))
+for text in ("INSERT INTO [dbo].[staff] (%s) VALUES %s;\n" % (", ".join("[%s]" % h for h in HEAD), rows_sql),
+             made_table + "INSERT INTO `staff` VALUES " + rows_sql + ";\n",
+             "COPY public.staff (%s) FROM stdin;\n" % ", ".join('"%s"' % h for h in HEAD) + "\n".join("\t".join(r) for r in people) + "\n\\.\n"):
+    out = run_text(text, cells, "sql")
+    assert {r.split("\t")[4][11:] for r in out.splitlines()} == WANT, out
+assert not run_text(made_table + "INSERT INTO other VALUES " + rows_sql + ";\n", (), "sql"), "another table's columns were used"
+# crafted text must not hold up a scan
+for hostile in ("INSERT INTO t (first_name) VALUES (" + "'" * 300000, "CREATE TABLE t (" + "(" * 300000, made_table + "INSERT INTO staff VALUES (" + "a(" * 150000,
+                '"first_name"' * 30000, "INSERT INTO a (first_name" * 12000, "CREATE TABLE t (a " + " " * 300000):
+    begun = time.time()
+    dc.inspect(hostile, {})
+    assert time.time() - begun < 5, hostile[:40]
+print("dataclass third batch: ok")

@@ -24,7 +24,7 @@ green: shipped and tested. basic: works, but narrower. partial: not fully run fo
 | G17 | CI and git posture | green |  |
 | G18 | Checksum and signature checks | green |  |
 | G19 | Attack paths | partial | root view and Docker containers not yet proven |
-| G20 | Personal data exposure | basic | more data types |
+| G20 | Personal data exposure | green | nothing; names, addresses and health words inside running text are not read, only in named columns, keys and dumps; the number types added in 0.17.0 are proven on made-up data only |
 | G21 | Passive web checks | basic | checks beyond loopback sites |
 | G22 | Merge gate, new findings only | green |  |
 | G23 | SARIF and GitLab reports | green |  |
