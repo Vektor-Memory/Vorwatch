@@ -937,26 +937,34 @@ def env_names(text):
     return names
 
 
+# how a setting is read: with nothing to fall back on, with "nothing" written out as the fallback, with a value
+NO, NAMED_NONE, YES = 0, 1, 2
+
+
 def code_reads(path, text):
-    """yield (name, has_fallback)"""
+    """yield (name, NO, NAMED_NONE or YES). os.getenv("DB_PASSWORD", None) says that the setting may be left out"""
     if path.endswith(".py"):
         for m in PY_GET.finditer(text):
             tail = text[m.end():m.end() + 40].lstrip()
-            yield m.group(1), m.group(2) == "," and not tail.startswith(("None", '""', "''")) or tail.startswith("or ")
+            if m.group(2) == "," and re.match(r"(?:default\s*=\s*)?None\b", tail):
+                yield m.group(1), NAMED_NONE
+            else:
+                yield m.group(1), YES if m.group(2) == "," and not tail.startswith(('""', "''")) or tail.startswith("or ") else NO
         for m in PY_INDEX.finditer(text):
-            yield m.group(1), False
+            yield m.group(1), NO
         return
     for m in JS_READ.finditer(text):
         tail = text[m.end():m.end() + 80].lstrip()
         if tail.startswith("=") and not tail.startswith("=="):
             continue   # the code sets it
         fb = tail.startswith(("||", "??")) and not re.match(r"(\|\||\?\?)\s*(''|\"\"|``|null\b|undefined\b)", tail)
-        yield m.group(1) or m.group(2), fb
+        named = tail.startswith(("||", "??")) and re.match(r"(?:\|\||\?\?)\s*(?:null|undefined)\b", tail)
+        yield m.group(1) or m.group(2), YES if fb else NAMED_NONE if named else NO
     for m in JS_DESTRUCT.finditer(text):
         for part in m.group(1).split(","):
             n = re.match(r"\s*([A-Za-z_]\w*)", part)
             if n:
-                yield n.group(1), "=" in part
+                yield n.group(1), YES if "=" in part else NO
 
 
 def app_of(path, root, cache):
@@ -971,6 +979,27 @@ def app_of(path, root, cache):
         if os.path.normpath(cur) == os.path.normpath(root) or parent == cur:
             return d
         cur = parent
+
+
+# the file that marks the top of a project in the languages whose calls are followed by file and folder
+PROJECT_FILE = {"go": "go.mod", "php": "composer.json", "ruby": "Gemfile"}
+
+
+def project_of(path, root, lang, app, cache):
+    """the folder in which calls are followed. Without a marker file the whole scanned folder is one project: taking each
+    folder for a project of its own cut every call from a controller to a model"""
+    name = PROJECT_FILE.get(lang)
+    if not name:
+        return app
+    cur = first = os.path.dirname(path)
+    while (first, name) not in cache:
+        parent = os.path.dirname(cur)
+        if os.path.isfile(os.path.join(cur, name)):
+            cache[first, name] = cur
+        elif os.path.normpath(cur) == os.path.normpath(root) or parent == cur:
+            cache[first, name] = root
+        cur = parent
+    return cache[first, name]
 
 
 def environment_for(scan, app, root, extra_files):
@@ -1084,22 +1113,22 @@ def check_env(scan, roots, extra_files, live=None):
                     app = app_of(path, root, markers)
                     mentions.setdefault((app, var), set()).add(path)
                     reads = apps.setdefault((app, root), {})
-                    reads[var] = reads.get(var, True) and fallback
-                    if not fallback:
+                    reads[var] = min(reads.get(var, YES), fallback)
+                    if fallback != YES:
                         readers.setdefault((app, var), set()).add(path)
     for (app, root), reads in sorted(apps.items()):
         have, known = environment_for(scan, app, root, extra_files)
-        unset = sorted(v for v, fb in reads.items() if not fb and v not in have and v not in BUILTIN_ENV)
+        unset = sorted(v for v, fb in reads.items() if fb != YES and v not in have and v not in BUILTIN_ENV)
         if not unset:
             continue
         if not known:
             # a folder that reads no secrets, or that nothing runs, needs no environment
-            if not any(secret_env(v) for v in unset) or (live and live.level(app)[0] == "dormant"):
+            if not any(secret_env(v) and reads[v] == NO for v in unset) or (live and live.level(app)[0] == "dormant"):
                 continue
             scan.err("env", "cannot tell what environment %s gets (no .env, service unit or running program found); add the file to VORWATCH_APP_ENV_FILES" % app)
             continue
         for v in unset:
-            if secret_env(v):
+            if secret_env(v) and reads[v] == NO:
                 what = "%s is read with no fallback and nothing sets it" % v
                 scan.find("env", "HIGH", app, what, folder=app)
                 routes = only_web_routes(scan, app, v, mentions.get((app, v), set()))
@@ -1107,7 +1136,7 @@ def check_env(scan, roots, extra_files, live=None):
                     scan.web_only[("env", "HIGH", app, clean(what))] = routes
                 if unused_typescript(scan, app, readers.get((app, v), set())):
                     scan.lower.add(("env", clean(app), what))
-        other = [v for v in unset if not secret_env(v)]
+        other = [v for v in unset if not secret_env(v) or reads[v] == NAMED_NONE]
         if other:
             what = "also unset: %s" % ", ".join(other[:20])
             scan.find("env", "LOW", app, what, folder=app)
@@ -1445,10 +1474,10 @@ def check_more(scan, roots, cache=None):
                     began = time.monotonic()
                     try:
                         with alarm_after(min(FILE_SECONDS, scan.deadline - began)):
-                            got = reader.findings(app, path, text, lines, lang if label == "c" else label)
+                            got = reader.findings(project_of(path, root, lang, app, markers), path, text, lines, lang if label == "c" else label)
                     except TooLong:
                         scan.err("code", "%s took too long to follow, so only the line rules read it" % path)
-                        got = reader.dropped(app, path, lines, lang if label == "c" else label)
+                        got = reader.dropped(project_of(path, root, lang, app, markers), path, lines, lang if label == "c" else label)
                     whole = whole and time.monotonic() - began < 2.5   # a reader that ran out of time may find more next run
                     for where, line, sev, what, why, fix in got:
                         MORE_ADVICE[what] = (why, fix)

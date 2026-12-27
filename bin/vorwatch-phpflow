@@ -2,6 +2,7 @@
 """vorwatch-phpflow: follows values through PHP code (plain PHP, Laravel, Symfony, WordPress), with vorwatch-flowcore."""
 import importlib.machinery
 import importlib.util
+import itertools
 import os
 import re
 import sys
@@ -25,6 +26,108 @@ TMP_PATH = re.compile(r"(\$\w+)->(?:getRealPath|getPathname)\(\s*\)")
 # a function of this file that only returns its argument escaped for the page
 ESCAPER = re.compile(r"\bfunction\s+(\w+)\s*\(\s*(?:\??[\w\\|]+\s+)?(\$\w+)[^(){}]*\)\s*(?::\s*\??\w+\s*)?"
                      r"\{\s*return\s+(?:htmlspecialchars|htmlentities)\s*\(\s*(?:\(string\)\s*)?\2\s*(?:,[^(){};.?]*)?\)\s*;\s*\}")
+
+
+ROUTE_MARK = re.compile(r"(?:#\[|@|,\s*)\\?(?:\w+\\)*Route\(")
+ROUTE_VERB = re.compile(r"""(?:\bRoute::|->)(?:(?:get|post|put|patch|delete|options|any)\(\s*|match\(\s*\[[^\]]{0,300}\]\s*,\s*)(['"])(?P<path>[^'"\n]*)\1\s*,\s*"""
+                        r"""(?:\[\s*(?:['"]uses['"]\s*=>\s*)?)?(?:(?P<cls>[\w\\]+)::class(?:\s*,\s*['"](?P<to>\w+)['"])?|['"](?:(?P<old>[\w\\]+)@)?(?P<name>\w+)['"])""")
+ROUTE_SET = re.compile(r"""\b(?:apiResource|resource)\(\s*['"](?P<path>[\w.\-/]+)['"]\s*,\s*(?:(?P<cls>[\w\\]+)::class|['"](?P<old>[\w\\]+)['"])""")
+ROUTE_GROUP = re.compile(r"\bcontroller\(\s*([\w\\]+)::class")
+ROUTE_LIMIT = re.compile(r"""\bwhere(?:Number|Uuid|Ulid|Alpha|AlphaNumeric|In)\(\s*(?P<few>\[[^\]]*\]|['"]\w+['"])|['"](?P<one>\w+)['"]\s*(?:=>|,|=)\s*['"](?P<rx>[^'"\n]*)['"]""")
+ROUTE_FILES = 300
+
+
+def strict(pattern):
+    """a route requirement that lets through only plain characters: [0-9]+, \\d+, en|fr, [a-z-]+; not .* or [^/]+"""
+    return bool(re.fullmatch(r"(?:\\d|\\w|\\-|\[(?!\^)(?:\\[dw\-]|[\w\-])+\]|[\w\-|^$(){},+*?])+", pattern))
+
+
+def limited(text):
+    """names of route parameters that the options after a route restrict to plain characters"""
+    out = set()
+    for m in ROUTE_LIMIT.finditer(text):
+        if m.group("few"):
+            out |= set(re.findall(r"\w+", m.group("few")))
+        elif strict(m.group("rx")):
+            out.add(m.group("one"))
+    return out
+
+
+def laravel_routes(project):
+    """{(controller, method): [(full class name, names in the address, names from a prefix)]} of the files in routes/ folders.
+    None stands for a name that is not written there (a resource) and "" for one that only takes plain characters"""
+    if "php_routes" in project.__dict__:
+        return project.php_routes
+    out, texts, always = {}, [], set()
+    if not project.root or not os.path.isdir(project.root):
+        return out
+    for base, dirs, files in os.walk(project.root):
+        dirs[:] = sorted(d for d in dirs if d not in fc.SKIP_DIRS and not os.path.islink(os.path.join(base, d)))
+        parts = os.path.relpath(base, project.root).lower().split(os.sep)
+        if "routes" not in parts and parts[-1] != "providers":
+            continue
+        for f in sorted(files):
+            path = os.path.join(base, f)
+            try:
+                if f.endswith(".php") and len(texts) < ROUTE_FILES and os.path.isfile(path) and not os.path.islink(path) and os.path.getsize(path) <= fc.MAX_TEXT:
+                    with open(path, encoding="utf-8", errors="replace") as handle:
+                        text = handle.read()
+                    if "Route::" in text or "$router->" in text or "$app->" in text:
+                        texts.append(fc.uncomment(text, LANG))
+            except OSError:
+                continue
+    for text in texts:
+        for m in re.finditer(r"""\bRoute::pattern\(\s*['"](\w+)['"]\s*,\s*['"]([^'"\n]*)['"]""", text):
+            if strict(m.group(2)):
+                always.add(m.group(1))
+    for text in texts:
+        uses = {(alias or full.rsplit("\\", 1)[-1]): full for full, alias in re.findall(r"(?m)^[ \t]*use\s+([\w\\]+)(?:\s+as\s+(\w+))?\s*;", text)}
+        above = set(re.findall(r"\{(\w+)", " ".join(re.findall(r"""\bprefix\(\s*['"]([^'"\n]*)['"]""", text)))) - always
+        groups = [(m.start(), m.group(1)) for m in ROUTE_GROUP.finditer(text)]
+
+        def add(cls, method, names):
+            full = uses.get(cls, cls).strip("\\")
+            out.setdefault((full.rsplit("\\", 1)[-1], method), []).append((full, names, above))
+        for m in ROUTE_VERB.finditer(text):
+            cls = m.group("cls") or m.group("old") or next((c for at, c in reversed(groups) if at < m.start()), None)
+            if not cls:
+                continue
+            end = text.find(";", m.end())
+            shut = always | limited(text[m.end():min(end if end >= 0 else len(text), m.end() + 600)])
+            names = re.findall(r"\{(\w+)", m.group("path"))
+            if names or above:
+                add(cls, m.group("to") or m.group("name") or "__invoke", ["" if n in shut else n for n in names])
+        for m in ROUTE_SET.finditer(text):
+            names = [None] * len(re.split(r"\.", m.group("path")))
+            for method in ("show", "edit", "update", "destroy"):
+                add(m.group("cls") or m.group("old"), method, names)
+            for method in ("index", "create", "store") if len(names) > 1 else ():
+                add(m.group("cls") or m.group("old"), method, names[1:])
+    project.php_routes = out        # kept only once it is whole: a file's time limit can stop this half way
+    return out
+
+
+def symfony_routes(text):
+    """{method: names} from #[Route("/u/{id}")] and @Route("/u/{id}") written above a method or its class"""
+    out, whole = {}, set()
+    for m in itertools.islice(ROUTE_MARK.finditer(text), 1000):
+        part = text[m.end() - 1:m.end() + 1500]
+        end = fc.closing(fc.mask(part, "php"), 0)
+        inside = part[1:end]
+        path = re.match(r"""\s*(?:(?:path|name)\s*[:=]\s*)?(['"])([^'"\n]*)\1""", inside) if not re.match(r"\s*name\b", inside) else \
+            re.search(r"""\bpath\s*[:=]\s*(['"])([^'"\n]*)\1""", inside)
+        after = re.compile(r"(?m)\bfunction\s+&?\s*(\w+)\s*\(|^[ \t]*(?:(?:final|abstract|readonly)\s+)*class\s+\w+").search(text, m.end() - 1 + end, m.end() + end + 6000)
+        if not after:
+            continue
+        shut = limited(inside) | set(re.findall(r"""['"](\w+)['"]\s*(?:=>|=)\s*Requirement::(?!CATCH_ALL)\w+""", inside))
+        names = {n for n, rx, _ in re.findall(r"\{!?(\w+)(?:<([^>}]*)>)?(\?[^}]*)?\}", path.group(2) if path else "")
+                 if n not in shut and not (rx and strict(rx))}
+        if after.group(1):
+            out[after.group(1)] = out.get(after.group(1), set()) | names
+        else:
+            whole |= names
+            out.setdefault("__invoke", set())
+    return {k: v | whole for k, v in out.items()}
 
 
 class Php(fc.Lang):
@@ -214,6 +317,18 @@ include require include_once require_once exit die list unset function fn catch 
     def prepare(self, reader, text):
         reader.unquoted_xpath = bool(UNQUOTED.search(text))
         reader.route = 0
+        reader.routed = symfony_routes(text) if "Route(" in text else {}
+        space = re.search(r"(?m)^[ \t]*(?:<\?php\s{1,20})?namespace\s+([\w\\]+)", text)
+        reader.actions = {}
+        for cls in set(re.findall(r"(?m)^[ \t]*(?:(?:final|abstract|readonly)\s+)*class\s+(\w+)", text)) if reader.project.root else ():
+            own = "\\" + (space.group(1) + "\\" if space else "") + cls
+            for (short, method), found in laravel_routes(reader.project).items():
+                if short == cls:
+                    reader.actions.setdefault(method, []).extend(
+                        (names, above) for full, names, above in found if own.endswith("\\" + full) or not space)
+        # Yii calls actionView($id) with the query; CodeIgniter 3 hands the parts of the address to any public method
+        reader.yii = bool(re.search(r"\bclass\s+\w+Controller\s+extends\s+[\w\\]*Controller\b", text)) and bool(re.search(r"\byii\\|\bYii::|\bCController\b", text))
+        reader.igniter = bool(re.search(r"\bclass\s+\w+\s+extends\s+(?:CI|MY)_Controller\b", text))
         reader.uploads = {}
         reader.php_text = text
         reader.own_escape = bool(re.search(r"\bfunction\s+escape\s*\([^(){}]*\)\s*(?::\s*\??\w+\s*)?\{", text))
@@ -228,7 +343,10 @@ include require include_once require_once exit die list unset function fn catch 
             return None
         end = fc.closing(masked, m.end() - 1)
         route = re.search(r"\bRoute::\w+\(|\$(?:app|router)->(?:get|post|put|delete|any|map)\(", masked[:m.start()])
-        names = []
+        names, typed, plain = [], set(), []
+        method = m.group(1)
+        hidden = re.search(r"\b(?:private|protected|static)\b", masked[:m.start()])
+        action = method and not hidden and (reader.yii and re.match(r"action[A-Z]", method) or reader.igniter and not method.startswith("_"))
         for part, _ in fc.split_args(code[m.end():end], masked[m.end():end]):
             w = re.search(r"(\??[\w\\]+)?\s*[&.]*(\$\w+)", part)
             if not w:
@@ -236,10 +354,27 @@ include require include_once require_once exit die list unset function fn catch 
             kind = (w.group(1) or "").lstrip("?")
             if kind in ("int", "float", "bool") or kind[:1].isupper():
                 value = fc.FIXED_VALUE
+                typed.add(w.group(2)[1:])
             else:
-                value = fc.USER if route else fc.PARAM
+                asked = re.search(r"#\[\\?(?:\w+\\)*MapQueryParameter\s*(?:\(\s*\))?\s*\]", part)
+                value = fc.USER if route or action or asked else fc.PARAM
+                if kind in ("", "string", "mixed"):
+                    plain.append(w.group(2)[1:])
             names.append((w.group(2), value))
-        return m.group(1) or "{closure}", names
+        sent = self.sent(reader, method, plain, typed) if method and not hidden else ()
+        return method or "{closure}", [(n, fc.USER if n[1:] in sent else v) for n, v in names]
+
+    @staticmethod
+    def sent(reader, method, plain, typed):
+        """the parameters of a controller's method that hold a part of the address, as its routes say"""
+        out = {n for n in plain if n in reader.routed.get(method, ())}
+        for names, above in reader.actions.get(method, ()):
+            out |= {n for n in plain if n in names or n in above}
+            # Laravel fills the others by their place; one that takes a class gets a record looked up by the framework
+            spare = [n for n in names if n is None or n not in plain and n not in typed]
+            left = [n for n in plain if n not in names and n not in above]
+            out |= {p for p, n in zip(left, spare) if n != ""}
+        return out
 
     def assignment(self, code, masked):
         m = re.search(r"(\$this->\w+|\$\w+->\w+|\$\w+)((?:\[[^\]\n]*\])*)\s*(\.=|\?\?=|(?<![=!<>.+\-*/])=(?![=>]))\s*", masked)

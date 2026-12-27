@@ -101,6 +101,8 @@ The count after includes 41 LOW findings that moved the other way, into the defa
 
 BenchmarkJava and CrossVul Go and JavaScript did not change. With `--extra-tier` nothing is lost.
 
+Later the same day a Python file path went back to the default tier when the request text is handed on unchanged and nothing looks at it on the way, and route and remote-call parameters began to count as request input (Laravel, Symfony, Go). The figures above are from before that and have not been measured again.
+
 ## Exposure ranking
 
 Whether a finding in reachable code is ranked above one in dormant code, on small made-up servers written by this project. Pair accuracy: `tune` 1.000 (18 pairs), `check` 1.000 (12), `final` 0.844 (16). Severity alone scores 0.5. It is not a rate for real servers; see [`benchmarks/exposure/README.md`](../benchmarks/exposure/README.md).

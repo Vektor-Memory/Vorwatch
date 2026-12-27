@@ -34,6 +34,40 @@ NUMBERS = re.compile(r"\b(?:strconv\.(?:Itoa|Format(?:Int|Uint|Float|Bool))|len|
 SPRINTF = re.compile(r"\bfmt\.Sprintf\(\s*(?:\"((?:[^\"\\\n]|\\.)*)\"|`([^`]*)`)\s*[,)]")
 
 
+# fmt.Sprintf with numbers only: what it is given cannot bring text of its own
+ONLY_NUMBERS = re.compile(r"[^%]*(?:%(?:%|(?:\[\d+\])?[-+ 0#]*\d*(?:\.\d+)?[dftbxX])[^%]*)*")
+# a file that serves or defines remote calls
+RPC_FILE = re.compile(r"google\.golang\.org/(?:grpc|protobuf)|\bUnimplemented\w+Server\b|connectrpc\.com/|bufbuild/connect-go|twitchtv/twirp")
+RPC_MESSAGE = re.compile(r"\*\s*(\w+)\.(\w+)$")
+RPC_STREAM = re.compile(r"(?:\w+\.\w+_\w+Server|grpc\.(?:Server|Client|Bidi)Streaming(?:Server|Client)?\[.*\]|\*\s*connect\.(?:Client|Bidi)Stream\[.*\])$", re.S)
+
+
+def rpc_input(serves, masked, end, parts):
+    """names of the parameters a remote caller fills: the message of a gRPC, Connect or Twirp server method
+    func (s *Server) Get(ctx context.Context, req *pb.GetRequest) (*pb.User, error). A client's method takes call options"""
+    if not re.match(r"func\s*\(\s*\w+\s+\*?\w+\s*\)\s*[A-Z]", masked) or not 1 <= len(parts) <= 2 or any("CallOption" in kind for _, kind in parts):
+        return ()
+    if re.match(r"func\s*\(\s*\w+\s+\*?\w*[Cc]lient\s*\)", masked):
+        return ()
+    given = masked[end + 1:].strip()
+    if RPC_STREAM.match(parts[-1][1]) and given.startswith("error"):
+        return [n for n, _ in parts]
+    if len(parts) != 2 or parts[0][1] != "context.Context" or not re.match(r"\([^()]*\berror\s*\)", given):
+        return ()
+    name, kind = parts[1]
+    if re.match(r"\*\s*connect\.Request\[", kind):
+        return [name]
+    m = RPC_MESSAGE.match(kind)
+    if not m:
+        return ()
+    asks = re.search(r"(?:Request|Req)$", m.group(2))
+    if re.search(r"pb$|^pb|proto$", m.group(1)):
+        ours = asks or re.match(r"\(\s*(?:\w+\s+)?\*\s*%s\." % re.escape(m.group(1)), given)
+    else:
+        ours = asks and serves
+    return [name] if ours else ()
+
+
 def fixed_text(code, field):
     """the expression is made of written-out text, numbers and the field itself, so nothing from outside is in it"""
     code = code.strip().rstrip(",")
@@ -136,6 +170,7 @@ class Go(fc.Lang):
     )
 
     def prepare(self, reader, text):
+        reader.serves = bool(RPC_FILE.search(text))
         reader.prepared = set(re.findall(r"\b(\w+)(?:\s*,\s*\w+)?\s*:?=\s*[\w.()]+\.Prepare(?:x|Named)?(?:Context)?\(", text))
         self_imports = set()
         for block in re.findall(r"(?ms)^import\s*\((.*?)^\)", text) + re.findall(r"(?m)^import\s+(.*)$", text):
@@ -176,6 +211,10 @@ class Go(fc.Lang):
         for name, kind in re.findall(r"(?m)^func\s*\(\s*(\w+)\s+\*?(\w+)", text):
             reader.lang.receivers.setdefault(name, set()).add(kind)
 
+    def rewrites(self, reader, code, masked):
+        return [(m.start(), fc.closing(masked, masked.index("(", m.start())) + 1, ALL) for m in SPRINTF.finditer(code)
+                if masked[m.start()] == code[m.start()] and ONLY_NUMBERS.fullmatch(m.group(1) or m.group(2) or "")]
+
     def quiet(self, rule, text, line):
         return rule == "xss-maybe" and not_a_page(text, line)
 
@@ -184,14 +223,16 @@ class Go(fc.Lang):
         if not m:
             return None
         end = fc.closing(masked, m.end() - 1)
-        names = []
+        names, parts = [], []
         for part, _ in fc.split_args(code[m.end():end], masked[m.end():end]):
             w = re.match(r"(\w+)\s*(.*)", part, re.S)
             if w:
                 kind = w.group(2)
                 safe = re.match(r"(?:u?int\d*|bool|float\d*|context\.Context|\*?sql\.|\*?testing\.)", kind)
                 names.append((w.group(1), fc.FIXED_VALUE if safe else fc.PARAM))
-        return m.group(1), names
+                parts.append((w.group(1), kind.strip()))
+        sent = rpc_input(reader.serves, masked, end, parts)
+        return m.group(1), [(n, fc.USER if n in sent else v) for n, v in names]
 
     def assignment(self, code, masked):
         sent = re.match(r"\s*(?:case\s+)?([A-Za-z_]\w*)(?:\.\w+)*\s*<-\s*", masked)
@@ -378,6 +419,8 @@ SAMPLES = (
     ("sql", _H + "q := \"select \" + r.FormValue(\"a\")\ndb.Query(q)\n}", _H + "db.Query(\"select ?\", r.FormValue(\"a\"))\n}", "sql"),
     ("command", _H + "exec.Command(\"sh\", \"-c\", r.URL.Query().Get(\"c\"))\n}", _H + "exec.Command(\"ping\", r.FormValue(\"h\"))\n}", "command"),
     ("page", _H + "n := r.FormValue(\"n\")\nfmt.Fprintf(w, \"<b>%s\", n)\n}", _H + "n := html.EscapeString(r.FormValue(\"n\"))\nfmt.Fprintf(w, \"<b>%s\", n)\n}", "xss"),
+    ("rpc", "func (s *Server) Get(ctx context.Context, req *pb.GetRequest) (*pb.User, error) {\ns.db.Query(\"select \" + req.Id)\n}",
+     "func (c *Client) Get(ctx context.Context, req *pb.GetRequest, o ...grpc.CallOption) (*pb.User, error) {\ns.db.Query(\"select \" + req.Id)\n}", "sql"),
     ("gin", "import \"github.com/gin-gonic/gin\"\nfunc h(c *gin.Context) {\nopen(c.Param(\"f\"))\n}\nfunc open(p string) {\nos.Open(p)\n}",
      "import \"github.com/gin-gonic/gin\"\nfunc h(c *gin.Context) {\nos.Open(filepath.Base(c.Param(\"f\")))\n}", "file"),
 )

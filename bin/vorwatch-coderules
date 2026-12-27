@@ -289,6 +289,7 @@ class Val:
         self.remote = False      # came back from another server
         self.whole = False       # see own()
         self.inside = False      # a path that was checked to stay in its folder
+        self.asis = False        # request text as it was sent, or joined to other text, and not looked at since: see Flow.looked_at
         self.answer = False      # what code that is not read here made of input: a looked-up record, an issued token
 
     def own(self):
@@ -330,7 +331,7 @@ class Val:
     def copy(self, **changes):
         new = Val(self.tainted, self.const, self.kind, None if self.items is None else self.items.copy(), self.deps, self.weak,
                   self.prefix, self.cls, self.hs)
-        new.remote, new.answer, new.whole, new.inside = self.remote, self.answer, self.whole, self.inside
+        new.remote, new.answer, new.whole, new.inside, new.asis = self.remote, self.answer, self.whole, self.inside, self.asis
         new.__dict__.update(changes)
         return new
 
@@ -346,6 +347,7 @@ def mix(vals, **changes):
     out.remote = any(v.remote for v in vals)
     out.answer = bool(dirty) and not any(v.raw() for v in dirty)
     out.whole = bool(dirty) and all(v.own() for v in dirty)
+    out.asis = bool(dirty) and all(v.asis for v in dirty)
     return out
 
 
@@ -500,6 +502,101 @@ class Spent(Exception):
     pass
 
 
+# parts of a request that hold what the visitor typed, and calls that give such text back unchanged
+TYPED_IN = {"args", "form", "values", "json", "GET", "POST", "query_params", "params", "query", "forms", "match_info", "data"}
+JOINERS = re.compile(r"(?:(?:os\.path|posixpath|path|\?)\.)?join$|\?\.format$|(?:pathlib\.)?(?:Pure)?(?:Posix)?Path$|os\.fspath$|(?:urllib\.parse\.)?unquote(?:_plus)?$")
+# calls that say nothing about whether a name is allowed
+SAYS_NOTHING = re.compile(r"(?:(?:os|io|shutil|pathlib|posixpath|aiofiles|codecs|logging|logger|log)|[\w.]*\.log(?:ger)?)\.[\w.]+$|"
+                          r"(?:open|print|str|repr|len|bool|send_file|FileResponse|FileWrapper|jsonify|HttpResponse|Response|make_response)$")
+THERE = re.compile(r"(?:^|\.)(?:exists|isfile|is_file|isdir|is_dir)$")
+
+
+def constant(nodes):
+    return all(isinstance(n, ast.Constant) for n in nodes)
+
+
+def bare(node):
+    """x, x.y, x["y"] or x.get("y"): a value itself, not something looked up with it"""
+    while True:
+        if isinstance(node, ast.Name):
+            return True
+        if isinstance(node, ast.Subscript) and constant([node.slice]) or isinstance(node, ast.Attribute):
+            node = node.value
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get" and constant(node.args):
+            node = node.func.value
+        else:
+            return False
+
+
+def mentioned(node):
+    """the names in an expression, and "<key>" for request.args["key"]"""
+    out = set()
+    for n in ast.walk(node):
+        if isinstance(n, ast.Name):
+            out.add(n.id)
+        elif isinstance(n, ast.Subscript) and isinstance(n.slice, ast.Constant):
+            out.add("<%s>" % n.slice.value)
+        elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "get" and n.args and isinstance(n.args[0], ast.Constant):
+            out.add("<%s>" % n.args[0].value)
+    return out
+
+
+def tested(test):
+    """names whose text a condition looks at; whether there is a value, or a file of that name, says nothing about it"""
+    out, todo = set(), [test]
+    while todo:
+        n = todo.pop()
+        if isinstance(n, ast.BoolOp):
+            todo += n.values
+        elif isinstance(n, ast.UnaryOp):
+            todo.append(n.operand)
+        elif bare(n):
+            pass
+        elif isinstance(n, ast.Compare) and bare(n.left) and all(isinstance(c, ast.Constant) and c.value in (None, "") for c in n.comparators):
+            pass
+        elif isinstance(n, ast.Compare) and isinstance(n.left, ast.Constant) and all(
+                isinstance(c, ast.Attribute) and c.attr in TYPED_IN for c in n.comparators):
+            pass                        # "name" in request.args
+        elif isinstance(n, ast.Call) and THERE.search(dotted(n.func)):
+            pass
+        else:
+            out |= mentioned(n)
+    return out
+
+
+def handed(nodes):
+    """names handed to a call that may look them up or refuse them"""
+    out = set()
+    for node in nodes:
+        for call in ast.walk(node):
+            if isinstance(call, ast.Call):
+                name = dotted(call.func)
+                if name.rsplit(".", 1)[-1] in ("relative_to", "is_relative_to"):
+                    out |= mentioned(call.func)
+                # request.args.get("key") reads the value, it does not look anything up with it
+                if not SAYS_NOTHING.match(name) and not JOINERS.match(name) and not (bare(call) and name.endswith(".get")):
+                    for a in call.args + [k.value for k in call.keywords]:
+                        out |= mentioned(a)
+    return out
+
+
+def questioned(node):
+    """(names looked at before the statement's own body runs, names looked at once it has run)"""
+    kept = getattr(node, "_questioned", None)
+    if kept is None:
+        before, after = set(), set()
+        if isinstance(node, (ast.If, ast.While, ast.Assert)):
+            before = tested(node.test)
+        elif type(node).__name__ == "Match":
+            before = mentioned(node.subject)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Expr)) and node.value is not None:
+            after = handed([node.value])
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            before = handed([i.context_expr for i in node.items])
+        kept = node._questioned = before, after
+    return kept
+
+
 # a rule reported at the call of a helper that holds the risky line, under another name: it belongs to the extra tier.
 # On projects the rules were not tuned on, the file paths found this way were false (names cleaned or looked up first)
 AT_CALL = {"pathtraver": "pathtraver-call-maybe"}
@@ -517,6 +614,11 @@ class Flow:
         except Spent:
             pass
 
+    @staticmethod
+    def asked(key, env):
+        """this key of the request was looked at before"""
+        return "<%s>" % (key.const,) in env.get("<asked>", ())
+
     def path_hit(self, value, detail, node):
         """a path made by a function that was given the whole request (its settings, its user): extra tier"""
         if not value.inside:
@@ -529,10 +631,28 @@ class Flow:
 
     def block(self, body, env):
         for st in body:
+            before, after = questioned(st)
+            if before:
+                self.looked_at(env, before)
             env = self.stmt(st, env)
             if env is None:
                 return None
+            if after:
+                self.looked_at(env, after)
         return env
+
+    @staticmethod
+    def looked_at(env, names):
+        """these names, what they were made of and what was made of them are no longer text that nobody looked at"""
+        keys = {n for n in names if n.startswith("<")}
+        if keys:
+            env["<asked>"] = env.get("<asked>", frozenset()) | keys
+        names = {n for n in names if isinstance(env.get(n), Val) and (env[n].asis or env[n].deps)}
+        for n in list(names):
+            names |= env[n].deps
+        for n, v in list(env.items()) if names else ():
+            if isinstance(v, Val) and v.asis and (n in names or v.deps & names):
+                env[n] = v.copy(asis=False)
 
     def stmt(self, st, env):
         self.steps += 1
@@ -662,10 +782,16 @@ class Flow:
                 and "Depends" not in ann and not fixed
             kind = "request" if arg.arg == "request" or base == "Request" else None
             env[arg.arg] = Val(tainted=bool(in_url) or sent, kind=kind)
+            # an address part cannot hold a "/" unless the route says "path"; a pattern in the declaration is a check
+            env[arg.arg].asis = bool(sent and re.fullmatch(r"(?:Optional\[)?str\]?(?:\s*\|\s*None)?|", ann) and
+                                     not re.search(r"pattern|regex", ast.unparse(defaults[arg.arg]) if arg.arg in defaults else "")
+                                     or in_url and re.search(r"<path:%s>|\{%s:path\}" % (name, name), route))
             if kind is None and not (in_url or sent):
                 env[arg.arg] = self.declared(arg, defaults.get(arg.arg)) or env[arg.arg]
-        if len(positional) == 2 and positional[0].arg == "event" and positional[1].arg in ("context", "_context", "_", "ctx") and "handler" in node.name.lower():
+        if len(positional) == 2 and positional[0].arg == "event" and positional[1].arg in ("context", "_context", "_", "ctx", "lambda_context"):
             env["event"] = Val(items={k: Val(tainted=True) for k in EVENT_PARTS})
+            for k in ("queryStringParameters", "multiValueQueryStringParameters"):
+                env["event"].items[k].asis = True
         env["<route>"] = route
         env["<page>"] = any(isinstance(d, ast.Call) and any(k.arg == "response_class" and dotted(k.value).endswith("HTMLResponse") for k in d.keywords)
                             for d in node.decorator_list)
@@ -830,7 +956,9 @@ class Flow:
                 part = node.attr in REQUEST_PARTS and not fixed and (node.attr in WEB_ONLY or bool(self.imports & WEB))
                 # in Django request.path is a path on this site, so sending the visitor there stays here
                 own = "/_" if node.attr == "path" and "django" in self.imports else None
-                return Val(tainted=part, kind="request" if part else None, prefix=own)
+                out = Val(tainted=part, kind="request" if part else None, prefix=own)
+                out.asis = part and node.attr in TYPED_IN
+                return out
             if value.kind == "object" and isinstance(value.items, dict) and node.attr in value.items:
                 return value.items[node.attr]
             if dotted(node) == "flask.request":
@@ -876,6 +1004,8 @@ class Flow:
             if test.const is not UNKNOWN:
                 return self.ev(node.body if test.const else node.orelse, env)
             yes, no = validated(node.test)
+            env = dict(env)
+            self.looked_at(env, tested(node.test))
             return merge(self.ev(node.body, self.clean(dict(env), yes)), self.ev(node.orelse, self.clean(dict(env), no)))
         if isinstance(node, ast.Subscript):
             box, key = self.ev(node.value, env), self.ev(node.slice, env)
@@ -887,6 +1017,7 @@ class Flow:
             except (IndexError, TypeError):
                 pass
             out = mix([box], kind="request" if box.kind == "request" else None)
+            out.asis = out.asis and not self.asked(key, env)
             if isinstance(box.const, str) and isinstance(key.const, int) and -len(box.const) <= key.const < len(box.const):
                 out.const = box.const[key.const]
             return out
@@ -908,6 +1039,7 @@ class Flow:
                 self.assign(gen.target, mix([self.ev(gen.iter, inner)]), inner, node)
                 for cond in gen.ifs:
                     self.ev(cond, inner)
+                    self.looked_at(inner, tested(cond))
             if isinstance(node, ast.DictComp):
                 out = mix([self.ev(node.key, inner), self.ev(node.value, inner)])
             else:
@@ -1000,7 +1132,9 @@ class Flow:
             if last == "replace" and receiver.prefix == "/_" and len(args) > 1 and args[1].const is UNKNOWN and not args[1].dirty():
                 return Val(tainted=True, prefix="/_")           # a part of the path changed for a word the program holds
         if receiver.kind == "request":
-            return Val(tainted=True, prefix="/_" if last == "get_full_path" else None)
+            out = Val(tainted=True, prefix="/_" if last == "get_full_path" else None, deps=receiver.deps)
+            out.asis = not kw.get("type") and (receiver.asis and last == "get" and not self.asked(first, env) or last == "get_json")
+            return out
         if last in ("reverse", "reverse_lazy") and name != "reversed" and "django" in self.imports and (args or kw) and not (
                 isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id in env):
             return Val(prefix="/_")                             # an address built from the site's own routes
@@ -1057,6 +1191,8 @@ class Flow:
             out.tainted = True
             out.answer = not any(v.raw() for v in every)
             out.whole = all(v.own() for v in every + [receiver])
+        out.asis = out.asis and bool(JOINERS.match(name) or receiver.kind == "path" and last == "joinpath" or
+                                     last == "get" and receiver.asis and not any(v.dirty() for v in every) and not self.asked(first, env))
         # str(), json.loads() and the like hand input on; code of the project or a library that is not read answers it
         if out.tainted and not receiver.dirty() and not self.hands_on(name):
             out.answer = True
@@ -1203,7 +1339,7 @@ class Flow:
 
 
 # every Python rule needs request input, a route, or one of these words: other files are not walked
-PY_GATE = re.compile(r"request|get_argument|HTTPRequestHandler|def \w*handler\w*\(\s*event\b|@[\w.]+\.(?:route|get|post|put|patch|delete)\(|hashlib|random|set_cookie|verify|unverified|jwt|debug|AutoAddPolicy|mktemp|\btext\(\s*f[\"']")
+PY_GATE = re.compile(r"request|get_argument|HTTPRequestHandler|def \w+\(\s*event\b|@[\w.]+\.(?:route|get|post|put|patch|delete)\(|hashlib|random|set_cookie|verify|unverified|jwt|debug|AutoAddPolicy|mktemp|\btext\(\s*f[\"']")
 
 
 def py_flows(text, path=""):
@@ -1649,7 +1785,7 @@ def only_a_key(lines, line):
     return uses > 0
 
 
-# Python, input followed into another function: false on more than 70% of at least 10 findings read on projects the
+# Python, input followed into another function and changed or looked at on the way: false on more than 70% of at least 10 findings read on projects the
 # rules were not tuned on. Other rules and languages had too few findings to move, or did not reach that share
 WEAK_ACROSS = {"request input chooses a file path through another function",
                "request input is put in a page unescaped through another function"}
