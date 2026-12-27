@@ -123,6 +123,16 @@ code, found, said = ci(weak, "--extra-tier")
 report("with --extra-tier they count for the gate at their own severity",
        (code == 1) == any(e["sev"] in ("HIGH", "CRITICAL") for e in found), (code, [(e["sev"], e["what"]) for e in found]))
 
+PIN = {".github/workflows/a.yml": "on: push\npermissions:\n  contents: read\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@%s\n"}
+for ref, want in (("v4", [("LOW", "default")]), ("0" * 40, [])):
+    files = {k: v % ref for k, v in PIN.items()}
+    code, found, said = ci(files)
+    got = [(e["sev"], e["tier"]) for e in found if "pinned to a tag" in e["what"]]
+    report("a GitHub action at %s: %s" % (ref[:4], want), got == want, found)
+    report("  the HIGH gate passes", code in (0, 3), (code, said[-500:]))
+    code, found, said = ci(files, "--fail-on", "LOW")
+    report("  the LOW gate %s" % ("fails" if want else "passes"), (code == 1) == bool(want), (code, said[-500:]))
+
 for tag in ("go-sql-maybe", "php-sql-maybe", "ruby-sql-maybe", "python-file-call-maybe"):
     p = subprocess.run([sys.executable, "-I", os.path.join(BIN, "vorwatch-explain"), tag], capture_output=True, text=True, timeout=60)
     report("explain knows " + tag, p.returncode == 0 and "Fixed:" in p.stdout, p.stderr)

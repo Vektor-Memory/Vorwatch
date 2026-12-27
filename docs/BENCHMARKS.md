@@ -90,12 +90,14 @@ Effect on the default tier:
 
 | Test | Before | After |
 |---|--:|--:|
-| Ten other public projects: code, config and secret findings | 410 | 263 |
+| Ten other public projects: code, config and secret findings | 410 | 304 |
 | The same: high findings, which fail a build with `--fail-on HIGH` | 169 | 25 |
 | BenchmarkPython held-out | 80.4 | 81.0 |
 | CrossVul Ruby pairs found | 7.3% | 3.6% |
 | CrossVul PHP pairs found | 2.3% | 2.3% |
 | CredData secrets found | 14.1% | 13.2% |
+
+The count after includes 41 LOW findings that moved the other way, into the default tier: GitHub-owned actions pinned to a tag. They are true but minor.
 
 BenchmarkJava and CrossVul Go and JavaScript did not change. With `--extra-tier` nothing is lost.
 

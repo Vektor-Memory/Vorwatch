@@ -108,6 +108,7 @@ The person who owns the CI job sets the gate in a JSON file, kept outside the re
 - `known_exploited` needs `--online-libs` (or `--with` results) and the KEV list (`--kev F`).
 - `new_only` needs `--baseline F`.
 - `licences`: unlisted licences are "not approved", missing ones are "unknown"; `unknown` may be `report` or `fail`.
+- GitHub-owned actions pinned to a tag are listed as LOW. They fail the job only with `--fail-on LOW` or a `LOW` limit in `max`.
 - An explicit `--fail-on` applies as well as the file. The CI templates pass `--fail-on` only when
   `VORWATCH_FAIL_ON` is set; leave it empty to let your file allow high findings.
 
