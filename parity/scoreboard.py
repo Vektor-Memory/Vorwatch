@@ -1104,6 +1104,60 @@ def key_record(b):
     return "saved live run of %s with %s still matches the provider's address (no key sent in this run)" % (record.get("date"), LIVE_KEY[0])
 
 
+# the files whose behaviour a saved live run (parity/records/live-runs.json) speaks for; a change to them since the
+# recorded commit means the run no longer shows what the code does today
+LIVE_FILES = {"G19": ["bin/vorwatch-attackpath"], "G25": ["bin/vorwatch-web"], "G21": ["bin/vorwatch-webprobe"],
+              "10": ["bin/vorwatch-notify", "bin/vorwatch-notify-chat", "bin/vorwatch-review"],
+              "18": ["bin/vorwatch-cloudapi", "bin/vorwatch-cloud"], "23": ["bin/vorwatch-notify-more"],
+              "24": ["bin/vorwatch-ticketclose"]}
+# words in a row that claim something arrived or was seen by a person: the record must then name what can be looked up
+ARRIVAL = re.compile(r"(?i)\b(?:arrived|received|delivered)\b")
+
+
+def git_out(*args):
+    r = subprocess.run(["git", "-C", ROOT] + list(args), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=60)
+    return r.returncode, r.stdout.decode(errors="replace")
+
+
+def live_saved(rid, then=None):
+    """a live check for a row that rests on a run written down in parity/records/live-runs.json: the record must be
+    there, give the date the row names, list what was seen and what was not, name commits that exist, and the files that
+    run spoke for must not have changed since. A claim that something arrived needs evidence that can be looked up,
+    not only someone's word. Anything else lowers the row until the run is repeated and saved again."""
+    def check(b):
+        path = os.path.join(ROOT, "parity", "records", "live-runs.json")
+        try:
+            with open(path, encoding="utf-8") as f:
+                rec = json.load(f)["rows"][rid]
+        except (OSError, ValueError, KeyError, TypeError):
+            raise Narrow("no saved record of the live run in parity/records/live-runs.json")
+        note = [r[3] for r in ROWS if r[0] == rid][0]
+        date = str(rec.get("date", ""))
+        if not re.fullmatch(r"\d{4}-\d\d-\d\d", date) or date + " (parity/records)" not in note:
+            raise Narrow("the saved record's date (%s) is not the one the row names" % date[:20])
+        if not (isinstance(rec.get("seen"), list) and rec["seen"] and isinstance(rec.get("limits"), list) and rec["limits"]):
+            raise Narrow("the saved record does not list what was seen and what was not")
+        if ARRIVAL.search(note) and not rec.get("evidence"):
+            raise Narrow("the row says a message arrived, but the record names no evidence that can be looked up "
+                         "(a message id, a delivery log line); someone's word is not a check")
+        commits = re.findall(r"\b[0-9a-f]{7,40}\b", str(rec.get("code", "")))
+        if not commits:
+            raise Narrow("the saved record names no commit")
+        if git_out("rev-parse", "--git-dir")[0]:
+            raise Narrow("no git history here, so the recorded commit cannot be compared")
+        files = LIVE_FILES.get(rid, [])
+        for c in commits:
+            if git_out("cat-file", "-e", c + "^{commit}")[0]:
+                raise Narrow("the recorded commit %s is not in this repository's history" % c)
+            rc, out = git_out("diff", "--numstat", c, "HEAD", "--", *files)
+            changed = [l.split("\t")[2] for l in out.splitlines() if l.count("\t") >= 2 and l.split("\t")[:2] != ["0", "0"]]
+            if rc or changed:
+                raise Narrow("%s changed since the live run on %s (%s); run it again" % (", ".join(changed) or "the files", c, date))
+        out = "saved live run of %s on %s still matches the code" % (date, ", ".join(commits))
+        return out + "; " + then(b) if then else out
+    return check
+
+
 def vscode(b):
     for name in ("test_vscode.js", "test_vscode_run.js"):
         sh(["node", os.path.join(ROOT, "tests", name)], cwd=ROOT, ok=(0,))
@@ -1236,13 +1290,13 @@ ROWS = [
     ("G16", "CloudFormation, ARM, Bicep, Helm", G, "nothing; compared with the real Helm and Bicep on made-up samples. Registry modules and remote templates are counted, parameter files are not read", T("iacgaps helmrender iacresolve tplfull crafted"), template_files),
     ("G17", "CI and git posture", G, "", T("trivy_pains"), workflow_files),
     ("G18", "Checksum and signature checks", G, "", T("medium"), None),
-    ("G19", "Attack paths", G, "nothing; run as root on 2026-12-27 (parity/records) on a local WSL2 sandbox with systemd, nginx and Docker, made-up apps only, not an internet server. A container is matched by its mounted or compose folder, root inside a container is not counted as root, and a secret file only its owner can read gives no path", T("depth attackpath_live"), None),
+    ("G19", "Attack paths", B, "a new live run: the code it speaks for changed after the last one. Run as root on 2026-12-27 (parity/records) on a local WSL2 sandbox with systemd, nginx and Docker, made-up apps only, not an internet server. A container is matched by its mounted or compose folder, root inside a container is not counted as root, and a secret file only its owner can read gives no path", T("depth attackpath_live"), live_saved("G19")),
     ("G20", "Personal data exposure", G, "nothing; names, addresses and health words inside running text are not read, only in named columns, keys and dumps; the number types added in 0.17.0 are proven on made-up data only", T("dataclass"), personal_data),
-    ("G21", "Passive web checks", G, "nothing; own public sites are opt-in, one GET each. Run for real on 2026-12-27 (parity/records) on two public sites the owner approved: one redirect and one page, with header findings on both; the page content was read and nothing was found in it, so content findings are proven on local servers only", T("web_real webprobe_slow webprobe_own"), None),
+    ("G21", "Passive web checks", G, "nothing; own public sites are opt-in, one GET each. Run for real on 2026-12-27 (parity/records) on two public sites the owner approved: one redirect and one page, with header findings on both; the page content was read and nothing was found in it, so content findings are proven on local servers only", T("web_real webprobe_slow webprobe_own"), live_saved("G21")),
     ("G22", "Merge gate, new findings only", G, "", T("policy"), merge_gate),
     ("G23", "SARIF and GitLab reports", G, "", T("devflow"), report_formats),
     ("G24", "Triage and ignore", G, "", T("devflow falsealarm"), ignore_applied),
-    ("G25", "Many servers", G, "nothing; collected over real SSH on 2026-12-27 (parity/records) from two local WSL2 sandbox servers, one of them the collecting machine itself, not internet servers. Application, library and software findings are collected; attack paths and posture findings are not. With an SSH key locked to the export command use `fleet pull`: the live `fleet` page says such a server did not answer", T("next fleetpull"), None),
+    ("G25", "Many servers", G, "nothing; collected over real SSH on 2026-12-27 (parity/records) from two local WSL2 sandbox servers, one of them the collecting machine itself, not internet servers. Application, library and software findings are collected; attack paths and posture findings are not. With an SSH key locked to the export command use `fleet pull`: the live `fleet` page says such a server did not answer", T("next fleetpull"), live_saved("G25")),
     ("G26", "MCP server, read only", G, "", T("mcp"), None),
     ("1", "Secrets in git history", G, "", T("deepsecrets packedsecrets"), history_secrets),
     ("2", "Secrets in image layers", G, "", T("deepsecrets"), image_secrets),
@@ -1254,7 +1308,7 @@ ROWS = [
     ("7", "Registry pull", G, "", T("pull_sig"), registry_pull),
     ("8", "Docker runtime audit", G, "", T("opsfix"), docker_audit),
     ("9", "Server checks", G, "", T("hostchecks"), server_checks),
-    ("10", "Alert delivery", G, "nothing; one real test email and one real Slack message sent on 2026-12-27 (parity/records); the owner confirmed the same day that both arrived. Sent with the helpers: alerts raised by vorwatch check itself, and the other chat services, not run for real", T("notify_more notify_push"), None),
+    ("10", "Alert delivery", B, "a new live run: the code it speaks for changed after the last one. It should save a message id or a delivery log line. One real test email and one real Slack message sent on 2026-12-27 (parity/records); the owner confirmed the same day that both arrived. Sent with the helpers: alerts raised by vorwatch check itself, and the other chat services, not run for real", T("notify_more notify_push"), live_saved("10")),
     ("11", "End of life", G, "", T("watchmore"), end_of_life),
     ("12", "Dashboard and roles", G, "", [], dashboard),
     ("13", "DNS mail records", G, "", T("cloudrules"), mail_dns),
@@ -1262,13 +1316,13 @@ ROWS = [
     ("15", "Pre-commit hook", G, "", T("devflow"), None),
     ("16", "Model explain, scan, review", G, "nothing; one live run is saved: gpt-oss-120b passed 5 of 5 steps on made-up samples. A slower-thinking model (GLM 5.3 Flash) passed 4 of 5: it used up the reply limit", T("aiscan review modelcheck"), model_steps),
     ("17", "VS Code extension", G, "nothing; public in the Visual Studio Marketplace since 2026-12-27. Run in VS Code on Windows only", [], vscode),
-    ("18", "Cloudflare posture", G, "nothing; run for real on 2026-12-26 (parity/records) with read requests only (the token used also had write access)", T("cloudapi"), cloudflare_stand_in),
+    ("18", "Cloudflare posture", B, "a new live run: the code it speaks for changed after the last one. Run for real on 2026-12-26 (parity/records) with read requests only (the token used also had write access)", T("cloudapi"), live_saved("18", cloudflare_stand_in)),
     ("19", "Pull request comments", G, "", T("prcomment"), comment_from_scan),
     ("20", "CI templates", G, "", T("ci_hosts"), None),
     ("21", "Image and file signatures", G, "", T("pull_sig"), signatures),
     ("22", "Live key check", G, "nothing; live with Groq only on 2026-12-27: a real throwaway key passed and a made-up one was rejected (parity/records). The other providers are tested with a mocked network", T("keycheck"), key_record),
-    ("23", "Ticket creation", G, "nothing; run live on 2026-12-26 (parity/records) on GitHub Issues, and on Jira Cloud with made-up scan data (Jira Data Center not tried)", T("ticketpath"), ticket_stand_in),
-    ("24", "Ticket closing", G, "nothing; run live on 2026-12-26 (parity/records) on GitHub Issues, and on Jira Cloud with made-up scan data (Jira Data Center not tried)", T("ticketclose"), None),
+    ("23", "Ticket creation", B, "a new live run: the code it speaks for changed after the last one. Run live on 2026-12-26 (parity/records) on GitHub Issues, and on Jira Cloud with made-up scan data (Jira Data Center not tried)", T("ticketpath"), live_saved("23", ticket_stand_in)),
+    ("24", "Ticket closing", G, "nothing; run live on 2026-12-26 (parity/records) on GitHub Issues, and on Jira Cloud with made-up scan data (Jira Data Center not tried)", T("ticketclose"), live_saved("24")),
     ("25", "Sign-in through a proxy", G, "", [], sso_proxy),
     ("26", "Dashboard install", G, "nothing; `install.sh --with-dashboard` gets a preview for Linux x86_64 or aarch64, a GitHub pre-release since 2026-12-27, pinned by SHA-256 and not signed. The x86_64 file is downloaded, installed and opened in every scoreboard run; the aarch64 program was run when it was built, not downloaded again since. Not in the npm package", T("engines"), dashboard_install),
     ("27", "Runtime detections (Tracee)", G, "", T("tracee"), tracee),

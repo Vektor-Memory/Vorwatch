@@ -27,7 +27,7 @@ EXTRA_PER_FILE = 8
 MAX_WORK = 3000000          # tokens looked at in one file, so that no file can stall a scan
 MAX_DISPATCH = 64                       # functions followed for one call through an object or dictionary; more is said
 MAX_LINKED, MAX_LINK_DEPTH = 40, 3      # imported files read for one file, and how far calls are followed between them
-IMPORT = re.compile(r"""(?m)^[ \t]*(?:import\s+(?:type\s+)?(?P<what>(?:[\w$,*\t ]|\{[^{}]*\})+?)\s+from\s+|(?:export\s+)?(?:const|let|var)\s+(?P<name>\{[^{}=]*\}|[\w$]+)\s*=\s*require\(\s*)['"](?P<path>[^'"\n]{1,200})['"]""")
+IMPORT = re.compile(r"""(?m)(?:^|;)[ \t]*(?:import\s+(?:type\s+)?(?P<what>(?:[\w$,*\t ]|\{[^{}]*\})+?)\s+from\s+|(?:export\s+)?(?:const|let|var)\s+(?P<name>\{[^{}=]*\}|[\w$]+)\s*=\s*require\(\s*)['"](?P<path>[^'"\n]{1,4096})['"]""")
 
 # ---------------------------------------------------------------- tokens
 
@@ -288,6 +288,10 @@ class Name(str):
         return out
 
 
+# an address whose fixed start names the host: https://host/ (the rest may be input), or this site's own /path
+FIXED_HOST = re.compile(r"(?:https?://[^/\x00]+/|/(?!/))")
+
+
 class Val:
     """level, and the sink kinds this value has already been made safe for; req: it is the request object itself"""
     __slots__ = ("level", "safe", "req")
@@ -420,7 +424,7 @@ def within(path, root):
     return real == root or real.startswith(root.rstrip(os.sep) + os.sep)
 
 
-REEXPORT = re.compile(r"""(?m)^[ \t]*(?:export\s*(?P<what>\*|\{[^}]{0,2000}\})\s*from\s*|(?:module\.)?exports(?:\.(?P<as>[\w$]+))?\s*=\s*require\(\s*)['"](?P<path>[^'"\n]{1,200})['"](?:\s*\)\s*\.(?P<member>[\w$]+))?""")
+REEXPORT = re.compile(r"""(?m)^[ \t]*(?:export\s*(?P<what>\*|\{[^}]{0,2000}\})\s*from\s*|(?:module\.)?exports(?:\.(?P<as>[\w$]+))?\s*=\s*require\(\s*)['"](?P<path>[^'"\n]{1,4096})['"](?:\s*\)\s*\.(?P<member>[\w$]+))?""")
 EXPORTS = re.compile(r"(?m)^[ \t]*(?:export|module\.exports\s*=)\s*\{(?P<list>[^{}]*)\}(?![ \t]*from\b)")
 MAX_REEXPORT = 10                       # barrel files passed through to reach a definition; a longer chain is said
 
@@ -656,6 +660,7 @@ class Flow:
         self.memo, self.depth, self.walked = {}, 0, set()
         self.ext = set()                # names built from something nothing here gives a value to
         self.tmpl = {}                  # name -> the fixed text it was built from
+        self.arrs = {}                  # name -> the fixed text of each item of the array literal it holds
         self.objs = {}                  # name -> token range of the object literal it holds
         self.picks = {}                 # name -> (object, key or None) for  f = handlers[key]
         self.kind = {}                  # name -> library object kind (vm, parser, page, ...)
@@ -701,6 +706,16 @@ class Flow:
 
     def v(self, i):
         return self.t[i].v if 0 <= i < self.n else None
+
+    def trpc_resolver(self, f):
+        """f is the function handed to .query(), .mutation() or .subscription() after .input(...): a tRPC procedure"""
+        k = self.heads.get(f.start, f.start) - 1
+        if self.v(k) == "async":
+            k -= 1
+        if self.v(k) != "(" or self.v(k - 1) not in ("query", "mutation", "subscription") or self.v(k - 2) != ".":
+            return False
+        close = k - 3
+        return self.v(close) == ")" and close in self.m and self.v(self.m[close] - 1) == "input" and self.v(self.m[close] - 2) == "."
 
     # ------------------------------------------------ functions
 
@@ -1606,6 +1621,10 @@ class Flow:
                     inside[name] = Val(REMOTE)
                 elif name == "formData" and self.actions:
                     inside[name] = Val(REMOTE)
+                elif destructured and k == 0 and name.key in ("query", "params", "resolvedUrl") and f.name in ("getServerSideProps", "getInitialProps"):
+                    inside[name] = Val(REMOTE)          # Next.js pages: the address the visitor asked for
+                elif destructured and k == 0 and name.key in ("input", "rawInput") and self.trpc_resolver(f):
+                    inside[name] = Val(REMOTE)          # tRPC: what the client sent, checked only for its shape
                 elif destructured and k == 0 and name.key in ("query", "body", "params", "headers", "cookies", "searchParams") and (
                         len(f.params) > 1 or name.key == "searchParams" or re.search(r"(?:^|/)(?:app|pages)/.*(?:page|route)\.[jt]sx?$", self.path.replace("\\", "/"))):
                     inside[name] = Val(REMOTE)
@@ -1624,6 +1643,24 @@ class Flow:
             self.hits[(rule, line)] = detail
 
     def body(self, a, b, env, func=None):
+        """_body, with the fixed text of the function's own parameters unknown while it is read: a same-named variable
+        built from https://host/... elsewhere in the file says nothing about what a caller hands in"""
+        if func is None or not func.params:
+            return self._body(a, b, env, func)
+        own = {n for names, _, _ in func.params for n in names if n}
+        saved = {n: self.tmpl[n] for n in own if n in self.tmpl}
+        for n in own:
+            self.tmpl.pop(n, None)
+        try:
+            return self._body(a, b, env, func)
+        finally:
+            for n in own:
+                if n in saved:
+                    self.tmpl[n] = saved[n]
+                else:
+                    self.tmpl.pop(n, None)
+
+    def _body(self, a, b, env, func=None):
         """read statements of [a, b) in order; returns the value returned"""
         outer, self.held = self.held, []        # the checks around this code end elsewhere in the file
         try:
@@ -1678,6 +1715,13 @@ class Flow:
             elif t.k == "id":
                 if t.v == "of" and self.v(i - 3) == "(" and self.v(i - 4) == "for" and self.v(i - 2) in ("const", "let", "var"):
                     given = self.value(i + 1, self.m.get(i - 3, i + 1), env)
+                    items = self.arrs.get(self.v(i + 1)) if self.m.get(i - 3) == i + 2 else None
+                    if items and all(FIXED_HOST.match(x.strip("'\"`")) for x in items):
+                        # for (const src of [`https://host/...${v}`, ...]): every item names its own host
+                        self.tmpl[self.v(i - 1)] = items[0]
+                        given = Val(given.level, given.safe | {"ssrf"}) if given.level else given
+                    else:
+                        self.tmpl.pop(self.v(i - 1), None)     # not the text a same-named variable elsewhere was built from
                     if given.level:
                         env[self.v(i - 1)] = given
                 elif t.v == "return" and i + 1 < b and not self.t[i + 1].nl:
@@ -1882,6 +1926,9 @@ class Flow:
                 names = [(None, chain[-1])]
         rhs = i + 1
         val = self.value(rhs, end, env)
+        if val.level and op == "=" and "ssrf" not in val.safe and FIXED_HOST.match(self.built(rhs, end).strip("'\"")) and \
+                not any(t.v in ("?", "||", "??", ":") for t in self.t[rhs:end]):
+            val = Val(val.level, val.safe | {"ssrf"})        # `https://host/...${v}`: the host is the program's own choice
         if end == rhs + 1 and self.t[rhs].k == "id":
             self.alias(names, self.v(rhs), env)
         self.sink_assign(k, i, rhs, end, val, env)
@@ -1904,6 +1951,7 @@ class Flow:
                     env[name] = Val(REMOTE) if key in REQ_PARTS else NONE
                 else:
                     env[name] = val
+                self.tmpl.pop(name, None)       # a part taken out: not the text a same-named variable was built from
                 continue
             new = val
             if op != "=" or self.v(k - 1) not in ("const", "let", "var"):
@@ -1923,6 +1971,9 @@ class Flow:
                     env["\0member:" + name] = key
             text = "".join((x.v if x.k in ("str", "tpl") else "\x00" if x.k == "id" else "") for x in self.t[rhs:end])
             self.tmpl[name] = ((self.tmpl.get(name, "") if op != "=" else "") + text)[:2000]
+            self.arrs.pop(name, None)
+            if op == "=" and self.v(rhs) == "[" and self.m.get(rhs, end) < end and not self.v(self.m[rhs] + 1) in (".", "?.", "["):
+                self.arrs[name] = [self.built(p, q) for p, q in self.split(rhs + 1, self.m[rhs])][:50]
             if first == "{":
                 self.objs[name] = (rhs, end)
             self.picks.pop(name, None)
@@ -2148,6 +2199,8 @@ class Flow:
             self.hit("code", "vm", first, line)
         elif last == "VMScript":
             self.hit("code", "vm2", first, line)
+        elif last in ("unserialize", "deserialize") and self.has("node-serialize", "serialize-to-js", "funcster", "cryo"):
+            self.hit("code", "unserialize", first, line)     # these run functions written into the text they read
         elif last == "run" and self.has("vm2") and (re.search(r"VM$", kind) or (self.v(start - 1) == "." and self.v(start - 2) == ")")):
             self.hit("code", "vm2", first, line)
         elif last in ("VM", "NodeVM") and self.has("vm2") and self.v(start - 1) == "new":

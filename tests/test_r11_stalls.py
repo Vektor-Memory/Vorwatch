@@ -121,7 +121,7 @@ report("they are read on a server", "/usr/local/lib" in walked, walked)
 lib.os.path.isdir = real
 with open(os.path.join(BIN, "vorwatch-ci"), encoding="utf-8") as f:
     text = f.read()
-report("the CI library check asks for that", text.count('"VORWATCH_PAR_NO_PIP": "1"},') >= 2)
+report("the CI library check asks for that", text.count('"VORWATCH_PAR_NO_PIP": "1"},') + text.count('"VORWATCH_PAR_NO_PIP": "1", "VORWATCH_LIB_DEPTH": CI_DEPTH},') >= 2)
 
 print("%d failed" % failed, flush=True)
 import shutil

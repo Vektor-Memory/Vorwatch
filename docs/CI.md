@@ -132,9 +132,13 @@ What `--fail-on HIGH` does with input that reaches a risky call by way of other 
 A Laravel route is known only when it is in a `routes` folder of the project. A flow the scan cannot follow is not
 reported at all, so a passing gate does not prove that there is no hole.
 
-Calls are followed 5 deep in Python, 3 files deep in JavaScript and TypeScript, and 3 deep in Go, PHP, Ruby, Kotlin,
-Rust, Swift and Scala. When request input is handed on further than that, the output has a line that starts with
-`calls not followed:` and names the first function that was not read with it. The line does not change the exit code.
+Calls are followed 5 deep in Python, 3 files deep in JavaScript and TypeScript, 3 deep in Go, PHP, Ruby, Kotlin,
+Rust, Swift and Scala, and 2 or 4 deep in Java. When request input is handed on further than that, the output has a
+line that starts with
+`calls not followed:` and names the first function that was not read with it. A call elsewhere that hands input to
+other arguments of the same function does not hide the line. The line does not change the exit code. It is also in
+`vorwatch-triage.json` (`calls_not_followed`), in the SARIF file as a note, and in the pull request comment. C, C++
+and C# do not print it yet.
 
 In Java, Kotlin, C#, Rust, Swift and Scala a call into another folder is followed only when the calling file says which
 function it is, by an import, a package or namespace, a module or a written type. Where it does not, the call is not

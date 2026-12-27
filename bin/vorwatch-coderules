@@ -348,6 +348,7 @@ def mix(vals, **changes):
     out.answer = bool(dirty) and not any(v.raw() for v in dirty)
     out.whole = bool(dirty) and all(v.own() for v in dirty)
     out.asis = bool(dirty) and all(v.asis for v in dirty)
+    out.inside = bool(dirty) and all(v.inside for v in dirty)   # a fixed folder joined to a name cleaned of separators
     return out
 
 
@@ -899,6 +900,10 @@ class Flow:
                 and "Depends" not in ann and not fixed
             kind = "request" if arg.arg == "request" or base == "Request" else None
             env[arg.arg] = Val(tainted=bool(in_url) or sent, kind=kind)
+            dep = self.depends(arg, defaults.get(arg.arg)) if fastapi else None
+            if dep is not None:
+                env[arg.arg] = dep
+                continue
             # an address part cannot hold a "/" unless the route says "path"; a pattern in the declaration is a check
             env[arg.arg].asis = bool(sent and re.fullmatch(r"(?:Optional\[)?str\]?(?:\s*\|\s*None)?|", ann) and
                                      not re.search(r"pattern|regex", ast.unparse(defaults[arg.arg]) if arg.arg in defaults else "")
@@ -924,6 +929,36 @@ class Flow:
         self.depth += 1
         self.block(node.body, env)
         self.depth -= 1
+
+    def depends(self, arg, default, depth=0):
+        """FastAPI: what a Depends(function) parameter holds, when that function is the project's own and is
+        given the client's query, body, header or cookie values; None when it is not such a parameter"""
+        calls = [n for n in ast.walk(default) if isinstance(n, ast.Call)] if default is not None else []
+        if arg.annotation is not None:
+            calls += [n for n in ast.walk(arg.annotation) if isinstance(n, ast.Call)]
+        call = next((c for c in calls if dotted(c.func).rsplit(".", 1)[-1] == "Depends"), None)
+        if call is None or not call.args or depth > 2 or self.following >= 3:
+            return None
+        found = self.find(self.aliases.get(dotted(call.args[0]), dotted(call.args[0])))
+        if not found or not isinstance(found[1], (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return Val()
+        spec = found[1].args
+        positional = spec.posonlyargs + spec.args
+        given = dict(zip([x.arg for x in positional][len(positional) - len(spec.defaults):], spec.defaults))
+        kw = {}
+        for p in positional:
+            ann = ast.unparse(p.annotation) if p.annotation is not None else ""
+            base = re.match(r"\s*(?:Annotated\[\s*)?([\w.]+)", ann)
+            base = base.group(1).rsplit(".", 1)[-1] if base else ""
+            inner = self.depends(p, given.get(p.arg), depth + 1)
+            if inner is not None:
+                kw[p.arg] = inner
+            elif p.arg in ("self", "cls") or base in FASTAPI_SERVICE or base in FASTAPI_SAFE or self.is_enum(base) \
+                    or p.arg == "request":
+                kw[p.arg] = Val()
+            else:
+                kw[p.arg] = Val(tainted=True)
+        return self.run(found[0], found[1], [], kw)
 
     # ---- types of the project's own classes: vorwatch-taint, which reads the whole project, fills these in
 
@@ -992,6 +1027,9 @@ class Flow:
         line = self.line        # the calls inside move it on
         if isinstance(node, ast.ClassDef):
             me = Val(kind="object", items={}, cls=(module, node))
+            # Django REST framework: a serializer given request data hands it back, checked only for its shape
+            if any(dotted(b).endswith("Serializer") for b in node.bases) and any(v.dirty() for v in args + list(kw.values())):
+                me.items.update({k: Val(tainted=True) for k in ("validated_data", "data", "initial_data")})
             init = next((n for n in node.body if isinstance(n, ast.FunctionDef) and n.name == "__init__"), None)
             if init:
                 self.away(module, init, args, kw, me)
@@ -1072,6 +1110,9 @@ class Flow:
                     return Val(kind="request")                      # a class-based view, a tornado handler
                 if node.attr in ("path", "headers", "rfile") and self.bases & {"BaseHTTPRequestHandler", "SimpleHTTPRequestHandler"}:
                     return Val(tainted=True, prefix="/_" if node.attr == "path" else None)
+                # a Django class-based view: self.kwargs holds the parts of the address, as the view's own keyword arguments do
+                if node.attr == "kwargs" and self.bases and "django" in self.imports:
+                    return Val(kind="urlkw", items={k: Val(tainted=free) for k, free in django_url_names(self.path).items()})
             if value.kind == "request" and (node.attr in QUERY_ONLY and self.imports & {"aiohttp", "bottle"} or
                                             node.attr == "filename" and isinstance(node.value, (ast.Name, ast.Subscript)) and value.dirty()):
                 return Val(tainted=True)
@@ -1223,6 +1264,10 @@ class Flow:
         first = args[0] if args else Val()
         every = args + list(kw.values())
         self.sinks(node, env, name, last, receiver, first, args, kw)
+        if receiver.kind == "urlkw" and last == "get" and args:
+            if first.const is not UNKNOWN:
+                return receiver.items.get(first.const, args[1] if len(args) > 1 else Val())
+            return Val(tainted=any(v.tainted for v in receiver.items.values()))
         if re.match(r"(?:requests|httpx)\.(?:get|post|put|patch|request)$|urllib\.request\.urlopen$", name):
             answer = Val()
             answer.remote = True
@@ -1323,7 +1368,11 @@ class Flow:
         # str(), json.loads() and the like hand input on; code of the project or a library that is not read answers it
         if out.tainted and not receiver.dirty() and not self.hands_on(name):
             out.answer = True
-        if last == "safe_join" and (self.aliases.get("safe_join", "").startswith(("django.", "werkzeug.", "flask.")) or name.startswith("django.")):
+        if (last == "sanitize_filename" and (self.aliases.get(last, name).startswith("pathvalidate.") or name.startswith("pathvalidate."))
+                or last == "get_valid_filename" and (self.aliases.get(last, name).startswith("django.") or name.startswith("django."))):
+            out.inside = True                               # a single name: separators and ".." removed (still input elsewhere)
+            out.asis = False
+        elif last == "safe_join" and (self.aliases.get("safe_join", "").startswith(("django.", "werkzeug.", "flask.")) or name.startswith("django.")):
             out.inside = True                               # raises, or gives None, for a path that leaves the folder
         elif last in ("Path", "PurePath", "abspath", "realpath", "normpath") and len(every) == 1 or receiver.kind == "path" and not every \
                 and last in ("resolve", "absolute"):

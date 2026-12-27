@@ -423,6 +423,7 @@ class Scan:
         self.exposure = {}  # finding -> served, public, local, dormant, blocked or unknown (for the JSON export)
         self.used = []     # other scanners that ran
         self.cross = ""
+        self.env_told = set()           # programs whose environment a service unit or the running program shows
         self.shallow = set()     # request input handed on deeper than the readers follow
         self.lower = set()  # (check, where, what) of results that belong in the extra tier
         self.web_only = {}  # env finding -> paths of the only web routes that read the value
@@ -551,8 +552,24 @@ def check_env_modes(scan, roots, st=None, web=()):
                 if name in TOKEN_FILES:
                     if TOKEN_FILES[name].search(text):
                         scan.find("secrets", "MEDIUM", path, "saved password or token file is readable by every account on this server")
-                elif any(SECRET_NAME.search(n) for n in env_names(text)):
+                elif any(SECRET_NAME.search(n) and not ENV_PLACEHOLDER.match(v) for n, v in env_values(text)):
                     scan.find("secrets", "MEDIUM", path, "environment file with secrets is readable by every account on this server")
+
+
+# a value an example environment file leaves for the operator to change: change-me, <your token>, ${SECRET}
+ENV_PLACEHOLDER = re.compile(r"(?i)^(?:change[_\-]?me|change[_\-]?this|replace[_\-]?me|your[_\-]\S*|<[^>]*>|\$\{?\w+\}?|x{3,}|\*{3,}|todo|"
+                             r"(?:example|dummy|sample|placeholder)\S{0,12})$")
+
+
+def env_values(text):
+    """(name, value) for every name env_names() reads as set"""
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith(("#", "//")):
+            continue
+        m = re.match(r"(?:export\s+|ENV\s+|-\s+)?['\"]?([A-Za-z_]\w*)['\"]?(?:\s*[=:]\s*|\s+(?=\S))(.*)$", s)
+        if m and m.group(2).strip().rstrip(",").strip() not in ("", "''", '""'):
+            yield m.group(1), m.group(2).split(" #")[0].strip().strip("'\"")
 
 
 # ---------------------------------------------------------------- what root runs, and who can change it
@@ -1061,6 +1078,7 @@ def environment_for(scan, app, root, extra_files):
         if not text or not mention.search(text):
             continue
         sources += 1
+        scan.env_told.add(app)          # a service unit says what this program gets
         for m in re.finditer(r"^\s*Environment=(.*)$", text, re.M):
             names.update(n for n in re.findall(r"(?:^|\s|\")([A-Za-z_]\w*)=[^\s\"]", m.group(1)))
         for m in re.finditer(r"^\s*EnvironmentFile=-?(\S+)", text, re.M):
@@ -1085,6 +1103,7 @@ def environment_for(scan, app, root, extra_files):
             scan.err("env", "the environment of a running program of %s could not be read (run as root)" % app)
             continue
         sources += 1
+        scan.env_told.add(app)
         names.update(p.split(b"=", 1)[0].decode("utf-8", "replace") for p in pairs if b"=" in p and not p.endswith(b"="))
     text = scan.read(scan.sys_root + "/etc/environment", "env")
     if text:
@@ -1137,8 +1156,39 @@ def only_web_routes(scan, app, var, paths):
     return sorted(routes) or None
 
 
+# code that loads its settings from a file at start: python-dotenv, dotenv, Dotenv, godotenv
+DOTENV_LOAD = re.compile(r"\bload_dotenv\s*\(|\bdotenv\b[^\n]{0,40}\.config\s*\(|['\"]dotenv/config['\"]|\bDotenv\.load\b|\bgodotenv\.Load\b")
+REAL_ENV_FILES = (".env", ".env.local", ".env.production")
+
+
+def env_left_to_deployment(scan, app, root, loads_dotenv):
+    """the repository hands the environment to a file the operator brings, and no such file is here: a compose
+    env_file that is not in the repository, or code that loads a settings file at start. A real .env, a service
+    unit or a running program then says what is set; without one, what is unset cannot be known from the repository"""
+    cur, missing = app, False
+    while True:
+        for n in REAL_ENV_FILES:
+            path = os.path.join(cur, n)
+            # a .env that only holds Compose's own settings (COMPOSE_PROJECT_NAME) is not the program's environment
+            if os.path.isfile(path) and not (n == ".env" and env_names(scan.read(path, "env") or "x=1") and
+                                             all(re.match(r"COMPOSE_|DOCKER_", v) for v in env_names(scan.read(path, "env") or ""))):
+                return False
+        for c in glob.glob(os.path.join(glob.escape(cur), "*compose*.y*ml")):
+            text = scan.read(c, "env") or ""
+            for m in re.finditer(r"^([ \t]*)env_file:[ \t]*(.*)$", text, re.M):
+                names = [m.group(2)] if m.group(2).strip() else re.findall(r"^%s\s+-\s*(?:path:\s*)?(.+)$" % re.escape(m.group(1)), text[m.end():m.end() + 400], re.M)[:5]
+                for n in names:
+                    n = n.split("#")[0].strip().strip("'\"")
+                    if n and "$" not in n and not os.path.exists(os.path.join(os.path.dirname(c), n)):
+                        missing = True
+        if os.path.normpath(cur) == os.path.normpath(root) or os.path.dirname(cur) == cur:
+            break
+        cur = os.path.dirname(cur)
+    return missing or loads_dotenv
+
+
 def check_env(scan, roots, extra_files, live=None):
-    apps, markers, readers, mentions = {}, {}, {}, {}
+    apps, markers, readers, mentions, dotenv = {}, {}, {}, {}, set()
     for root in roots:
         for base, dirs, files in scan.walk(root, "env"):
             dirs[:] = [d for d in dirs if d not in CODE_SKIP_DIRS]
@@ -1151,6 +1201,8 @@ def check_env(scan, roots, extra_files, live=None):
                 text = scan.read(path, "env")
                 if not text or ("env" not in text):
                     continue
+                if DOTENV_LOAD.search(text):
+                    dotenv.add(app_of(path, root, markers))
                 for var, fallback in code_reads(path, text):
                     app = app_of(path, root, markers)
                     mentions.setdefault((app, var), set()).add(path)
@@ -1169,10 +1221,14 @@ def check_env(scan, roots, extra_files, live=None):
                 continue
             scan.err("env", "cannot tell what environment %s gets (no .env, service unit or running program found); add the file to VORWATCH_APP_ENV_FILES" % app)
             continue
+        operator = app not in scan.env_told and not extra_files and env_left_to_deployment(scan, app, root, app in dotenv) and not (live and live.level(app)[0] in ("public", "local"))
         for v in unset:
             if secret_env(v) and reads[v] == NO:
                 what = "%s is read with no fallback and nothing sets it" % v
                 scan.find("env", "HIGH", app, what, folder=app)
+                if operator:
+                    # the repository leaves the environment to a file the operator brings: unset here says little
+                    scan.lower.add(("env", clean(app), what))
                 routes = only_web_routes(scan, app, v, mentions.get((app, v), set()))
                 if routes:
                     scan.web_only[("env", "HIGH", app, clean(what))] = routes

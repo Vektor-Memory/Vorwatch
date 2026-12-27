@@ -523,7 +523,7 @@ PHP += [
     public function findBy($n) {
         mysqli_query($this->db, "select * from t where n = '$n'");
     }
-}"""), set()),     # a miss of the default tier: input is not followed into a trait, the query is in the extra tier
+}"""), {"sql"}),     # round 14: the call on the same line as the method's "{" is now read, so the trait is followed
     ("namespaced class", php("use App\\Util\\Runner;\n(new Runner())->go($_GET['c']);\n$r = new Runner();\n$r->go($_GET['c']);", src__Runner="""namespace App\\Util;
 class Runner {
     public function go(string $c): void {

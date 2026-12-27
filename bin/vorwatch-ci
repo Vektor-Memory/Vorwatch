@@ -117,16 +117,32 @@ def online_libs(folder, env):
         return "", "library check: vorwatch-cloud or vorwatch-libscan was not found"
     if (env.get("VORWATCH_OSV_DB") or os.environ.get("VORWATCH_OSV_DB")):   # nothing leaves: no switch, no ledger entry
         print("library advisories: looked up in the offline database (VORWATCH_OSV_DB); nothing was sent")
-        return vwg.run_helper("vorwatch-libscan", env={"VORWATCH_LIB_ROOTS": folder, "VORWATCH_LIB_CACHE": env["VORWATCH_LIB_CACHE"],
-                                                  "VORWATCH_PAR_NO_PIP": "1"},
-                              timeout=600)
+        return lib_gaps(*vwg.run_helper("vorwatch-libscan", env={"VORWATCH_LIB_ROOTS": folder, "VORWATCH_LIB_CACHE": env["VORWATCH_LIB_CACHE"],
+                                                                "VORWATCH_PAR_NO_PIP": "1", "VORWATCH_LIB_DEPTH": CI_DEPTH},
+                                        timeout=600))
     gate = subprocess.run([sys.executable, "-I", cloud, "gate", "library-cve"], capture_output=True, env=env, timeout=30)
     if gate.returncode != 0:
         return "", "library check: blocked by the offline or library-cve switch, so no library advisories were checked"
     print("outside call: library names and versions sent to api.osv.dev (recorded in the ledger)")
-    return vwg.run_helper("vorwatch-libscan", env={"VORWATCH_LIB_ROOTS": folder, "VORWATCH_LIB_CACHE": env["VORWATCH_LIB_CACHE"],
-                                                  "VORWATCH_PAR_NO_PIP": "1"},
-                          timeout=600)
+    return lib_gaps(*vwg.run_helper("vorwatch-libscan", env={"VORWATCH_LIB_ROOTS": folder, "VORWATCH_LIB_CACHE": env["VORWATCH_LIB_CACHE"],
+                                                            "VORWATCH_PAR_NO_PIP": "1", "VORWATCH_LIB_DEPTH": CI_DEPTH},
+                                    timeout=600))
+
+
+# what vorwatch-libscan says it left out (GAP) must not read as a clean pass: a copy of libwebp in a folder the
+# offline database cannot answer for, folders below its depth, files over its limit
+LIB_NOT_CHECKED = re.compile(r"not checked|were not searched|only the first \d+ of")
+NO_SOURCE = "OSV publishes no advisories"
+
+
+def lib_gaps(out, problem):
+    lines = []
+    for l in out.split("\n"):
+        gap = l.startswith("GAP\t") and LIB_NOT_CHECKED.search(l)
+        if gap and NO_SOURCE in l:          # no one publishes these: said, but it would fail every run of such a project for good
+            print("library check: " + vwg.redact(vwg.vwp.clean(l[4:])))
+        lines.append("ERR\tlibs\t" + l[4:] if gap and NO_SOURCE not in l else l)
+    return "\n".join(lines), problem
 
 
 # test places the shared pattern does not name: testing/, App.Core.Test/, settings_testing.py, Button.stories.tsx
@@ -510,7 +526,7 @@ def code_span(appscan, s):
     return "`%s`" % re.sub(r"[`\x00-\x1f\x7f\u2028\u2029]", " ", vwg.redact(s))[:200]
 
 
-def comment_text(appscan, entries, new_only, scope, broken):
+def comment_text(appscan, entries, new_only, scope, broken, shallow=()):
     """titles, places and ids only. Text from the repository sits in code spans, so it cannot mention or link."""
     def code(s):
         return code_span(appscan, s)
@@ -528,6 +544,10 @@ def comment_text(appscan, entries, new_only, scope, broken):
         lines.append("- and %d more (see the job reports)" % (len(entries) - 20))
     if broken:
         lines.append("\n**Not a complete result: %d check(s) did not run.**" % len(broken))
+    if shallow:
+        # a reviewer reads this comment, not the job log: a flaw past the follow depth would pass with no sign here
+        lines.append("\nRequest input was handed on deeper than the scan follows (%d language(s)); what lies past that was not checked:" % len(shallow))
+        lines += ["- " + code(n[:300]) for n in shallow[:5]]
     lines.append("\nAlert only. Nothing was changed.")
     return "\n".join(lines)
 
@@ -1027,7 +1047,10 @@ def main(argv):
             said.append("%d more changed file(s) not read by the code rules (all are in vorwatch-triage.json)" % (len(not_read) - 50))
         if comments_used() == "false" and os.environ.get("VORWATCH_IGNORE_COMMENTS", "").strip().lower() == "true":
             said.append("vorwatch:ignore comments were not used: in a pull or merge request the change could add them")
-        said += not_followed(files)[:20]
+        shallow = not_followed(files)
+        said += shallow[:20]
+        if len(shallow) > 20:
+            said.append("%d more \"calls not followed\" line(s) (all are in vorwatch-triage.json and vorwatch.sarif)" % (len(shallow) - 20))
         said += ["set aside by a vorwatch:ignore comment (does not count for the gate): " + l for l in by_comment[:50]]
         if len(by_comment) > 50:
             said.append("%d more line(s) about vorwatch:ignore comments (all are in vorwatch-triage.json and vorwatch.sarif)" % (len(by_comment) - 50))
@@ -1113,6 +1136,9 @@ def main(argv):
         run["executionSuccessful"] = False
         run["toolExecutionNotifications"] += [{"level": "warning", "message": {"text": "not checked: " + n[:300]}}
                                               for n in unread]
+    # request input handed on deeper than it is followed: a note, as it does not change the exit code (docs/CI.md)
+    sarif["runs"][0]["invocations"][0]["toolExecutionNotifications"] += [
+        {"level": "note", "message": {"text": triage.vwg.vwp.clean(n)[:400]}} for n in shallow]
     if "--baseline" in opts:     # every finding stays in, so a code host does not close the old ones
         for e, res in zip(listed, sarif["runs"][0]["results"]):
             res["baselineState"] = "new" if e["new"] else "unchanged"
@@ -1134,6 +1160,7 @@ def main(argv):
                                    "grade": letter, "grade_why": why, "grade_rule": policy.GRADE_RULE,
                                    "gate": gate, "policy_loosening_ignored": loosened, "ignored_by_comment": by_comment,
                                    "changed_not_read_by_code_rules": not_read,
+                                   "calls_not_followed": [triage.vwg.vwp.clean(n) for n in shallow],
                                    "licences": [dict(zip(("verdict", "package", "version", "licence"), r))
                                                 for r in licences]})
     if "--sbom" in flags:
@@ -1149,13 +1176,15 @@ def main(argv):
     if held:
         print(vwg.extra_line(held, "vorwatch ci --extra-tier (all are in vorwatch-triage.json)"))
     for line in said:
-        print(triage.vwg.vwp.clean(line))
+        # round 14: these lines name files and functions ("calls not followed: ... (first: NAME in PATH)"); a token-shaped
+        # folder or function name is hidden here as it is in every finding's path
+        print(vwg.redact(triage.vwg.vwp.clean(line)))
     if "--baseline" in opts:
         print("%d problem(s) already in the baseline are not listed" % (len(listed) - len(shown)))
     if flags & {"--comment", "--annotate"}:
         open_now = [e for e in shown if not e["ignored"]]
         scope = " in changed files" if narrowed else ""
-        text = comment_text(vwg.load("vorwatch-appscan"), open_now, "--baseline" in opts, scope, broken)
+        text = comment_text(vwg.load("vorwatch-appscan"), open_now, "--baseline" in opts, scope, broken, shallow)
         print(post_comment(text, len(open_now), out_dir))
         if "--annotate" in flags:
             print(post_annotations(vwg.load("vorwatch-appscan"), open_now, folder, out_dir))
