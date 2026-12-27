@@ -34,7 +34,7 @@ It is not designed to survive an attacker who already has root. Such an attacker
 - Rootkit signs are a short list. Install rkhunter or chkrootkit for signature scans.
 - The dashboard uses plain http on loopback. Cookies are shared between ports on one host name, so do not run untrusted local web servers on the computer you browse from.
 - Syslog over udp or tcp is not encrypted.
-- Cross-file following of request input covers Python, Java, C, C++ and C#, and JavaScript in part. It has limits and can miss flows.
+- Cross-file following of request input covers Python, Java, C, C++, C#, Go, PHP, Ruby and Kotlin, and JavaScript in part. Object types come from declarations and constructor calls, not from a compiler. It has limits and can miss flows.
 - Detection of real vulnerabilities is low. On 218 real JavaScript and TypeScript CVEs the default tier flagged the exact line for 0.9% (17.0% with `--extra-tier`). Ranking scores are judgements.
 
 ## Not verified for 0.17.0

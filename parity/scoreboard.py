@@ -842,7 +842,7 @@ ROWS = [
     ("G8", "Secrets in files, packed and encoded", G, "", T("packedsecrets secrets2 redact"), packed_secrets),
     ("G9", "Public files and admin addresses", G, "", T("web_real"), public_files),
     ("G10", "Code scan, request to sink", B, "better recall on unseen code", T("taint code"), None),
-    ("G11", "Cross-file flow", B, "whole-project type resolution", T("xfile"), None),
+    ("G11", "Cross-file flow", G, "nothing; types are read from declarations, constructor calls and return types across the project, not worked out as a compiler does: list and map contents, conflicting or generated types stay unknown, and object types in Rust, Swift and Scala are not resolved", T("xfile typeflow"), None),
     ("G12", "More languages", B, "deeper Kotlin, Rust, Swift and Scala flow", T("langrules ktflow"), None),
     ("G13", "Custom rules", G, "", T("userrules starter_rules"), starter_rules),
     ("G14", "Docker, compose, nginx, systemd", G, "", ["tests/test_iacrules.py", "parity/test_parity.py"], service_files),

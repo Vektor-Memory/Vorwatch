@@ -15,7 +15,7 @@ green: shipped and tested. basic: works, but narrower. partial: not fully run fo
 | G8 | Secrets in files, packed and encoded | green |  |
 | G9 | Public files and admin addresses | green |  |
 | G10 | Code scan, request to sink | basic | better recall on unseen code |
-| G11 | Cross-file flow | basic | whole-project type resolution |
+| G11 | Cross-file flow | green | nothing; types are read from declarations, constructor calls and return types across the project, not worked out as a compiler does: list and map contents, conflicting or generated types stay unknown, and object types in Rust, Swift and Scala are not resolved |
 | G12 | More languages | basic | deeper Kotlin, Rust, Swift and Scala flow |
 | G13 | Custom rules | green |  |
 | G14 | Docker, compose, nginx, systemd | green |  |

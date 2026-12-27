@@ -4,6 +4,7 @@ All notable changes to Vörwatch are documented here.
 
 ## Unreleased
 
+- New: a method call is followed into the object's class in another file, from declared types, constructor calls, factories, parent classes and interfaces, in Python, JavaScript/TypeScript, Java, C#, Go, PHP, Ruby, Kotlin and C++. A same-named method of another class is no longer taken for it. The scan of a large Python, Go or PHP project takes longer.
 - Passive web checks can also look at your own public sites: list the host in `VORWATCH_PROBE_OWN_HOSTS` and the https address in `VORWATCH_PROBE_URLS`. Off by default. One GET per address, certificate verified, no redirects followed, private addresses refused. Active checks stay loopback only.
 - New: `vorwatch data` finds 30 more kinds of numbers: identity, tax, health and social insurance numbers of 25 more countries and regions, UK driving licences, US DEA prescriber numbers, vehicle (VIN) and phone (IMEI) numbers. A check digit is verified where the number has one, and most need their name in the file. These new number types are proven on made-up data only.
 - New: `vorwatch data` reads the columns of CSV files, JSON records and SQL dumps: names, birth dates, addresses, health data, ethnicity, belief or orientation, passport and driving licence numbers, bank accounts, pay, IP addresses and exact locations. Most count only beside people's names or e-mail addresses. Bitcoin addresses are found too.

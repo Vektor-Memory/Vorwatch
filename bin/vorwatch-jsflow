@@ -300,19 +300,69 @@ class Func:
         self.name, self.params, self.start, self.end, self.decor = name, params, start, end, decor
 
 
+HEIRS = {}                              # project folder -> {name: [(file, class that extends or implements it)]}
+MAX_INDEXED, MAX_INDEXED_BYTES = 5000, 30000000        # files read for that list
+CLASS_HEAD = re.compile(r"\bclass\s+([\w$]+)\s*(?:<[^<>{}]*(?:<[^<>{}]*>[^<>{}]*)*>)?\s*((?:extends|implements)\b[^{}]{1,400})\{")
+NOT_OURS = {".git", "node_modules", "vendor", "dist", "build", "coverage", "test", "tests", "__tests__"}
+
+
+def heirs_in(root):
+    """every class header of the project, by the names it extends or implements"""
+    if root not in HEIRS:
+        found, files, size = {}, 0, 0
+        for base, dirs, names in os.walk(root):
+            dirs[:] = sorted(d for d in dirs if d not in NOT_OURS)
+            for n in sorted(names):
+                path = os.path.join(base, n)
+                if not n.endswith(EXTS) or n.endswith((".min.js", ".d.ts")) or ".test." in n or ".spec." in n:
+                    continue
+                try:
+                    if os.path.islink(path) or not os.path.isfile(path) or os.path.getsize(path) > MAX_BYTES:
+                        continue
+                    with open(path, encoding="utf-8", errors="replace") as f:
+                        text = f.read()
+                except OSError:
+                    continue
+                files, size = files + 1, size + len(text)
+                if files > MAX_INDEXED or size > MAX_INDEXED_BYTES:
+                    dirs[:] = []
+                    break
+                for name, bases in CLASS_HEAD.findall(text) if "class" in text else ():
+                    for b in set(re.findall(r"[\w$]+", re.sub(r"<[^<>]*>", " ", re.sub(r"<[^<>]*>", " ", bases)))) - {"extends", "implements"}:
+                        found.setdefault(b, []).append((os.path.normpath(path), name))
+        if len(HEIRS) > 8:
+            HEIRS.clear()
+        HEIRS[root] = found
+    return HEIRS[root]
+
+
 class Linked:
     """the files one file imports, read when a call leads to them"""
 
     def __init__(self, path, root=None):
         self.flows, self.depth, self.found = {path: None}, 0, {}
+        self.looked = set()     # files read only to learn a class: a limit of their own, and no gap when it is reached
+        self.indexed = False    # the answer also depends on class headers anywhere in the project
         self.cut = []           # why a call between files was not followed to the end: the file is then partly checked
         self.root = project_root(path, root)
 
     def flow(self, path):
         if path not in self.flows:
-            if len(self.flows) > MAX_LINKED:
+            if len(self.flows) - len(self.looked) > MAX_LINKED:
                 self.cut.append("calls into more than %d imported files" % MAX_LINKED)
                 return None
+        return self.take(path)
+
+    def peek(self, path):
+        """a file read to learn what class a name stands for"""
+        if path not in self.flows:
+            if len(self.looked) >= MAX_LINKED:
+                return None
+            self.looked.add(path)
+        return self.take(path)
+
+    def take(self, path):
+        if path not in self.flows:
             flow = None
             try:
                 # an import, alias or linked folder that leads out of the project is not followed
@@ -325,6 +375,12 @@ class Linked:
                 pass
             self.flows[path] = flow
         return self.flows[path]
+
+
+def agreed(found):
+    """the one class several answers name; those that are not known do not count against it"""
+    found = [f for f in found if f]
+    return found[0] if found and all(f == found[0] for f in found) else None
 
 
 def project_root(path, root=None):
@@ -591,8 +647,8 @@ class Flow:
         self.shell_modules, self.shell_funcs = {"cp", "child_process", "shell", "shelljs", "sh"}, set()
         self.find_shell_names()
         self.find_functions()
-        self.find_classes()
         self.main = (self.t, self.n, self.m, self.by_start)
+        self.find_classes()
 
     def find_shell_names(self):
         """names that stand for the child_process module or for one of its shell functions"""
@@ -785,12 +841,17 @@ class Flow:
 
     def find_classes(self):
         """the methods of each class, and which class a typed or constructed name holds"""
-        self.classes, self.types = {}, {}
+        self.classes, self.bases, self.spans = {}, {}, []       # methods by class; what a class extends; (start, end, class)
+        self.faces, self.abstract, self.gives = set(), set(), {}
+        self.at = None
+        self.typed_at = {}              # name -> [(place, "class" or "call" or "name", what)]
         funcs, starts = sorted(self.by_start.items()), sorted(self.by_start)
         for i, t in enumerate(self.t):
             if t.v == "class" and t.k == "id" and i + 1 < self.n and self.t[i + 1].k == "id":
                 j, implements = i + 2, []
                 while j < min(self.n, i + 60) and self.v(j) != "{":
+                    if self.v(j) == "extends" and self.t[j + 1].k == "id":
+                        self.bases[self.v(i + 1)] = self.v(j + 1)
                     if self.v(j) == "implements":
                         implements = [j]
                     elif implements and self.t[j].k == "id":
@@ -808,8 +869,15 @@ class Flow:
                         if f.name:
                             methods.setdefault(f.name, f)
                 self.classes[self.v(i + 1)] = methods
+                self.spans.append((j, self.m[j], self.v(i + 1)))
+                if self.v(i - 1) == "abstract":
+                    self.abstract.add(self.v(i + 1))
                 for name in implements[1:]:                         # an interface stands for the one class that implements it
                     self.classes["\0" + name] = None if "\0" + name in self.classes else methods
+            elif t.v == "interface" and t.k == "id" and i + 2 < self.n and self.t[i + 1].k == "id" and self.v(i + 2) in ("{", "extends", "<"):
+                self.faces.add(self.v(i + 1))
+                if self.v(i + 2) == "extends" and self.t[i + 3].k == "id":
+                    self.bases[self.v(i + 1)] = self.v(i + 3)
             elif t.k == "id" and i + 2 < self.n:
                 made = None
                 if (self.v(i + 1) == ":" and self.v(i - 1) in ("private", "public", "protected", "readonly", "const", "let", "var", "(", ",", ";", "{", "}")
@@ -818,29 +886,228 @@ class Flow:
                 elif self.v(i + 1) == "=" and self.v(i + 2) == "new" and i + 3 < self.n and self.t[i + 3].k == "id":
                     made = self.v(i + 3)
                 if made and made[:1].isupper():
-                    self.types[t.v] = made if self.types.get(t.v, made) == made else ""
+                    self.typed_at.setdefault(t.v, []).append((i, "class", made))
+                elif self.v(i + 1) == "=" and t.v not in KEYWORDS:
+                    self.declared(i, i + 2)
 
-    def method(self, names):
-        """(flow, function) for svc.find() or this.repo.find(), where the class of svc or repo is written down"""
-        if len(names) == 3 and names[0] == "this":
-            names = names[1:]
-        if len(names) != 2:
+    def declared(self, i, k):
+        """keep  name = make()  and  this.name = other : what is on the right says which class it is"""
+        place = self.v(i - 1) in ("const", "let", "var", "private", "public", "protected", "readonly", ";", "{", "}") or \
+            self.v(i - 2) == "this" and self.v(i - 1) == "."
+        if not place:
+            return
+        k += self.v(k) == "await"
+        if k >= self.n or self.t[k].k != "id":
+            return
+        _, j = self.dotted(k, self.n)
+        if self.v(j) != "(":
+            if j == k + 1 and self.v(i - 2) == "this" and self.v(k) not in KEYWORDS and (j >= self.n or self.v(j) in (";", "}") or self.t[j].nl):
+                self.typed_at.setdefault(self.v(i), []).append((i, "name", self.v(k)))
+            return
+        while self.v(j) == "(" and j in self.m:
+            close = self.m[j]
+            if self.v(close + 1) not in (".", "?."):
+                if close + 1 >= self.n or self.v(close + 1) in (";", "}", ",") or self.t[close + 1].nl:
+                    self.typed_at.setdefault(self.v(i), []).append((i, "call", close))
+                return
+            _, j = self.dotted(close + 2, self.n)
+
+    def innermost(self, at):
+        """the smallest function of this file around a token"""
+        inside = [f for f in self.by_start.values() if f.start <= at < f.end]
+        return max(inside, key=lambda f: f.start) if inside else None
+
+    def class_at(self, at):
+        """the name of the class written around a token"""
+        inside = [s for s in self.spans if s[0] < at < s[1]] if at is not None and self.t is self.main[0] else []
+        return max(inside)[2] if inside else None
+
+    def find_class(self, name, depth=0):
+        """(flow, class or interface) a name means in this file, through imports and re-exports"""
+        if name in self.classes or name in self.faces:
+            return self, name
+        if name not in self.links or self.linked is None or depth > 6:
+            return (self, name) if "\0" + name in self.classes else None
+        path, member = self.links[name]
+        other = self.linked.peek(path)
+        if other is None:
             return None
-        made = self.types.get(names[0])
-        if not made:
+        return other.class_out(member, depth + 1) or (other.class_out(name, depth + 1) if member is None else None)
+
+    def class_out(self, member, depth=0):
+        """(flow, class) a file exports under a name; None is the default export"""
+        if depth > 6:
             return None
-        flow = self
-        if made not in self.classes and "\0" + made not in self.classes:
-            if self.linked is None or made not in self.links:
+        if member in (None, "default"):
+            m = re.search(r"(?m)^[ \t]*(?:export\s+default|module\.exports\s*=|export\s*=)\s+(?:abstract\s+)?(?:class\s+)?([\w$]+)", self.text)
+            return self.find_class(m.group(1), depth + 1) if m else None
+        got = self.find_class(member, depth + 1)
+        if got or self.linked is None:
+            return got
+        for m in REEXPORT.finditer(self.text):
+            what = m.group("what")
+            if not what:
+                continue
+            wanted = [member] if what == "*" else [p.split()[0] for p in what[1:-1].split(",") if p.split() and p.split()[-1] == member]
+            target = resolve_import(self.path, m.group("path"), self.linked.root) if wanted else None
+            other = self.linked.peek(target) if target else None
+            got = other.class_out(None if wanted[0] == "default" else wanted[0], depth + 1) if other else None
+            if got:
+                return got
+        return None
+
+    def made_by(self, close, depth=0):
+        """(flow, class) of the value of the call or bracket that ends at this token: new Repo(), make(), (await make())"""
+        o = self.m.get(close)
+        if o is None or self.v(close) != ")" or depth > 6:
+            return None
+        k = o - 1
+        if k < 0 or self.t[k].k != "id" or self.v(k) in KEYWORDS and self.v(k) != "super":
+            return self.made_by(close - 1, depth + 1) if self.v(o + 1) in ("new", "await") or self.v(close - 1) == ")" else None
+        names = [self.v(k)]
+        while self.v(k - 1) in (".", "?.") and k >= 2 and self.t[k - 2].k == "id":
+            k -= 2
+            names.insert(0, self.v(k))
+        if self.v(k - 1) == "new":
+            if len(names) == 2 and self.linked is not None and names[0] in self.links:          # new models.Repo()
+                other = self.linked.peek(self.links[names[0]][0])
+                return other.class_out(names[1], depth + 1) if other else None
+            return self.find_class(names[0], depth + 1) if len(names) == 1 else None
+        if self.v(k - 1) in (".", "?."):
+            owner = self.made_by(k - 2, depth + 1) if self.v(k - 2) == ")" else None
+            for part in names[:-1]:
+                owner = owner and owner[0].field_of(owner[1], part, depth + 1)
+            found = owner[0].members(owner[1], names[-1], depth + 1) if owner else []
+        else:
+            f = self.funcs.get(names[-1]) if len(names) == 1 or names[0] == "this" and len(names) == 2 else None
+            far = (self, f) if f else None
+            found = [far] if far else self.fars(names, o - 1, depth + 1) if len(names) > 1 else []
+            if not found:
+                far = self.imported(names)
+                found = [far] if far else []
+        return agreed([flow.returned(f, depth + 1) for flow, f in found])
+
+    def returned(self, f, depth=0):
+        """(flow, class) a function of this file gives back, from its return type or its return statements"""
+        if f.start in self.gives or depth > 6:
+            return self.gives.get(f.start)
+        self.gives[f.start] = None
+        head, out, end = self.heads.get(f.start), [], f.start
+        close = self.m.get(head) if head is not None else None
+        if close is not None and self.v(close + 1) == ":":
+            words = [t.v for t in self.t[close + 2:f.start] if t.k == "id"]
+            if words[:1] == ["Promise"]:
+                words = words[1:]
+            words = [w for w in words if w not in ("null", "undefined")]
+            out = [self.find_class(words[0], depth + 1)] if len(words) == 1 else [None]
+        else:
+            arrow = self.v(f.start - 1) == "=>"
+            at = [f.start] if arrow else [i + 1 for i in range(f.start, f.end) if self.v(i) == "return" and self.innermost(i) is f]
+            for i in at:
+                end = self.expr_end(i, f.end)
+                if self.v(end - 1) == ")":
+                    out.append(self.made_by(end - 1, depth + 1))
+                elif end - i == 1 and self.t[i].k == "id":
+                    out.append((self, self.class_at(i)) if self.v(i) == "this" and self.class_at(i) else self.holder([self.v(i)], i, depth + 1))
+        self.gives[f.start] = agreed(out)
+        return self.gives[f.start]
+
+    def typed(self, name, at, span=None):
+        """(flow, class) a name holds here; when one name is used for several, the one declared around this place"""
+        seen = self.typed_at.get(name, [])
+        if span is not None:
+            seen = [x for x in seen if span[0] < x[0] < span[1]]
+        if len({x[1:] for x in seen}) > 1:
+            if at is None or span is not None or self.t is not self.main[0]:
                 return None
-            path, export = self.links[made]
-            flow = self.linked.flow(path)
-            made = export or made
-            if flow is None:
-                return None
-        methods = flow.classes.get(made) or flow.classes.get("\0" + made)
-        f = methods.get(names[1]) if methods else None
-        return (flow, f) if f else None
+            near = []
+            for x in seen:
+                f = self.innermost(x[0]) or next((g for g in self.by_start.values() if self.heads.get(g.start, g.start) < x[0] < g.start), None)
+                if x[0] < at and (f is None or f.start <= at < f.end):
+                    near.append((f.start if f else -1, x[0], x))
+            seen = [max(near)[2]] if near else []
+        return seen[0] if seen else None
+
+    def holder(self, names, at=None, depth=0):
+        """(flow, class) of svc, this.repo or svc.repo"""
+        if depth > 6 or not names:
+            return None
+        cur, rest = None, names[1:]
+        if names[0] in ("this", "super"):
+            cls = self.class_at(at)
+            if names[0] == "super" or not rest:
+                base = self.bases.get(cls) if names[0] == "super" else cls
+                cur = self.find_class(base, depth + 1) if base else None
+            else:
+                cur = self.field_of(cls, rest[0], depth + 1) if cls else self.of(self.typed(rest[0], None), depth)
+                rest = rest[1:]
+        elif names[0] in self.typed_at:
+            cur = self.of(self.typed(names[0], at), depth)
+        elif names[0] in self.links and self.linked is not None:                # an object another file made and exported
+            path, member = self.links[names[0]]
+            other = self.linked.peek(path)
+            if other is not None and member is None:
+                m = re.search(r"(?m)^[ \t]*(?:export\s+default|module\.exports\s*=)\s*(new\s+)?([\w$]+)", other.text)
+                cur = (other.find_class(m.group(2), depth + 1) if m.group(1) else other.holder([m.group(2)], None, depth + 1)) if m else None
+            elif other is not None:
+                cur = other.holder([member], None, depth + 1)
+        for part in rest:
+            cur = cur and cur[0].field_of(cur[1], part, depth + 1)
+        return cur
+
+    def of(self, seen, depth):
+        """(flow, class) for one kept declaration"""
+        if not seen:
+            return None
+        _, how, what = seen
+        return self.find_class(what, depth + 1) if how == "class" else self.made_by(what, depth + 1) if how == "call" else \
+            self.holder([what], seen[0], depth + 1)
+
+    def field_of(self, cls, name, depth=0):
+        """(flow, class) a property of a class of this file holds, its own or one of the class it extends"""
+        if depth > 6:
+            return None
+        span = next((s for s in self.spans if s[2] == cls), None)
+        got = self.of(self.typed(name, None, span), depth) if span else None
+        if got is None and self.bases.get(cls):
+            above = self.find_class(self.bases[cls], depth + 1)
+            got = above[0].field_of(above[1], name, depth + 1) if above and above != (self, cls) else None
+        return got
+
+    def members(self, cls, name, depth=0):
+        """[(flow, function)] a method call on this class can run; for an interface or abstract class, in every class that fills it in"""
+        if depth > 6:
+            return []
+        for methods in (self.classes.get(cls), self.classes.get("\0" + cls)):
+            if methods and name in methods:
+                return [(self, methods[name])]
+        if self.bases.get(cls):
+            above = self.find_class(self.bases[cls], depth + 1)
+            found = above[0].members(above[1], name, depth + 1) if above and above != (self, cls) else []
+            if found:
+                return found
+        out = []
+        if (cls in self.faces or cls in self.abstract) and self.linked is not None:
+            self.linked.indexed = True
+            listed = heirs_in(self.linked.root).get(cls, [])
+            if len(listed) > MAX_DISPATCH:
+                self.cut.append("a call through a type with more than %d classes" % MAX_DISPATCH)
+            for path, child in listed[:MAX_DISPATCH]:
+                other = self if os.path.normpath(self.path) == path else self.linked.peek(path)
+                if other is not None and child in other.classes and other.find_class(cls, depth + 1) == (self, cls):
+                    out += [x for x in other.members(child, name, depth + 1) if x not in out]
+        return out
+
+    def fars(self, names, at=None, depth=0):
+        """[(flow, function)] for svc.find(), this.repo.find(), make().find(): where the class of what stands before
+        the last name is written down, made by "new", or given back by a function of the project"""
+        if at is not None and self.v(at - 1) in (".", "?.") and self.v(at - 2) == ")":
+            owner = self.made_by(at - 2, depth + 1)
+        elif len(names) < 2 or len(names) > 6 or names[0] == "()":
+            return []
+        else:
+            owner = self.holder(names[:-1], at, depth)
+        return owner[0].members(owner[1], names[-1], depth + 1) if owner else []
 
     def add(self, head, params, start, end):
         """head is the first token of the parameter list; look back for the name and decorators"""
@@ -951,7 +1218,7 @@ class Flow:
                 for p in t.parts:
                     out |= self.inner(p, env)
                 i += 1
-            elif t.k == "id" and t.v not in KEYWORDS:
+            elif t.k == "id" and (t.v not in KEYWORDS or t.v == "super" and self.v(i + 1) == "."):
                 if self.v(i + 1) == ":" and self.v(i - 1) in ("{", ","):
                     i += 2
                     continue
@@ -1044,6 +1311,7 @@ class Flow:
                 if names == ["Promise"] and self.v(i - 1) == "new" and parts:
                     args[0] = self.resolved(parts[0][0], parts[0][1], env)      # new Promise(resolve => resolve(x))
                 got = self.picked_at(names, j)
+                self.at = None if got else j - 1        # where the called name stands, for call()
                 val = self.dispatch(got[0], args, env) if got else self.call(names, args, val, env)
                 if names[-1] in ("replace", "replaceAll") and val.level and self.t[j + 1].k == "re" and self.t[j + 1].v.startswith("/[^") and "g" in self.t[j + 1].v.rsplit("/", 1)[1]:
                     kept = self.t[j + 1].v[3:].split("]")[0]                # everything but these characters is removed
@@ -1096,6 +1364,7 @@ class Flow:
 
     def call(self, names, args, receiver, env):
         last = names[-1]
+        at, self.at = self.at, None
         joined = Val()
         for x in args:
             joined |= x
@@ -1122,17 +1391,13 @@ class Flow:
         if len(names) == 2 and env.get("\0req:" + names[0]) and last in ("json", "formData", "text", "param", "query", "header", "get"):
             return Val(REMOTE)
         f = self.funcs.get(last) if len(names) == 1 or (len(names) == 2 and names[0] == "this") else None
-        far = None
-        if not f:
-            far = self.method(names)
-            if far and far[0] is self:
-                f, far = far[1], None
-            elif not far:
-                far = self.imported(names)
+        far = None if f else self.reached(names, at)
         if f:
             out = self.run(f, args, env)
         elif far:
-            out = self.run_imported(far, args)
+            out = NONE
+            for one in far:
+                out |= self.run(one[1], args, env) if one[0] is self else self.run_imported(one, args)
         elif kinds:
             out = joined if joined.level else receiver
         elif receiver.level and len(names) > 1:
@@ -1144,6 +1409,14 @@ class Flow:
         if kinds and out.level:
             out = Val(out.level, out.safe | kinds)
         return out
+
+    def reached(self, names, at):
+        """every (flow, function) a call can run, by the type of its object, else by the name an import gives it"""
+        found = self.fars(names, at)
+        if not found:
+            far = self.imported(names)
+            found = [far] if far else []
+        return found
 
     def imported(self, names):
         """(flow of another file, function) that a call names through an import"""
@@ -1299,7 +1572,7 @@ class Flow:
                     self.returns(i + 1, end, v, env, func, t.line)
                 elif t.v == "if" and self.v(i + 1) == "(" and i + 1 in self.m:
                     self.guard(i + 1, env)
-                elif self.v(i - 1) not in (".", "?.") and t.v not in KEYWORDS:
+                elif self.v(i - 1) not in (".", "?.") and (t.v not in KEYWORDS or t.v == "super" and self.v(i + 1) == "."):
                     names, j = self.dotted(i, b)
                     self.pushed(names, j, env)
                     self.assigned(names, j, env)
@@ -1859,19 +2132,14 @@ class Flow:
             self.hit("xss", "browser XSS filter turned off", PARAM, line)
         if last == "concat" and env.get("\0lambda") and self.HTMLISH.search(self.tmpl.get(base, "")):
             self.hit("xss", "HTML string", first, line)
-        if self.v(start - 1) not in (".", "new"):
+        if self.v(start - 1) not in (".", "new") or head == "()" and self.v(start - 2) == ")":
             f = self.funcs.get(last) if len(names) == 1 or (len(names) == 2 and head == "this") else None
-            far = None
-            if not f:
-                far = self.method(names)
-                if far and far[0] is self:
-                    f, far = far[1], None
-                elif not far:
-                    far = self.imported(names)
+            far = [] if f else self.reached(names, j - 1) if head != "()" else self.fars(names, j - 1) if len(names) == 2 else []
             if f or far:
                 given = [arg(k) for k in range(len(args))]
                 if any(v.level == REMOTE for v in given):
-                    self.run_imported(far, given) if far else self.run(f, given, env)
+                    for one in far or [(self, f)]:
+                        self.run(one[1], given, env) if one[0] is self else self.run_imported(one, given)
         jq = self.v(start - 1) == "." and self.jquery_before(start) or head.startswith("$") and len(names) > 1
         if jq and last in ("html", "append", "prepend", "after", "before", "replaceWith", "appendTo", "insertBefore", "insertAfter", "wrap", "wrapAll", "wrapInner"):
             if not (x in self.by_start or (last.endswith(("To", "Before", "After")) and self.v(x) in ("$", "jQuery"))):

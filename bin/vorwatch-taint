@@ -102,6 +102,14 @@ class Module:
                 elif old in self.aliases:
                     self.aliases[new] = self.aliases[old]
 
+        self.assigned = {}                                  # module-level names given one value
+        for n in tree.body:
+            if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name) and bound.count(n.targets[0].id) == 1:
+                self.assigned[n.targets[0].id] = n.value
+            elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and n.value is not None:
+                self.assigned[n.target.id] = n.value
+        self.owners = {id(f): c for c in ast.walk(tree) if isinstance(c, ast.ClassDef) for f in c.body
+                       if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))}
         self.tables, self.picks = dispatch_tables(tree)
         self.values = named_values(tree)
         self.compared = {x.left.id for x in ast.walk(tree) if isinstance(x, ast.Compare) and isinstance(x.left, ast.Name)}
@@ -198,8 +206,300 @@ def subscripted(node):
     return None
 
 
+MAX_CLASSES = 20000                     # class headers indexed to find what implements an abstract class
+UNTYPED = (None, None)
+
+
+class Types:
+    """which project class a name, a field or a call stands for: read from annotations, constructor calls, what
+    functions return and what __init__ stores. A name that can be two different classes is left unknown."""
+
+    def __init__(self, project):
+        self.p, self.memo, self.children = project, {}, None
+
+    def once(self, key, make):
+        """make(), kept; a question that leads back to itself is answered with None"""
+        if key not in self.memo:
+            self.memo[key] = None
+            self.memo[key] = make()
+        return self.memo[key]
+
+    @staticmethod
+    def agree(found):
+        """the one class of a list of answers; unknown answers (None) do not count against it"""
+        found = [f for f in found if f]
+        return found[0] if found and all(f[1] is found[0][1] for f in found) else None
+
+    def named(self, mod, label):
+        """(module, class) for a class name as a file writes it"""
+        if not label:
+            return None
+        if label in mod.local:
+            return (mod, mod.local[label]) if isinstance(mod.local[label], ast.ClassDef) else None
+        head, _, rest = label.partition(".")
+        got = self.p.symbol(mod.aliases.get(head, head) + ("." + rest if rest else ""), mod.path)
+        return (got[0], got[1]) if got and got[2] is None and isinstance(got[1], ast.ClassDef) else None
+
+    def value(self, mod, label):
+        """(module, expression) of a module-level name given a value, here or in the file it is imported from"""
+        if label in mod.assigned:
+            return mod, mod.assigned[label]
+        head, _, rest = label.partition(".")
+        if not (head in mod.aliases or rest and head in mod.imports):
+            return None
+        found = self.p.locate(mod.aliases.get(head, head) + ("." + rest if rest else ""), mod.path)
+        if found and len(found[1]) == 1:
+            other, name = found[0], found[1][0]
+            if name in other.assigned:
+                return other, other.assigned[name]
+            if name in other.aliases and other is not mod:       # passed on by a package's __init__.py
+                return self.once(("value", other.path, name), lambda: self.value(other, name))
+        return None
+
+    def written(self, mod, node, depth=0):
+        """(module, class) an annotation names: X, "X", Optional[X], X | None, Annotated[X, ...]"""
+        if node is None or depth > 6:
+            return None
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and len(node.value) < 300:
+            try:
+                return self.written(mod, ast.parse(node.value, mode="eval").body, depth + 1)
+            except (SyntaxError, ValueError, RecursionError, MemoryError):
+                return None
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            return self.agree([self.written(mod, node.left, depth + 1), self.written(mod, node.right, depth + 1)])
+        if isinstance(node, ast.Subscript):
+            outer = name_of(node.value).rsplit(".", 1)[-1]
+            inner = getattr(node.slice, "value", node.slice) if type(node.slice).__name__ == "Index" else node.slice
+            parts = inner.elts if isinstance(inner, ast.Tuple) else [inner]
+            if outer in ("Optional", "Union"):
+                return self.agree([self.written(mod, x, depth + 1) for x in parts])
+            if outer in ("Annotated", "Final", "ClassVar", "Awaitable"):
+                return self.written(mod, parts[0], depth + 1)
+            return self.named(mod, name_of(node.value))           # Repo[User]: the project's own generic class
+        label = name_of(node)
+        got = self.named(mod, label)
+        if got or not label:
+            return got
+        other = self.value(mod, label)                            # Db = Annotated[Session, Depends(get_db)]
+        return self.written(other[0], other[1], depth + 1) if other and isinstance(other[1], (ast.Subscript, ast.BinOp, ast.Name)) else None
+
+    def method(self, mod, klass, name, seen=0):
+        """(module, function) of a class or of what it is built on"""
+        for n in klass.body:
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == name:
+                return mod, n
+        for base in klass.bases if seen < 4 else []:
+            target = self.base(mod, base)
+            out = self.method(target[0], target[1], name, seen + 1) if target else None
+            if out:
+                return out
+        return None
+
+    def base(self, mod, node):
+        return self.named(mod, name_of(node.value if isinstance(node, ast.Subscript) else node))
+
+    def field(self, mod, klass, attr, seen=0):
+        """(module, class) of what an attribute of a class holds"""
+        def look():
+            found, known = [], False
+            for n in klass.body:
+                if isinstance(n, ast.AnnAssign) and name_of(n.target) == attr:
+                    return self.written(mod, n.annotation) or self.expr(mod, n.value, None, klass)
+                if isinstance(n, ast.Assign) and any(name_of(t) == attr for t in n.targets):
+                    known = True
+                    found.append(self.expr(mod, n.value, None, klass))
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if n.name == attr:
+                        cached = any(name_of(d).rsplit(".", 1)[-1] in ("property", "cached_property") for d in n.decorator_list)
+                        return self.returns(mod, n, klass) if cached else None
+            for n, x in self.once(("stores", id(klass)), lambda: self.stores(klass)).get(attr, ()):
+                if isinstance(x, ast.AnnAssign):
+                    return self.written(mod, x.annotation) or self.expr(mod, x.value, n, klass)
+                known = True
+                found.append(self.expr(mod, x.value, n, klass))
+            if known:
+                return self.agree(found)
+            for b in klass.bases if seen < 4 else []:
+                target = self.base(mod, b)
+                out = self.field(target[0], target[1], attr, seen + 1) if target else None
+                if out:
+                    return out
+            return None
+        return self.once(("field", id(klass), attr), look)
+
+    @staticmethod
+    def stores(klass):
+        """{attribute: [(method, statement)]} for every  self.x = ...  in a class"""
+        out = {}
+        for n in klass.body:
+            args = n.args.posonlyargs + n.args.args if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) else []
+            for x in ast.walk(n) if args else ():
+                for t in x.targets if isinstance(x, ast.Assign) else [x.target] if isinstance(x, ast.AnnAssign) else ():
+                    if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == args[0].arg:
+                        out.setdefault(t.attr, []).append((n, x))
+        return out
+
+    def returns(self, mod, node, klass=None):
+        """(module, class) of what a function gives back"""
+        def look():
+            if node.returns is not None:
+                label = name_of(node.returns) or getattr(node.returns, "value", None)
+                if label in ("Self", "typing.Self", "typing_extensions.Self"):
+                    return (mod, klass) if klass else None
+                return self.written(mod, node.returns)            # a written type that is not ours is not ours
+            return self.agree([self.expr(mod, r.value, node, klass) for r in own_nodes(node, ast.Return) if r.value is not None])
+        return self.once(("returns", id(node), id(klass)), look)
+
+    def expr(self, mod, node, function=None, klass=None, depth=0):
+        """(module, class) an expression makes or names"""
+        if node is None or depth > 6:
+            return None
+        again = lambda x: self.expr(mod, x, function, klass, depth + 1)
+        if isinstance(node, ast.Await):
+            return again(node.value)
+        if isinstance(node, ast.BoolOp):
+            return self.agree([again(v) for v in node.values])
+        if isinstance(node, ast.IfExp):
+            return self.agree([again(node.body), again(node.orelse)])
+        if isinstance(node, ast.Call):
+            return self.called(mod, node, function, klass, depth)
+        if isinstance(node, ast.Attribute):
+            label = name_of(node)
+            other = self.value(mod, label) if label else None
+            if other:
+                return self.expr(other[0], other[1], None, None, depth + 1)
+            owner = again(node.value)
+            return self.field(owner[0], owner[1], node.attr) if owner else None
+        if isinstance(node, ast.Name):
+            if function is not None:
+                a = function.args
+                every = a.posonlyargs + a.args + a.kwonlyargs
+                if klass is not None and a.args and node.id == a.args[0].arg and node.id in ("self", "cls"):
+                    return mod, klass
+                given = [x.value for x in own_nodes(function, ast.Assign) if any(name_of(t) == node.id for t in x.targets)]
+                for x in every:
+                    if x.arg == node.id:
+                        return self.written(mod, x.annotation)
+                if given:
+                    return self.once(("local", id(function), node.id), lambda: self.agree([again(v) for v in given]))
+            other = self.value(mod, node.id)
+            if other:
+                return self.once(("global", other[0].path, id(other[1])), lambda: self.expr(other[0], other[1], None, None, depth + 1))
+        return None
+
+    def called(self, mod, node, function, klass, depth):
+        func = node.func
+        label = name_of(func)
+        if label == "cls" and klass is not None:
+            return mod, klass
+        got = self.named(mod, label)
+        if got:
+            return got
+        if label.rsplit(".", 1)[-1] == "Depends" and node.args:                  # FastAPI: what the named function gives
+            return self.called(mod, ast.Call(func=node.args[0], args=[], keywords=[]), function, klass, depth + 1) if depth < 6 else None
+        target = (mod, mod.local[label], None) if label in mod.local else None
+        if target is None and label:
+            head, _, rest = label.partition(".")
+            if head in mod.local and rest and "." not in rest:
+                target = mod, mod.local[head], rest
+            elif head in mod.aliases or head in mod.imports:
+                target = self.p.symbol(mod.aliases.get(head, head) + ("." + rest if rest else ""), mod.path)
+        if target and isinstance(target[1], (ast.FunctionDef, ast.AsyncFunctionDef)) and not target[2]:
+            return self.returns(target[0], target[1])
+        owner, name = None, None
+        if target and isinstance(target[1], ast.ClassDef) and target[2]:         # Repo.create()
+            owner, name = target[:2], target[2]
+        elif isinstance(func, ast.Attribute):                                    # self.make(), make().other()
+            owner, name = self.expr(mod, func.value, function, klass, depth + 1), func.attr
+        if not owner:
+            return None
+        found = self.method(owner[0], owner[1], name)
+        return self.returns(found[0], found[1], owner[1] if found[0] is owner[0] else None) if found else None
+
+    def heirs(self, mod, klass, depth=0):
+        """[(module, class)] built on this class anywhere in the project"""
+        if self.children is None:
+            self.children, count = {}, 0
+            for path in walk(self.p.root, (".py",)):
+                try:
+                    text = read(path)
+                except (OSError, ValueError):
+                    continue
+                for name, bases in CLASS_HEAD.findall(text):
+                    count += 1
+                    for b in re.findall(r"([\w.]+)\s*(?:\[[^\]]*\])?\s*(?:,|$)", bases):
+                        self.children.setdefault(b.rsplit(".", 1)[-1], []).append((path, name))
+                if count > MAX_CLASSES:
+                    break
+        out = []
+        for path, name in self.children.get(klass.name, [])[:MAX_DISPATCH]:
+            other = self.p.module(os.path.abspath(path))
+            child = other.local.get(name) if other else None
+            if not isinstance(child, ast.ClassDef) or child is klass:
+                continue
+            if any((self.base(other, b) or UNTYPED)[1] is klass for b in child.bases):
+                out.append((other, child))
+                out += self.heirs(other, child, depth + 1) if depth < 3 else []
+        return out
+
+    def bodies(self, mod, klass, name):
+        """[(module, function)] a call to a method can run: the method, or for one left open every class that fills it in"""
+        key = "bodies", id(klass), name
+        if key not in self.memo:
+            self.memo[key] = self.open_to(mod, klass, name)
+        return self.memo[key]
+
+    def open_to(self, mod, klass, name):
+        found = self.method(mod, klass, name)
+        if found and not left_open(found[1]):
+            return [found]
+        out = []
+        for other, child in self.once(("heirs", id(klass)), lambda: self.heirs(mod, klass)) or ():
+            got = self.method(other, child, name)
+            if got and not left_open(got[1]) and got not in out:
+                out.append(got)
+        return out or ([found] if found else [])
+
+
+CLASS_HEAD = re.compile(r"(?m)^[ \t]*class[ \t]+(\w+)[ \t]*\(([^()]{1,400})\)[ \t]*:")
+
+
+def name_of(node):
+    """a.b.c, or "" for anything else"""
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.insert(0, node.attr)
+        node = node.value
+    return ".".join([node.id] + parts) if isinstance(node, ast.Name) else ""
+
+
+def own_nodes(function, kind):
+    """nodes of a kind in a function, leaving out the functions and classes written inside it"""
+    todo = list(function.body)
+    while todo:
+        n = todo.pop(0)
+        if isinstance(n, kind):
+            yield n
+        if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            todo[:0] = list(ast.iter_child_nodes(n))
+
+
+def left_open(node):
+    """an abstract method: nothing in it but a docstring, pass, ... or raise NotImplementedError"""
+    if any(name_of(d).rsplit(".", 1)[-1] == "abstractmethod" for d in node.decorator_list):
+        return True
+    for st in node.body:
+        if isinstance(st, ast.Pass) or isinstance(st, ast.Expr) and isinstance(st.value, ast.Constant):
+            continue
+        if isinstance(st, ast.Raise) and "NotImplemented" in name_of(getattr(st.exc, "func", st.exc)):
+            continue
+        return False
+    return True
+
+
 class Project:
     def __init__(self, root):
+        self.types = Types(self)
         self.root, self.cache, self.failed = os.path.abspath(root), {}, []
         self.memo, self.reads = {}, set()      # shared call results; files that mention a request
         self.until, self.held, self.over = None, 0, set()
@@ -280,6 +580,7 @@ def make_flow(cr, project):
             self.hits, self.depth, self.following, self.path, self.line = set(), 0, 0, mod.path, 0
             self.imports, self.aliases, self.local = mod.triple
             self.steps, self.loops, self.spent, self.klass = 0, 0, False, None
+            self.holder = None                      # the class whose method is being read, for super()
             try:
                 self.block(mod.tree.body, {})
             except (cr.Spent, RecursionError):
@@ -299,7 +600,30 @@ def make_flow(cr, project):
                     return super().stmt(st, env)
                 finally:
                     self.klass = saved
+            if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name):          # repo: Repo = container.get("repo")
+                env = super().stmt(st, env)
+                if env is not None and (st.target.id not in env or self.plain(env[st.target.id])):
+                    made = self.holding(project.types.written(self.mod, st.annotation))
+                    if made is not None:
+                        env[st.target.id] = made
+                return env
             return super().stmt(st, env)
+
+        @staticmethod
+        def plain(value):
+            """nothing is known about this value: no input, no fixed text, no class"""
+            return value.kind is None and value.cls is None and value.items is None and not value.tainted and value.const in (cr.UNKNOWN, None)
+
+        @staticmethod
+        def holding(found, tainted=False):
+            return cr.Val(kind="object", items={}, cls=found, tainted=tainted) if found else None
+
+        def declared(self, arg, default):
+            return self.holding(project.types.written(self.mod, arg.annotation) if arg.annotation is not None else
+                                project.types.expr(self.mod, default) if isinstance(default, ast.Call) else None)
+
+        def member(self, value, attr):
+            return self.holding(project.types.field(value.cls[0], value.cls[1], attr), value.tainted)
 
         def function(self, node, outer):
             # a method walked on its own still knows its class, so self.helper() is followed
@@ -310,11 +634,22 @@ def make_flow(cr, project):
                                      kwarg=a.kwarg, defaults=a.defaults)
                 clone = type(node)(name=node.name, args=rest, body=node.body, decorator_list=node.decorator_list, returns=None)
                 outer = dict(outer, self=cr.Val(kind="object", items={}, cls=(self.mod, self.klass)))
-                return super().function(clone, outer)
+                saved, self.holder = self.holder, (self.mod, self.klass)
+                try:
+                    return super().function(clone, outer)
+                finally:
+                    self.holder = saved
             return super().function(node, outer)
 
         def call(self, node, env):
             func = node.func
+            if isinstance(func, ast.Name) and func.id == "super" and self.holder and not node.keywords:      # the same object, read as its base
+                me = next((v for k, v in env.items() if k == "self"), None)
+                if me is not None and me.kind == "object":
+                    mod, klass = self.holder
+                    above = project.types.once(("super", id(klass)), lambda: ast.ClassDef(
+                        name=klass.name, bases=klass.bases, keywords=[], body=[], decorator_list=[]))
+                    return cr.Val(kind="object", items=me.items, cls=(mod, above), tainted=me.tainted)
             if isinstance(func, ast.Name) and func.id in self.mod.values:
                 value = self.mod.values[func.id]
                 if isinstance(value, ast.Lambda):
@@ -403,40 +738,25 @@ def make_flow(cr, project):
                 self.mod, self.imports, self.aliases, self.local, self.path = saved
 
         def ev(self, node, env):
-            if isinstance(node, ast.Name) and node.id not in env and node.id in self.aliases and self.following < 3:
-                value = self.instance(self.aliases[node.id])
-                if value is not None:
-                    return value
+            if isinstance(node, (ast.Name, ast.Attribute)) and self.following < 5:
+                label = name_of(node)
+                head = label.partition(".")[0]
+                if label and head not in env and (label in self.mod.assigned or head in self.aliases or head != label and head in self.imports):
+                    value = self.instance(label)
+                    if value is not None:
+                        return value
             return super().ev(node, env)
 
-        def instance(self, name):
-            """a module-level object of a project class, imported by name"""
-            found = project.locate(name, self.path)
-            if not found or len(found[1]) != 1 or found[1][0] not in found[0].globals:
-                return None
-            mod, call = found[0], found[0].globals[found[1][0]]
-            made = cr.dotted(call.func)
-            target = project.symbol(mod.aliases[made], mod.path) if made in mod.aliases else \
-                (mod, mod.local[made], None) if made in mod.local else None
-            if not target or not isinstance(target[1], ast.ClassDef):
-                return None
-            return cr.Val(kind="object", items={}, cls=(target[0], target[1]))
+        def instance(self, label):
+            """a module-level object of a project class, of this file or imported"""
+            types, mod = project.types, self.mod
+            def look():
+                found = types.value(mod, label)
+                return types.expr(found[0], found[1]) if found else None
+            return self.holding(types.once(("instance", mod.path, label), look))
 
-        def method(self, mod, klass, name, seen=0):
-            for n in klass.body:
-                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == name:
-                    return mod, n
-            for base in klass.bases if seen < 4 else []:
-                label = cr.dotted(base)
-                if label in mod.local and isinstance(mod.local[label], ast.ClassDef):
-                    target = (mod, mod.local[label], None)
-                else:
-                    target = project.symbol(mod.aliases.get(label, label), mod.path)
-                if target and isinstance(target[1], ast.ClassDef):
-                    out = self.method(target[0], target[1], name, seen + 1)
-                    if out:
-                        return out
-            return None
+        def method(self, mod, klass, name):
+            return project.types.method(mod, klass, name)
 
         def run(self, mod, node, args, kw, me=None):
             spec = node.args
@@ -448,13 +768,21 @@ def make_flow(cr, project):
                 env[params.pop(0)] = me
             for i, p in enumerate(params):
                 env[p] = args[i] if i < len(args) else kw.get(p, cr.Val())
+            for a in spec.posonlyargs + spec.args + spec.kwonlyargs:             # nothing known was handed in: what the type says
+                if a.annotation is not None and self.plain(env.get(a.arg, kw.get(a.arg, cr.Val()))):
+                    made = self.holding(project.types.written(mod, a.annotation))
+                    if made is not None:
+                        env[a.arg] = made
             for a in spec.kwonlyargs:
+                if a.arg in env and a.arg not in kw:
+                    continue
                 env[a.arg] = kw.get(a.arg, cr.Val())
             if spec.vararg:
                 env[spec.vararg.arg] = cr.mix(args[len(params):])
             if spec.kwarg:
                 env[spec.kwarg.arg] = cr.mix(kw.values())
             saved = self.mod, self.imports, self.aliases, self.local, self.path, self.line
+            above, self.holder = self.holder, (mod, mod.owners[id(node)]) if id(node) in mod.owners else None
             self.chain.append((self.path, self.line))
             self.stack.append(node)
             self.mod, self.path = mod, mod.path
@@ -467,6 +795,7 @@ def make_flow(cr, project):
                 self.stack.pop()
                 self.chain.pop()
                 self.mod, self.imports, self.aliases, self.local, self.path, self.line = saved
+                self.holder = above
             returns = env["<returns>"]
             out = returns[0] if returns else cr.Val()
             for other in returns[1:]:
@@ -474,6 +803,42 @@ def make_flow(cr, project):
             return out.copy(deps=frozenset().union(*[a.deps for a in every]) if out.dirty() else frozenset())
 
         def follow(self, name, last, receiver, args, kw):
+            """every body the call can run; a result nothing is known about gets the class the function says it gives"""
+            if receiver.kind == "object" and receiver.cls:
+                bodies = project.types.bodies(receiver.cls[0], receiver.cls[1], last)
+                if len(bodies) > MAX_DISPATCH:
+                    self.spent = True
+                out = None
+                for target in bodies[:MAX_DISPATCH]:
+                    got = self.enter(name, last, receiver, args, kw, target)
+                    out = got if out is None else out if got is None else cr.merge(out, got)
+                if bodies and (out is None or self.plain(out)):
+                    klass = receiver.cls[1] if bodies[0][0] is receiver.cls[0] else None
+                    out = self.holding(project.types.returns(bodies[0][0], bodies[0][1], klass)) or out
+                return out
+            out = self.enter(name, last, receiver, args, kw)
+            if out is None or self.plain(out):
+                found = self.lookup(name)
+                if found and isinstance(found[1], (ast.FunctionDef, ast.AsyncFunctionDef)) and not found[2]:
+                    out = self.holding(project.types.returns(found[0], found[1])) or out
+                elif found and isinstance(found[1], ast.ClassDef) and found[2]:            # Repo.create()
+                    got = project.types.method(found[0], found[1], found[2])
+                    if got:
+                        out = self.holding(project.types.returns(got[0], got[1], found[1] if got[0] is found[0] else None)) or out
+            return out
+
+        def lookup(self, name):
+            """(module, definition, method name or None) for a called name"""
+            head, _, rest = name.partition(".")
+            if rest and head in self.aliases:
+                name = self.aliases[head] + "." + rest
+            if name in self.local:
+                return self.mod, self.local[name], None
+            if "." in name and name.split(".")[0] in self.local:
+                return self.mod, self.local[name.split(".")[0]], name.split(".", 1)[1]
+            return project.symbol(name, self.path) if "." in name or "@" in name else None
+
+        def enter(self, name, last, receiver, args, kw, target=None):
             if self.following >= 5:
                 return None
             if project.until and time.time() > project.until:
@@ -481,21 +846,10 @@ def make_flow(cr, project):
                 return None
             every = args + list(kw.values())
             me = None
-            if receiver.kind == "object" and receiver.cls:
-                target = self.method(receiver.cls[0], receiver.cls[1], last)
+            if target is not None:
                 me = receiver
             else:
-                head, _, rest = name.partition(".")
-                if rest and head in self.aliases:
-                    name = self.aliases[head] + "." + rest
-                if name in self.local:
-                    found = (self.mod, self.local[name], None)
-                elif "." in name and name.split(".")[0] in self.local:
-                    found = (self.mod, self.local[name.split(".")[0]], name.split(".", 1)[1])
-                elif "." in name or "@" in name:
-                    found = project.symbol(name, self.path)
-                else:
-                    found = None
+                found = self.lookup(name)
                 if not found:
                     return None
                 mod, node, attr = found
@@ -516,10 +870,10 @@ def make_flow(cr, project):
             # clean input into a file that never reads a request cannot produce a finding
             if mod.path not in project.reads and not any(a.dirty() for a in every) and not (me and me.dirty()):
                 return None
-            if not (all(a.items is None and a.cls is None for a in every) and (me is None or not me.items)):
+            if not (all(a.items is None and a.cls is None or a.kind == "object" and not a.items for a in every) and (me is None or not me.items)):
                 return self.run(mod, node, args, kw, me)
             key = (id(node), id(me.cls[1]) if me else 0, tuple(
-                (n, a.tainted, None if a.const is cr.UNKNOWN else repr(a.const)[:80], a.kind, a.hs)
+                (n, a.tainted, None if a.const is cr.UNKNOWN else repr(a.const)[:80], a.kind, a.hs, id(a.cls[1]) if a.cls else 0)
                 for n, a in list(enumerate(args)) + sorted(kw.items(), key=lambda x: str(x[0]))))
             depth = len(self.chain)
             if key not in project.memo:

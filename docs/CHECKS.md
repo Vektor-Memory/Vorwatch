@@ -47,3 +47,5 @@ Every check needs `id`, `title`, `severity` (high, medium, low), `fix` and `test
 ## Cross-file tracing
 
 Cross-file tracing also follows Python star re-exports, src/lib layouts and function aliases, and request values returned by a JavaScript helper. Limits are reported when reached.
+
+A method call is followed into the class the object belongs to, wherever in the project that class is written: Python, JavaScript and TypeScript, Java, C#, Go, PHP, Ruby, Kotlin and C++. The class is read from parameter, field and return type declarations, constructor calls, factory functions, parent classes and, where the language has them, interfaces with few implementations. This is not a compiler: what a list or map holds, a field set to two different classes, and generated code stay unknown, and such a call is not followed. Python and JavaScript/TypeScript read the most shapes. Very large projects reach file limits before every class is known.
