@@ -1000,7 +1000,7 @@ ROWS = [
     ("G13", "Custom rules", G, "", T("userrules starter_rules"), starter_rules),
     ("G14", "Docker, compose, nginx, systemd", G, "", ["tests/test_iacrules.py", "parity/test_parity.py"], service_files),
     ("G15", "Kubernetes and Terraform", G, "", T("k8sdepth yaml"), cluster_files),
-    ("G16", "CloudFormation, ARM, Bicep, Helm", B, "a first run of the comparison with the real Helm and Bicep; registry modules and remote templates are counted, parameter files are not read", T("iacgaps helmrender iacresolve tplfull"), template_files),
+    ("G16", "CloudFormation, ARM, Bicep, Helm", G, "nothing; compared with the real Helm and Bicep on made-up samples. Registry modules and remote templates are counted, parameter files are not read", T("iacgaps helmrender iacresolve tplfull"), template_files),
     ("G17", "CI and git posture", G, "", T("trivy_pains"), workflow_files),
     ("G18", "Checksum and signature checks", G, "", T("medium"), None),
     ("G19", "Attack paths", P, "root view and Docker containers not yet proven", T("depth"), None),

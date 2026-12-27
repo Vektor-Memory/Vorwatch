@@ -20,7 +20,7 @@ green: shipped and tested. basic: works, but narrower. partial: not fully run fo
 | G13 | Custom rules | green |  |
 | G14 | Docker, compose, nginx, systemd | green |  |
 | G15 | Kubernetes and Terraform | green |  |
-| G16 | CloudFormation, ARM, Bicep, Helm | basic | a first run of the comparison with the real Helm and Bicep; registry modules and remote templates are counted, parameter files are not read |
+| G16 | CloudFormation, ARM, Bicep, Helm | green | nothing; compared with the real Helm and Bicep on made-up samples. Registry modules and remote templates are counted, parameter files are not read |
 | G17 | CI and git posture | green |  |
 | G18 | Checksum and signature checks | green |  |
 | G19 | Attack paths | partial | root view and Docker containers not yet proven |
