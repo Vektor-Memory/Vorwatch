@@ -198,7 +198,7 @@ For secrets: `vorwatch ci` also runs the second pass. Measured by running `vorwa
 
 | CredData | Default: found | Default: precision | With `--extra-tier`: found | With `--extra-tier`: precision |
 |---|--:|--:|--:|--:|
-| All repositories | 13.2% | 96.4% | 45.9% | 84.3% |
+| All repositories | 13.2% | 96.3% | 45.9% | 84.3% |
 | The half not used for development | 12.6% | 92.2% | 45.7% | 89.1% |
 
 The default finds far less than the 33.3% this page gave for the code of 2026-12-25. Most of that drop came from earlier changes that moved findings in test, example and sample files to the extra tier (14.1% before the last change). High findings, which fail a build with `--fail-on HIGH`, are 2.5% of the labelled secrets, at 95.5% precision. Folders more than 7 levels down are not read. Our own line-matching scorer; the data had been scored before, so this is not an independent test.
