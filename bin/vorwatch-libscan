@@ -140,8 +140,12 @@ def parse_file(path):
         return {}
 
 
+COPIES = []     # files met on the way that may be a copied library
+
+
 def walk_lockfiles(notes=None):
     """manifest and lock files under the roots; what was passed over is added to notes"""
+    del COPIES[:]
     out, deep, named, unread = [], [], [], []
     for root in ROOTS:
         if not os.path.isdir(root):
@@ -158,6 +162,8 @@ def walk_lockfiles(notes=None):
             for f in files:
                 if is_manifest(d, f):
                     out.append(os.path.join(d, f))
+                elif _copied.wanted(d, f):
+                    COPIES.append(os.path.join(d, f))
     if notes is not None:
         for found, why in ((unread, "folder(s) could not be read"),
                            (deep, "folder(s) more than %d levels down were not searched (raise VORWATCH_LIB_DEPTH)" % DEPTH),
@@ -1232,6 +1238,9 @@ _l = importlib.machinery.SourceFileLoader("vwml", os.path.join(os.path.dirname(o
 _more = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwml", _l))
 _l.exec_module(_more)
 LOCKNAMES.update(_more.NAMES)
+_l = importlib.machinery.SourceFileLoader("vwcp", os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-copied"))
+_copied = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwcp", _l))
+_l.exec_module(_copied)
 
 
 class _Parsers(dict):
@@ -1257,7 +1266,8 @@ PARSERS = _Parsers({
     "mix.lock": mix_lock, "conan.lock": conan_lock, "Package.resolved": package_resolved, "pylock.toml": pylock,
     "build.sbt.lock": sbt_lock, "Manifest.toml": julia_manifest,
 })
-ECOSYSTEMS = ("npm", "PyPI", "Go", "crates.io", "Packagist", "RubyGems", "Maven", "NuGet", "Pub", "Hex", "SwiftURL", "ConanCenter", "Julia") + _more.ECOSYSTEMS
+ECOSYSTEMS = ("npm", "PyPI", "Go", "crates.io", "Packagist", "RubyGems", "Maven", "NuGet", "Pub", "Hex", "SwiftURL", "ConanCenter", "Julia") + _more.ECOSYSTEMS + ("C/C++",)
+BY_REPO = ("CocoaPods", "C/C++")      # matched by source repository, not by package name
 
 
 NO_ADVISORIES = ("ConanCenter",) + _more.NO_ADVISORIES    # asking would read as "nothing found"
@@ -1305,11 +1315,13 @@ def fixed_of(detail, eco, name):
     fixed = []
     for a in detail.get("affected") or []:
         pk = a.get("package") or {}
-        same = pk.get("name", "").lower() == re.sub(r"^https://", "", name.lower()) if eco == "CocoaPods" else pk.get("name", "").lower() == name.lower()
+        same = pk.get("name", "").lower() == re.sub(r"^https://", "", name.lower()) if eco in BY_REPO else pk.get("name", "").lower() == name.lower()
         for rng in a.get("ranges") or []:
-            if eco == "CocoaPods" and str(rng.get("repo") or "").lower() == name.lower():    # a CVE record: versions stand beside the commits
+            if eco in BY_REPO and str(rng.get("repo") or "").lower() == name.lower():    # a CVE record: versions stand beside the commits
                 fixed += [ev["fixed"] for x in (rng.get("database_specific") or {}).get("extracted_events") or []
                           for ev in x.get("range") or [] if re.match(r"^v?\d+(\.\d+)+$", str(ev.get("fixed")))]
+                named = _copied.spans(detail, name)[1]      # the record gives the version with the fix as the affected one
+                fixed += [".".join(map(str, named))] if named else []
                 continue
             if not same:
                 continue
@@ -1586,6 +1598,8 @@ def main():
             pk.update(npm_global())
             pk.update(pip_installed())
         pk.update(dist_infos())
+        for key, src in read_copies(COPIES).items():     # a lock file that names the same version comes first
+            pk.setdefault(key, src)
 
     # self-test: a known-vulnerable canary must come back with advisories, or the scan cannot be trusted.
     # Not asked when every package is a CPAN one: OSV.dev is then not used
@@ -1617,7 +1631,7 @@ def main():
             print("ERR\tthe SBOM lists no package that can be looked up, so nothing was checked")
         return
 
-    items = [(eco, name, ver, src) for (eco, name, ver), src in pk.items() if eco not in NO_ADVISORIES + ("CPAN",)]
+    items = [(eco, name, ver, src) for (eco, name, ver), src in pk.items() if eco not in NO_ADVISORIES + ("CPAN", "C/C++")]
     perl = [(eco, name, ver, src) for (eco, name, ver), src in pk.items() if eco == "CPAN"]   # OSV refuses this name
     for eco in NO_ADVISORIES:
         if eco != "CocoaPods" and by_eco.get(eco):
@@ -1677,6 +1691,7 @@ def main():
                 hits.append((it[0], it[1], it[2], it[3], ids))
 
     hits += pod_scan(pods, bool(local), down)
+    hits += copy_scan(by_eco.get("C/C++", []), bool(local), down)
 
     try:
         cache = {} if local else json.load(open(CACHE))
@@ -1685,6 +1700,7 @@ def main():
     if local:
         cache = records
     else:
+        cache.update(REPO_RECORDS)
         fetch_details(cache, hits)
     try:
         if local:
@@ -1709,7 +1725,7 @@ def main():
                 continue
             if d.get("withdrawn"):
                 continue
-            if eco == "CocoaPods" and any(vid in ((cache.get(o) or {}).get("aliases") or []) for o in ids if o.startswith("GHSA-")):
+            if eco in BY_REPO and any(vid in ((cache.get(o) or {}).get("aliases") or []) for o in ids if o.startswith("GHSA-")):
                 continue      # the CVE record of an advisory already listed
             cves = ",".join(a for a in (d.get("aliases") or []) if a.startswith("CVE-"))
             print("FIND\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s" % tuple(map(field, (
@@ -1718,7 +1734,7 @@ def main():
     if bare:
         print("GAP\tdetail of %d advisories was not fetched (limit of %d new lookups a run, or a failed request), so their "
               "severity, fixed version and CVE are missing; a later run fetches more (VORWATCH_LIB_MAX_DETAIL)" % (len(bare), MAX_DETAIL))
-    if not broken:
+    if not broken and not INCOMPLETE:
         print("OK\tcomplete")
 
 
@@ -1821,6 +1837,12 @@ def pod_scan(pods, local, down):
         if not asks:
             break
     unread.update(i for i, _ in asks)
+    no_records({repo for _, _, _, repo, _, _ in mapped})
+    for i, (_, _, _, repo, tag, _) in enumerate(mapped):
+        more, less = by_number(repo, tag, ids.get(i, ()))
+        ids[i] = (ids.get(i, set()) | more) - less
+        if more is UNREAD:
+            unread.add(i)
     hits = []
     for i, (name, ver, src, repo, _, _) in enumerate(mapped):
         if ids.get(i):
@@ -1839,6 +1861,125 @@ def pod_scan(pods, local, down):
     return hits
 
 
+UNREAD = frozenset()
+INCOMPLETE = []        # repositories whose records could not be read: the scan is then not called complete
+REPO_RECORDS = {}      # id -> record, read while comparing by repository
+_repo_ids = {}
+
+
+def repo_records(repo):
+    """every record OSV.dev ties to this repository, whatever version it names"""
+    if repo not in _repo_ids:
+        got = {}
+        for name in sorted({repo, repo.lower()}):
+            ask = {"package": {"name": name, "ecosystem": "GIT"}}
+            for _ in range(20):
+                page = post("/query", ask, timeout=60)
+                got.update((v["id"], v) for v in page.get("vulns") or [])
+                if not page.get("next_page_token"):
+                    break
+                ask = dict(ask, page_token=page["next_page_token"])
+            else:
+                raise ValueError("too many pages")
+        _repo_ids[repo] = got
+    return _repo_ids[repo]
+
+
+def no_records(repos):
+    """note the repositories OSV.dev has nothing about, so they are not asked one by one"""
+    names = sorted({n for r in repos for n in (r, r.lower())})
+    known = set()
+    try:
+        for at in range(0, len(names), 500):
+            chunk = names[at:at + 500]
+            results = post("/querybatch", {"queries": [{"package": {"name": n, "ecosystem": "GIT"}} for n in chunk]}, timeout=60).get("results", [])
+            if len(results) != len(chunk):
+                raise ValueError("short answer")
+            known.update(n for n, rr in zip(chunk, results) if (rr or {}).get("vulns"))
+    except Exception:
+        return      # each is then asked on its own, and a failure is reported there
+    _repo_ids.update((r, {}) for r in repos if not {r, r.lower()} & known)
+
+
+def by_number(repo, tag, found):
+    """(ids to add, ids to leave out) for one version, by the version numbers inside the records. OSV answers by exact
+    tag, which misses records it could only half convert; found: the ids it gave"""
+    try:
+        records = repo_records(repo)
+    except Exception as e:
+        INCOMPLETE.append(repo)
+        print("ERR\tthe CVE records of %s could not be read (%s)" % (field(repo), field(e)[:80]))
+        return UNREAD, set()
+    more, less = set(), set()
+    for vid, d in records.items():
+        if not vid.startswith("CVE-") or d.get("withdrawn"):
+            continue
+        inside = _copied.judge(d, repo, tag)
+        if inside and vid not in found:
+            more.add(vid)
+        elif vid in found and (inside is False and _copied.spans(d, repo)[1] or _copied.elsewhere(d, repo)):
+            less.add(vid)      # the version that holds the fix, or a record about another project
+        if inside:
+            REPO_RECORDS[vid] = dict(d, _at=int(time.time()))
+    return more, less
+
+
+def read_copies(paths):
+    """{(ecosystem, library, version): path} for the libraries copied into the project, by what the files say"""
+    pk, odd = {}, []
+    for path in sorted(paths)[:MAX_COPIES]:
+        if not os.path.isfile(path):       # opening a named pipe would hold up the scan
+            odd.append("%s is not a file" % path)
+            continue
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                got = _copied.read_copy(os.path.basename(path), f.read(_copied.HEAD_BYTES))
+        except OSError:
+            odd.append("%s could not be read" % path)
+            continue
+        if isinstance(got, tuple):
+            pk.setdefault(got[:3], path)
+            COPY_REPOS[got[:3]] = got[3:]
+        elif got:
+            odd.append("%s in %s" % (got, path))
+    if odd:
+        print("GAP\tcopied libraries: %d not compared, the version is not a released one or the file could not be read (first: %s)" % (
+            len(odd), field(odd[0])))
+    if len(paths) > MAX_COPIES:
+        print("GAP\tcopied libraries: only the first %d of %d files were read" % (MAX_COPIES, len(paths)))
+    return pk
+
+
+def copy_scan(items, local, down):
+    """hits for C and C++ libraries copied into a project, against the CVE records of their repository"""
+    if not items:
+        return []
+    if local or down:
+        print("GAP\tC/C++: %d copied librar%s listed but not checked (%s)" % (len(items), "y" if len(items) == 1 else "ies",
+              "OSV.dev could not be used" if down else "the offline database has no records by repository"))
+        return []
+    hits, read = [], 0
+    for name, ver, src in sorted(items):
+        repo, tag = COPY_REPOS[("C/C++", name, ver)]
+        try:
+            found = {v["id"] for v in post("/query", {"package": {"name": repo, "ecosystem": "GIT"}, "version": tag}).get("vulns") or []}
+        except Exception as e:
+            INCOMPLETE.append(repo)
+            print("ERR\tthe CVE records for %s %s could not be read (%s)" % (field(name), field(ver), field(e)[:80]))
+            continue
+        more, less = by_number(repo, tag, found)
+        read += more is not UNREAD
+        ids = {i for i in (found | more) - less if i.startswith(("CVE-", "GHSA-"))}
+        if ids:
+            POD_REPOS[(name, ver)] = repo
+            hits.append(("C/C++", name, ver, src, sorted(ids)))
+    print("GAP\tC/C++: %d of %d copied libraries were compared with the CVE records of their repository, by the version their own "
+          "header states. A fix patched in by hand is not seen, and copies of other libraries are not recognised" % (read, len(items)))
+    return hits
+
+
+MAX_COPIES = 2000
+COPY_REPOS = {}    # (ecosystem, library, version) -> (repository, tag)
 MAX_PODS = 300
 POD_REPOS = {}    # (pod, version) -> repository, to read the fixed version
 

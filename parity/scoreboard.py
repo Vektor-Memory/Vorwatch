@@ -133,8 +133,11 @@ def more_locks(b):
     b.put("app/renv.lock", json.dumps({"Packages": {n: {"Package": n, "Version": v, "Source": "Repository", "Repository": "CRAN"}
                                                     for n, v in (("commonmark", "1.7"), ("R6", "2.5.1"))}}))
     b.put("app/cpanfile.snapshot", "# carton snapshot format: version 1.0\nDISTRIBUTIONS\n  YAML-LibYAML-0.38\n    pathname: x\n  Try-Tiny-0.31\n    pathname: x\n")
-    b.put("app/Podfile.lock", "PODS:\n  - libavif (0.11.1)\n  - SwiftNIOHTTP1 (2.40.0)\n  - SnapKit (5.6.0)\n\n"
-          "SPEC REPOS:\n  trunk:\n    - libavif\n    - SwiftNIOHTTP1\n    - SnapKit\n")
+    b.put("app/Podfile.lock", "PODS:\n  - libavif (0.11.1)\n  - libwebp (1.3.1)\n  - SwiftNIOHTTP1 (2.40.0)\n  - SnapKit (5.6.0)\n\n"
+          "SPEC REPOS:\n  trunk:\n    - libavif\n    - libwebp\n    - SwiftNIOHTTP1\n    - SnapKit\n")
+    # libwebp copied in by hand: one from before the fix of CVE-2023-4863, one with it
+    for folder, minor, rev in (("old", 2, 4), ("fixed", 3, 2)):
+        b.put("app/%s/src/dec/vp8i_dec.h" % folder, "#define DEC_MAJ_VERSION 1\n#define DEC_MIN_VERSION %d\n#define DEC_REV_VERSION %d\n" % (minor, rev))
     for service in ("cocoapods-specs", "cpan-advisories"):
         b.on(service)
     for wait in (10, 30, 0):
@@ -152,7 +155,9 @@ def more_locks(b):
         need(want in found, "no advisory came back for an old %s (%s)" % want[::-1])
     for quiet in (("CRAN", "R6"), ("CPAN", "Try-Tiny"), ("CocoaPods", "SnapKit")):
         need(quiet not in found, "%s (%s) was reported" % quiet[::-1])
-    need("3 of 3 public pod(s) were compared" in out, "not every pod was compared")
+    webp = {tuple(line.split("\t")[i] for i in (1, 3)) for line in out.splitlines() if line.startswith("FIND\t") and "\tlibwebp\t" in line and "\tCVE-2023-4863\t" in line}
+    need(webp == {("CocoaPods", "1.3.1"), ("C/C++", "1.2.4")}, "CVE-2023-4863 was not reported for exactly the two old copies of libwebp: %s" % sorted(webp))
+    need("4 of 4 public pod(s) were compared" in out, "not every pod was compared")
     return "old R, Perl and CocoaPods packages found against the real sources, harmless ones quiet"
 
 
@@ -1231,13 +1236,13 @@ ROWS = [
     ("G16", "CloudFormation, ARM, Bicep, Helm", G, "nothing; compared with the real Helm and Bicep on made-up samples. Registry modules and remote templates are counted, parameter files are not read", T("iacgaps helmrender iacresolve tplfull crafted"), template_files),
     ("G17", "CI and git posture", G, "", T("trivy_pains"), workflow_files),
     ("G18", "Checksum and signature checks", G, "", T("medium"), None),
-    ("G19", "Attack paths", G, "nothing; run as root on 2026-12-27 on a local WSL2 sandbox with systemd, nginx and Docker, made-up apps only, not an internet server. A container is matched by its mounted or compose folder, root inside a container is not counted as root, and a secret file only its owner can read gives no path", T("depth attackpath_live"), None),
+    ("G19", "Attack paths", G, "nothing; run as root on 2026-12-27 (parity/records) on a local WSL2 sandbox with systemd, nginx and Docker, made-up apps only, not an internet server. A container is matched by its mounted or compose folder, root inside a container is not counted as root, and a secret file only its owner can read gives no path", T("depth attackpath_live"), None),
     ("G20", "Personal data exposure", G, "nothing; names, addresses and health words inside running text are not read, only in named columns, keys and dumps; the number types added in 0.17.0 are proven on made-up data only", T("dataclass"), personal_data),
-    ("G21", "Passive web checks", G, "nothing; own public sites are opt-in, one GET each. Run for real on 2026-12-27 on two public sites the owner approved: one redirect and one page, with header findings on both; the page content was read and nothing was found in it, so content findings are proven on local servers only", T("web_real webprobe_slow webprobe_own"), None),
+    ("G21", "Passive web checks", G, "nothing; own public sites are opt-in, one GET each. Run for real on 2026-12-27 (parity/records) on two public sites the owner approved: one redirect and one page, with header findings on both; the page content was read and nothing was found in it, so content findings are proven on local servers only", T("web_real webprobe_slow webprobe_own"), None),
     ("G22", "Merge gate, new findings only", G, "", T("policy"), merge_gate),
     ("G23", "SARIF and GitLab reports", G, "", T("devflow"), report_formats),
     ("G24", "Triage and ignore", G, "", T("devflow falsealarm"), ignore_applied),
-    ("G25", "Many servers", G, "nothing; collected over real SSH on 2026-12-27 from two local WSL2 sandbox servers, one of them the collecting machine itself, not internet servers. Application, library and software findings are collected; attack paths and posture findings are not. With an SSH key locked to the export command use `fleet pull`: the live `fleet` page says such a server did not answer", T("next fleetpull"), None),
+    ("G25", "Many servers", G, "nothing; collected over real SSH on 2026-12-27 (parity/records) from two local WSL2 sandbox servers, one of them the collecting machine itself, not internet servers. Application, library and software findings are collected; attack paths and posture findings are not. With an SSH key locked to the export command use `fleet pull`: the live `fleet` page says such a server did not answer", T("next fleetpull"), None),
     ("G26", "MCP server, read only", G, "", T("mcp"), None),
     ("1", "Secrets in git history", G, "", T("deepsecrets packedsecrets"), history_secrets),
     ("2", "Secrets in image layers", G, "", T("deepsecrets"), image_secrets),
@@ -1249,7 +1254,7 @@ ROWS = [
     ("7", "Registry pull", G, "", T("pull_sig"), registry_pull),
     ("8", "Docker runtime audit", G, "", T("opsfix"), docker_audit),
     ("9", "Server checks", G, "", T("hostchecks"), server_checks),
-    ("10", "Alert delivery", G, "nothing; one real test email and one real Slack message sent on 2026-12-27, both confirmed received (sent with the helpers: alerts raised by vorwatch check itself, and the other chat services, not run for real)", T("notify_more notify_push"), None),
+    ("10", "Alert delivery", G, "nothing; one real test email and one real Slack message sent on 2026-12-27 (parity/records); both services accepted them, arrival was not recorded. Sent with the helpers: alerts raised by vorwatch check itself, and the other chat services, not run for real", T("notify_more notify_push"), None),
     ("11", "End of life", G, "", T("watchmore"), end_of_life),
     ("12", "Dashboard and roles", G, "", [], dashboard),
     ("13", "DNS mail records", G, "", T("cloudrules"), mail_dns),
@@ -1257,17 +1262,17 @@ ROWS = [
     ("15", "Pre-commit hook", G, "", T("devflow"), None),
     ("16", "Model explain, scan, review", G, "nothing; one live run is saved: gpt-oss-120b passed 5 of 5 steps on made-up samples. A slower-thinking model (GLM 5.3 Flash) passed 4 of 5: it used up the reply limit", T("aiscan review modelcheck"), model_steps),
     ("17", "VS Code extension", G, "nothing; public in the Visual Studio Marketplace since 2026-12-27. Run in VS Code on Windows only", [], vscode),
-    ("18", "Cloudflare posture", G, "nothing; run for real on 2026-12-26 with read requests only (the token used also had write access)", T("cloudapi"), cloudflare_stand_in),
+    ("18", "Cloudflare posture", G, "nothing; run for real on 2026-12-26 (parity/records) with read requests only (the token used also had write access)", T("cloudapi"), cloudflare_stand_in),
     ("19", "Pull request comments", G, "", T("prcomment"), comment_from_scan),
     ("20", "CI templates", G, "", T("ci_hosts"), None),
     ("21", "Image and file signatures", G, "", T("pull_sig"), signatures),
     ("22", "Live key check", G, "nothing; live with Groq only on 2026-12-27: a real throwaway key passed and a made-up one was rejected (parity/records). The other providers are tested with a mocked network", T("keycheck"), key_record),
-    ("23", "Ticket creation", G, "nothing; run live on GitHub Issues, and on Jira Cloud with made-up scan data (Jira Data Center not tried)", T("ticketpath"), ticket_stand_in),
-    ("24", "Ticket closing", G, "nothing; run live on GitHub Issues, and on Jira Cloud with made-up scan data (Jira Data Center not tried)", T("ticketclose"), None),
+    ("23", "Ticket creation", G, "nothing; run live on 2026-12-26 (parity/records) on GitHub Issues, and on Jira Cloud with made-up scan data (Jira Data Center not tried)", T("ticketpath"), ticket_stand_in),
+    ("24", "Ticket closing", G, "nothing; run live on 2026-12-26 (parity/records) on GitHub Issues, and on Jira Cloud with made-up scan data (Jira Data Center not tried)", T("ticketclose"), None),
     ("25", "Sign-in through a proxy", G, "", [], sso_proxy),
     ("26", "Dashboard install", G, "nothing; `install.sh --with-dashboard` gets a preview for Linux x86_64 or aarch64, a GitHub pre-release since 2026-12-27, pinned by SHA-256 and not signed. The x86_64 file is downloaded, installed and opened in every scoreboard run; the aarch64 program was run when it was built, not downloaded again since. Not in the npm package", T("engines"), dashboard_install),
     ("27", "Runtime detections (Tracee)", G, "", T("tracee"), tracee),
-    ("28", "renv, Podfile, cpanfile", B, "an open advisory source that lists pods by name; public pods are matched by repository and tag (164 of 171 compared in four public apps, 2026-12-27), and known holes stay open: libwebp before 1.3.2 (CVE-2023-4863) is not reported", T("cpan morelocks cocoapods"), more_locks),
+    ("28", "renv, Podfile, cpanfile", B, "an open advisory source that lists pods by name; public pods are matched by repository and version (164 of 171 compared in four public apps, 2026-12-27). libwebp before 1.3.2 (CVE-2023-4863) is now reported; AFNetworking 2.5.1 (CVE-2015-3996) is not", T("cpan morelocks cocoapods copied"), more_locks),
     ("29", "Your own data-flow records", G, "", T("userflow userflow_langs"), custom_flows),
     ("30", "OpenVEX import", G, "", T("openvex"), openvex_applied),
     ("31", "AWS, Azure, Google Cloud", P, "read-only cloud credentials", T("cloudapi"), None),

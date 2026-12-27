@@ -20,7 +20,7 @@ Several of these do nothing until you give a key or address.
 | Name | To | What is sent |
 |---|---|---|
 | `os-cve` | api.osv.dev | OS package names and versions |
-| `library-cve` | api.osv.dev | Library names and versions |
+| `library-cve` | api.osv.dev | Library names and versions, also of known open source libraries copied into a project |
 | `kev` | www.cisa.gov | Nothing, a list is downloaded |
 | `eol` | endoflife.date | Names of installed products and Docker images looked up |
 | `node-releases` | nodejs.org | Nothing, a list is downloaded |

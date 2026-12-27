@@ -200,6 +200,17 @@ class Grading(unittest.TestCase):
         self.assertGreater(len(used), 8)
         self.assertEqual(sorted(used - known), [])
 
+    def test_live_run_claims_have_a_record(self):
+        """a row that says it was run live names the date of a saved record; CI does not repeat those runs"""
+        import json
+        with open(os.path.join(ROOT, "parity", "records", "live-runs.json"), encoding="utf-8") as f:
+            saved = json.load(f)["rows"]
+        notes = {r[0]: r[3] for r in sb.ROWS}
+        for row in ("G19", "G21", "G25", "10", "18", "23", "24"):
+            self.assertIn(saved[row]["date"] + " (parity/records)", notes[row], row)
+            self.assertTrue(saved[row]["seen"] and saved[row]["limits"], row)
+        self.assertNotIn("confirmed received", notes["10"])
+
     def test_unknown_only_is_refused(self):
         argv = sys.argv
         sys.argv = ["scoreboard.py", "--only", "NOPE"]

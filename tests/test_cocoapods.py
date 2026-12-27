@@ -72,6 +72,8 @@ def answer(q):
 
 
 def post(path, body, timeout=0):
+    if path == "/query":         # every record of one repository, whatever the version
+        return {}
     return {"results": [answer(q) for q in body["queries"]]}
 
 
