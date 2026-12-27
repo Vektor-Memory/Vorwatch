@@ -296,7 +296,68 @@ def reach_calls(b):
     got = {f[4]: f[6] for f in (l.split("\t") for l in out.splitlines()) if f[0] == "REACH" and len(f) > 6}
     need("seen" in got.get("R1", "") and "seen: Boom" in got.get("G1", ""), "a called affected function was not reported")
     need("unknown" in got.get("R2", ""), "a record with no function list was not reported unknown")
-    return "Go and Rust calls found on invented records; " + reach_paths(b)
+    return "Go and Rust calls found on invented records; " + reach_paths(b) + "; " + reach_more(b)
+
+
+def reach_more(b):
+    """a real library for each of Go, Rust, Ruby and Java, unpacked where its package manager keeps it: one use that reaches the
+    weak function and one that does not. Go and Rust advisories list the functions, for Ruby and Java the fix commit tells them"""
+    def fetch(url):
+        for wait in (5, 15, 0):
+            try:
+                with urllib.request.urlopen(url, timeout=60) as resp:
+                    return resp.read(5000000)
+            except (OSError, HTTPException) as e:
+                why = type(e).__name__
+                time.sleep(wait)
+        raise Narrow("call paths found; the check on real Go, Rust, Ruby and Java libraries was not run: %s gave no answer (%s)" % (url.split("/")[2], why))
+
+    def tar(data, mode, into, ends):       # read as text, never run
+        with tarfile.open(fileobj=io.BytesIO(data), mode=mode) as t:
+            for m in t.getmembers():
+                if m.isfile() and re.match(r"^[\w./-]+$", m.name) and ".." not in m.name and m.name.endswith(ends):
+                    b.put(into + m.name, t.extractfile(m).read().decode("utf-8", "replace"))
+    root = "github.com/dgrijalva/jwt-go@v3.2.0+incompatible/"
+    with zipfile.ZipFile(io.BytesIO(fetch("https://proxy.golang.org/github.com/dgrijalva/jwt-go/@v/v3.2.0+incompatible.zip"))) as z:
+        for n in z.namelist():
+            if n.startswith(root) and re.match(r"^[\w./-]+\.go$", n[len(root):]) and ".." not in n and not n.endswith("_test.go"):
+                b.put("libs/go/" + n, z.read(n).decode("utf-8", "replace"))
+    tar(fetch("https://static.crates.io/crates/slab/slab-0.4.10.crate"), "r:gz", "libs/cargo/registry/src/index/", (".rs", ".toml"))
+    with tarfile.open(fileobj=io.BytesIO(fetch("https://rubygems.org/downloads/git-1.10.0.gem"))) as t:
+        tar(t.extractfile("data.tar.gz").read(), "r:gz", "libs/gems/gems/git-1.10.0/", (".rb",))
+    jar = b.path("libs", "m2", "org", "yaml", "snakeyaml", "1.30", "snakeyaml-1.30.jar")
+    os.makedirs(os.path.dirname(jar), exist_ok=True)
+    for end in (".jar", ".pom"):
+        with open(jar[:-4] + end, "wb") as f:
+            f.write(fetch("https://repo1.maven.org/maven2/org/yaml/snakeyaml/1.30/snakeyaml-1.30" + end))
+    lock = '[[package]]\nname = "app"\nversion = "0.1.0"\ndependencies = ["slab"]\n\n[[package]]\nname = "slab"\nversion = "0.4.10"\n' \
+           'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+    pom = "<project><modelVersion>4.0.0</modelVersion><groupId>app</groupId><artifactId>app</artifactId><version>1</version><dependencies><dependency>" \
+          "<groupId>org.yaml</groupId><artifactId>snakeyaml</artifactId><version>1.30</version></dependency></dependencies></project>\n"
+    java = "package app;\nimport org.yaml.snakeyaml.Yaml;\npublic class App {\n  public Object run(String s) {\n    return new Yaml().%s(s);\n  }\n}\n"
+    apps = {
+        "Go": ("GO-2020-0017", "MapClaims.VerifyAudience", {"go.mod": "module app.test/app\n\ngo 1.16\n\nrequire github.com/dgrijalva/jwt-go v3.2.0+incompatible\n"}, "main.go",
+               'package main\n\nimport "github.com/dgrijalva/jwt-go"\n\nfunc use(s string) {\n\tc := jwt.MapClaims{}\n\t%s\n}\n', "c.VerifyAudience(s, true)", "_ = c.Valid()"),
+        "Rust": ("RUSTSEC-2025-0047", "Slab.get_disjoint_mut", {"Cargo.lock": lock, "Cargo.toml": '[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\nslab = "0.4.10"\n'},
+                 "src/main.rs", "use slab::Slab;\nfn main() {\n    let mut s = Slab::new();\n    let a = s.insert(1);\n    %s;\n}\n", "s.get_disjoint_mut([a])", "s.get_mut(a)"),
+        "Ruby": ("GHSA-69p6-wvmq-27gg", "Git::Lib.fetch", {"Gemfile": 'source "https://rubygems.org"\ngem "git"\n',
+                 "Gemfile.lock": "GEM\n  remote: https://rubygems.org/\n  specs:\n    git (1.10.0)\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  git\n"},
+                 "app.rb", 'require "git"\n\nclass App\n  def run(x, y)\n    %s\n  end\nend\n', "Git.open(x).fetch(y)", "Git.open(x).current_branch"),
+        "Java": ("GHSA-3mc7-4q67-w48m", "composer.Composer", {"pom.xml": pom}, "src/main/java/app/App.java", java, "load", "dump")}
+    for name, (_, _, manifest, file, text, weak, safe) in apps.items():
+        for kind, use in (("weak", weak), ("safe", safe)):
+            for k, v in dict(manifest, **{file: text % use}).items():
+                b.put("calls/%s-%s/%s" % (name, kind, k), v)
+    got = {}
+    for name, (vid, target, *_) in apps.items():
+        for kind in ("weak", "safe"):
+            out = b.vw("reach", env={"VORWATCH_LIB_ROOTS": b.path("calls", name + "-" + kind), "VORWATCH_PAR_NO_PIP": "1", "VORWATCH_OSV_DB": "",
+                                     "GOMODCACHE": b.path("libs", "go"), "CARGO_HOME": b.path("libs", "cargo"), "GEM_HOME": b.path("libs", "gems"),
+                                     "VORWATCH_MAVEN_REPOS": b.path("libs", "m2"), "VORWATCH_LIB_CACHE": b.path("data", "osv.json")}, ok=(0,))[1]
+            got[kind] = next((f[5:] for f in (l.split("\t") for l in out.splitlines()) if f[0] == "REACH" and len(f) > 6 and f[4] == vid), ["", ""])
+        need(got["weak"][0] == "called" and target in got["weak"][1], "%s: no call path into the weak function of a real library was found" % name)
+        need(got["safe"][0] != "called" and "no call path found to " in got["safe"][1], "%s: a use that does not reach the weak function was not told apart" % name)
+    return "the same in real Go, Rust, Ruby and Java libraries: the weak use has a call path, the other use has none"
 
 
 def reach_paths(b):
@@ -1121,8 +1182,8 @@ ROWS = [
     ("G26", "MCP server, read only", G, "", T("mcp"), None),
     ("1", "Secrets in git history", G, "", T("deepsecrets packedsecrets"), history_secrets),
     ("2", "Secrets in image layers", G, "", T("deepsecrets"), image_secrets),
-    ("3", "Reachability", B, "call graphs for Go, Rust, Java and Ruby (Python and JavaScript have one); "
-     "the affected functions of the advisories whose fix commit is missing or does not match", T("reach reach_fn callgraph"), reach_calls),
+    ("3", "Reachability", B, "the affected functions: most advisories list none (Ruby, Java and all GHSA records never do), "
+     "and reading them from the fix commit is off by default and often finds none", T("reach reach_fn callgraph callgraph_more"), reach_calls),
     ("4", "Go programs", G, "", T("image"), go_binary),
     ("5", "Published parity table", G, "", [], parity_doc),
     ("6", "Image package scan", G, "", T("image oci"), images),

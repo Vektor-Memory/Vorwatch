@@ -1,0 +1,930 @@
+#!/usr/bin/env python3
+"""vorwatch-callgraph-java: the call graph reader for Java, used by vorwatch-callgraph.
+
+Your own .java files are read as text (with vorwatch-javaflow's reader); the libraries are read as compiled classes from the
+jar files Maven and Gradle keep, where every call names its class and method. Nothing is loaded into a Java machine or run.
+A call through an interface or an overridable method leads for sure only to the method that is named; the overriding ones
+in classes that are created on the way count as possible. Objects a framework makes by reflection are not followed.
+"""
+import glob
+import io
+import os
+import re
+import struct
+import sys
+import zipfile
+from collections import Counter, deque
+
+sys.dont_write_bytecode = True
+base = globals().get("base")           # vorwatch-callgraph's own names, given when it loads this file
+if base is None:
+    print(__doc__)
+    sys.exit(0)
+Graph, Edges, TooMuch, MODULE = base.Graph, base.Edges, base.TooMuch, base.MODULE
+MAX_CLASS, MAX_JARS, MAX_ENTRIES = 5000000, 600, 400000
+JDK = ("java/", "javax/", "jdk/", "sun/", "com/sun/", "org/w3c/dom/", "org/xml/sax/", "org/ietf/", "netscape/")
+FINAL = set("java/lang/" + x for x in "String Integer Long Double Float Short Byte Character Boolean Math StringBuilder StringBuffer System Class".split())
+# bytes that follow an instruction; the two switches and wide are worked out where they stand
+WIDTH = bytearray(256)
+for _ops, _w in (((0x10, 0x12, 0xbc), 1), (range(0x15, 0x1a), 1), (range(0x36, 0x3b), 1), ((0xa9,), 1), ((0x11, 0x13, 0x14, 0x84), 2), (range(0x99, 0xa9), 2),
+                 (range(0xb2, 0xb9), 2), ((0xbb, 0xbd, 0xc0, 0xc1, 0xc6, 0xc7), 2), ((0xc5,), 3), ((0xb9, 0xba, 0xc8, 0xc9), 4)):
+    for _o in _ops:
+        WIDTH[_o] = _w
+
+
+def descriptor(text):
+    """(number of arguments, class the result has or None)"""
+    n, i, end = 0, 1, text.find(")")
+    while i < end:
+        while text[i] == "[":
+            i += 1
+        i = text.find(";", i) + 1 if text[i] == "L" else i + 1
+        if not i:
+            break
+        n += 1
+    back = text[end + 1:]
+    return n, back[1:-1] if back.startswith("L") else back if back.startswith("[") else None
+
+
+class ClassFile:
+    """one compiled class: functions {name + descriptor: (code or None, static, abstract)}"""
+    own = False
+
+    def __init__(self, path, data):
+        self.path, self.data, self.functions, self.fields, self.lines = path, data, {}, {}, {}
+        if data[:4] != b"\xca\xfe\xba\xbe":
+            raise ValueError("not a class file")
+        count, at, pool = struct.unpack_from(">H", data, 8)[0], 10, [None]
+        while len(pool) < count:
+            tag = data[at]
+            if tag == 1:
+                size = struct.unpack_from(">H", data, at + 1)[0]
+                pool.append(data[at + 3:at + 3 + size].decode("utf-8", "replace"))
+                at += 3 + size
+            elif tag in (7, 8, 16, 19, 20):
+                pool.append((tag, struct.unpack_from(">H", data, at + 1)[0]))
+                at += 3
+            elif tag in (9, 10, 11, 12, 17, 18):
+                pool.append((tag,) + struct.unpack_from(">HH", data, at + 1))
+                at += 5
+            elif tag == 15:
+                pool.append((tag, data[at + 1], struct.unpack_from(">H", data, at + 2)[0]))
+                at += 4
+            elif tag in (3, 4):
+                pool.append(None)
+                at += 5
+            elif tag in (5, 6):
+                pool += [None, None]
+                at += 9
+            else:
+                raise ValueError("unknown constant")
+        self.pool = pool
+        flags, me, up, n = struct.unpack_from(">HHHH", data, at)
+        self.name, self.open = self.word(me), bool(flags & 0x600)         # an interface or an abstract class
+        self.interface = bool(flags & 0x200)
+        self.up = self.word(up) if up else None
+        self.faces = [self.word(x) for x in struct.unpack_from(">%dH" % n, data, at + 8)]
+        at += 8 + 2 * n
+        for kind in ("field", "method"):
+            n, at = struct.unpack_from(">H", data, at)[0], at + 2
+            for _ in range(n):
+                flags, name, desc, attrs = struct.unpack_from(">HHHH", data, at)
+                name, desc, at, code = pool[name], pool[desc], at + 8, None
+                for _ in range(attrs):
+                    label, size = struct.unpack_from(">HI", data, at)
+                    if pool[label] == "Code":
+                        code = at + 6
+                    at += 6 + size
+                if kind == "field":
+                    self.fields[name] = desc[1:-1] if desc.startswith("L") else desc if desc.startswith("[") else None
+                else:
+                    self.functions[MODULE if name == "<clinit>" else name + desc] = (code, bool(flags & 8), bool(flags & 0x400))
+        self.boot = []
+        n, at = struct.unpack_from(">H", data, at)[0], at + 2
+        for _ in range(n):
+            label, size = struct.unpack_from(">HI", data, at)
+            if pool[label] == "BootstrapMethods":
+                k, p = struct.unpack_from(">H", data, at + 6)[0], at + 8
+                for _ in range(k):
+                    argc = struct.unpack_from(">H", data, p + 2)[0]
+                    self.boot.append(struct.unpack_from(">%dH" % argc, data, p + 4))
+                    p += 4 + 2 * argc
+            at += 6 + size
+
+    def word(self, i):
+        x = self.pool[i]
+        return self.pool[x[1]] if x else None
+
+    def reference(self, i):
+        """(class, name, descriptor)"""
+        _, cls, both = self.pool[i]
+        _, name, desc = self.pool[both]
+        return self.word(cls), self.pool[name], self.pool[desc]
+
+    def supers(self):
+        return ([self.up] if self.up else []) + self.faces
+
+    def members(self):
+        out = {}
+        for q in self.functions:
+            out.setdefault(q.split("(")[0], []).append(q)
+        return out
+
+    def find(self, name, argc):
+        """[(function, class of the result)] by name and number of arguments"""
+        out = []
+        for q in self.functions:
+            if q.startswith(name + "("):
+                n, back = descriptor(q[len(name):])
+                if n == argc or argc is None:
+                    out.append((q, back))
+        return out or ([] if argc is None else self.find(name, None) if any("[L" in q for q in self.functions if q.startswith(name + "(")) else [])
+
+    def code(self, q):
+        """[(instruction, what it names)] of a method: calls, created classes, static fields, constants"""
+        at = self.functions[q][0]
+        if at is None:
+            return []
+        d, out = self.data, []
+        size = struct.unpack_from(">I", d, at + 4)[0]
+        start = i = at + 8
+        end = min(start + size, len(d))
+        while i < end:
+            op = d[i]
+            if op == 0xaa or op == 0xab:
+                p = i + 1 + (3 - (i - start) % 4)
+                if op == 0xaa:
+                    low, high = struct.unpack_from(">ii", d, p + 4)
+                    i = p + 12 + 4 * max(high - low + 1, 0)
+                else:
+                    i = p + 8 + 8 * max(struct.unpack_from(">i", d, p + 4)[0], 0)
+                continue
+            if op == 0xc4:
+                i += 6 if d[i + 1] == 0x84 else 4
+                continue
+            if 0xb2 <= op <= 0xbb:
+                out.append((op, struct.unpack_from(">H", d, i + 1)[0]))
+            elif op in (0x12, 0x13):
+                out.append((op, d[i + 1] if op == 0x12 else struct.unpack_from(">H", d, i + 1)[0]))
+            i += 1 + WIDTH[op]
+        return out
+
+
+class SourceClass:
+    """a class of the project, as written; names are looked up through its file"""
+    own = True
+
+    def __init__(self, path, name, cls, file):
+        self.path, self.name, self.cls, self.file, self.functions = path, name, cls, file, {}
+        self.open = self.interface = cls.abstract
+        for word, methods in cls.methods.items():
+            for n, m in enumerate(methods):
+                q = "%s(%d" % ("<init>" if word == cls.name else word, len(m.params))
+                self.functions[q + ("#%d" % n if q in self.functions else "")] = m
+
+    def supers(self):
+        return [x for x in (self.file.type(b) for b in self.cls.bases) if x]
+
+    def members(self):
+        out = {}
+        for q in self.functions:
+            out.setdefault(q.split("(")[0], []).append(q)
+        return out
+
+    def find(self, name, argc):
+        return [(q, self.file.type(m.rtype) if m.rtype else None) for q, m in self.functions.items()
+                if q.startswith(name + "(") and (argc is None or q.split("#")[0] == "%s(%d" % (name, argc) or m.params and m.params[-1][0].endswith("[]"))]
+
+
+class SourceFile:
+    def __init__(self, graph, path, text, reader):
+        self.graph, self.path = graph, path
+        m = re.search(r"(?m)^\s*package\s+([\w.]+)\s*;", text)
+        self.package = m.group(1).replace(".", "/") + "/" if m else ""
+        self.stars = [x.replace(".", "/") for x in re.findall(r"(?m)^\s*import\s+([\w.]+)\.\*\s*;", text)]
+        self.static = {b: a.replace(".", "/") for a, b in re.findall(r"(?m)^\s*import\s+static\s+([\w.]+)\.(\w+)\s*;", text)}
+        self.static_stars = [x.replace(".", "/") for x in re.findall(r"(?m)^\s*import\s+static\s+([\w.]+)\.\*\s*;", text)]
+        p = reader.Parser(text, path)
+        p.unit()
+        self.imports = {k: v.replace(".", "/") for k, v in p.imports.items()}
+        self.names, self.kinds = {}, {}
+        for c in p.classes:
+            outer, o = c.name, c.outer
+            while o:
+                outer, o = o.name + "$" + outer, o.outer
+            c.full = self.package + outer
+            self.names.setdefault(c.name, c.full)
+        self.classes = [SourceClass(path, c.full, c, self) for c in p.classes]
+
+    def type(self, name):
+        """the full name of a type written in this file; [] stays in front"""
+        if not name:
+            return None
+        if name.endswith("[]"):
+            got = self.type(name[:-2])
+            return "[" + ("L%s;" % got if got and not got.startswith("[") else got or "?")
+        if name not in self.kinds:
+            self.kinds[name] = self.seek(name)
+        return self.kinds[name]
+
+    def seek(self, name):
+        g = self.graph
+        if name in self.imports:
+            return g.nested(self.imports[name])
+        if name in self.names:
+            return self.names[name]
+        if g.known(self.package + name):
+            return self.package + name
+        for full in self.imports.values():          # Outer.Inner, written with its outer class
+            if g.known(full + "$" + name):
+                return full + "$" + name
+        for star in self.stars:
+            for sep in ("/", "$"):
+                if g.known(star + sep + name):
+                    return star + sep + name
+        return "java/lang/" + name if name in LANG else None
+
+
+LANG = set("""String Integer Long Double Float Short Byte Character Boolean Math StringBuilder StringBuffer System Class Object Thread Runtime ProcessBuilder Process
+Throwable Exception RuntimeException Error Iterable Runnable Comparable CharSequence Number Enum Record IllegalArgumentException IllegalStateException""".split())
+
+
+class Java(Graph):
+    EXT = (".java",)
+    MODULES = 20000
+
+    def __init__(self, folder, libscan):
+        self.libscan, self.jars, self.where, self.classes, self.made, self.targets = libscan, {}, {}, {}, set(), set()
+        self.sites, self.top, self.other = {}, os.path.realpath(folder), False
+        super().__init__(folder)
+        self.reader = base.helper("vorwatch-javaflow")
+        self.classpath()
+        self.sources = {}
+        for p in self.own:
+            self.load(p)
+        for f in self.sources.values():
+            for full in f.imports.values():
+                self.cls(self.nested(full))
+
+    def own_files(self):
+        out = [p for p in super().own_files() if not re.search(r"(?:^|/)(?:src/(?:\w*[tT]est\w*|it)|target)/", os.path.relpath(p, os.path.realpath(self.folder)).replace("\\", "/"))]
+        for d, dirs, files in os.walk(self.folder):
+            dirs[:] = [x for x in dirs if x not in base.OWN_SKIP | {"target", "test"}]
+            self.other = self.other or any(f.endswith((".kt", ".scala", ".groovy", ".jsp")) for f in files)
+        return out
+
+    def gaps(self):
+        return ["Kotlin, Scala, Groovy or JSP files of the project are not followed"] if self.other else []
+
+    # -------- the jars
+
+    def classpath(self):
+        """the jars of the named libraries and of what these need in turn, nearest version first, as Maven does"""
+        repos = self.libscan._local_repos(os.path.join(self.top, "pom.xml"))
+        todo, seen = deque(), {}
+        for d, dirs, files in os.walk(self.top):
+            dirs[:] = [x for x in dirs if x not in base.OWN_SKIP | {"target", "src"}]
+            for name in files:
+                if name in ("pom.xml", "gradle.lockfile") or name.endswith((".gradle", ".gradle.kts")):
+                    try:
+                        with quiet_output():
+                            todo.extend((k[1], k[2]) for k in self.libscan.PARSERS.get(name, dict)(os.path.join(d, name)) if k[0] == "Maven")
+                    except Exception:
+                        continue
+        for pattern in ("target/dependency/*.jar", "lib/*.jar", "libs/*.jar", "target/*/WEB-INF/lib/*.jar", "WEB-INF/lib/*.jar"):
+            for jar in sorted(glob.glob(os.path.join(glob.escape(self.top), *pattern.split("/")))):
+                self.jar(jar)
+        while todo and len(seen) < MAX_JARS:
+            self.tick()
+            name, version = todo.popleft()
+            if name in seen:
+                continue
+            group, _, artifact = name.partition(":")
+            seen[name] = version
+            pom = None
+            for found in self.libscan._cached_files(group, artifact, version, repos):
+                jar = found[:-4] + ".jar"
+                if name not in self.jars and os.path.isfile(jar):
+                    self.jars[name] = (version, jar)
+                    self.jar(jar)
+                # Gradle keeps the jar in a folder of its own, beside that of the pom
+                pom = pom or (found if os.path.isfile(found) else None)
+                beside = glob.glob(os.path.join(glob.escape(os.path.dirname(os.path.dirname(found))), "*", os.path.basename(jar))) if name not in self.jars and "files-2" in found else []
+                if beside:
+                    self.jars[name] = (version, beside[0])
+                    self.jar(beside[0])
+            todo.extend(self.needs(pom) if pom else [])
+        self.wanted = seen
+        # a class that is in no jar cannot run; a library whose jar is not here can
+        self.missing = {n for n in seen if n not in self.jars}
+
+    def needs(self, pom):
+        root = self.libscan._xml(pom, quiet=True)
+        if root is None:
+            return []
+        out = []
+        with quiet_output():
+            props, managed, _ = self.libscan._effective(root, pom, set())
+            for d in root.iterfind("dependencies/dependency"):
+                if (d.findtext("scope") or "compile").strip() not in ("compile", "runtime") or (d.findtext("optional") or "").strip() == "true":
+                    continue
+                g, a, v = self.libscan._coords(d, props)
+                v = (v or managed.get((g, a), "")).strip("[]")
+                if g and a and re.match(r"^\d[\w.\-+]*$", v):
+                    out.append((g + ":" + a, v))
+        return out
+
+    def jar(self, path):
+        try:
+            z = zipfile.ZipFile(path)
+            names = z.namelist()
+        except (OSError, zipfile.BadZipFile, ValueError):
+            self.unread.add(path)
+            return
+        if len(self.where) + len(names) > MAX_ENTRIES:
+            raise TooMuch("too many classes in the jars")
+        for n in names:
+            if n.endswith(".class") and not n.startswith(("META-INF/", "module-info")):
+                self.where.setdefault(n[:-6], z)
+
+    def known(self, name):
+        return name in self.classes and self.classes[name] is not None or name in self.where
+
+    def nested(self, full):
+        """a/b/Outer/Inner -> a/b/Outer$Inner when that is what exists"""
+        name = full
+        while not self.known(name) and "/" in name:
+            head, _, tail = name.rpartition("/")
+            name = head + "$" + tail
+            if self.known(name):
+                return name
+        return full if "/" not in name else name
+
+    def cls(self, name):
+        """a class by its full name, or None: part of Java itself, or not here"""
+        if not name or name.startswith("["):
+            return None
+        if name not in self.classes:
+            self.classes[name] = None
+            z = self.where.get(name)
+            if z:
+                self.tick()
+                if len(self.modules) >= self.MODULES:
+                    raise TooMuch("too many classes")
+                path = z.filename + "!/" + name + ".class"
+                try:
+                    info = z.getinfo(name + ".class")
+                    if info.file_size > MAX_CLASS:
+                        raise ValueError("too large")
+                    got = ClassFile(path, z.read(info))
+                    self.classes[name] = self.modules[path] = got
+                except Exception:           # a damaged jar or class
+                    self.unread.add(path)
+        return self.classes[name]
+
+    def load(self, path):
+        if "!/" in path:
+            return self.modules.get(path)
+        path = os.path.realpath(path)
+        if path not in self.modules:
+            self.tick()
+            self.modules[path] = None
+            try:
+                f = SourceFile(self, path, base.read(path), self.reader)
+            except (OSError, self.reader.Bad, RecursionError, IndexError, ValueError):
+                self.unread.add(path)
+                return None
+            self.sources[path] = f
+            for c in f.classes:
+                c.path = path + "!/" + c.name
+                self.classes.setdefault(c.name, c)
+                self.modules[c.path] = c
+        return None
+
+    def entries(self):
+        for f in list(self.sources.values()):
+            for c in f.classes:
+                yield (c.path, MODULE)
+                for q in sorted(c.functions):
+                    yield (c.path, q)
+
+    def show(self, node):
+        if "!/" not in node[0]:
+            return super().show(node)
+        mod = self.modules[node[0]]
+        name = node[1].split("(")[0].replace("<init>", "new")
+        if mod.own:
+            path = os.path.relpath(node[0].split("!/")[0], self.top).replace("\\", "/")
+            return path if node[1] == MODULE else "%s:%s" % (path, name)
+        return mod.name.replace("/", ".") + ("" if node[1] == MODULE else "." + name)
+
+    # -------- which method a call runs
+
+    def lineage(self, name, depth=0, seen=None):
+        """a class and all it is made from, loaded; Java's own ones by name only"""
+        seen = {} if seen is None else seen
+        if name and name not in seen and depth < 40:
+            c = seen[name] = self.cls(name)
+            for up in c.supers() if c else ():
+                self.lineage(up, depth + 1, seen)
+        return seen
+
+    def method(self, name, q):
+        """(path, q) of the method a class runs for name + descriptor"""
+        found = None
+        for c in self.lineage(name).values():
+            if c and not c.own and q in c.functions:
+                if c.functions[q][0] is not None:
+                    return (c.path, q)
+                found = found or (c.path, q)
+        return found
+
+    def by_count(self, name, word, argc):
+        """[(node, class of the result)] for a call written in the project; fewer arguments known, more answers"""
+        for c in self.lineage(name).values():
+            got = c.find(word, argc) if c else []
+            if got:
+                return [((c.path, q), back) for q, back in got]
+        return []
+
+    def start(self, name, e):
+        """a class is used: its static part runs"""
+        c = self.cls(name)
+        if c and (c.own or MODULE in c.functions):
+            e.sure[(c.path, MODULE)] = 1
+        return c
+
+    def steps(self, node):
+        e = Edges()
+        c = self.modules.get(node[0])
+        if c is None:
+            return e
+        sites, made = [], []
+        if c.own:
+            Reading(self, c, e, sites, made).run(node[1])
+        elif node[1] in c.functions:
+            try:
+                self.compiled(c, node[1], e, sites, made)
+            except (IndexError, struct.error, TypeError, ValueError):
+                self.unread.add(c.path)
+        self.sites[node] = (sites, made)
+        return e
+
+    def compiled(self, c, q, e, sites, made):
+        for op, i in c.code(q):
+            if op == 0xbb:
+                made.append(c.word(i))
+                self.start(c.word(i), e)
+            elif op in (0xb2, 0xb3):
+                self.start(c.reference(i)[0], e)
+            elif op in (0x12, 0x13):
+                x = c.pool[i]
+                if x and x[0] == 7:
+                    made.append(c.pool[x[1]])
+                    self.cls(c.pool[x[1]])
+                elif x and x[0] == 8 and "." in c.pool[x[1]] and c.pool[x[1]].replace(".", "/") in self.where:      # a class by name
+                    made.append(c.pool[x[1]].replace(".", "/"))
+            elif 0xb6 <= op <= 0xb9:
+                owner, name, desc = c.reference(i)
+                if owner in ("java/lang/Class", "java/util/ServiceLoader", "java/lang/reflect/Method") and name in ("forName", "load", "invoke"):
+                    e.dynamic += 1
+                if owner.startswith("["):
+                    continue
+                if op == 0xb8:
+                    self.start(owner, e)
+                got = self.method(owner, name + desc)
+                if got:
+                    e.sure[got] = 1
+                if op in (0xb6, 0xb9):
+                    sites.append((owner, name + desc))
+            elif op == 0xba:
+                _, boot, _ = c.pool[i]
+                for a in c.boot[boot] if boot < len(c.boot) else ():
+                    x = c.pool[a]
+                    if x and x[0] == 15 and x[1] >= 5:
+                        owner, name, desc = c.reference(x[2])
+                        got = self.method(owner, name + desc)
+                        if got:             # a lambda written here belongs to this method; another method is only handed over
+                            (e.sure if name.startswith("lambda$") else e.maybe)[got] = 1
+                        if x[1] == 8:
+                            made.append(owner)
+                        if x[1] in (5, 9):
+                            sites.append((owner, name + desc))
+
+    def walk_by_name(self):
+        """everything that could run when a call through a class or interface meets every created class below it"""
+        if self.maybe_seen is not None:
+            return self.maybe_seen
+        came, todo, dynamic = dict(self.walk()), deque(self.walk()), Counter()
+        calls, live, loose, below = {}, set(), {}, {}
+
+        def add(to, node):
+            if to and to not in came:
+                came[to] = node
+                todo.append(to)
+
+        def answer(name, q, node):
+            """the method an object of that class runs for a call"""
+            add(self.method(name, q), node)
+            c = self.cls(name)
+            if c and c.own:
+                for to, _ in self.by_count(name, q[:q.index("(")], descriptor(q[q.index("("):])[0]):
+                    add(to, node)
+
+        def create(name, node):
+            if name in live or not self.known(name):
+                return
+            live.add(name)
+            line = self.lineage(name)
+            foreign = any(n != "java/lang/Object" and c is None for n, c in line.items())
+            for n, c in line.items():
+                below.setdefault(n, set()).add(name)
+                for q in list(calls.get(n, ())):
+                    answer(name, q, node)
+                for q in c.functions if c and not c.own else ():
+                    word = q.split("(")[0]          # Java itself may call these
+                    if word in ("toString", "equals", "hashCode", "finalize") or foreign and q != MODULE and word != "<init>" and not c.functions[q][1]:
+                        add((c.path, q), node)
+        # a framework makes objects itself, by names in annotations or files: then every class of the library counts
+        for name in sorted(n for n, z in self.where.items() if z.filename in self.targets) if any(MAKERS.search(j) for j in self.jars) else ():
+            c = self.cls(name)
+            if c and not c.interface:
+                create(name, None)
+        while todo:
+            while todo:
+                node = todo.popleft()
+                e = self.of(node)
+                sites, made = self.sites.get(node, ((), ()))
+                dynamic[node[0]] += e.dynamic
+                for to in list(e.sure) + list(e.maybe):
+                    add(to, node)
+                for name in made:
+                    create(name, node)
+                for owner, q in sites:
+                    if owner is None:               # written in the project, the owner is not known
+                        loose.setdefault(q[0], {}).setdefault(q[1], node)
+                    elif q not in calls.setdefault(owner, set()):
+                        calls[owner].add(q)
+                        for name in list(below.get(owner, ())):
+                            answer(name, q, node)
+            for name in sorted(live):
+                c = self.classes[name]
+                for word in loose.keys() & c.members().keys() if c and not c.own else ():
+                    for n, node in loose[word].items():
+                        for q, _ in c.find(word, n):
+                            add((c.path, q), node)
+        self.maybe_from, self.maybe_seen, self.dynamic = came, {n[:2] for n in came}, dynamic
+        return self.maybe_seen
+
+    # -------- the library
+
+    def files(self, name, version):
+        if name not in self.jars:
+            if name in self.wanted and self.wanted[name] != version:
+                return [], "version %s is used, not this one" % self.wanted[name]
+            return [], "its jar is not in the Maven or Gradle folder of this machine"
+        if self.jars[name][0] != version:
+            return [], "version %s is used, not this one" % self.jars[name][0]
+        jar = self.jars[name][1]
+        if jar not in self.targets:
+            self.targets.add(jar)
+            self.maybe_seen = None
+        out = []
+        for n, z in self.where.items():
+            if z.filename == jar:
+                c = self.cls(n)
+                if c:
+                    out.append(c.path)
+        return sorted(out), "" if out else "no classes in the jar"
+
+    def listed(self, name, version, advisory, symbols, files):
+        out, whole = {}, True
+        for s in symbols:
+            parts = [p for p in re.split(r"[.:#/$]+", re.sub(r"\(.*", "", s)) if p]
+            found = [(f, q) for f in files for q in self.modules[f].members().get(parts[-1], ()) if parts]
+            if len(parts) > 1:
+                found = [x for x in found if re.split(r"[/$]", self.modules[x[0]].name)[-1] == parts[-2]]
+            out.update((x, 1) for x in found)
+            whole = whole and bool(found)
+        return (out, whole) if out else None
+
+    def changed(self, patch, files):
+        """({methods of the jar a fix changes: lines}, was every change placed). A jar holds no source, so a change is placed by
+        the method head the patch shows, or else by the calls and strings beside it, found in one method of that class only"""
+        hit, whole, by_name = Counter(), True, {self.modules[f].name: self.modules[f] for f in files}
+        for path, start, heading, body in base.hunks(patch, self.EXT):
+            same = base.only_moved(body)
+            edits = [i for i, (mark, text) in enumerate(body) if mark != " " and i not in same and not base.quiet(text, "java")]
+            if not edits:
+                continue
+            parts = path[:-5].split("/")
+            name = next((n for n in ("/".join(parts[i:]) for i in range(len(parts))) if n in by_name), None)
+            near = [c for n, c in by_name.items() if name and (n == name or n.startswith(name + "$"))]
+            groups, now = {}, None
+            head = HEAD.match(heading)
+            if head and head.group(1) not in NOT_HEADS:
+                now = (head.group(1), None)
+            told = {}
+            for i, (mark, text) in enumerate(body):
+                m = HEAD.match(text) if mark != "+" else None
+                if m and m.group(1) not in NOT_HEADS and not text.strip().endswith(";"):
+                    args = m.group(2)
+                    now = (m.group(1), len([a for a in re.sub(r"<[^()]*>", "", args).split(",") if a.strip()]) if ")" in text else None)
+                if i in edits:
+                    groups.setdefault(now, []).append(i)
+                if mark != "+":
+                    told.setdefault(now, []).append(text)
+            for at, rows in groups.items():
+                words = facts(told.get(at, []))
+                found = [(len(words & self.facts(c, q)), c.path, q) for c in near for q in c.functions if q != MODULE and (c.functions[q][0] is not None)]
+                if at and at[0]:
+                    word = "<init>" if name and at[0] in re.split(r"[/$]", name)[-1:] else at[0]
+                    fit = [x for x in found if x[2].split("(")[0] == word and (at[1] is None or descriptor(x[2][x[2].index("("):])[0] == at[1])]
+                    best = max((x[0] for x in fit), default=0)
+                    fit = [x for x in fit if x[0] == best]
+                else:
+                    best = max((x[0] for x in found), default=0)
+                    fit = [x for x in found if x[0] == best]
+                    fit = fit if len(fit) == 1 and best >= 2 and best * 10 >= 6 * len(words) else []
+                for _, p, q in fit:
+                    hit[(p, q)] += len(rows)
+                whole = whole and bool(fit)
+        return hit, whole
+
+    def facts(self, c, q):
+        """names a compiled method calls, and its strings"""
+        key = (c.path, q)
+        if key not in self.answers():
+            out = set()
+            try:
+                for op, i in c.code(q):
+                    if 0xb6 <= op <= 0xb9:
+                        owner, name, _ = c.reference(i)
+                        out.add(name if name != "<init>" else re.split(r"[/$]", owner)[-1])
+                    elif op in (0x12, 0x13) and c.pool[i] and c.pool[i][0] == 8:
+                        out.add('"%s"' % c.pool[c.pool[i][1]])
+            except (IndexError, struct.error, TypeError):
+                pass
+            self.answers()[key] = out
+        return self.answers()[key]
+
+    def answers(self):
+        if not hasattr(self, "_answers"):
+            self._answers = {}
+        return self._answers
+
+
+HEAD = re.compile(r"^\s*(?:@\w+(?:\([^)]*\))?\s+)*(?:(?:public|protected|private|static|final|synchronized|abstract|native|default|strictfp)\s+)*(?:<[^()]*>\s*)?(?:[\w.$]+(?:<[^()]*>)?(?:\[\])*\s+)?([\w$]+)\s*\(([^()]*)(?:\)?\s*(?:throws\s+[\w.,\s]+)?\{?\s*)$")
+NOT_HEADS = set("if for while switch catch return synchronized new throw else super this assert try".split())
+
+
+def facts(lines):
+    text = "\n".join(lines)
+    calls = set(re.findall(r"(?<!@)\b([A-Za-z_$][\w$]*)\s*(?:<[\w, ?]*>)?\(", text)) - NOT_HEADS
+    for line in lines:
+        m = HEAD.match(line)
+        if m and not line.strip().endswith(";"):
+            calls.discard(m.group(1))
+    return calls | set(re.findall(r'"(?:[^"\\]|\\.){2,}"', text))
+
+
+MAKERS = re.compile(r"spring-(?:context|web|boot)|guice|weld|quarkus|micronaut|struts|stripes|jersey|resteasy|dropwizard|servlet|[./]inject|cdi|vaadin|wicket|tapestry|"
+                    r"jetty|tomcat|undertow|osgi|play_|junit-platform")
+
+
+class quiet_output:
+    """the manifest readers print notes for the library scan; here they were already said"""
+
+    def __enter__(self):
+        self.was, sys.stdout = sys.stdout, io.StringIO()
+
+    def __exit__(self, *a):
+        sys.stdout = self.was
+
+
+class Reading:
+    """the calls in one class of the project, with the types that are written down"""
+
+    def __init__(self, graph, c, e, sites, made):
+        self.g, self.c, self.f, self.e, self.sites, self.made = graph, c, c.file, e, sites, made
+
+    def run(self, q):
+        c, env = self.c.cls, {}
+        if q == MODULE:             # what runs when an object or the class is made
+            for name, (ptype, init, _) in c.fields.items():
+                if init:
+                    self.expr(init, env)
+            for block in c.inits:
+                self.node(block, env)
+            return
+        m = self.c.functions[q]
+        for ptype, name, _ in m.params:
+            env[name] = self.f.type(ptype)
+        if m.body:
+            self.node(m.body, env)
+        for up in self.c.supers() if q.startswith("<init>") else ():
+            for to, _ in self.g.by_count(up, "<init>", None if m.body and "super" in repr(m.body)[:200] else 0):
+                self.e.sure[to] = 1
+
+    def node(self, n, env):
+        kind = n[0]
+        if kind == "block":
+            for x in n[2]:
+                self.node(x, env)
+        elif kind == "vars":
+            for vtype, name, init in n[2]:
+                got = self.expr(init, env) if init else None
+                env[name] = got if vtype == "var" else self.f.type(vtype)
+        elif kind == "each":
+            got = self.expr(n[4], env)
+            env[n[3]] = (self.member_of(got) if n[2] == "var" else self.f.type(n[2]))
+            self.node(n[5], env)
+        elif kind == "if":
+            self.expr(n[2], env)
+            self.node(n[3], env)
+            if n[4]:
+                self.node(n[4], env)
+        elif kind == "loop":
+            for x in n[2]:
+                self.node(x, env)
+            if n[3]:
+                self.expr(n[3], env)
+            for x in n[4]:
+                self.node(x, env)
+            self.node(n[5], env)
+        elif kind == "try":
+            for x in n[2]:
+                self.node(x, env)
+                if x[0] == "vars":
+                    for _, name, _ in x[2]:
+                        self.call(env.get(name), "close", 0)
+            self.node(n[3], env)
+            for name, block in n[4]:
+                env[name] = None
+                self.node(block, env)
+            if n[5]:
+                self.node(n[5], env)
+        elif kind == "switch":
+            self.switch(n, env)
+        elif kind in ("expr", "return", "throw", "yield") and len(n) > 2 and n[2]:
+            self.expr(n[2], env)
+
+    def switch(self, n, env):
+        self.expr(n[2], env)
+        for labels, body in n[3]:
+            for x in body:
+                self.node(x, env)
+
+    @staticmethod
+    def member_of(kind):
+        inner = kind[1:] if kind and kind.startswith("[") else None
+        return inner[1:-1] if inner and inner.startswith("L") else inner if inner and inner.startswith("[") else None
+
+    def expr(self, n, env):
+        """the class an expression has, as far as it is written down; ("static", class) for a class name"""
+        if not isinstance(n, tuple) or not n:
+            return None
+        kind = n[0]
+        if kind == "lit":
+            return "java/lang/String" if isinstance(n[2], str) else None
+        if kind == "name":
+            if n[2] in ("this",):
+                return self.c.name
+            if n[2] == "super":
+                return next(iter(self.c.supers()), None)
+            if n[2] in env:
+                return env[n[2]]
+            got = self.field(self.c.name, n[2])
+            if got is not False:
+                return got
+            o = self.c.cls.outer
+            while o:
+                if n[2] in o.fields:
+                    return self.f.type(o.fields[n[2]][0])
+                o = o.outer
+            if n[2] in self.f.static:
+                got = self.field(self.f.static[n[2]], n[2])
+                return got or None
+            full = self.f.type(n[2])
+            if full:
+                self.g.start(full, self.e)
+                return ("static", full)
+            return ("path", n[2]) if n[2][:1].islower() else None
+        if kind == "field":
+            on = self.expr(n[2], env)
+            if isinstance(on, tuple) and on[0] == "path":            # a full name written out
+                full = on[1] + "/" + n[3]
+                if self.g.known(full):
+                    self.g.start(full, self.e)
+                    return ("static", full)
+                return ("path", full)
+            on = on[1] if isinstance(on, tuple) else on
+            if n[3] in ("class", "this"):
+                return "java/lang/Class" if n[3] == "class" else on
+            got = self.field(on, n[3]) if on else None
+            if got is False and on and self.g.known(on + "$" + n[3]):
+                return ("static", on + "$" + n[3])
+            return got or None
+        if kind == "call":
+            on = self.expr(n[2], env) if n[2] else None
+            args = [self.expr(a, env) for a in n[4]]
+            if n[2]:
+                if isinstance(on, tuple):
+                    on = on[1] if on[0] == "static" else None
+                return self.call(on, n[3], len(args))
+            if n[3] in ("this", "super"):
+                for up in [self.c.name] if n[3] == "this" else self.c.supers():
+                    self.call(up, "<init>", len(args))
+                return None
+            c, mine = self.c.cls, None
+            while c and not mine:
+                mine = self.g.by_count(getattr(c, "full", self.c.name), n[3], len(args)) and c.full
+                c = c.outer
+            for far in ([self.f.static[n[3]]] if n[3] in self.f.static else []) + self.f.static_stars:
+                mine = mine or (self.g.by_count(far, n[3], len(args)) and far)
+            return self.call(mine or None, n[3], len(args))
+        if kind == "new":
+            for a in n[3]:
+                self.expr(a, env)
+            full = self.f.type(n[2])
+            if n[4] is not None:
+                own = getattr(n[4], "full", None)
+                self.made.append(own)
+            if full and not full.startswith("["):
+                self.made.append(full)
+                self.g.start(full, self.e)
+                if self.g.cls(full):
+                    self.call(full, "<init>", len(n[3]))
+            return full
+        if kind == "cast":
+            self.expr(n[3], env)
+            return self.f.type(n[2])
+        if kind == "instanceof":
+            self.expr(n[2], env)
+            if n[4]:
+                env[n[4]] = self.f.type(n[3])
+            return None
+        if kind == "assign":
+            got = self.expr(n[4], env)
+            self.expr(n[3], env)
+            return got
+        if kind == "cond":
+            self.expr(n[2], env)
+            a, b = self.expr(n[3], env), self.expr(n[4], env)
+            return a or b
+        if kind == "bin":
+            a, b = self.expr(n[3], env), self.expr(n[4], env)
+            return "java/lang/String" if n[2] == "+" and "java/lang/String" in (a, b) else None
+        if kind == "un":
+            self.expr(n[3], env)
+        elif kind == "index":
+            self.expr(n[3], env)
+            return self.member_of(self.expr(n[2], env))
+        elif kind == "array":
+            for x in n[2]:
+                self.expr(x, env)
+        elif kind == "lambda":
+            inner = dict(env, **{x: None for x in n[2]})
+            if n[3][0] == "return" and n[3][2] and not n[2] and n[3][2][0] in ("name", "field"):         # Type::method, the name is not kept
+                got = self.expr(n[3][2], inner)
+                got = got[1] if isinstance(got, tuple) and got[0] == "static" else got
+                c = self.g.cls(got) if isinstance(got, str) else None
+                for q in c.functions if c and not c.own else ():
+                    if q != MODULE:
+                        self.e.maybe[(c.path, q)] = 1
+                if isinstance(got, str):
+                    self.made.append(got)
+            else:
+                self.node(n[3], inner)
+        elif kind == "switchx":
+            self.switch(n[2], env)
+        return None
+
+    def field(self, name, word):
+        """the class of a field; False when there is none"""
+        for c in self.g.lineage(name).values():
+            if c and c.own and word in c.cls.fields:
+                return c.file.type(c.cls.fields[word][0])
+            if c and not c.own and word in c.fields:
+                return c.fields[word]
+        return False
+
+    def call(self, on, word, argc):
+        if on is None:
+            self.sites.append((None, (word, argc)))
+            return None
+        if on.startswith("["):
+            return None
+        got = self.g.by_count(on, word, argc)
+        backs = set()
+        for to, back in got:
+            backs.add(back)
+            self.e.sure[to] = 1
+            c = self.g.modules[to[0]]
+            if word != "<init>" and not c.own and not c.functions[to[1]][1]:
+                self.sites.append((on, to[1]))
+        if not got and on not in FINAL:
+            self.sites.append((None, (word, argc)))
+        if on == "java/lang/Class" and word == "forName":
+            self.e.dynamic += 1
+        return backs.pop() if len(backs) == 1 else None

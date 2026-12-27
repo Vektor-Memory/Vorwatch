@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """vorwatch-callgraph: is there a chain of calls from your own code into a function an advisory is about?
 
-Used by vorwatch-reach for Python and JavaScript/TypeScript. The project and the libraries installed beside it (a virtual
-environment, node_modules) are parsed, never imported or run. Two kinds of step are kept apart:
+Used by vorwatch-reach. Python and JavaScript/TypeScript are read here; Go, Rust and Ruby in vorwatch-callgraph-more, Java in
+vorwatch-callgraph-java. The project and its installed libraries are parsed, never imported or run. Two kinds of step are kept apart:
   sure      the called function is known: a name, an import, a method of a class that is written down
   by name   only the method name is known, or a function is handed around and may be called later
 A chain of sure steps is a call path. A chain that needs a step by name is only a possible one.
@@ -20,6 +20,7 @@ import os
 import re
 import sys
 import time
+import types
 import warnings
 from collections import Counter, deque
 
@@ -37,9 +38,10 @@ TESTS = re.compile(r"(?i)(?:^|/)(?:tests?|testing|spec|specs|__tests__|docs?|exa
 MODULE = "<module>"
 
 
-def helper(name):
+def helper(name, **given):
     loader = importlib.machinery.SourceFileLoader("cg_" + name.replace("-", "_"), os.path.join(HERE, name))
     mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    vars(mod).update(given)
     loader.exec_module(mod)
     return mod
 
@@ -64,7 +66,8 @@ class Edges:
 
 
 class Graph:
-    """the part both languages share: walk from the project's own functions"""
+    """the part all languages share: walk from the project's own functions"""
+    MODULES = MAX_MODULES
 
     def __init__(self, folder):
         self.folder, self.stop, self.modules = folder, time.monotonic() + SECONDS, {}
@@ -96,7 +99,7 @@ class Graph:
         path = os.path.realpath(path)
         if path not in self.modules:
             self.tick()
-            if len(self.modules) >= MAX_MODULES:
+            if len(self.modules) >= self.MODULES:
                 raise TooMuch("too many modules")
             try:
                 self.modules[path] = self.parse(path, read(path))
@@ -146,18 +149,23 @@ class Graph:
                 if to not in came:
                     came[to] = node
                     todo.append(to)
+
+            def index(path):
+                indexed.add(path)
+                mod = self.modules[path]
+                for name, quals in mod.members().items():
+                    for q in quals:
+                        by_name.setdefault(name, []).append((mod.path, q))
+                        if name in wanted:
+                            add((mod.path, q), wanted[name])
+            for path in self.always():
+                index(path)
             while todo:
                 node = todo.popleft()
                 e = self.of(node)
                 dynamic[node[0]] += e.dynamic
                 if node[0] not in indexed:
-                    indexed.add(node[0])
-                    mod = self.modules[node[0]]
-                    for name, quals in mod.members().items():
-                        for q in quals:
-                            by_name.setdefault(name, []).append((mod.path, q))
-                            if name in wanted:
-                                add((mod.path, q), wanted[name])
+                    index(node[0])
                 for to in list(e.sure) + list(e.maybe):
                     add(to, node)
                 for name in e.names:
@@ -165,14 +173,27 @@ class Graph:
                         wanted[name] = node
                         for to in by_name.get(name, ()):
                             add(to, node)
-            self.maybe_seen, self.dynamic = {n[:2] for n in came}, dynamic
+            self.maybe_from, self.maybe_seen, self.dynamic = came, {n[:2] for n in came}, dynamic
         return self.maybe_seen
+
+    def unread_near(self):
+        """files that could not be read and could hold a step"""
+        return self.unread
+
+    def gaps(self):
+        """reasons of the language itself why a missing path says little"""
+        return []
+
+    def always(self):
+        """files whose functions can be met by name, whether or not a sure step leads into them"""
+        return ()
 
     def show(self, node):
         path = node[0].replace("\\", "/")
-        for part in ("/site-packages/", "/dist-packages/", "/node_modules/"):
+        for part in ("/site-packages/", "/dist-packages/", "/node_modules/", "/pkg/mod/", "/registry/src/", "/gems/", "/vendor/"):
             if part in path:
                 path = path.rsplit(part, 1)[1]
+                path = path.split("/", 1)[-1] if part == "/registry/src/" else path
                 break
         else:
             path = os.path.relpath(node[0], os.path.realpath(self.folder)).replace("\\", "/")
@@ -1208,6 +1229,10 @@ fs/promises http http2 https inspector module net os path perf_hooks process pun
 timers tls tty url util v8 vm wasi worker_threads zlib""".split())
 
 
+# the languages in vorwatch-callgraph-more and -java: their class there, and how their lines are read in a patch
+LATER = {"Go": ("Go", "go"), "crates.io": ("Rust", "rs"), "RubyGems": ("Ruby", "rb"), "Maven": ("Java", "java")}
+
+
 # ---------------------------------------------------------------- where the libraries are
 
 def site_dirs(folder):
@@ -1380,11 +1405,18 @@ def hunks(patch, ext):
 
 NAMED = {"py": re.compile(r"^\s*(?:async\s+)?def\s+(\w+)"),
          "js": re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function\*?\s+([\w$]+)|(?:const|let|var)\s+([\w$]+)\s*=\s*(?:async\s*)?(?:function|\([^)]*\)\s*=>)"
-                          r"|(?:[\w$]+\.)+([\w$]+)\s*=\s*(?:async\s*)?(?:function|\([^)]*\)\s*=>)|(?!if|for|while|switch|catch|return)([\w$]+)\s*\([^)]*\)\s*\{\s*$)")}
+                          r"|(?:[\w$]+\.)+([\w$]+)\s*=\s*(?:async\s*)?(?:function|\([^)]*\)\s*=>)|(?!if|for|while|switch|catch|return)([\w$]+)\s*\([^)]*\)\s*\{\s*$)"),
+         "go": re.compile(r"^func\s+(?:\([^)]*\)\s*)?(\w+)"),
+         "rs": re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:(?:const|async|unsafe|extern\s+\"\w+\")\s+)*fn\s+(\w+)"),
+         "rb": re.compile(r"^\s*(?:private\s+)?def\s+(?:self\.)?([\w]+[?!=]?)")}
 
 
 def quiet(text, lang):
     s = text.strip()
+    if lang == "rb":
+        return not s or s.startswith(("#", "require ", "require_relative ")) or s == "end"
+    if lang in ("go", "rs", "java"):
+        return not s or s.startswith(("//", "/*", "*", "import ", "use ", "package ", "#[")) or bool(re.match(r"[)\]};,]+$", s))
     if lang == "py":
         return not s or s.startswith(("#", "import ", "from ", "@", '"""', "'''")) or bool(re.match(r"__\w+__\s*=|[)\]}]+,?$", s))
     return not s or s.startswith(("//", "/*", "*", "import ", "'use strict'", '"use strict"')) or bool(re.match(r"[)\]};,]+$|(?:const|let|var)\s+[\w${}, ]+=\s*require\(", s))
@@ -1528,11 +1560,36 @@ def find_named(graph, symbols, files):
 
 # ---------------------------------------------------------------- the answer
 
+PUBLIC = {"go": r"func\s+(?:\([^)]*\)\s*)?([A-Z]\w*)", "rs": r"pub\s+(?:(?:const|unsafe|async)\s+)*fn\s+(\w+)",
+          "java": r"public\s+(?:(?:static|final|synchronized|<[^>]*>)\s+)*[\w.<>\[\], ?]+?\s(\w+)\s*\(", "rb": r"def\s+(?:self\.)?(\w+[?!]?)"}
+
+
+def new_public(patch, ext):
+    """does the fix add a function that callers can use? Then code that keeps calling the old one may stay weak, and the
+    functions the fix changes are not the whole story"""
+    old, new = set(), set()
+    for path, start, heading, body in hunks(patch, "." + ext):
+        for mark, text in body:
+            m = re.match(r"\s*" + PUBLIC[ext], text)
+            if m:
+                (new if mark == "+" else old).add(m.group(1))
+    return bool(new - old)
+
+
 class Reach:
     """asked by vorwatch-reach: one graph for each project folder and language"""
 
     def __init__(self, libscan):
-        self.fixes, self.graphs, self.js = Fixes(libscan), {}, None
+        self.fixes, self.graphs, self.js, self.more = Fixes(libscan), {}, None, {}
+
+        self.libscan = libscan
+
+    def later(self, eco, folder):
+        """the graph of a language that has its own file"""
+        if eco not in self.more:
+            self.more[eco] = helper("vorwatch-callgraph-java" if eco == "Maven" else "vorwatch-callgraph-more", base=types.SimpleNamespace(**globals()))
+        kind = getattr(self.more[eco], LATER[eco][0])
+        return kind(folder, self.libscan) if eco == "Maven" else kind(folder)
 
     def graph(self, eco, folder):
         key = (eco, folder)
@@ -1540,6 +1597,8 @@ class Reach:
             try:
                 if eco == "PyPI":
                     self.graphs[key] = Python(folder, site_dirs(folder))
+                elif eco in LATER:
+                    self.graphs[key] = self.later(eco, folder)
                 else:
                     self.js = self.js or helper("vorwatch-jsflow")
                     self.graphs[key] = Js(folder, self.js)
@@ -1549,39 +1608,58 @@ class Reach:
 
     def answer(self, eco, folder, name, version, advisory, symbols):
         """(called | possible | none | unknown, text) for a package of one project"""
-        files, why = python_files(site_dirs(folder), name, version) if eco == "PyPI" else js_files(os.path.realpath(folder), name, version)
-        if not files:
+        listed = None
+        if eco in LATER:
+            graph = self.graph(eco, folder)
+            if isinstance(graph, str):
+                return "unknown", graph
+            try:
+                files, why = graph.files(name, version)
+                if files or not why:
+                    listed = graph.listed(name, version, advisory, symbols, files)
+            except TooMuch as e:
+                files, why = [], str(e)
+        else:
+            files, why = python_files(site_dirs(folder), name, version) if eco == "PyPI" else js_files(os.path.realpath(folder), name, version)
+        if not files and not listed:
             return "unknown", why
-        links = [] if symbols else fix_links(advisory)
-        if not symbols and not links:
+        links = [] if symbols or listed else fix_links(advisory)
+        if not symbols and not links and not listed:
             return "unknown", "the advisory names no function and no fix commit"
         graph = self.graph(eco, folder)
         if isinstance(graph, str):
             return "unknown", graph
         try:
-            return self.follow(graph, eco, files, links, symbols)
+            return self.follow(graph, eco, files, links, symbols, listed)
         except TooMuch as e:
             self.graphs[(eco, folder)] = str(e)
             return "unknown", str(e)
 
-    def follow(self, graph, eco, files, links, symbols):
-        whole, note, large = True, "", 0
-        if symbols:
+    def follow(self, graph, eco, files, links, symbols, listed=None):
+        """listed: ({function: 1}, all found), when the language has its own way to look up what an advisory lists"""
+        whole, note, large, opt_in = True, "", 0, False
+        if listed:
+            targets, whole = Counter(listed[0]), listed[1]
+        elif symbols:
             targets = Counter(find_named(graph, symbols, files))
             whole = all(find_named(graph, [s], files) for s in symbols)
         else:
             targets, note, self.fixes.why = Counter(), " (changed by the fix commit)", ""
             for link in links:
+                began = time.monotonic()
                 patch = self.fixes.text(*link)
+                graph.stop += time.monotonic() - began          # waiting for a download is not reading time
                 if patch is None:
                     whole = False
                     continue
-                got, all_placed = changed_functions(graph, patch, files, "py" if eco == "PyPI" else "js")
+                got, all_placed = graph.changed(patch, files) if hasattr(graph, "changed") else \
+                    changed_functions(graph, patch, files, LATER[eco][1] if eco in LATER else "py" if eco == "PyPI" else "js")
                 if len(got) > MAX_CHANGED:       # a release or a large rewrite, not only the fix
                     whole, large = False, max(large, len(got))
                     continue
                 targets += got
                 whole = whole and all_placed
+                opt_in = opt_in or eco in LATER and new_public(patch, LATER[eco][1])
             if not targets and large:
                 return "unknown", "the fix commit changes %d functions, too many to tell" % large
             if not targets:
@@ -1589,7 +1667,7 @@ class Reach:
         if not targets:
             return "unknown", "no function of that name is in the installed library"
         first = len(targets)
-        targets = twins(graph, targets, files)
+        targets = targets if listed or eco in LATER else twins(graph, targets, files)
         graph.walk()
         sure = [t for t in targets if t in graph.reached]
         if sure:            # the function the fix changes most, then the shortest path
@@ -1605,11 +1683,14 @@ class Reach:
             return "possible", "possible call path, by method name only, to " + names
         gaps = []
         if not whole:
-            gaps.append("part of the fix could not be matched")
-        if graph.unread:
-            gaps.append("%d file(s) could not be read" % len(graph.unread))
+            gaps.append("some functions the advisory lists are not in this version" if listed or symbols else "part of the fix could not be matched")
+        if opt_in:
+            gaps.append("the fix also adds a public function that callers may have to use instead")
+        if graph.unread_near():
+            gaps.append("%d file(s) could not be read" % len(graph.unread_near()))
         if graph.missing:
             gaps.append("not installed here: " + ", ".join(sorted(graph.missing)[:3]))
+        gaps += graph.gaps()
         near = sum(graph.dynamic[p] for p in {t[0] for t in targets} | set(graph.own) | {os.path.realpath(f) for f in files})
         if near:
             gaps.append("%d call(s) there or in your code are picked at run time" % near)

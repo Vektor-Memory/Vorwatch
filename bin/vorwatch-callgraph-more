@@ -1,0 +1,2820 @@
+#!/usr/bin/env python3
+"""vorwatch-callgraph-more: the call graph readers for Go, Rust and Ruby, used by vorwatch-callgraph.
+
+The sources of the libraries are read where the package managers keep them (the Go module cache or vendor, the cargo
+registry or vendor, the gem folders). Nothing is compiled, imported or run. Types are worked out from what is written down
+(parameters, fields, results, constructors), not as a compiler does; where the owner of a method is not known, the step
+counts as matched by name only. Go files for other systems than Linux and Rust code for tests or other systems are left out.
+"""
+import glob
+import json
+import os
+import re
+import sys
+
+sys.dont_write_bytecode = True
+base = globals().get("base")           # vorwatch-callgraph's own names, given when it loads this file
+if base is None:
+    print(__doc__)
+    sys.exit(0)
+Graph, Edges, TooMuch, MODULE, read = base.Graph, base.Edges, base.TooMuch, base.MODULE, base.read
+DEEP = 14                              # how far one name is followed through other names
+
+GO_TOKENS = re.compile(r"""(?P<skip>[ \t\r\f]+|//[^\n]*)|(?P<nl>\n)|(?P<open>/\*)|(?P<str>"[^"\\\n]*(?:\\.[^"\\\n]*)*"|`[^`]*`|'(?:[^'\\\n]|\\[^\n][^'\n]{0,10})')"""
+                       r"""|(?P<id>[^\W\d]\w*)|(?P<num>\d[\w.]*)|(?P<op>:=|<-|\.\.\.|&\^=?|[+\-*/%&|^=!<>]=|&&|\|\||\+\+|--|<<=?|>>=?|.)""")
+RUST_TOKENS = re.compile(r"""(?P<skip>[ \t\r\f]+|//[^\n]*)|(?P<nl>\n)|(?P<open>/\*)|(?P<raw>\b(?:br|cr|r)(?P<hash>#{0,20})")|(?P<str>[bc]?"[^"\\]*(?:\\[\s\S][^"\\]*)*"|b?'(?:[^'\\\n]|\\[^\n][^'\n]{0,10})')"""
+                         r"""|(?P<life>'\w+)|(?P<id>(?:r\#)?[^\W\d]\w*)|(?P<num>\d(?:[\w]|\.(?=\d))*)|(?P<op>::|->|=>|\.\.=|\.\.\.?|&&|\|\||[+\-*/%^&|=!<>]=|.)""")
+PAIRS = {")": "(", "]": "[", "}": "{"}
+
+
+class Tokens:
+    """the words of a file: v text, k kind, line, and m the matching bracket"""
+
+    def __init__(self, text, pattern):
+        self.v, self.k, self.line, self.m = [], [], [], {}
+        v, k, lines, at, line, end = self.v, self.k, self.line, 0, 1, len(text)
+        while at < end:
+            for m in pattern.finditer(text, at):
+                kind = m.lastgroup
+                if kind == "skip":
+                    continue
+                if kind == "nl":
+                    line += 1
+                    continue
+                if kind == "open" or kind == "raw" or kind == "hash":
+                    raw = kind != "open"
+                    close = '"' + m.group("hash") if raw else "*/"
+                    at = text.find(close, m.end())
+                    at = end if at < 0 else at + len(close)
+                    if not raw and pattern is RUST_TOKENS:          # comments inside comments
+                        depth = 1
+                        for c in re.compile(r"/\*|\*/").finditer(text, m.end()):
+                            depth += 1 if c.group() == "/*" else -1
+                            if not depth:
+                                at = c.end()
+                                break
+                        else:
+                            at = end
+                    if raw:
+                        v.append(text[m.start():at])
+                        k.append("str")
+                        lines.append(line)
+                    line += text.count("\n", m.start(), at)
+                    break
+                s = m.group()
+                if s in "\"`" and kind == "op":
+                    raise ValueError("a string has no end")
+                v.append(s[2:] if s.startswith("r#") else s)
+                k.append(kind)
+                lines.append(line)
+                if kind == "str" and "\n" in s:
+                    line += s.count("\n")
+            else:
+                break
+        self.n, held = len(v), []
+        for i, s in enumerate(v):
+            if k[i] != "op":
+                continue
+            if s in "([{":
+                held.append(i)
+            elif s in ")]}":
+                while held and v[held[-1]] != PAIRS[s]:
+                    held.pop()
+                if held:
+                    j = held.pop()
+                    self.m[j], self.m[i] = i, j
+        v += [""] * 6
+        k += [""] * 6
+        lines += [line] * 6
+
+    def close(self, i):
+        return self.m.get(i, self.n)
+
+    def commas(self, a, b):
+        """[(from, to)] of the parts between a and b"""
+        out, start, i = [], a, a
+        while i < b:
+            if self.v[i] in ("(", "[", "{") and self.k[i] == "op":
+                i = self.close(i)
+            elif self.v[i] == ",":
+                out.append((start, i))
+                start = i + 1
+            i += 1
+        if start < b:
+            out.append((start, b))
+        return out
+
+
+class Outside:
+    """a package whose source is not read (the Go standard library): its functions can be reached, not followed"""
+
+    def __init__(self, path):
+        self.path, self.functions = path, {}
+
+    def members(self):
+        return {}
+
+
+class Source:
+    """what the languages here share: functions with their first and last word, spans in lines"""
+
+    def members(self):
+        """the functions by name, and by the narrower keys a call may give: name/number of arguments, Type.name"""
+        out = {}
+        for q, f in self.functions.items():
+            parts = q.split("#")[0].split(".")
+            keys = [parts[-1]] + [".".join(parts[-2:])] * (len(parts) > 1) + self.keys(parts[-1], f)
+            for k in keys:
+                out.setdefault(k, []).append(q)
+        return out
+
+    def keys(self, name, f):
+        return []
+
+    def add(self, name, value):
+        n, q = 1, name
+        while q in self.functions:
+            n += 1
+            q = "%s#%d" % (name, n)
+        self.functions[q] = value
+        return q
+
+
+class Compiled(Graph):
+    """shared by the token readers"""
+    MODULES = 20000
+
+    def spans(self, mod):
+        t = mod.t
+        return [(t.line[f.at], t.line[min(f.end, t.n)], q) for q, f in mod.functions.items()]
+
+    def docs(self, mod):
+        return ()
+
+    def users_of(self, mod, line):
+        t = mod.t
+        names = {n for n, i in mod.values.items() if t.line[i[0]] <= line <= t.line[min(i[1], t.n)]}
+        if not names:
+            return None
+        return {q for q, f in mod.functions.items() if not names.isdisjoint(t.v[f.at:f.end])}
+
+
+class Func:
+    __slots__ = ("at", "end", "a", "b", "params", "ret", "owner", "scope", "trait", "own")
+
+    def __init__(self, at, end, a, b, params=(), ret=(), owner=None, scope=None, trait=None, own=False):
+        self.at, self.end, self.a, self.b = at, end, a, b        # first and last word; the words of the body
+        self.params, self.ret, self.owner, self.scope, self.trait, self.own = params, ret, owner, scope, trait, own
+
+
+def homes(*tails):
+    """existing folders under the home folders of this machine"""
+    roots = [os.path.expanduser("~"), "/root"] + sorted(glob.glob("/home/*"))
+    out = []
+    for r in roots:
+        for t in tails:
+            out += [d for d in glob.glob(os.path.join(glob.escape(r), *t.split("/"))) if os.path.isdir(d) and d not in out]
+    return out
+
+
+# ---------------------------------------------------------------- Go
+
+GOOS = set("aix android darwin dragonfly freebsd hurd illumos ios js nacl netbsd openbsd plan9 solaris wasip1 windows zos".split())
+GOARCH = set("386 arm arm64 loong64 mips mips64 mips64le mipsle ppc64 ppc64le riscv64 s390x wasm sparc64 armbe arm64be ppc riscv s390 sparc".split())
+GO_WORDS = set("""break case chan const continue default defer else fallthrough for func go goto if import interface map package range return
+select struct switch type var nil true false iota""".split())
+GO_BUILTIN = set("append cap clear close complex copy delete imag len make max min new panic print println real recover".split())
+# methods the standard library calls on a value it is handed
+GO_CALLED = set("""String GoString Error Format Read Write Close Seek ReadAt WriteAt ReadFrom WriteTo ReadByte WriteByte ReadRune WriteString UnreadByte
+MarshalJSON UnmarshalJSON MarshalText UnmarshalText MarshalBinary UnmarshalBinary MarshalXML UnmarshalXML MarshalXMLAttr UnmarshalXMLAttr GobEncode
+GobDecode Len Less Swap Push Pop ServeHTTP RoundTrip Scan Value Is As Unwrap Set Get Open Stat ReadDir Lock Unlock Flush Hijack Accept Addr Dial
+DialContext Handle Enabled WithAttrs WithGroup Sum Reset Size BlockSize Encrypt Decrypt CryptBlocks XORKeyStream Sign Public Done Err Deadline Name
+Mode ModTime IsDir Sys Next Columns Exec Query Prepare Begin Commit Rollback Ping Connect Driver""".split())
+
+
+def go_wanted(path, text=None):
+    """is the file part of a Linux build"""
+    parts = os.path.basename(path)[:-3].split("_")
+    if parts[-1] == "test" and len(parts) > 1:
+        return False
+    if len(parts) > 1 and (parts[-1] in GOOS | GOARCH or parts[-1] in ("linux", "amd64") and len(parts) > 2 and parts[-2] in GOOS):
+        return False
+    m = re.search(r"(?m)^//go:build ([^\n]+)", text[:text.find("\npackage ") + 1] or "") if text is not None and "//go:build" in text else None
+    return not m or go_build(re.findall(r"[\w.]+|&&|\|\||[!()]", m.group(1)))
+
+
+def go_build(words, depth=0):
+    at = 0
+
+    def one():
+        nonlocal at
+        w = words[at] if at < len(words) else ")"
+        at += 1
+        if w == "!":
+            return not one()
+        if w == "(":
+            got = either()
+            at += 1
+            return got
+        return w in ("linux", "amd64", "unix", "gc", "cgo") or bool(re.match(r"go1\.\d+$", w))
+
+    def both():
+        nonlocal at
+        got = one()
+        while at < len(words) and words[at] == "&&":
+            at += 1
+            got = one() and got
+        return got
+
+    def either():
+        nonlocal at
+        got = both()
+        while at < len(words) and words[at] == "||":
+            at += 1
+            got = both() or got
+        return got
+    return either() if len(words) < 200 else True
+
+
+class GoFile(Source):
+    """one file. A type is ("n", file, package or None, name), ("e", type of the members), ("f", results), ("s", fields, embedded),
+    ("i", methods, embedded), ("x", import path, name) for the standard library, or None"""
+
+    def __init__(self, path, text):
+        self.path, self.t = path, Tokens(text, GO_TOKENS)
+        self.functions, self.imports, self.types, self.values, self.vartype, self.start, self.dots = {}, {}, {}, {}, {}, [], []
+        self.pkg = None
+        self.top()
+
+    def keys(self, name, f):
+        n = len(f.params) - f.own           # without the value the method belongs to
+        return ["%s/%d" % (name, x) for x in (range(max(n - 1, 0), 13) if f.trait else (n,))]
+
+    def top(self):
+        t, i = self.t, 0
+        v = t.v
+        while i < t.n:
+            s = v[i]
+            if s == "func" and (t.k[i + 1] == "id" or v[i + 1] == "("):
+                i = self.func(i)
+                continue
+            if s in ("import", "type", "var", "const") and t.k[i] == "id":
+                if v[i + 1] == "(":
+                    j, end = i + 2, t.close(i + 1)
+                    while j < end:
+                        j = max(getattr(self, "one_" + ("var" if s == "const" else s))(j, end), j + 1)
+                        while v[j] == ";":
+                            j += 1
+                    i = end + 1
+                else:
+                    i = max(getattr(self, "one_" + ("var" if s == "const" else s))(i + 1, t.n), i + 1)
+                continue
+            i = t.close(i) + 1 if s in ("(", "[", "{") and t.k[i] == "op" else i + 1
+
+    def one_import(self, i, end):
+        t, name = self.t, None
+        if t.k[i] == "id" or t.v[i] == ".":
+            name, i = t.v[i], i + 1
+        if t.k[i] == "str":
+            path = t.v[i][1:-1]
+            if name == ".":
+                self.dots.append(path)
+            self.imports[name if name and name not in ("_", ".") else path if name else ""] = path     # "" is replaced below
+            if not name:
+                self.imports.pop("")
+                parts = path.split("/")
+                last = parts[-2] if len(parts) > 1 and re.match(r"v\d+$", parts[-1]) else parts[-1]
+                self.imports.setdefault(re.sub(r"\.v\d+$", "", last), path)
+                self.imports.setdefault("?" + path, path)       # the package may carry another name than its folder
+        return i + 1
+
+    def one_type(self, i, end):
+        t = self.t
+        name, at, i = t.v[i], i, i + 1
+        if t.v[i] == "[" and t.k[i + 1] == "id" and t.v[i + 2] != "]":        # type parameters
+            i = t.close(i) + 1
+        alias = t.v[i] == "="
+        got, i = self.type(i + alias)
+        self.types[name] = (got, alias, at)
+        return i
+
+    def one_var(self, i, end):
+        t, names, at = self.t, [], i
+        while t.k[i] == "id":
+            names.append(t.v[i])
+            i += 1
+            if t.v[i] != ",":
+                break
+            i += 1
+        if not names:
+            return i + 1
+        kind = None
+        if t.v[i] != "=" and t.line[i] == t.line[i - 1]:
+            kind, i = self.type(i)
+        a = b = i
+        if t.v[i] == "=":
+            a = b = i + 1
+            b = self.rest(a, end)
+            self.start.append((a, b))
+        parts = t.commas(a, b)
+        for n, name in enumerate(names):
+            self.values[name] = (at, b)
+            self.vartype[name] = ("T", kind) if kind else ("at", parts[n][0], 0) if len(parts) == len(names) else ("at", a, n) if parts else ("T", None)
+        return b
+
+    def rest(self, i, end):
+        """the end of an expression: the line break after a word that can end one"""
+        t = self.t
+        while i < end:
+            if t.v[i] in ("(", "[", "{") and t.k[i] == "op":
+                i = t.close(i)
+            if t.v[i] == ";":
+                return i
+            if t.line[i + 1] != t.line[i] + t.v[i].count("\n") and (t.k[i] in ("id", "num", "str") or t.v[i] in (")", "]", "}", "++", "--")):
+                return i + 1
+            i += 1
+        return end
+
+    def type(self, i, depth=0):
+        t = self.t
+        s = t.v[i]
+        if depth > 40:
+            return None, i + 1
+        if s in ("*", "...", "~"):
+            got, j = self.type(i + 1, depth + 1)
+            return (("e", got) if s == "..." else got), j
+        if s == "(":
+            return self.type(i + 1, depth + 1)[0], t.close(i) + 1
+        if s == "[":
+            got, j = self.type(t.close(i) + 1, depth + 1)
+            return ("e", got), j
+        if s == "<-":
+            return self.type(i + 1, depth + 1)
+        if s == "chan":
+            got, j = self.type(i + 1 + (t.v[i + 1] == "<-"), depth + 1)
+            return ("e", got), j
+        if s == "map" and t.v[i + 1] == "[":
+            got, j = self.type(t.close(i + 1) + 1, depth + 1)
+            return ("e", got), j
+        if s == "func" and t.v[i + 1] == "(":
+            ret, j = self.results(t.close(i + 1) + 1, depth + 1)
+            return ("f", ret), j
+        if s == "struct" and t.v[i + 1] == "{":
+            return self.struct(i + 2, t.close(i + 1), depth), t.close(i + 1) + 1
+        if s == "interface" and t.v[i + 1] == "{":
+            return self.interface(i + 2, t.close(i + 1), depth), t.close(i + 1) + 1
+        if t.k[i] != "id" or s in GO_WORDS:
+            return None, i + 1
+        pkg = None
+        if t.v[i + 1] == "." and t.k[i + 2] == "id":
+            pkg, s, i = s, t.v[i + 2], i + 2
+        if t.v[i + 1] == "[" and t.v[i + 2] != "]" and t.line[i + 1] == t.line[i]:
+            i = t.close(i + 1)
+        return ("n", self, pkg, s), i + 1
+
+    def struct(self, i, end, depth):
+        t, fields, inner = self.t, {}, []
+        while i < end:
+            if t.v[i] == ";" or t.k[i] == "str":
+                i += 1
+                continue
+            j = i + (t.v[i] == "*")
+            alone = j + 2 if t.v[j + 1] == "." else j
+            if t.v[i] == "*" or alone + 1 >= end or t.line[alone + 1] > t.line[alone] or t.k[alone + 1] == "str" or t.v[alone + 1] == ";" or t.v[j + 1] == ".":
+                got, i = self.type(i, depth + 1)
+                if got:
+                    inner.append(got)
+                    fields.setdefault(got[-1] if got[0] == "n" else "", got)
+                continue
+            names = [t.v[i]]
+            i += 1
+            while t.v[i] == ",":
+                names.append(t.v[i + 1])
+                i += 2
+            got, i = self.type(i, depth + 1)
+            fields.update((n, got) for n in names)
+        return ("s", fields, inner)
+
+    def interface(self, i, end, depth):
+        t, methods, inner = self.t, {}, []
+        while i < end:
+            if t.k[i] == "id" and t.v[i + 1] == "(":
+                name = t.v[i]
+                methods[name], i = self.results(t.close(i + 1) + 1, depth + 1)
+            elif t.k[i] == "id":
+                got, i = self.type(i, depth + 1)
+                inner.append(got)
+            else:
+                i += 1
+        return ("i", methods, inner)
+
+    def results(self, i, depth=0):
+        t = self.t
+        if t.v[i] == "(":
+            return [p[1] for p in self.params(i, depth)], t.close(i) + 1
+        if t.line[i] != t.line[i - 1] or not (t.k[i] == "id" and (t.v[i] not in GO_WORDS or t.v[i] in ("map", "chan", "func", "struct", "interface")) or t.v[i] in ("*", "[", "<-")):
+            return [], i
+        got, i = self.type(i, depth + 1)
+        return [got], i
+
+    def params(self, i, depth=0):
+        """[(name, type)] between the brackets at i"""
+        t, end = self.t, self.t.close(i)
+        parts = t.commas(i + 1, end)
+
+        def named(a, b):
+            if b - a < 2 or t.k[a] != "id" or t.v[a] in GO_WORDS or t.v[a + 1] == ".":
+                return False
+            return t.v[a + 1] != "[" or t.close(a + 1) + 1 < b
+        parts = [p for p in parts if p[0] < p[1]]
+        if any(named(a, b) for a, b in parts):
+            out, kind = [], None
+            for a, b in reversed(parts):
+                if b - a >= 2:
+                    kind = self.type(a + 1, depth + 1)[0]
+                out.append((t.v[a], kind))
+            return out[::-1]
+        return [("", self.type(a, depth + 1)[0]) for a, b in parts]
+
+    def func(self, i):
+        t, at, owner, params = self.t, i, None, []
+        i += 1
+        if t.v[i] == "(":
+            params = self.params(i)
+            if params:
+                kind = params[0][1]
+                owner = kind[3] if kind and kind[0] == "n" else None
+            i = t.close(i) + 1
+        name = t.v[i]
+        i += 1
+        if t.v[i] == "[":
+            i = t.close(i) + 1
+        if t.v[i] != "(":
+            return i + 1
+        many = any(t.v[x] == "..." for x in range(i, t.close(i)))
+        params = params + self.params(i)
+        ret, i = self.results(t.close(i) + 1)
+        a = b = i
+        if t.v[i] == "{" and t.line[i] == t.line[i - 1]:
+            a, b = i + 1, t.close(i)
+            i = b + 1
+        self.add((owner + "." if owner else "") + name, Func(at, b, a, b, params, ret, owner, None, many, owner is not None))
+        return i
+
+
+class GoPackage:
+    def __init__(self, path, files):
+        self.path, self.files, self.names, self.methods, self.name = path, files, {}, {}, ""
+        for f in files:
+            f.pkg = self
+            if f.t.v[0] == "package":
+                self.name = f.t.v[1]
+            for q, x in f.functions.items():
+                if x.owner:
+                    self.methods.setdefault(x.owner, {}).setdefault(q.split("#")[0].split(".")[-1], (f, q))
+                else:
+                    self.names.setdefault(q, ("fn", f, q))
+            for n in f.types:
+                self.names.setdefault(n, ("type", f, n))
+            for n in f.values:
+                self.names.setdefault(n, ("var", f, n))
+
+
+class Go(Compiled):
+    EXT = (".go",)
+
+    def __init__(self, folder):
+        self.packages, self.dirs, self.guard, self.known, self.std = {}, {}, set(), {}, "std:"
+        super().__init__(folder)
+        self.root = os.path.realpath(folder)
+        self.main, self.replace, self.versions, self.summed = "", {}, {}, set()
+        self.read_mod(os.path.join(self.root, "go.mod"))
+        self.caches = go_caches()
+
+    def own_files(self):
+        out = []
+        for p in super().own_files():
+            if not re.search(r"(?:^|/)(?:testdata|_[^/]*)/", os.path.relpath(p, os.path.realpath(self.folder)).replace("\\", "/")) and go_wanted(p):
+                out.append(p)
+        return out
+
+    def read_mod(self, path):
+        try:
+            text = re.sub(r"//[^\n]*", "", read(path))
+        except OSError:
+            return
+        m = re.search(r"(?m)^module\s+\"?([^\s\"]+)", text)
+        self.main = m.group(1) if m else ""
+        self.versions = dict(re.findall(r"(?m)^\s*(?:require\s+)?\"?([\w.\-~/]+)\"?\s+(v[\w.\-+]+)\s*$", text))
+        for old, new, version in re.findall(r"(?m)^\s*(?:replace\s+)?([\w.\-~/]+)(?:\s+v[\w.\-+]+)?\s*=>\s*([^\s]+)(?:\s+(v[\w.\-+]+))?", text):
+            self.replace[old] = (new, version)
+        try:            # a go.mod from before Go 1.17 leaves out what the libraries need: go.sum has it
+            for name, version in re.findall(r"(?m)^(\S+) (v[\w.\-+]+) h1:", read(path[:-3] + "sum")):
+                if name not in self.versions or name in self.summed and newer(version, self.versions[name]):
+                    self.versions[name] = version
+                    self.summed.add(name)
+        except OSError:
+            pass
+
+    def folder_of(self, path):
+        """the folder with the source of an import path, or None"""
+        if path == self.main or self.main and path.startswith(self.main + "/"):
+            return os.path.join(self.root, *path[len(self.main):].strip("/").split("/"))
+        vendor = os.path.join(self.root, "vendor", *path.split("/"))
+        if os.path.isdir(vendor):
+            return vendor
+        parts = path.split("/")
+        for n in range(len(parts), 0, -1):
+            name = "/".join(parts[:n])
+            if name in self.versions or name in self.replace:
+                got = self.module_folder(name)
+                full = os.path.join(got, *parts[n:]) if got else None
+                if full and os.path.isdir(full):
+                    return full
+        return None
+
+    def module_folder(self, name):
+        new, version = self.replace.get(name, (name, self.versions.get(name)))
+        if new.startswith((".", "/")):
+            return os.path.normpath(os.path.join(self.root, new))
+        version = version or self.versions.get(name)
+        for cache in self.caches if version else ():
+            d = os.path.join(cache, *go_escape(new).split("/")) + "@" + go_escape(version)
+            if os.path.isdir(d):
+                return d
+        return None
+
+    def parse(self, path, text):
+        return GoFile(path, text)
+
+    def load(self, path):
+        """a file comes with its whole package"""
+        path = os.path.realpath(path)
+        if path in self.modules:
+            return self.modules[path]
+        self.in_folder(os.path.dirname(path))
+        if path not in self.modules:
+            self.modules[path] = None           # not part of this build
+        return self.modules[path]
+
+    def in_folder(self, d, path=None):
+        d = os.path.realpath(d)
+        if d not in self.dirs:
+            files = {}
+            for name in sorted(os.listdir(d)) if os.path.isdir(d) else ():
+                full = os.path.join(d, name)
+                if not name.endswith(".go") or name.startswith(("_", ".")) or not go_wanted(full):
+                    continue
+                self.tick()
+                try:
+                    text = read(full)
+                    if not go_wanted(full, text):
+                        continue
+                    if len(self.modules) >= self.MODULES:
+                        raise TooMuch("too many modules")
+                    full = os.path.realpath(full)
+                    self.modules[full] = f = self.parse(full, text)
+                    files.setdefault(f.t.v[1] if f.t.v[0] == "package" else "", []).append(f)
+                except (OSError, ValueError, RecursionError, IndexError):
+                    self.modules[full] = None
+                    self.unread.add(full)
+            # a folder holds one package; example programs beside it are kept apart
+            packs = [GoPackage(path, fs) for fs in sorted(files.values(), key=len, reverse=True)]
+            self.dirs[d] = next((p for p in packs if p.name != "main"), packs[0] if packs else None)
+        return self.dirs[d]
+
+    def package(self, path):
+        if path not in self.packages:
+            self.packages[path] = None
+            if path != "C":
+                d = self.folder_of(path)
+                got = self.in_folder(d, path) if d else None
+                if got is None and "." in path.split("/")[0]:
+                    self.missing.add(path)
+                elif got is None:
+                    got = self.modules.setdefault(self.std + path, Outside(self.std + path))
+                self.packages[path] = got
+        return self.packages[path]
+
+    def imported(self, file, alias):
+        path = file.imports.get(alias)
+        if path is None:            # the package is named otherwise than its folder
+            for key, p in file.imports.items():
+                if key.startswith("?") and p.split("/")[-1] != alias:
+                    got = self.package(p)
+                    if getattr(got, "name", "") == alias:
+                        path = file.imports[alias] = p
+                        break
+        return path
+
+    def show(self, node):
+        if node[0].startswith(self.std):
+            return node[0][len(self.std):] + "." + node[1]
+        return super().show(node)
+
+    def files(self, name, version):
+        return go_files(self, name, version)
+
+    def listed(self, name, version, advisory, symbols, files):
+        found, whole = go_targets(self, name, advisory)
+        return (found, whole) if found else None
+
+    # -------- types
+
+    def under(self, kind, depth=0):
+        """(declaring file or None, name, the type behind the name)"""
+        while kind and kind[0] == "n" and depth < DEEP:
+            depth += 1
+            f, pkg, name = kind[1:]
+            if pkg:
+                path = self.imported(f, pkg)
+                p = self.package(path) if path else None
+                if isinstance(p, Outside):
+                    return None, name, ("x", path, name)
+            else:
+                p = f.pkg
+            entry = p.names.get(name) if p else None
+            if not entry and not pkg:
+                for dot in f.dots:
+                    p = self.package(dot)
+                    entry = entry or (p.names.get(name) if isinstance(p, GoPackage) else None)
+            if not entry or entry[0] != "type":
+                return None
+            got, alias, _ = entry[1].types[name]
+            if not alias:
+                return entry[1], name, got
+            kind = got
+        return (None, "", kind) if kind else None
+
+    def behind(self, kind):
+        """the written-out type"""
+        for _ in range(DEEP):
+            got = self.under(kind)
+            if not got:
+                return None
+            kind = got[2]
+            if not kind or kind[0] != "n":
+                return kind
+        return None
+
+    def member(self, kind, name, depth=0):
+        """("fn", file, function) | ("T", type) | ("i", results) of an interface | ("x", node) | None"""
+        got = self.under(kind) if depth < 6 else None
+        if not got:
+            return None
+        f, owner, inner = got
+        if f and name in f.pkg.methods.get(owner, ()):
+            return ("fn",) + f.pkg.methods[owner][name]
+        inner = self.behind(inner) if inner and inner[0] == "n" else inner
+        if not inner:
+            return None
+        if inner[0] == "x":
+            return ("x", (self.std + inner[1], inner[2] + "." + name))
+        if inner[0] == "i":
+            if name in inner[1]:
+                return ("i", inner[1][name])
+            for e in inner[2][:20]:
+                got = self.member(e, name, depth + 1)
+                if got:
+                    return got
+        if inner[0] == "s":
+            if name in inner[1]:
+                return ("T", inner[1][name])
+            for e in inner[2][:20]:
+                got = self.member(e, name, depth + 1)
+                if got and got[0] != "x":
+                    return got
+            for e in inner[2][:20]:         # a struct of the standard library inside: it may have it
+                got = self.member(e, name, depth + 1)
+                if got:
+                    return got
+        return None
+
+    def var(self, f, name):
+        kind = f.vartype[name]
+        if kind[0] == "T":
+            return kind[1]
+        key = (f.path, name)
+        if key not in self.known:
+            if key in self.guard or len(self.guard) > 40:
+                return None
+            self.guard.add(key)
+            try:
+                got = self.value(f, kind[1], {}, None)
+                self.known[key] = self.pick(got, kind[2])
+            finally:
+                self.guard.discard(key)
+        return self.known[key]
+
+    @staticmethod
+    def pick(got, n):
+        if isinstance(got, list):
+            return got[n] if n < len(got) else None
+        return got if n == 0 else None
+
+    # -------- expressions
+
+    def value(self, f, i, local, e, depth=0):
+        """the type of the expression that starts at word i; a list when a call gives back several"""
+        t = f.t
+        if depth > 8:
+            return None
+        s = t.v[i]
+        while s in ("&", "*", "!", "-", "+", "^") and t.k[i] == "op":
+            i += 1
+            s = t.v[i]
+        if s == "<-":
+            got = self.value(f, i + 1, local, e, depth + 1)
+            return self.element(got)
+        if s in ("[", "map", "chan", "struct", "interface") or s == "func":
+            kind, j = f.type(i)
+            if s == "func" and t.v[j] == "{":
+                j = t.close(j) + 1
+                return self.after(f, j, kind, local, e, depth)
+            return self.after(f, j, ("t", kind), local, e, depth)
+        if s == "(":
+            return self.after(f, t.close(i) + 1, self.value(f, i + 1, local, None, depth + 1), local, e, depth)
+        if t.k[i] != "id":
+            return None
+        return self.name(f, i, local, e, depth)
+
+    def element(self, kind):
+        kind = self.behind(kind) if kind and not isinstance(kind, list) else None
+        return kind[1] if kind and kind[0] == "e" else None
+
+    def name(self, f, i, local, e, depth=0):
+        t = f.t
+        s = t.v[i]
+        if s in local:
+            return self.after(f, i + 1, local[s], local, e, depth)
+        if s in GO_WORDS:
+            return None
+        if s in GO_BUILTIN and t.v[i + 1] == "(" and s not in f.pkg.names:
+            if s in ("new", "make"):
+                return self.after(f, t.close(i + 1) + 1, f.type(i + 2)[0], local, e, depth)
+            return self.value(f, i + 2, local, None, depth + 1) if s in ("append", "min", "max") else None
+        entry = f.pkg.names.get(s)
+        if not entry:
+            path = self.imported(f, s) if t.v[i + 1] == "." else None
+            if path:
+                p, s, i = self.package(path), t.v[i + 2], i + 2
+                if isinstance(p, Outside):
+                    if e is not None:
+                        (e.sure if t.v[i + 1] in ("(", "[") else e.maybe)[(p.path, s)] = 1
+                    if t.v[i + 1] == "{":
+                        return self.after(f, i + 1, ("t", ("x", path, s)), local, e, depth)
+                    return None
+                entry = p.names.get(s) if p else None
+                if not entry:
+                    if e is not None and t.k[i] == "id":
+                        e.names.add(self.called(f, s, i + 1))
+                    return None
+            else:
+                for dot in f.dots:
+                    p = self.package(dot)
+                    entry = entry or (p.names.get(s) if isinstance(p, GoPackage) else None)
+                if not entry:
+                    return None
+        if entry[0] == "type":
+            return self.after(f, i + 1, ("t", ("n", entry[1], None, entry[2])), local, e, depth)
+        if entry[0] == "var":
+            return self.after(f, i + 1, self.var(entry[1], entry[2]), local, e, depth)
+        return self.after(f, i + 1, ("fn", entry[1], entry[2]), local, e, depth)
+
+    @staticmethod
+    def called(f, name, i):
+        """the key a call is matched by when its owner is not known: the name and the number of arguments"""
+        t = f.t
+        if t.v[i] != "(":
+            return name
+        parts = t.commas(i + 1, t.close(i))
+        if parts and (t.v[parts[-1][1] - 1] == "..." or len(parts) == 1 and any(t.v[x] == "(" for x in range(*parts[0]))):
+            return name             # f(xs...) and f(g()) may give any number
+        return "%s/%d" % (name, len([p for p in parts if p[0] < p[1]]))
+
+    def after(self, f, i, now, local, e, depth):
+        """follow .x (...) [...] {...} behind a value"""
+        t = f.t
+        v = t.v
+
+        def touch(called):
+            if e is not None and isinstance(now, tuple) and now[0] == "fn":
+                (e.sure if called else e.maybe)[(now[1].path, now[2])] = 1
+        while True:
+            s = v[i]
+            if isinstance(now, list):
+                if len(now) != 1 and not (s in ("(", "[") and t.line[i] == t.line[i - 1] or s == "."):
+                    return now          # r, err := f()
+                now = now[0] if len(now) == 1 else None
+            if s == ".":
+                touch(False)
+                i += 1
+                if v[i] == "(":
+                    now, i = (None if v[i + 1] == "type" else f.type(i + 1)[0]), t.close(i) + 1
+                    continue
+                if t.k[i] != "id":
+                    return None
+                name = v[i]
+                kind = now[1] if now and now[0] == "t" else now if now and now[0] not in ("fn", "f") else None
+                got = self.member(kind, name) if kind else None
+                now, i = None, i + 1
+                if got and got[0] == "fn":
+                    now = got
+                elif got and got[0] == "T":
+                    now = got[1]
+                elif got and got[0] == "i":
+                    now = ("f", got[1])
+                    if e is not None:
+                        e.names.add(self.called(f, name, i))
+                elif got and got[0] == "x":
+                    if e is not None:
+                        (e.sure if v[i] == "(" else e.maybe)[got[1]] = 1         # its interfaces: see GO_CALLED
+                elif e is not None:
+                    e.names.add(self.called(f, name, i))
+                    e.dynamic += name == "MethodByName"
+            elif s == "(" and t.line[i] == t.line[i - 1]:
+                if now and now[0] == "fn":
+                    touch(True)
+                    now = list(now[1].functions[now[2]].ret)
+                elif now and now[0] == "t":
+                    now = now[1]
+                elif now:
+                    kind = self.behind(now) if now[0] == "n" else now
+                    now = list(kind[1]) if kind and kind[0] == "f" else None
+                i = t.close(i) + 1
+            elif s == "[" and t.line[i] == t.line[i - 1]:
+                j = t.close(i)
+                if now and now[0] not in ("fn", "t") and not any(v[x] == ":" for x in range(i, min(j, i + 40))):
+                    now = self.element(now)
+                i = j + 1
+            elif s == "{" and now and now[0] == "t":
+                now, i = now[1], t.close(i) + 1
+            else:
+                touch(False)
+                return now[1] if now and now[0] == "t" else ("f", now[1].functions[now[2]].ret) if now and now[0] == "fn" else now
+
+    # -------- what one function does
+
+    def steps(self, node):
+        e = Edges()
+        f = self.modules.get(node[0])
+        if f is None or isinstance(f, Outside):
+            return e
+        if node[1] == MODULE:
+            for path in sorted(set(f.imports.values())):
+                p = self.package(path)
+                for g in p.files if isinstance(p, GoPackage) else ():
+                    e.sure[(g.path, MODULE)] = 1
+            for q in f.functions:
+                if q.split("#")[0] == "init":
+                    e.sure[(f.path, q)] = 1
+            for a, b in f.start:
+                self.scan(f, a, b, {}, e)
+            if f.path in self.mine():
+                e.names |= GO_CALLED
+            return e
+        x = f.functions[node[1]]
+        self.scan(f, x.a, x.b, dict(p for p in x.params if p[0]), e)
+        return e
+
+    def mine(self):
+        if not hasattr(self, "_mine"):
+            self._mine = set(self.own)
+        return self._mine
+
+    def scan(self, f, a, b, local, e):
+        t, switches = f.t, []
+        v, k, i = t.v, t.k, a
+        while i < b:
+            s = v[i]
+            while switches and i > switches[-1][1]:
+                switches.pop()
+            if k[i] == "id":
+                if s == "func" and v[i + 1] == "(":
+                    local.update(p for p in f.params(i + 1) if p[0])
+                    ret, j = f.results(t.close(i + 1) + 1)
+                    i = j
+                    continue
+                if s == "var" and k[i + 1] == "id":
+                    self.declared(f, i + 1, local)
+                elif s == "case" and switches and t.m.get(i) is None:
+                    kind, j = f.type(i + 1)
+                    local[switches[-1][0]] = kind if v[j] == ":" else None
+                elif s not in GO_WORDS and v[i - 1] != "." and not (v[i + 1] == ":" and v[i - 1] in ("{", ",") and s not in local):
+                    if not (v[i + 1] in (":=", ",") and self.assigned(f, i, b, local, switches)):
+                        self.name(f, i, local, e)
+            elif s == "(" and v[t.close(i) + 1] == "." and k[i - 1] != "id" and v[i - 1] not in (")", "]", "."):
+                self.value(f, i, local, e)
+            i += 1
+
+    def declared(self, f, i, local):
+        t, names = f.t, []
+        while t.k[i] == "id":
+            names.append(t.v[i])
+            i += 1
+            if t.v[i] != ",":
+                break
+            i += 1
+        if t.v[i] == "=":
+            got = self.value(f, i + 1, local, None)
+            for n, name in enumerate(names):
+                local[name] = self.pick(got, n)
+        else:
+            kind = f.type(i)[0]
+            local.update((n, kind) for n in names)
+
+    def assigned(self, f, i, b, local, switches):
+        """a, b := ... at word i: the names get their types"""
+        t = f.t
+        v, names = t.v, []
+        if v[i - 1] == "," and t.k[i - 2] == "id" and v[i + 1] == ":=":
+            return v[i] in local            # taken with the first name
+        while t.k[i] == "id":
+            names.append(v[i])
+            i += 1
+            if v[i] != ",":
+                break
+            i += 1
+        if v[i] != ":=":
+            return False
+        i += 1
+        if v[i] == "range":
+            got = self.behind(self.pick(self.value(f, i + 1, local, None), 0))
+            one = got[1] if got and got[0] == "e" else None
+            for n, name in enumerate(names):
+                local[name] = one if n == 1 or got and got[0] == "e" and len(names) == 1 else None
+            return True
+        end = f.rest(i, b)
+        for j in range(i, min(end, i + 400)):
+            if v[j] == "." and v[j + 1] == "(" and v[j + 2] == "type":
+                for x in range(j + 3, min(j + 8, t.n)):
+                    if v[x] == "{":
+                        switches.append((names[0], t.close(x)))
+                        local[names[0]] = None
+                        return True
+        parts = t.commas(i, end) if len(names) > 1 else ()
+        if len(parts) == len(names):
+            kinds = [self.pick(self.value(f, x, local, None), 0) for x, _ in parts]
+        else:
+            got = self.value(f, i, local, None)
+            kinds = [self.pick(got, n) for n in range(len(names))]
+        local.update(zip(names, kinds))
+        return True
+
+
+def newer(a, b):
+    def key(v):
+        head, _, tail = v.lstrip("v").partition("-")
+        return [int(x) if x.isdigit() else 0 for x in head.split("+")[0].split(".")], not tail, [(x.isdigit(), int(x) if x.isdigit() else 0, x) for x in re.split(r"[.\-]", tail)]
+    return key(a) > key(b)
+
+
+def go_escape(text):
+    return re.sub(r"[A-Z]", lambda m: "!" + m.group().lower(), text)
+
+
+def go_caches():
+    out = [os.environ["GOMODCACHE"]] if os.environ.get("GOMODCACHE") else []
+    out += [os.path.join(p, "pkg", "mod") for p in os.environ.get("GOPATH", "").split(os.pathsep) if p]
+    return [d for d in out + homes("go/pkg/mod") + ["/go/pkg/mod"] if os.path.isdir(d)]
+
+
+def go_files(graph, name, version):
+    """(files of the module in the version the project uses, reason there are none)"""
+    if name in ("stdlib", "toolchain"):
+        return [], ""
+    d = os.path.join(graph.root, "vendor", *name.split("/"))
+    used = graph.replace.get(name, (name, None))[1] or graph.versions.get(name)
+    if used and version and used.lstrip("v") != version.lstrip("v"):
+        return [], "version %s is used, not this one" % used
+    if not os.path.isdir(d):
+        d = graph.module_folder(name)
+    if not d or not os.path.isdir(d):
+        return [], "the module is not in the Go module cache or in vendor"
+    out = []
+    for at, dirs, files in os.walk(d):
+        dirs[:] = sorted(x for x in dirs if x not in ("testdata", "vendor") and not x.startswith((".", "_"))
+                         and not os.path.isfile(os.path.join(at, x, "go.mod")) and not os.path.islink(os.path.join(at, x)))
+        out += [os.path.join(at, f) for f in sorted(files) if f.endswith(".go") and go_wanted(f)]
+    return out[:4000], "" if out else "no Go source in the module"
+
+
+def go_targets(graph, name, advisory):
+    """({functions an advisory lists by package, name for name}, all found) or (None, False) when it lists none"""
+    out, whole, listed = {}, True, False
+    for a in (advisory or {}).get("affected") or []:
+        if (a.get("package") or {}).get("name") != name:
+            continue
+        for i in (a.get("ecosystem_specific") or {}).get("imports") or []:
+            if not isinstance(i, dict) or not i.get("path"):
+                continue
+            listed = True
+            symbols = [s for s in i.get("symbols") or [] if isinstance(s, str)]
+            if name == "stdlib":
+                out.update(((graph.std + i["path"], s), 1) for s in symbols)
+                whole = whole and bool(symbols)
+                continue
+            p = graph.package(i["path"])
+            if not isinstance(p, GoPackage):
+                whole = False
+                continue
+            for s in symbols:
+                owner, _, method = s.replace("*", "").rpartition(".")
+                got = p.methods.get(owner, {}).get(method) if owner else (p.names.get(s) or (0, 0, 0))[1:]
+                if got and got[0] and got[1] in got[0].functions:
+                    out[(got[0].path, got[1])] = 1
+                else:
+                    whole = False
+            if not symbols:             # the whole package is meant
+                out.update(((f.path, q), 1) for f in p.files for q in f.functions)
+    return (out, whole) if listed else (None, False)
+
+
+# ---------------------------------------------------------------- Rust
+
+RUST_ITEMS = set("fn struct enum union trait impl mod use const static type extern macro_rules".split())
+RUST_WORDS = set("""as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return
+self static struct super trait true type unsafe use where while Self""".split())
+# trait methods the language or the standard library calls without their name being written
+RUST_CALLED = set("""drop fmt deref deref_mut next next_back poll poll_next from try_from from_str from_iter extend into_iter eq ne cmp partial_cmp hash
+clone default index index_mut add sub mul div rem neg not add_assign sub_assign bitand bitor bitxor shl shr read write flush read_buf write_all
+as_ref as_mut borrow borrow_mut source description size_hint call call_mut call_once to_string serialize deserialize seek fill_buf consume""".split())
+INSIDE = set("Box Rc Arc Cow Pin Ref RefMut MutexGuard RwLockReadGuard RwLockWriteGuard ManuallyDrop Lazy LazyLock OnceCell OnceLock Reverse".split())
+SAME = set("""as_ref as_mut take cloned copied map_err ok ok_or ok_or_else or_else or context with_context iter iter_mut into_iter rev skip filter peekable
+by_ref clone to_owned as_deref as_deref_mut insert get_or_insert_with inspect as_slice drain""".split())
+OUT = set("""unwrap expect unwrap_or unwrap_or_default unwrap_or_else borrow borrow_mut into_inner get_mut unwrap_unchecked get_or_init force
+expect_err""".split())
+MAYBE_ONE = set("lock read write try_lock get get_mut first last next pop pop_front pop_back first_mut last_mut peek nth remove find try_borrow try_borrow_mut".split())
+
+
+class Scope:
+    """the names of a module; `outer` for names written inside a function"""
+
+    def __init__(self, crate, file, prefix, parent=None, outer=None):
+        self.crate, self.file, self.prefix, self.parent, self.outer = crate, file, prefix, parent, outer
+        self.names, self.globs = {}, []
+        self.root = parent.root if parent else outer.root if outer else self
+
+    def put(self, name, entry):
+        self.names.setdefault(name, []).append(entry)
+
+
+class RustFile(Source):
+    def __init__(self, path, text):
+        self.path, self.t, self.functions, self.values, self.types = path, Tokens(text, RUST_TOKENS), {}, {}, {}
+
+    def keys(self, name, f):
+        n = len(f.params) - (bool(f.params) and f.params[0][0] == "self")
+        out = ["%s/%d" % (name, n)]
+        trait = f.trait[-1] if f.trait else f.owner[1][-1] if f.owner and f.owner[0] == "d" else None
+        return out + (["~" + out[0], "%s~%s" % (trait, name)] if trait else [])
+
+    # a type is ("n", names, type arguments, scope), ("t", types), ("e", type of the members), ("d", names, scope) for a trait,
+    # ("f", result) or None
+
+    def angle(self, i):
+        """the word after the > that closes the < at i"""
+        t, depth, at = self.t, 0, i
+        while i < t.n and i < at + 3000:
+            s = t.v[i]
+            if s == "<":
+                depth += 1
+            elif s == ">":
+                depth -= 1
+                if not depth:
+                    return i + 1
+            elif s in ("(", "[", "{"):
+                i = t.close(i)
+            elif s == ";":
+                return i
+            i += 1
+        return i
+
+    def type(self, i, scope, me=None, depth=0):
+        t = self.t
+        while t.v[i] in ("&", "&&", "mut", "*", "const") or t.k[i] == "life":
+            i += 1
+        s = t.v[i]
+        if depth > 30:
+            return None, i + 1
+        if s == "(":
+            parts = [self.type(a, scope, me, depth + 1)[0] for a, b in t.commas(i + 1, t.close(i))]
+            return (parts[0] if len(parts) == 1 else ("t", parts)), t.close(i) + 1
+        if s == "[":
+            return ("e", self.type(i + 1, scope, me, depth + 1)[0]), t.close(i) + 1
+        if s == "<":
+            i = self.angle(i)
+            while t.v[i] == "::":
+                i += 2
+            return None, i
+        if s in ("dyn", "impl"):
+            i += 1
+            while t.k[i] == "life" or t.v[i] in ("+", "?"):
+                i += 1
+            if t.v[i] == "for":
+                i = self.angle(i + 1)
+            got, i = self.type(i, scope, me, depth + 1)
+            while t.v[i] == "+":
+                i = i + 2 if t.k[i + 1] == "life" else self.type(i + 1, scope, me, depth + 1)[1]
+            return (("d", got[1], got[3]) if got and got[0] == "n" else got), i
+        if s in ("fn", "unsafe", "extern"):
+            while t.v[i] and t.v[i] != "(":
+                i += 1
+            i = t.close(i) + 1
+            if t.v[i] == "->":
+                got, i = self.type(i + 1, scope, me, depth + 1)
+                return ("f", got), i
+            return ("f", None), i
+        names, args = [], []
+        if s == "::":
+            i += 1
+        while t.k[i] == "id":
+            names.append(t.v[i])
+            i += 1
+            if t.v[i] == "::" and t.v[i + 1] == "<":
+                i += 1
+            if t.v[i] == "<":
+                end = self.angle(i)
+                j = i + 1
+                while j < end - 1:
+                    if t.k[j] == "life" or t.v[j] == ",":
+                        j += 1
+                        continue
+                    if t.k[j] == "id" and t.v[j + 1] == "=":
+                        j += 2
+                    got, k = self.type(j, scope, me, depth + 1)
+                    args.append(got)
+                    j = max(k, j + 1)
+                    while j < end - 1 and t.v[j] != ",":
+                        j += 1
+                i = end
+            elif t.v[i] == "(" and names[-1] in ("Fn", "FnMut", "FnOnce"):
+                i = t.close(i) + 1
+                got = None
+                if t.v[i] == "->":
+                    got, i = self.type(i + 1, scope, me, depth + 1)
+                return ("f", got), i
+            if t.v[i] != "::" or t.k[i + 1] != "id":
+                break
+            i += 1
+        if not names:
+            return None, i + 1
+        if names == ["Self"]:
+            return me, i
+        return ("n", tuple(names), args, scope), i
+
+
+class Crate:
+    def __init__(self, name, version, folder, needs):
+        self.name, self.version, self.folder, self.needs = name, version, folder, needs
+        self.lib, self.roots, self.files, self.impls, self.macros, self.renamed = None, [], [], [], {}, {}
+
+
+def rust_cfg(t, i):
+    """is the condition at word i surely false on a Linux build that is no test; None when it depends on a feature"""
+    s = t.v[i]
+    if s in ("not", "all", "any") and t.v[i + 1] == "(":
+        got = [rust_cfg(t, a) for a, b in t.commas(i + 2, t.close(i + 1))]
+        if s == "not":
+            return None if not got or got[0] is None else not got[0]
+        if s == "all":
+            return False if False in got else None if None in got else True
+        return True if True in got else None if None in got else False
+    if s in ("test", "windows", "doctest", "miri", "loom", "fuzzing", "doc", "docsrs", "kani"):
+        return False
+    if s in ("target_os", "target_family", "target_env", "target_vendor") and t.v[i + 1] == "=":
+        value = t.v[i + 2].strip('"')
+        return value in ("linux", "unix") or (None if value in ("gnu", "musl", "") else False)
+    if s == "target_arch" and t.v[i + 1] == "=":
+        return None if t.v[i + 2] in ('"x86_64"', '"aarch64"') else False
+    return True if s == "unix" else None
+
+
+class Rust(Compiled):
+    EXT = (".rs",)
+
+    def __init__(self, folder):
+        self.methods, self.traits, self.derefs, self.crates, self.lock, self.asked, self.targets, self.between = {}, {}, {}, {}, {}, {}, set(), set()
+        super().__init__(folder)
+        self.top = os.path.realpath(folder)
+        self.sources = cargo_sources(self.top)
+        self.read_lock()
+        self.own_crates()
+
+    def own_files(self):
+        return [p for p in super().own_files() if not re.search(r"(?:^|/)(?:tests|benches|examples|target)/", os.path.relpath(p, os.path.realpath(self.folder)).replace("\\", "/"))]
+
+    def read_lock(self):
+        d = self.top
+        while not os.path.isfile(os.path.join(d, "Cargo.lock")) and os.path.dirname(d) != d and d.count(os.sep) > self.top.count(os.sep) - 4:
+            d = os.path.dirname(d)
+        try:
+            text = read(os.path.join(d, "Cargo.lock"))
+        except OSError:
+            raise TooMuch("no Cargo.lock says which versions are used")
+        for part in text.split("[[package]]")[1:]:
+            name, version = re.search(r'(?m)^name = "([^"]+)"', part), re.search(r'(?m)^version = "([^"]+)"', part)
+            needs = re.search(r"(?ms)^dependencies = \[(.*?)\]", part)
+            if name and version:
+                self.lock.setdefault(name.group(1), {})[version.group(1)] = \
+                    ([tuple(x.split()[:2]) for x in re.findall(r'"([^"]+)"', needs.group(1))] if needs else [], "source =" in part)
+
+    def own_crates(self):
+        for d, dirs, files in os.walk(self.top):
+            dirs[:] = sorted(x for x in dirs if x not in base.OWN_SKIP | {"target", "tests", "examples", "benches"} and not os.path.islink(os.path.join(d, x)))
+            if "Cargo.toml" in files:
+                try:
+                    text = read(os.path.join(d, "Cargo.toml"))
+                except OSError:
+                    continue
+                m = re.search(r'(?ms)^\[package\][^\[]*?^name\s*=\s*"([^"]+)"', text)
+                if m:
+                    version = next(iter(sorted(self.lock.get(m.group(1), {}))), "")
+                    self.open(Crate(m.group(1), version, d, self.lock.get(m.group(1), {}).get(version, ([], 0))[0]), text, True)
+
+    def crate(self, name, version):
+        """a locked crate, read from its installed source"""
+        key = (name, version)
+        if key not in self.crates:
+            self.crates[key] = None
+            d = next((p for s in self.sources for p in (os.path.join(s, "%s-%s" % key), os.path.join(s, name))
+                      if os.path.isfile(os.path.join(p, "Cargo.toml")) and (p.endswith("-" + version) or cargo_version(p) == version)), None)
+            if d:
+                self.open(Crate(name, version, d, self.lock.get(name, {}).get(version, ([], 0))[0]), read(os.path.join(d, "Cargo.toml")), False)
+        return self.crates[key]
+
+    def open(self, c, toml, own):
+        self.crates[(c.name, c.version)] = c
+        c.renamed = {m[0].replace("-", "_"): m[1] for m in re.findall(r'(?m)^"?([\w-]+)"?\s*=\s*\{[^}\n]*\bpackage\s*=\s*"([^"]+)"', toml)}
+        c.renamed.update((m[0].replace("-", "_"), m[1]) for m in re.findall(r'(?ms)^\[[^\]\n]*dependencies\.([\w-]+)\][^\[]*?^package\s*=\s*"([^"]+)"', toml))
+        m = re.search(r'(?ms)^\[lib\][^\[]*?^path\s*=\s*"([^"]+)"', toml)
+        lib = os.path.join(c.folder, *(m.group(1) if m else "src/lib.rs").split("/"))
+        if os.path.isfile(lib):
+            c.lib = self.root(c, lib)
+        if own:
+            for p in [os.path.join(c.folder, "src", "main.rs"), os.path.join(c.folder, "build.rs")] + sorted(glob.glob(os.path.join(glob.escape(c.folder), "src", "bin", "*.rs"))) + \
+                    sorted(glob.glob(os.path.join(glob.escape(c.folder), "src", "bin", "*", "main.rs"))) + \
+                    [os.path.join(c.folder, *x.split("/")) for x in re.findall(r'(?ms)^\[\[bin\]\][^\[]*?^path\s*=\s*"([^"]+)"', toml)]:
+                if os.path.isfile(p) and os.path.realpath(p) not in self.modules:
+                    self.root(c, p)
+        for scope, kind, trait, made, target in c.impls:
+            entry = self.resolve(kind[3], kind[1]) if kind and kind[0] == "n" else None
+            if entry and entry[0] == "type":
+                key = entry[1:3]
+                mine = self.methods.setdefault(key, {})
+                for name, q in made:
+                    mine.setdefault(name, (scope.file, q))
+                if trait:
+                    self.traits.setdefault(key, []).append((scope, trait))
+                if target:
+                    self.derefs[key] = target
+
+    def root(self, c, path):
+        scope = self.read_file(c, path, "", None, True)
+        if scope:
+            c.roots.append(scope)
+        return scope
+
+    def read_file(self, c, path, prefix, parent, at_root):
+        path = os.path.realpath(path)
+        if path in self.modules:
+            return None
+        self.tick()
+        if len(self.modules) >= self.MODULES:
+            raise TooMuch("too many modules")
+        try:
+            f = RustFile(path, read(path))
+        except (OSError, ValueError, RecursionError):
+            self.modules[path] = None
+            self.unread.add(path)
+            return None
+        self.modules[path] = f
+        c.files.append(path)
+        scope = Scope(c, f, "", parent)
+        here = os.path.dirname(path)
+        inner = here if at_root or os.path.basename(path) == "mod.rs" else path[:-3]
+        self.items(f, 0, f.t.n, scope, (None, None, None), inner)
+        return scope
+
+    def load(self, path):
+        return self.modules.get(os.path.realpath(path))
+
+    def items(self, f, i, end, scope, ctx, inner, depth=0):
+        t = f.t
+        v, dead, where = t.v, False, None
+        while i < end:
+            s = v[i]
+            if s == "#" and v[i + 1] in ("[", "!"):
+                j = i + 1 + (v[i + 1] == "!")
+                if v[j + 1] == "cfg" and v[j + 2] == "(" and rust_cfg(t, j + 3) is False or v[j + 1] == "test" and v[j + 2] == "]":
+                    if v[i + 1] == "!":
+                        return
+                    dead = True
+                if v[j + 1] == "path" and v[j + 2] == "=":
+                    where = v[j + 3].strip('"')
+                i = t.close(j) + 1
+                continue
+            if s not in RUST_ITEMS or s == "const" and v[i + 1] in ("fn", "unsafe", "async", "extern") or s == "extern" and t.k[i + 1] == "str" and v[i + 2] in ("fn", "{") \
+                    or s in ("union",) and t.k[i + 1] != "id":
+                if s == "pub" and v[i + 1] == "(":
+                    i = t.close(i + 1) + 1
+                elif t.k[i] == "id" and v[i + 1] == "!" and s != "macro_rules":
+                    j = i + 2
+                    if v[j] in ("(", "[", "{"):         # functions may be written inside; the macro itself may use others
+                        if not dead and v[j] == "{" and depth < 20:
+                            self.items(f, j + 1, t.close(j), scope, ctx, inner, depth + 1)
+                        if not dead:
+                            f.functions.setdefault("macros", Func(i, i, 0, 0, scope=scope, params=[]))
+                            f.functions["macros"].params.append((i, t.close(j)))
+                        j = t.close(j)
+                    i, dead = j + 1, False
+                elif s == "{" and t.k[i] == "op":
+                    if not dead and depth < 20:
+                        self.items(f, i + 1, t.close(i), scope, ctx, inner, depth + 1)
+                    i, dead = t.close(i) + 1, False
+                elif s in ("(", "[") and t.k[i] == "op":
+                    i = t.close(i) + 1
+                else:
+                    i += 1
+                continue
+            stop = self.item_end(t, i, end)
+            if not dead:
+                self.item(f, i, stop, scope, ctx, inner, where, depth)
+            i, dead, where = stop + 1, False, None
+
+    @staticmethod
+    def item_end(t, i, end):
+        braces = t.v[i] not in ("use", "const", "static", "type")
+        while i < end:
+            s = t.v[i]
+            if s == ";":
+                return i
+            if s in ("(", "[", "{") and t.k[i] == "op":
+                i = t.close(i)
+                if s == "{" and braces:
+                    return i
+            i += 1
+        return end
+
+    def item(self, f, i, stop, scope, ctx, inner, where, depth):
+        t = f.t
+        v, s, name = t.v, t.v[i], t.v[i + 1]
+        me, trait, made = ctx
+        if s == "fn":
+            self.function(f, i, stop, scope, ctx)
+        elif s in ("const", "static") and not (s == "const" and name == "_"):
+            j = i + 1 + (name == "mut")
+            name = v[j]
+            kind, k = f.type(j + 2, scope, me) if v[j + 1] == ":" else (None, j + 1)
+            while k < stop and v[k] != "=":
+                k += 1
+            q = f.add(scope.prefix + (self.short(me) + "." if me else "") + name, Func(i, stop, k + 1, stop, (), kind, me, scope))
+            if made is None:
+                scope.put(name, ("val", f, q))
+            else:
+                made.append((name, q))
+        elif s == "use":
+            self.uses(t, i + 1, stop, (), scope)
+        elif s == "extern" and name == "crate":
+            other = v[i + 4] if v[i + 3] == "as" else v[i + 2]
+            scope.put(other, ("use", ("::", v[i + 2]) if v[i + 2] != "self" else ("crate",), scope))
+        elif s == "mod":
+            if v[i + 2] == "{":
+                sub = Scope(scope.crate, f, scope.prefix + name + ".", scope)
+                scope.put(name, ("mod", sub))
+                self.items(f, i + 3, stop, sub, (None, None, None), os.path.join(inner, name), depth + 1) if depth < 60 else None
+            else:
+                folder = os.path.dirname(f.path) if where else inner
+                for p in [os.path.join(folder, *where.split("/"))] if where else [os.path.join(inner, name + ".rs"), os.path.join(inner, name, "mod.rs")]:
+                    if os.path.isfile(p):
+                        sub = self.read_file(scope.crate, p, "", scope, False)
+                        if sub:
+                            scope.put(name, ("mod", sub))
+                        break
+        elif s == "macro_rules":
+            j = i + 3
+            q = f.add(scope.prefix + v[i + 2] + "!", Func(i, stop, j, stop, (), None, None, scope))
+            scope.crate.macros.setdefault(v[i + 2], ("macro", f, q))
+        elif s == "type":
+            j = f.angle(i + 2) if v[i + 2] == "<" else i + 2
+            while j < stop and v[j] != "=":
+                j += 1
+            got = f.type(j + 1, scope, me)[0] if j < stop else None
+            if made is None:
+                scope.put(name, ("alias", got))
+            elif name == "Target":
+                made.append((None, got))
+        elif s in ("struct", "enum", "union", "trait"):
+            q = scope.prefix + name
+            j = f.angle(i + 2) if v[i + 2] == "<" else i + 2
+            info = f.types.setdefault(q, {"kind": s, "fields": {}, "scope": scope, "variants": set(), "at": (i, stop)})
+            scope.put(name, ("type", f.path, q, info))
+            kind = ("n", (name,), [], scope)
+            while j < stop and v[j] not in ("{", "(", ";"):
+                j += 1
+            if s == "trait":
+                if v[j] == "{":
+                    made = []
+                    self.items(f, j + 1, t.close(j), scope, (("d", (name,), scope), None, made), inner, depth + 1) if depth < 60 else None
+                    info["methods"] = {n: (f, x) for n, x in made if n}
+            elif v[j] in ("{", "("):
+                for n, (a, b) in enumerate(t.commas(j + 1, t.close(j))):
+                    while a < b and (v[a] == "#" or v[a] == "pub"):
+                        a = t.close(a + 1) + 1 if v[a + 1] in ("[", "(") else a + 1
+                    if s == "enum":
+                        info["variants"].add(v[a])
+                    elif v[j] == "(":
+                        info["fields"][str(n)] = f.type(a, scope, kind)[0]
+                    elif v[a + 1] == ":":
+                        info["fields"][v[a]] = f.type(a + 2, scope, kind)[0]
+        elif s == "impl":
+            j = f.angle(i + 1) if name == "<" else i + 1
+            if v[j] == "!":
+                return
+            kind, j = f.type(j, scope)
+            trait = None
+            if v[j] == "for":
+                trait = kind[1] if kind and kind[0] == "n" else None
+                kind, j = f.type(j + 1, scope)
+            while j < stop and v[j] != "{":
+                j = t.close(j) + 1 if v[j] in ("(", "[") else j + 1
+            made = []
+            if v[j] == "{" and depth < 60:
+                self.items(f, j + 1, t.close(j), scope, (kind, trait, made), inner, depth + 1)
+            scope.crate.impls.append((scope, kind, trait, [x for x in made if x[0]], next((x[1] for x in made if not x[0]), None)
+                                      if trait and trait[-1] == "Deref" else None))
+
+    @staticmethod
+    def short(kind):
+        return kind[1][-1] if kind and kind[0] in ("n", "d") else "impl"
+
+    def function(self, f, i, stop, scope, ctx):
+        t = f.t
+        v, name = t.v, t.v[i + 1]
+        me, trait, made = ctx
+        j = f.angle(i + 2) if v[i + 2] == "<" else i + 2
+        if v[j] != "(" or t.k[i + 1] != "id":
+            return
+        params = []
+        for a, b in t.commas(j + 1, t.close(j)):
+            while v[a] == "#":
+                a = t.close(a + 1) + 1
+            if "self" in v[a:min(a + 4, b)] and v[a] not in ("mut",) or v[a] == "mut" and v[a + 1] == "self":
+                params.append(("self", me))
+            else:
+                a += v[a] == "mut"
+                if t.k[a] == "id" and v[a + 1] == ":":
+                    params.append((v[a], f.type(a + 2, scope, me)[0]))
+        j = t.close(j) + 1
+        ret = None
+        if v[j] == "->":
+            ret, j = f.type(j + 1, scope, me)
+        while j < stop and v[j] != "{":
+            j += 1
+        body = v[j] == "{" and t.m.get(j) == stop
+        q = f.add(scope.prefix + (self.short(me) + "." if made is not None else "") + name,
+                  Func(i, stop, j + 1 if body else stop, stop, params, ret, me, scope, trait))
+        if made is not None:
+            made.append((name, q))
+        else:
+            scope.put(name, ("fn", f, q))
+
+    def uses(self, t, i, stop, before, scope):
+        """a use tree"""
+        names = list(before)
+        if t.v[i] == "::":
+            names.append("::")
+            i += 1
+        while i < stop:
+            s = t.v[i]
+            if s == "{":
+                for a, b in t.commas(i + 1, t.close(i)):
+                    if len(names) < 40:
+                        self.uses(t, a, b, tuple(names), scope)
+                return
+            if s == "*":
+                scope.globs.append(tuple(names))
+                return
+            if t.k[i] != "id":
+                return
+            if s == "self" and names:
+                pass
+            else:
+                names.append(s)
+            if t.v[i + 1] == "::" and i + 1 < stop:
+                i += 2
+                continue
+            other = t.v[i + 2] if t.v[i + 1] == "as" and i + 1 < stop else names[-1] if names else "_"
+            scope.put(other, ("use", tuple(names), scope))
+            return
+
+    # -------- names
+
+    def outside(self, c, name):
+        """the root module of a crate that crate c may name"""
+        real = c.renamed.get(name)
+        if real is None and name == c.name.replace("-", "_") and c.lib:
+            return c.lib
+        for need in c.needs:
+            if need[0] == real or real is None and need[0].replace("-", "_") == name:
+                versions = self.lock.get(need[0], {})
+                got = self.crate(need[0], need[1] if len(need) > 1 else next(iter(versions), ""))
+                if not got:
+                    self.missing.add(need[0])
+                return got.lib if got else None
+        return None
+
+    def look(self, scope, name, seen):
+        if (id(scope), name) in seen or len(seen) > 400:
+            return None
+        seen.add((id(scope), name))
+        for e in scope.names.get(name, ()):
+            if e[0] == "use":
+                e = self.resolve(e[2], e[1], seen)
+            if e:
+                return e
+        for g in scope.globs:
+            at = self.resolve(scope, g, seen)
+            if at and at[0] == "mod":
+                got = self.look(at[1], name, seen)
+                if got:
+                    return got
+            elif at and at[0] == "type" and name in at[3]["variants"]:
+                return ("variant", at)
+        if scope.outer:
+            return self.look(scope.outer, name, seen)
+        return None
+
+    def resolve(self, scope, names, seen=None):
+        """what a path stands for: ("mod", scope), ("fn", file, name), ("val", ...), ("type", path, name, info), ("variant", type), ("macro", ...)"""
+        key = (id(scope), names)
+        if seen is None:
+            if key in self.asked:
+                return self.asked[key][1]
+            got = self.resolve(scope, names, set())
+            self.asked[key] = (scope, got)          # the scope is kept, so that its id stays its own
+            return got
+        if not names or len(seen) > 400:
+            return None
+        first, rest, now = names[0], names[1:], None
+        if first in ("crate", "$crate"):
+            now = ("mod", scope.root)
+        elif first == "self":
+            at = scope
+            while at.outer:
+                at = at.outer
+            now = ("mod", at)
+        elif first == "super":
+            at = scope
+            while at.outer:
+                at = at.outer
+            now = ("mod", at.parent) if at.parent else None
+        elif first == "::":
+            far = self.outside(scope.crate, rest[0]) if rest else None
+            now, rest = ("mod", far) if far else None, rest[1:]
+        else:
+            now = self.look(scope, first, seen)
+            if now is None:
+                far = self.outside(scope.crate, first)
+                now = ("mod", far) if far else None
+            if now is None and scope.root is not scope and len(names) > 1:       # paths of the 2015 edition
+                now = self.look(scope.root, first, seen)
+        for name in rest:
+            if now and now[0] == "alias":
+                now = self.entry(now[1])
+            if not now:
+                return None
+            if now[0] == "mod":
+                if name == "super":
+                    now = ("mod", now[1].parent) if now[1].parent else None
+                    continue
+                got = self.look(now[1], name, seen)
+                now = got or (now[1].crate.macros.get(name))
+            elif now[0] == "type":
+                now = ("variant", now) if name in now[3]["variants"] else self.method(now, name)
+            else:
+                return None
+        if now and now[0] == "alias":
+            return self.entry(now[1])
+        return now
+
+    def entry(self, kind):
+        """the declaration behind a type"""
+        if not kind or kind[0] not in ("n", "d") or not kind[-1]:
+            return None
+        got = self.resolve(kind[-1], kind[1])
+        return got if got and got[0] == "type" else None
+
+    def aliased(self, kind):
+        """an alias such as  type Result<T> = std::result::Result<T, Error>  is replaced by what it stands for, with the arguments given"""
+        for _ in range(DEEP):
+            if not kind or kind[0] != "n" or not kind[3]:
+                return kind
+            got = None
+            if len(kind[1]) == 1:
+                for e in kind[3].names.get(kind[1][0], ()):
+                    got = got or (e[1] if e[0] == "alias" else None)
+            if not got or got[0] != "n":
+                return kind
+            kind = ("n", got[1], kind[2] or got[2], got[3])
+        return kind
+
+    def method(self, entry, name, depth=0):
+        """("fn", file, function) for an associated function or method of a type or trait"""
+        key = entry[1:3]
+        got = self.methods.get(key, {}).get(name) or (entry[3].get("methods") or {}).get(name)
+        if got:
+            return ("fn",) + got if not got[1].isupper() else ("val",) + got
+        if depth > 5:
+            return None
+        for scope, trait in self.traits.get(key, ())[:60]:
+            t = self.resolve(scope, trait)
+            if t and t[0] == "type" and name in (t[3].get("methods") or {}):
+                f, q = t[3]["methods"][name]
+                if f.functions[q].a < f.functions[q].b:
+                    return ("fn", f, q)
+        if key in self.derefs:
+            inner = self.entry(self.derefs[key])
+            return self.method(inner, name, depth + 1) if inner else None
+        return None
+
+    @staticmethod
+    def called(f, name, i):
+        """the key a call is matched by when its owner is not known: the name and the number of arguments"""
+        t, n, i, end, fresh = f.t, 0, i + 1, f.t.close(i), True
+        while i < end:
+            s = t.v[i]
+            if s in ("(", "[", "{") and t.k[i] == "op":
+                i = t.close(i)
+            elif s == "|" and (fresh or t.v[i - 1] == "move"):          # the names of a closure
+                i += 1
+                while i < end and t.v[i] != "|":
+                    i += 1
+            elif s == "::" and t.v[i + 1] == "<":
+                i = f.angle(i + 1) - 1
+            n += fresh and s != ","
+            fresh = s == ","
+            i += 1
+        return "%s/%d" % (name, n)
+
+    def on(self, kind, name, e, key):
+        """(function or None, type of the result) of value.name(...); key: how it is matched when the function is not known"""
+        for _ in range(DEEP):
+            kind = self.aliased(kind)
+            if not kind:
+                break
+            if kind[0] == "d":
+                t = self.entry(kind)
+                got = (t[3].get("methods") or {}).get(name) if t else None
+                if e is not None:
+                    e.names.add("%s~%s" % (kind[1][-1], name) if got else key)
+                return None, got[0].functions[got[1]].ret if got else None
+            if e is not None and (kind[0] != "n" or not self.entry(kind)):       # of Rust's own library: only a trait can bring a method
+                last = kind[1][-1] if kind[0] == "n" else ""
+                plain = kind[0] in ("e", "t", "o") or last in STD_TYPES and (last not in INSIDE or kind[2])
+                e.names.add("~" + key if plain else key)
+            if kind[0] == "e":
+                return None, kind if name in SAME else ("n", ("Option",), [kind[1]], None) if name in MAYBE_ONE else None
+            if kind[0] != "n":
+                return None, None
+            entry = self.entry(kind)
+            if entry:
+                got = self.method(entry, name)
+                if got and got[0] == "fn":
+                    return got, got[1].functions[got[2]].ret
+                if e is not None:
+                    e.names.add(key)            # brought by a trait, a macro or Deref
+                return None, kind if name in ("clone", "to_owned", "as_ref", "as_mut", "borrow", "by_ref") else None
+            last, args = kind[1][-1], kind[2]
+            if last in INSIDE and args and name not in OUT:
+                kind = args[-1]
+                continue
+            if not args:
+                return None, None
+            one = args[-1] if last in ("HashMap", "BTreeMap", "Cow") else args[0]
+            if name in OUT:
+                return None, one
+            if name in MAYBE_ONE:
+                return None, ("n", ("Option",), [one], None)
+            return None, kind if name in SAME else None
+        if e is not None:
+            e.names.add(key)
+        return None, None
+
+    def inner(self, kind):
+        kind = self.aliased(kind)
+        if kind and kind[0] == "n" and kind[2] and kind[1][-1] in ("Option", "Result", "Poll", "Vec", "VecDeque", "HashSet", "BTreeSet") + tuple(INSIDE):
+            return kind[2][0]
+        return kind[1] if kind and kind[0] == "e" else None
+
+    def field(self, kind, name):
+        for _ in range(DEEP):
+            kind = self.aliased(kind)
+            if not kind:
+                return None
+            if kind[0] == "t":
+                return kind[1][int(name)] if name.isdigit() and int(name) < len(kind[1]) else None
+            if kind[0] != "n":
+                return None
+            entry = self.entry(kind)
+            if entry:
+                if name in entry[3]["fields"]:
+                    return entry[3]["fields"][name]
+                kind = self.derefs.get(entry[1:3])
+            elif kind[1][-1] in INSIDE and kind[2]:
+                kind = kind[2][-1]
+            else:
+                return None
+        return None
+
+    # -------- expressions
+
+    def value(self, f, i, scope, me, local, e, depth=0):
+        t = f.t
+        while t.v[i] in ("&", "&&", "*", "!", "-", "mut", "move", "unsafe", "ref"):
+            i += 1
+        s = t.v[i]
+        if depth > 8:
+            return None
+        if s in ("(", "{"):
+            end = t.close(i)
+            parts = t.commas(i + 1, end) if s == "(" else ()
+            if len(parts) > 1:
+                return ("t", [self.value(f, a, scope, me, local, None, depth + 1) for a, b in parts[:8]])
+            got = self.value(f, i + 1, scope, me, local, None, depth + 1) if s == "(" else None
+            return self.after(f, end + 1, got, scope, me, local, e, depth) if s == "(" else None
+        if s in ("match", "if", "loop", "while", "return", "|", "||") or t.k[i] != "id":
+            return None
+        return self.path(f, i, scope, me, local, e, depth)
+
+    def path(self, f, i, scope, me, local, e, depth=0):
+        """a name or path at word i, and what follows it"""
+        t = f.t
+        v, names = t.v, [t.v[i]]
+        if v[i + 1] == "!" and v[i + 2] in ("(", "[", "{"):
+            return self.macro(f, i, tuple(names), scope, e)
+        i += 1
+        while v[i] == "::":
+            if v[i + 1] == "<":
+                i = f.angle(i + 1)
+                continue
+            if t.k[i + 1] != "id":
+                return None
+            names.append(v[i + 1])
+            i += 2
+            if v[i] == "!" and v[i + 1] in ("(", "[", "{"):
+                return self.macro(f, i - 1, tuple(names), scope, e)
+        if len(names) == 1 and names[0] in local:
+            return self.after(f, i, local[names[0]], scope, me, local, e, depth)
+        if names[0] == "Self":
+            entry = self.entry(me)
+            if len(names) == 1:
+                return self.after(f, i, ("ty", me), scope, me, local, e, depth) if v[i] in ("{", "(") else None
+            got = self.method(entry, names[1]) if entry and len(names) == 2 else None
+            if entry and names[1] in entry[3]["variants"]:
+                return self.after(f, i, ("ty", me), scope, me, local, e, depth)
+            if not got and e is not None:
+                e.names.add(names[-1])
+        elif names[0] in RUST_WORDS and names[0] not in ("crate", "self", "super"):
+            return None
+        else:
+            got = self.resolve(scope, tuple(names))
+            if not got and e is not None and len(names) > 1:
+                owner = self.resolve(scope, tuple(names[:-1]))
+                if owner and owner[0] == "type" or not owner and names[-2][:1].isupper() and len(names[-2]) < 3:
+                    # an associated function of a trait, or of a type parameter; without the value itself it may count one more
+                    e.names.add(names[-1] if owner or v[i] != "(" else "~" + self.called(f, names[-1], i))
+                elif not owner and names[-2][:1].isupper() and names[-2] not in STD_TYPES and names[0] not in ("std", "core", "alloc"):
+                    e.names.add(names[-2] + "." + names[-1])
+        if not got:
+            if len(names) > 1 and names[-1] in ("new", "from", "default", "with_capacity") and v[i] == "(":
+                a = self.value(f, i + 1, scope, me, local, None, depth + 1) if names[-1] == "new" and names[-2] in INSIDE | {"Mutex", "RwLock", "RefCell"} else None
+                return self.after(f, i, ("std", ("n", (names[-2],), [a], None) if a else None), scope, me, local, e, depth)
+            if names in (["Some"], ["Ok"]) and v[i] == "(":
+                return ("n", ("Option",), [self.value(f, i + 1, scope, me, local, None, depth + 1)], None)
+            return self.after(f, i, ("std", ("o",)) if self.foreign(scope, names) and v[i] == "(" else None, scope, me, local, e, depth)
+        if got[0] in ("type", "variant") and e is not None:
+            e.maybe[((got if got[0] == "type" else got[1])[1], MODULE)] = 1
+        if got[0] == "type":
+            return self.after(f, i, ("ty", ("n", (names[-1],), [], self.direct(got, names[-1]))), scope, me, local, e, depth)
+        if got[0] == "variant":
+            at = got[1]
+            return self.after(f, i, ("ty", ("n", (at[2].split(".")[-1],), [], self.direct(at, at[2].split(".")[-1]))), scope, me, local, e, depth)
+        if got[0] == "val":
+            if e is not None:
+                e.sure[(got[1].path, got[2])] = 1
+            return self.after(f, i, got[1].functions[got[2]].ret, scope, me, local, e, depth)
+        return self.after(f, i, got if got[0] == "fn" else None, scope, me, local, e, depth)
+
+    @staticmethod
+    def foreign(scope, names):
+        """a call into the parts of Rust's own library that never give back a type of yours (as mem::take or Box::new do)"""
+        first, whole = names[0], names
+        while scope and first not in ("std", "core", "alloc"):
+            use = next((x[1] for x in scope.names.get(first, ()) if x[0] == "use"), None)
+            if use:
+                first, whole = use[0], tuple(use) + tuple(names[1:])
+                break
+            scope = scope.outer
+        return first in ("std", "core", "alloc") and len(whole) > 1 and whole[1] in ("io", "env", "fs", "process", "net", "time")
+
+    def direct(self, entry, name):
+        """a scope in which that name is exactly this type"""
+        key = ("direct", entry[1:3], name)
+        if key not in self.asked:
+            scope = Scope(entry[3]["scope"].crate, entry[3]["scope"].file, "", None, entry[3]["scope"])
+            scope.put(name, entry)
+            self.asked[key] = (None, scope)
+        return self.asked[key][1]
+
+    def macro(self, f, i, names, scope, e):
+        if e is not None:
+            got = self.resolve(scope, names) if len(names) > 1 or names[0] in scope.names or scope.globs or scope.outer else None
+            got = got if got and got[0] == "macro" else scope.crate.macros.get(names[-1]) if len(names) == 1 else None
+            if not got and len(names) == 1:             # taken by  use other::*  or  #[macro_use]
+                for c in list(self.crates.values()):
+                    if c and any(n[0] == c.name for n in scope.crate.needs) and names[0] in c.macros:
+                        got = c.macros[names[0]]
+            if got:
+                e.sure[(got[1].path, got[2])] = 1
+        return None
+
+    def after(self, f, i, now, scope, me, local, e, depth):
+        t = f.t
+        v = t.v
+
+        def touch(called):
+            if e is not None and now and now[0] == "fn":
+                (e.sure if called else e.maybe)[(now[1].path, now[2])] = 1
+        while True:
+            s = v[i]
+            if s == ".":
+                touch(False)
+                name = v[i + 1]
+                if now and now[0] in ("fn", "std", "ty"):
+                    now = None
+                if t.k[i + 1] == "num":
+                    for part in name.split("."):
+                        now = self.field(now, part)
+                    i += 2
+                    continue
+                if t.k[i + 1] != "id":
+                    return None
+                if name == "await":
+                    i += 2
+                    continue
+                j = f.angle(i + 3) if v[i + 2] == "::" and v[i + 3] == "<" else i + 2
+                if v[j] != "(":
+                    now, i = self.field(now, name), i + 2
+                    continue
+                got, ret = self.on(now, name, e, self.called(f, name, j) if e is not None else name)
+                if e is not None and got:
+                    e.sure[(got[1].path, got[2])] = 1
+                now, i = ret, t.close(j) + 1
+            elif s == "?":
+                now, i = self.inner(now) if now and now[0] not in ("fn", "std", "ty") else None, i + 1
+            elif s == "(" and v[i - 1] != "}":
+                if now and now[0] == "fn":
+                    touch(True)
+                    now = now[1].functions[now[2]].ret
+                elif now and now[0] in ("ty", "std", "f"):
+                    now = now[1]
+                else:
+                    now = None
+                i = t.close(i) + 1
+            elif s == "[":
+                now, i = self.inner(now) if now and now[0] not in ("fn", "std", "ty") else None, t.close(i) + 1
+            elif s == "{" and now and now[0] == "ty":
+                return now[1]
+            else:
+                touch(False)
+                return ("f", now[1].functions[now[2]].ret) if now and now[0] == "fn" else now[1] if now and now[0] in ("ty", "std") else now
+
+    # -------- what one function does
+
+    def steps(self, node):
+        e, f = Edges(), self.modules.get(node[0])
+        if f is None:
+            return e
+        if node[1] == MODULE:           # the file is in use: so may be what Rust calls on its types, and the types these hold
+            e.maybe.update(((f.path, q), 1) for q, x in f.functions.items() if x.trait and q.split("#")[0].split(".")[-1] in RUST_CALLED)
+            for info in f.types.values():
+                for kind in info["fields"].values():
+                    self.held(kind, e)
+            if "macros" in f.functions:
+                e.maybe[(f.path, "macros")] = 1
+            return e
+        x = f.functions[node[1]]
+        for kind in [x.ret] + [p[1] for p in x.params if isinstance(p, tuple) and len(p) == 2 and isinstance(p[0], str)]:
+            self.held(kind, e)
+        scope = Scope(x.scope.crate, f, "", None, x.scope)
+        if node[1] == "macros":             # what stands in macro calls between the functions
+            for a, b in x.params[:200]:
+                self.scan(f, a, b, scope, None, {}, e)
+            e.maybe.update(e.sure)
+            e.sure = {}
+            return e
+        e.maybe[(f.path, MODULE)] = 1
+        self.scan(f, x.a, x.b, scope, x.owner, dict(x.params), e)
+        return e
+
+    def held(self, kind, e, depth=0):
+        """the files that write the types inside a type"""
+        if not kind or depth > 6 or isinstance(kind, str):
+            return
+        if kind[0] in ("n", "d"):
+            entry = self.entry(kind)
+            if entry:
+                e.maybe[(entry[1], MODULE)] = 1
+        for inner in kind[2] if kind[0] == "n" else kind[1] if kind[0] == "t" else [kind[1]] if kind[0] in ("e", "f") else ():
+            self.held(inner, e, depth + 1)
+
+    def scan(self, f, a, b, scope, me, local, e):
+        t = f.t
+        v, k, i = t.v, t.k, a
+        while i < b:
+            s = v[i]
+            if k[i] == "id":
+                if s == "let":
+                    self.let(f, i + 1, scope, me, local)
+                elif s == "for" and v[i + 1] != "<":
+                    self.loop(f, i + 1, b, scope, me, local)
+                elif s == "use" and v[i - 1] in (";", "{", "}", ""):
+                    j = i
+                    while j < b and v[j] != ";":
+                        j += 1
+                    self.uses(t, i + 1, j, (), scope)
+                    i = j
+                elif v[i - 1] == "::":
+                    if v[i - 2] == ">" and v[i + 1] in ("(", "::"):         # <T as Trait>::name(
+                        j, depth = i - 2, 0
+                        while j > a and j > i - 300:
+                            depth += (v[j] == ">") - (v[j] == "<")
+                            if not depth:
+                                break
+                            j -= 1
+                        if v[j - 1] != "::" and k[j - 1] != "id":
+                            e.names.add(s)
+                    elif v[i - 2] in ("(", ",", "=", "{", ";", "&", ":"):         # ::name::...
+                        self.path(f, i, scope, me, local, e)
+                elif v[i - 1] != "." and (s not in RUST_WORDS or s in ("self", "Self", "crate", "super")) and \
+                        not (v[i + 1] == ":" and v[i - 1] in ("{", ",")):
+                    self.path(f, i, scope, me, local, e)
+            elif s == "(" and v[t.close(i) + 1] in (".", "?") and k[i - 1] != "id" and v[i - 1] not in (")", "]", ".", "!", ">"):
+                self.value(f, i, scope, me, local, e)
+            elif s == "|" and v[i - 1] in ("(", ",", "=", "move", "{", ";", "return", "=>"):
+                j = i + 1
+                while j < b and v[j] != "|":
+                    if k[j] == "id" and v[j - 1] != ":":
+                        local[v[j]] = f.type(j + 2, scope, me)[0] if v[j + 1] == ":" else None
+                        if v[j + 1] == ":":
+                            j = f.type(j + 2, scope, me)[1]
+                            continue
+                    j += 1
+                i = j
+            i += 1
+
+    def let(self, f, i, scope, me, local):
+        t = f.t
+        v, wrapped = t.v, False
+        if v[i] in ("Some", "Ok") and v[i + 1] == "(":
+            i, wrapped = i + 2, True
+        while v[i] in ("mut", "ref", "&"):
+            i += 1
+        names = [v[i]]
+        if v[i] == "(":
+            names = [next((v[x] for x in range(a, b) if t.k[x] == "id" and v[x] not in ("mut", "ref")), "_") for a, b in t.commas(i + 1, t.close(i))]
+            i = t.close(i)
+        elif t.k[i] != "id" or v[i + 1] in ("::", "{", "("):
+            return
+        i += 1 + wrapped
+        kind = None
+        if v[i] == ":":
+            kind, i = f.type(i + 1, scope, me)
+        if v[i] == "=":
+            kind = kind or self.value(f, i + 1, scope, me, local, None)
+        kind = self.inner(kind) if wrapped else kind
+        for n, name in enumerate(names):
+            local[name] = kind if len(names) == 1 else kind[1][n] if kind and kind[0] == "t" and n < len(kind[1]) else None
+
+    def loop(self, f, i, b, scope, me, local):
+        t = f.t
+        names, at = [], i
+        while i < b and t.v[i] != "in" and i < at + 30:
+            if t.k[i] == "id" and t.v[i] not in ("mut", "ref"):
+                names.append(t.v[i])
+            i += 1
+        kind = self.inner(self.value(f, i + 1, scope, me, local, None)) if t.v[i] == "in" else None
+        for name in names:
+            local[name] = kind if len(names) == 1 else None
+
+    # -------- the library
+
+    def files(self, name, version):
+        if version not in self.lock.get(name, {}):
+            return [], "Cargo.lock does not hold this version"
+        c = self.crate(name, version)
+        if not c:
+            return [], "the crate's source is not in the cargo registry or in vendor"
+        if name not in self.targets:            # everything between the project and the crate counts when names are compared
+            self.targets.add(name)
+            users, more = {name}, True
+            while more:
+                more = False
+                for n, versions in self.lock.items():
+                    if n not in users and any(x[0] in users for needs, _ in versions.values() for x in needs):
+                        users.add(n)
+                        more = True
+            self.maybe_seen = None
+            self.between |= users
+            for n in sorted(users):
+                for v, (_, far) in self.lock[n].items() if n in self.lock else ():
+                    if far:
+                        self.crate(n, v)
+        return sorted(c.files), ""
+
+    def always(self):
+        return [p for p, m in self.modules.items() if m]
+
+    def unread_near(self):
+        folders = tuple([self.top + os.sep] + [os.path.realpath(c.folder) + os.sep for c in self.crates.values() if c and c.name in self.between])
+        return [p for p in self.unread if p.startswith(folders)]
+
+    def listed(self, name, version, advisory, symbols, files):
+        out, whole = {}, True
+        c = self.crates.get((name, version))
+        for s in symbols:
+            names = tuple(p for p in re.sub(r"<[^<>]*>", "", re.sub(r"\(.*", "", s)).split("::") if p)
+            got = self.resolve(c.lib, ("crate",) + names[1:]) if c and c.lib and len(names) > 1 and names[0].replace("-", "_") == name.replace("-", "_") else None
+            if got and got[0] in ("fn", "macro", "val"):
+                out[(got[1].path, got[2])] = 1
+                continue
+            found = base.find_named(self, [s.replace("::", ".")], files)
+            if len(names) > 1 and names[-2][:1].isupper():         # a method: its type has to match too
+                found = {x for x in found if x[1].split("#")[0].split(".")[-2:-1] == [names[-2]]}
+            out.update((x, 1) for x in found)
+            whole = whole and bool(found)
+        return (out, whole) if out else None
+
+
+STD_TYPES = set("""String Vec Box Rc Arc HashMap HashSet BTreeMap BTreeSet VecDeque Option Result Path PathBuf File Instant Duration SystemTime Mutex RwLock
+RefCell Cell Cow Some Ok Err None Command Ordering AtomicBool AtomicUsize AtomicU64 AtomicU32 TcpStream TcpListener SocketAddr IpAddr Ipv4Addr Ipv6Addr
+OsStr OsString CString CStr BufReader BufWriter Cursor NonNull PhantomData ManuallyDrop MaybeUninit Pin Weak Range""".split())
+
+
+def cargo_version(folder):
+    try:
+        m = re.search(r'(?ms)^\[package\][^\[]*?^version\s*=\s*"([^"]+)"', read(os.path.join(folder, "Cargo.toml")))
+    except OSError:
+        return None
+    return m.group(1) if m else None
+
+
+def cargo_sources(folder):
+    cargo = [os.environ["CARGO_HOME"]] if os.environ.get("CARGO_HOME") else []
+    cargo += homes(".cargo") + ["/usr/local/cargo"]
+    return [d for d in [os.path.join(folder, "vendor")] + [d for c in cargo for d in sorted(glob.glob(os.path.join(glob.escape(c), "registry", "src", "*")))] if os.path.isdir(d)]
+
+
+# ---------------------------------------------------------------- Ruby
+
+RUBY_TOKENS = re.compile(r"""(?P<skip>[ \t\r\f\\]+)|(?P<nl>\n)|(?P<str>\x01)|(?P<con>(?:(?<![\w)\]])::)?[A-Z]\w*(?:::[A-Z]\w*)*)|(?P<sym>(?<![:\w]):[A-Za-z_]\w*[?!=]?)"""
+                         r"""|(?P<id>[^\W\dA-Z]\w*[?!]?(?!=[^=~>])|[^\W\dA-Z]\w*)|(?P<ivar>@{1,2}\w+|\$\w+)|(?P<num>\d[\w]*(?:\.\d\w*)?)|(?P<op>&\.|::|=>|->|\|\|=|&&=|[=!]=|=~|<<|\.\.\.?|&&|\|\||[+\-*/%]=|.)""")
+RUBY_WORDS = set("""alias and begin break case class def defined? do else elsif end ensure false for if in module next nil not or redo rescue retry
+return self super then true undef unless until when while yield __FILE__ __LINE__ __method__ __dir__""".split())
+# methods Ruby, Rack or a serialiser calls without their name being written
+RUBY_CALLED = set("""to_s to_str inspect each initialize_copy method_missing respond_to_missing? call to_proc to_json as_json to_a to_ary to_h to_hash hash
+eql? coerce encode_with init_with marshal_dump marshal_load _load _dump included extended inherited prepended const_missing at_exit run""".split())
+CALLED = "<called by Ruby>"
+RUBY_DEF = re.compile(r"^([ \t]*)(?:(?:private|public|protected|module_function|private_class_method|public_class_method|memoize|ruby2_keywords|private_constant)[ (]+)?"
+                      r"(?:(def)[ \t]+(?:(self|[A-Z]\w*)\.)?([^\s(;]+)|(class)[ \t]*<<[ \t]*(self)|(class|module)[ \t]+([A-Z][\w:]*)(?:[ \t]*<[ \t]*([\w:]+))?"
+                      r"|(define_method)[( ]+\x01|(class_methods)[ ]+do)")
+
+
+def ruby_mask(text):
+    """(the text with comments and strings blanked, {place: string}); code inside #{...} stays"""
+    out, strings, at, end, jumps, at_line = list(text), {}, 0, len(text), {}, 0
+    seek = re.compile(r"[#\"'`/%<?\n]|^=begin\b|^__END__$", re.M)
+
+    def blank(a, b):
+        for i in range(a, min(b, end)):
+            if out[i] != "\n":
+                out[i] = " "
+
+    def string(i, close, opening=None, inside=True):
+        """the place after the string whose text starts at i; the code inside is kept"""
+        depth, keep = 0, []
+        while i < end:
+            c = text[i]
+            if c == "\\":
+                i += 2
+                continue
+            if inside and c == "#" and text[i + 1:i + 2] == "{":
+                a, d = i + 2, 1
+                i += 2
+                while i < end and d:
+                    d += (text[i] == "{") - (text[i] == "}")
+                    i += 1
+                keep.append((a, i - 1))
+                continue
+            if c == opening:
+                depth += 1
+            elif c == close:
+                if not depth:
+                    return i + 1, keep
+                depth -= 1
+            i += 1
+        return end, keep
+
+    def take(start, i, stop, keep):
+        blank(start, stop)
+        strings[start] = text[i:stop - 1]
+        out[start] = "\x01"
+        for a, b in keep:
+            if a < b and "\n" not in text[a:b]:
+                out[a:b] = re.sub(r"\"[^\"]*\"|'[^']*'|#.*", lambda m: " " * len(m.group()), text[a:b])
+                out[a - 1] = ";"
+    while at < end:
+        m = seek.search(text, at)
+        if not m:
+            break
+        i, c = m.start(), m.group()
+        before = text[i - 1:i]
+        if c == "\n":
+            at = jumps.pop(i, i + 1)
+            at_line = at
+        elif c == "=begin":
+            stop = text.find("\n=end", i)
+            at = end if stop < 0 else stop + 5
+            blank(i, at)
+        elif c == "__END__":
+            blank(i, end)
+            break
+        elif before == "$" or before == "?" and text[i - 2:i - 1] in ("", " ", "(", ",", "[", "="):
+            at = i + 1
+        elif c == "#":
+            stop = text.find("\n", i)
+            stop = end if stop < 0 else stop
+            blank(i, stop)
+            at = stop
+        elif c in "\"'`":
+            if c == "`" and re.search(r"def\s+$", text[max(0, i - 8):i]):
+                at = i + 1
+                continue
+            stop, keep = string(i + 1, c, None, c != "'")
+            take(i, i + 1, stop, keep)
+            at = stop
+        elif c == "?":
+            at = i + 1
+        elif c == "<":
+            h = re.compile(r"<<([~-]?)([\"'`]?)([A-Za-z_]\w*)\2").match(text, i)
+            if not h or not h.group(1) and (not h.group(3)[0].isupper() or before.isalnum() or before in (")", "]")) or re.search(r"class\s*$", text[max(0, i - 8):i]):
+                at = i + 2 if text[i:i + 2] == "<<" else i + 1
+                continue
+            nl = text.find("\n", h.end())
+            if nl < 0:
+                break
+            start = jumps.get(nl, nl + 1)
+            e = re.compile(r"^[ \t]*%s[ \t]*$" % h.group(3), re.M).search(text, start)
+            stop = e.end() if e else end
+            blank(i, h.end())
+            out[i] = "\x01"
+            strings[i] = text[start:e.start() if e else end]
+            blank(start, stop)
+            jumps[nl] = min(stop + 1, end)
+            at = h.end()
+        else:               # / and %: a pattern or a list when no value stands before it
+            head = text[max(at_line, i - 60):i]
+            last = head.rstrip()
+            word = re.search(r"([\w?!]+)$", last)
+            fresh = not last or last[-1] in "(,=~|&!{[;:?+<>*" or word and word.group(1) in ("if", "unless", "when", "and", "or", "not", "return", "while", "until", "elsif", "then", "in") \
+                or bool(word) and head != last and text[i + 1:i + 2] not in (" ", "=", "") and not re.search(r"(?:^|\W)[\d.]+$", last)
+            p = re.compile(r"%([wWiIqQrsx]?)([(\[{<|!/^])").match(text, i) if c == "%" else None
+            if not fresh or c == "%" and not p:
+                at = i + 1
+                continue
+            opening = p.group(2) if p else "/"
+            close = {"(": ")", "[": "]", "{": "}", "<": ">"}.get(opening, opening)
+            start = p.end() if p else i + 1
+            stop, keep = string(start, close, opening if close != opening else None, not p or p.group(1) not in tuple("wiqs"))
+            if c == "/" and "\n" in text[i:stop] and not re.match(r"/[mix]*x", text[stop - 1:stop + 4]):
+                at = i + 1
+                continue
+            take(i, start, stop, keep)
+            at = stop
+    return "".join(out), strings
+
+
+class RubyFile(Source):
+    def __init__(self, path, text):
+        self.path, self.functions, self.values, self.classes, self.outer = path, {}, {}, [], []
+        if path.endswith(".erb"):
+            text = re.sub(r"(?s)(\A|%>)(.*?)(<%(?!%)[=\-]?|\Z)", lambda m: re.sub(r"[^\n]", " ", m.group(1) + m.group(2)) + ";" * len(m.group(3)), text)
+        masked, self.strings = ruby_mask(text)
+        self.v, self.k, self.line, self.at, self.m, line, held = [], [], [], [], {}, 1, []
+        starts = {}
+        for m in RUBY_TOKENS.finditer(masked):
+            kind = m.lastgroup
+            if kind == "nl":
+                line += 1
+            elif kind != "skip":
+                i, s = len(self.v), m.group()
+                starts.setdefault(line, i)
+                self.v.append(s)
+                self.k.append(kind)
+                self.line.append(line)
+                self.at.append(m.start())
+                if kind == "op":
+                    if s in "([{":
+                        held.append(i)
+                    elif s in ")]}":
+                        while held and self.v[held[-1]] != PAIRS[s]:
+                            held.pop()
+                        if held:
+                            j = held.pop()
+                            self.m[j], self.m[i] = i, j
+        self.n = len(self.v)
+        self.v += [""] * 4
+        self.k += [""] * 4
+        self.line += [line + 9] * 4
+        self.at += [-1] * 4
+        self.t = self
+        self.shape(masked.split("\n"), starts)
+
+    def close(self, i):
+        return self.m.get(i, self.n)
+
+    def text(self, i):
+        """the string at word i when it is written out in full"""
+        s = self.strings.get(self.at[i]) if self.k[i] == "str" else self.v[i].lstrip(":") if self.k[i] == "sym" else None
+        return s if s is not None and "#{" not in s else None
+
+    def shape(self, lines, starts):
+        """classes and methods by the indentation of their first and last line"""
+        stack, nest = [], ()
+        first = sorted(starts)
+
+        def word(line):         # the first word at or after a line
+            import bisect
+            n = bisect.bisect_left(first, line)
+            return starts[first[n]] if n < len(first) else self.n
+
+        def finish(line):
+            nonlocal nest
+            indent, kind, name, at, single, was, parent = stack.pop()
+            nest = was
+            b = word(line + 1)
+            if kind == "def":
+                q = self.add(name, Func(at, max(at, b - 1), at, b, owner="::".join(was), scope=was, own=single))
+                self.outer.append((at, b, q))
+            else:
+                self.classes.append((name, parent, at, b, was))
+        for n, text in enumerate(lines, 1):
+            s = text.strip()
+            if not s:
+                continue
+            m = RUBY_DEF.match(text)
+            indent = len(text) - len(text.lstrip())
+            if re.match(r"end\b", s):
+                while stack and stack[-1][0] > indent:
+                    finish(n - 1)
+                if stack and stack[-1][0] == indent:
+                    finish(n)
+                continue
+            if not m:
+                continue
+            while stack and stack[-1][0] >= indent and stack[-1][1] == "def":        # its end was not seen
+                finish(n - 1)
+            one = bool(re.search(r"\bend\s*$", s)) or bool(m.group(2)) and bool(re.match(r"def\s+[\w.?!]+(?:\s*\([^)]*\))?\s+=\s", s[s.find("def"):]))
+            in_self = bool(stack) and stack[-1][1] == "self"
+            place = "::".join(nest)
+            if m.group(2) or m.group(10):
+                name, single = m.group(4), bool(m.group(3)) or in_self
+                if m.group(10):
+                    name = self.strings.get(sum(map(len, lines[:n - 1])) + n - 1 + m.end() - 1)
+                    if not name:
+                        continue
+                stack.append((indent, "def", (place + "." if place else "") + ("self." if single else "") + name, word(n), single, nest, None))
+            elif m.group(5):
+                stack.append((indent, "self", place, word(n), False, nest, None))
+            elif m.group(11):
+                stack.append((indent, "class", place + "::ClassMethods", word(n), False, nest, None))
+                nest = nest + ("ClassMethods",)
+            else:
+                name = m.group(8).strip(":")
+                stack.append((indent, "class", (place + "::" if place else "") + name, word(n), False, nest, m.group(9)))
+                nest = nest + (name,)
+            if one:
+                finish(n)
+        while stack:
+            finish(len(lines))
+
+
+class Ruby(Compiled):
+    EXT = (".rb", ".rake", ".ru", ".erb")
+
+    def __init__(self, folder):
+        self.where, self.classes, self.instance, self.single, self.targets, self.kinds, self.guard = {}, {}, {}, {}, set(), {}, set()
+        self.aliases, self.ivars, self.scanned, self.lines, self.found = {}, {}, set(), {}, {}
+        super().__init__(folder)
+        self.top = os.path.realpath(folder)
+        self.gems, self.needs, self.direct = {}, {}, []
+        self.read_lock()
+        self.dirs = gem_dirs(self.top)
+        self.homes, self.absent = {}, set()
+        for name, version in self.gems.items():
+            d = self.home(name, version)
+            if d:
+                self.homes[name] = d
+            else:
+                self.absent.add(name)
+        for p in self.own:
+            self.note(p)
+
+    def read_lock(self):
+        try:
+            text = read(os.path.join(self.top, "Gemfile.lock" if os.path.isfile(os.path.join(self.top, "Gemfile.lock")) else "gems.locked"))
+        except OSError:
+            raise TooMuch("no Gemfile.lock says which versions are used")
+        now = None
+        for line in text.splitlines():
+            m = re.match(r"^( {4}| {6}|  )([\w.\-]+)!?(?: \(([^)]*)\))?!?$", line)
+            if not m:
+                continue
+            if len(m.group(1)) == 4 and m.group(3):
+                now = m.group(2)
+                self.gems[now] = re.sub(r"-(?:x86|x64|arm|aarch|java|universal|mingw|mswin).*", "", m.group(3))
+                self.needs.setdefault(now, [])
+            elif len(m.group(1)) == 6 and now:
+                self.needs[now].append(m.group(2))
+            elif len(m.group(1)) == 2:
+                self.direct.append(m.group(2))
+
+    def own_files(self):
+        return [p for p in super().own_files() if not re.match(r"(?:spec|test|features)/", os.path.relpath(p, os.path.realpath(self.folder)).replace("\\", "/"))]
+
+    def bundled(self):
+        """the gems  Bundler.require  loads: not those for tests or development, nor those with  require: false"""
+        try:
+            text = read(os.path.join(self.top, "Gemfile"))
+        except OSError:
+            return self.direct
+        out, block = set(), False
+        for line in text.splitlines():
+            if re.match(r"\s*group\b.*\bdo\b", line):
+                block = not re.search(r":(?!test\b|development\b)\w+", line)
+            elif re.match(r"end\b", line):
+                block = False
+            m = re.match(r"\s*gem[\s(]+['\"]([\w.\-]+)['\"](.*)", line)
+            if m and (block or re.search(r"require(?::|\s*=>)\s*false|group(?:s?:|\s*=>)\s*\[?:(?:test|development)", m.group(2))):
+                out.add(m.group(1))
+        return [g for g in self.direct if g not in out]
+
+    def home(self, name, version):
+        for d in self.dirs:
+            for full in [os.path.join(d, "%s-%s" % (name, version))] + sorted(glob.glob(os.path.join(glob.escape(d), "%s-%s-*" % (name, version)))):
+                if os.path.isdir(full):
+                    return full
+        return None
+
+    def gem_files(self, name):
+        if name not in self.lines:
+            out, d = [], self.homes.get(name)
+            for part in ("lib", "app"):
+                for at, dirs, files in os.walk(os.path.join(d, part)) if d else ():
+                    dirs[:] = sorted(x for x in dirs if x not in ("generators", "templates") and not os.path.islink(os.path.join(at, x)))
+                    out += [os.path.realpath(os.path.join(at, f)) for f in sorted(files) if f.endswith(".rb")]
+            self.lines[name] = out
+        return self.lines[name]
+
+    def index(self, name):
+        """which files of a gem write which class names, without reading them further"""
+        if name in self.scanned:
+            return
+        self.scanned.add(name)
+        for p in self.gem_files(name):
+            self.tick()
+            try:
+                text = read(p)
+            except OSError:
+                self.unread.add(p)
+                continue
+            for c in set(re.findall(r"(?m)^[ \t]*(?:class|module)[ \t]+(?:[A-Z]\w*::)*([A-Z]\w*)|^[ \t]*[A-Z]\w*[ \t]*=[ \t]*(?:Class|Struct|Module)\.new", text)):
+                self.where.setdefault(c, []).append(p)
+
+    def parse(self, path, text):
+        return RubyFile(path, text)
+
+    def load(self, path):
+        if path in self.modules:
+            return self.modules[path]
+        path = os.path.realpath(path)
+        new = path not in self.modules
+        f = super().load(path)
+        if new and f:
+            self.note_file(f)
+        return f
+
+    def note(self, path):
+        self.load(path)
+
+    def note_file(self, f):
+        for q, x in f.functions.items():
+            name = q.split("#")[0].split(".")[-1] if not q.endswith(".") else q
+            (self.single if x.own else self.instance).setdefault(x.owner, {}).setdefault(name, (f, q))
+        for name, parent, a, b, nest in f.classes:
+            c = self.classes.setdefault(name, {"up": [], "in": [], "ext": [], "self": False, "nest": nest})
+            if parent:
+                c["up"].append((parent, nest))
+        # include, extend and alias stand between the methods
+        spans = sorted(f.outer)
+        i = n = 0
+        while i < f.n:
+            while n < len(spans) and spans[n][1] <= i:
+                n += 1
+            if n < len(spans) and spans[n][0] <= i:
+                i = spans[n][1]
+                continue
+            s = f.v[i]
+            if f.k[i] == "id" and s in ("include", "extend", "prepend", "module_function", "alias_method", "alias") and f.v[i - 1] != ".":
+                at = self.nest(f, i)
+                c = self.classes.setdefault("::".join(at), {"up": [], "in": [], "ext": [], "self": False, "nest": at[:-1]})
+                if s == "module_function" and f.line[i + 1] != f.line[i] or s == "extend" and f.v[i + 1] == "self":
+                    c["self"] = True
+                j = i + 1 + (f.v[i + 1] == "(")
+                if s.startswith("alias"):
+                    a, b = (f.text(j) or f.v[j]), (f.text(j + 2) or f.v[j + 2]) if s == "alias_method" else (f.text(j + 1) or f.v[j + 1])
+                    self.aliases.setdefault("::".join(at), {})[a] = b
+                while f.k[j] == "con" and s in ("include", "prepend", "extend"):
+                    c["ext" if s == "extend" else "in"].append((f.v[j], at))
+                    if f.v[j + 1] != ",":
+                        break
+                    j += 2
+            i += 1
+
+    def nest(self, f, i):
+        """the class names around word i"""
+        best = None
+        for name, _, a, b, was in f.classes:
+            if a <= i < b and (best is None or a >= best[0]):
+                best = (a, was + (name[len("::".join(was)) + 2 if was else 0:],))
+        return best[1] if best else ()
+
+    def constant(self, name, nest):
+        """the full name of a class as seen from inside nest, loading the file that writes it"""
+        key = (name, nest)
+        if key not in self.kinds:
+            self.kinds[key] = None
+            tail = name.lstrip(":").split("::")
+            for p in self.where.get(tail[-1], ())[:60]:
+                self.load(p)
+            got = None
+            for n in range(len(nest) if not name.startswith("::") else 0, -1, -1):
+                full = "::".join(nest[:n] + tuple(tail))
+                if full in self.classes:
+                    got = full
+                    break
+            self.kinds[key] = got
+        return self.kinds[key]
+
+    def line_of(self, full, single=False, depth=0, seen=None):
+        """[(class, look among its instance methods)] in the order Ruby looks"""
+        seen = set() if seen is None else seen
+        if (full, single) in seen or depth > 12 or len(seen) > 200:
+            return []
+        seen.add((full, single))
+        out, c = [(full, not single)], self.classes.get(full)
+        if not c:
+            return out
+        if single:
+            if c["self"]:
+                out.append((full, True))
+            for name, nest in c["ext"][::-1]:
+                far = self.constant(name, nest)
+                if far:
+                    out += self.line_of(far, False, depth + 1, seen)
+        for name, nest in c["in"][::-1]:
+            far = self.constant(name, nest)
+            if far:
+                if single:
+                    if far + "::ClassMethods" in self.classes:
+                        out += self.line_of(far + "::ClassMethods", False, depth + 1, seen)
+                else:
+                    out += self.line_of(far, False, depth + 1, seen)
+        for name, nest in c["up"][:2]:
+            far = self.constant(name, nest)
+            if far:
+                out += self.line_of(far, single, depth + 1, seen)
+        return out
+
+    def method(self, full, name, single=False, after=False, depth=0):
+        for cls, instance in self.line_of(full, single)[1 if after else 0:]:
+            got = (self.instance if instance else self.single).get(cls, {}).get(name)
+            if got:
+                return got
+            other = self.aliases.get(cls, {}).get(name)
+            if other and other != name and depth < 4:
+                return self.method(full, other, single, False, depth + 1)
+        return None
+
+    def required(self, name, near):
+        """the file a require loads"""
+        key = name if not name.startswith(".") else (name, os.path.dirname(near))
+        if key not in self.found:
+            self.found[key] = self.seek(name, near)
+        return self.found[key]
+
+    def seek(self, name, near):
+        if name.startswith((".", "/")):
+            roots = [os.path.dirname(near)] if name.startswith(".") else [""]
+        else:
+            roots = [os.path.join(self.top, "lib"), self.top] + [os.path.join(d, "lib") for d in self.homes.values()]
+        for r in roots:
+            p = os.path.join(r, name + ("" if name.endswith(".rb") else ".rb"))
+            if os.path.isfile(p):
+                return os.path.realpath(p)
+        return None
+
+    # -------- expressions: a value is ("inst", class) or ("cls", class) or None
+
+    def value(self, f, i, ctx, local, e, depth=0):
+        if depth > 6:
+            return None
+        k, s = f.k[i], f.v[i]
+        if s == "(":
+            return self.after(f, f.close(i) + 1, self.value(f, i + 1, ctx, local, None, depth + 1), ctx, local, e, depth)
+        if k == "con":
+            full = self.constant(s, ctx[2])
+            if not full and e is not None and f.v[i + 1] in (".", "&.") and f.k[i + 2] == "id":
+                self.unknown(s, ctx)
+            return self.after(f, i + 1, ("cls", full) if full else None, ctx, local, e, depth)
+        if s == "self":
+            return self.after(f, i + 1, ("cls" if ctx[1] else "inst", ctx[0]) if ctx[0] else None, ctx, local, e, depth)
+        if k == "ivar":
+            return self.after(f, i + 1, self.ivar(ctx, s), ctx, local, e, depth)
+        if k == "str":
+            return self.after(f, i + 1, None, ctx, local, e, depth)
+        if k != "id" or s in RUBY_WORDS:
+            return None
+        if s in local and f.v[i + 1] != "(":
+            return self.after(f, i + 1, local[s], ctx, local, e, depth)
+        got = self.method(ctx[0], s, ctx[1]) if ctx[0] else None
+        got = got or self.instance.get("", {}).get(s)
+        if s == "new" and ctx[1] and ctx[0]:
+            return self.made(f, i + 1, ctx[0], ctx, local, e, depth)
+        if e is not None:
+            if got:
+                e.sure[(got[0].path, got[1])] = 1
+            else:
+                e.names.add(s)
+                self.special(f, i, s, e)
+        j = f.close(i + 1) + 1 if f.v[i + 1] == "(" and f.at[i + 1] == f.at[i] + len(s) else i + 1
+        return self.after(f, j, self.result(got) if got else None, ctx, local, e, depth)
+
+    def unknown(self, name, ctx):
+        """a class that is nowhere: in a gem that is not installed?"""
+        first = name.strip(":").split("::")[0].lower().replace("_", "")
+        for gem in self.absent:
+            if gem.replace("-", "").replace("_", "").lower().startswith(first):
+                self.missing.add(gem)
+
+    def made(self, f, i, full, ctx, local, e, depth):
+        got = self.method(full, "initialize")
+        if got and e is not None:
+            e.sure[(got[0].path, got[1])] = 1
+        return self.after(f, f.close(i) + 1 if f.v[i] == "(" else i, ("inst", full), ctx, local, e, depth)
+
+    def special(self, f, i, name, e):
+        """send, method and define by a name that is written, or by one that is not"""
+        j = i + 1 + (f.v[i + 1] == "(")
+        if name in ("send", "public_send", "__send__", "method", "instance_method", "try", "try!"):
+            text = f.text(j)
+            if text:
+                e.names.add(text)
+            elif f.line[j] == f.line[i] and name not in ("method", "try"):
+                e.dynamic += 1
+        elif name in ("eval", "instance_eval", "class_eval", "module_eval", "constantize", "safe_constantize", "const_get") and f.v[j] not in ("{", "do") \
+                and f.k[i + 1] in ("op", "id", "str", "con") and (name.endswith("ize") or f.line[i + 1] == f.line[i]):
+            e.dynamic += f.text(j) is None
+
+    def ivar(self, ctx, name):
+        """what the methods of a class put into an instance variable"""
+        full = ctx[0]
+        if not full or name.startswith("$"):
+            return None
+        if full not in self.ivars:
+            self.ivars[full] = found = {}
+            for table in (self.instance, self.single):
+                for f, q in list(table.get(full, {}).values()):
+                    x = f.functions[q]
+                    for i in range(x.a, x.b):
+                        if f.k[i] == "ivar" and f.v[i + 1] in ("=", "||="):
+                            found.setdefault(f.v[i], []).append((f, i + 2, x))
+        key = (full, name)
+        if key not in self.kinds:
+            self.kinds[key] = None
+            for f, i, x in self.ivars[full].get(name, ())[:4]:
+                got = self.value(f, i, (x.owner, x.own, x.scope), {}, None, 1)
+                if got:
+                    self.kinds[key] = got
+                    break
+            if self.kinds[key] is None and name not in self.ivars[full]:
+                for up, _ in self.line_of(full)[1:6]:
+                    if self.kinds[key] is None and up != full:
+                        self.kinds[key] = self.ivar((up, False, ()), name)
+        return self.kinds[key]
+
+    def result(self, got):
+        """what a method gives back, when its last line says so"""
+        f, q = got
+        key = ("()", f.path, q)
+        if key not in self.kinds:
+            self.kinds[key] = None
+            x = f.functions[q]
+            last = next((n for n in range(x.b - 1, x.a, -1) if f.v[n] != "end" and f.line[n] != f.line[x.b - 1]), None)
+            if last is not None and len(self.guard) < 30:
+                self.guard.add(key)
+                i = last
+                while i > x.a and f.line[i - 1] == f.line[last]:
+                    i -= 1
+                if f.line[i] > f.line[x.a]:
+                    i += f.v[i] == "return"
+                    if f.k[i] in ("id", "ivar") and f.v[i + 1] in ("=", "||="):
+                        i += 2
+                    self.kinds[key] = self.value(f, i, (x.owner, x.own, x.scope), {}, None, 2)
+                self.guard.discard(key)
+        return self.kinds[key]
+
+    def after(self, f, i, now, ctx, local, e, depth):
+        while f.v[i] in (".", "&.") or f.v[i] == "::" and f.k[i + 1] == "id":
+            name, i = f.v[i + 1], i + 2
+            if f.k[i - 1] not in ("id", "con") and name != "(":
+                if f.v[i - 1] in ("[", "+", "-", "<"):
+                    now = None
+                return None
+            if name == "(":
+                name, i = "call", i - 1
+            if now and now[0] == "cls" and name == "new":
+                return self.made(f, i, now[1], ctx, local, e, depth + 1)
+            got = self.method(now[1], name, now[0] == "cls") if now else None
+            if e is not None:
+                if got:
+                    e.sure[(got[0].path, got[1])] = 1
+                if not got or now[0] == "inst":
+                    if not got:
+                        e.names.add(name)
+                    self.special(f, i - 1, name, e)
+            keep = now if name in ("tap", "dup", "clone", "freeze", "instance", "presence") else None
+            now = self.result(got) if got else ("inst", now[1]) if name == "instance" and now and now[0] == "cls" else keep
+            if f.v[i] == "(" and f.at[i] == f.at[i - 1] + len(f.v[i - 1]):
+                i = f.close(i) + 1
+        return now if f.v[i] != "[" or f.at[i] != f.at[i - 1] + len(f.v[i - 1]) else None
+
+    # -------- what one method does
+
+    def steps(self, node):
+        e, f = Edges(), self.modules.get(node[0])
+        if f is None:
+            return e
+        if node[1] == CALLED:           # the file is in use: so may be what Ruby calls on its objects
+            e.maybe.update(((f.path, q), 1) for q in f.functions if q.split("#")[0].split(".")[-1] in RUBY_CALLED)
+            return e
+        if node[1] != MODULE:
+            x = f.functions[node[1]]
+            ctx, local, i = (x.owner, x.own, x.scope), {}, x.a
+            while i < x.b and f.v[i] != "def" and f.v[i] != "define_method":
+                i += 1
+            line = f.line[i]
+            i += 1
+            while f.v[i + 1] == ".":
+                i += 2
+            i += 1
+            end = f.close(i) if f.v[i] == "(" else i
+            while i < x.b and (i < end or end == i and f.line[i] == line):
+                if f.k[i] == "id" and f.v[i - 1] in ("(", ",", "*", "&") or f.k[i] == "id" and f.v[i + 1] in (":", "=", ","):
+                    local[f.v[i]] = None
+                i += 1
+                end = i if end < i else end
+            e.maybe[(f.path, CALLED)] = 1
+            self.scan(f, x.a + 1, x.b, ctx, local, e, node[1].split("#")[0].split(".")[-1])
+            return e
+        spans, i = sorted(f.outer), 0
+        for a, b, _ in spans + [(f.n, f.n, "")]:
+            if i < a:
+                self.loose(f, i, a, e)
+            i = max(i, b)
+        return e
+
+    def loose(self, f, a, b, e):
+        """code outside methods: it runs when the file is loaded"""
+        cuts = sorted({a, b} | {x for c in f.classes for x in c[2:4] if a < x < b})
+        for x, y in zip(cuts, cuts[1:]):
+            nest = self.nest(f, x)
+            self.scan(f, x, y, ("::".join(nest), True, nest), {}, e, None)
+            for i in range(x, y):
+                if f.k[i] == "sym":                 # before_action :name
+                    e.names.add(f.v[i][1:])
+
+    def scan(self, f, a, b, ctx, local, e, name):
+        i = a
+        while i < b:
+            s, k, before = f.v[i], f.k[i], f.v[i - 1] if i else ""
+            if k == "id" and before not in (".", "&.", "def") and not (before == "::" and f.k[i - 2] in ("id", "con", "op")):
+                if s in ("require", "require_relative", "load", "autoload") or s == "require_dependency":
+                    j = i + 1 + (f.v[i + 1] == "(")
+                    text = f.text(j + 2 if s == "autoload" else j)
+                    far = self.required(("./" if s == "require_relative" else "") + text, f.path) if text else None
+                    if far and self.load(far):
+                        (e.maybe if s == "autoload" else e.sure)[(far, MODULE)] = 1
+                    elif s != "autoload" and text is None:
+                        e.dynamic += 1
+                elif s == "super" and name and ctx[0]:
+                    got = self.method(ctx[0], name, ctx[1], True)
+                    if got:
+                        e.sure[(got[0].path, got[1])] = 1
+                    else:
+                        e.names.add(name)
+                elif f.v[i + 1] in ("=", "||=") and s not in RUBY_WORDS:
+                    local[s] = self.value(f, i + 2, ctx, local, None)
+                elif s in RUBY_WORDS and s != "self" or f.v[i + 1] == ":" and f.at[i + 1] == f.at[i] + len(s) and before in ("(", ",", "{"):
+                    pass
+                else:
+                    self.value(f, i, ctx, local, e)
+            elif k in ("con", "ivar") or s == "self":
+                if before not in (".", "&.") and not (f.v[i + 1] == "=" and k == "ivar") and before not in ("class", "module"):
+                    if s == "Bundler" and f.v[i + 2] == "require":
+                        for gem in self.bundled():
+                            for way in (gem, gem.replace("-", "/")):
+                                far = self.required(way, f.path)
+                                if far and self.load(far):
+                                    e.sure[(far, MODULE)] = 1
+                                    break
+                    self.value(f, i, ctx, local, e)
+            elif s == "|" and before in ("{", "do", "("):
+                i += 1
+                while i < b and f.v[i] != "|":
+                    if f.k[i] == "id":
+                        local[f.v[i]] = None
+                    i += 1
+            elif k == "sym" and before == "&":
+                e.names.add(s[1:])
+            elif s == ")" and f.v[i + 1] in (".", "&.") and f.m.get(i, 0) and f.k[f.m[i] - 1] not in ("id", "con"):
+                self.value(f, f.m[i], ctx, local, e)
+            i += 1
+
+    # -------- the library
+
+    def files(self, name, version):
+        if name not in self.gems:
+            return [], "Gemfile.lock does not hold it"
+        if self.gems[name] != re.sub(r"-(?:x86|x64|arm|aarch|java|universal|mingw|mswin).*", "", version):
+            return [], "version %s is locked, not this one" % self.gems[name]
+        if name not in self.homes:
+            return [], "the gem is not installed where Ruby or Bundler keep gems"
+        for gem in self.homes:
+            self.index(gem)
+        if name not in self.targets:        # every gem between the project and this one counts when names are compared
+            self.targets.add(name)
+            users, more = {name}, True
+            while more:
+                more = False
+                for n, needs in self.needs.items():
+                    if n not in users and not users.isdisjoint(needs):
+                        users.add(n)
+                        more = True
+            self.maybe_seen = None
+            self.users = getattr(self, "users", set()) | users
+            self.missing |= users & self.absent
+        return self.gem_files(name), ""
+
+    def always(self):
+        out = []
+        for gem in sorted(getattr(self, "users", ())):
+            out += [p for p in self.gem_files(gem) if self.load(p)]
+        return out
+
+    def listed(self, name, version, advisory, symbols, files):
+        return None
+
+    def gaps(self):
+        """own files that are not read"""
+        for d, dirs, files in os.walk(self.top):
+            dirs[:] = [x for x in dirs if x not in base.OWN_SKIP]
+            if any(f.endswith((".haml", ".slim")) for f in files):
+                return ["haml or slim pages are not read"]
+        return []
+
+
+def gem_dirs(folder):
+    own = glob.glob(os.path.join(glob.escape(folder), "vendor", "bundle", "ruby", "*")) + [os.path.join(folder, "vendor")]
+    try:
+        m = re.search(r'(?m)^BUNDLE_PATH:\s*"?([^"\n]+)', read(os.path.join(folder, ".bundle", "config")))
+        own += glob.glob(os.path.join(glob.escape(os.path.join(folder, m.group(1))), "ruby", "*")) if m else []
+    except OSError:
+        pass
+    own += [p for name in ("GEM_HOME", "GEM_PATH") for p in os.environ.get(name, "").split(os.pathsep) if p]
+    own += homes(".gem/ruby/*", ".local/share/gem/ruby/*", ".rbenv/versions/*/lib/ruby/gems/*", ".rvm/gems/*", ".asdf/installs/ruby/*/lib/ruby/gems/*")
+    for p in ("/var/lib/gems/*", "/usr/local/bundle", "/usr/local/bundle/ruby/*", "/usr/local/lib/ruby/gems/*", "/usr/lib/ruby/gems/*", "/usr/share/rubygems-integration/*",
+              "/usr/share/gems", "/opt/rubies/*/lib/ruby/gems/*", "/usr/local/rbenv/versions/*/lib/ruby/gems/*"):
+        own += sorted(glob.glob(p))
+    return [d for p in own for d in (os.path.join(p, "gems"), os.path.join(p, "bundler", "gems")) if os.path.isdir(d)]
