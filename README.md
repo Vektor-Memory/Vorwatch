@@ -72,6 +72,7 @@ Opt-in commands, run when you ask:
 | `vorwatch gobin` | module versions inside Go programs, checked against OSV.dev | |
 | `vorwatch userflow` | your own data-flow sources, sinks and sanitisers (Python, JavaScript/TypeScript, Go, Ruby, PHP) | not part of `ci` or `app` |
 | `vorwatch ticket-close` | closes library tickets whose finding is gone | run on live GitHub Issues, and on Jira Cloud with made-up scan data |
+| `vorwatch send defectdojo` or `issues` | findings from a SARIF file to your DefectDojo, or as GitHub issues | off by default; tested against local stand-ins only |
 
 ## Languages
 
@@ -161,6 +162,7 @@ It finds common signs and known problems. It will miss things. It is not a penet
 
 - the 106 extra cloud posture checks
 - registry sign-in
+- `vorwatch send` (DefectDojo upload, and GitHub issues from findings)
 
 **Not tried live, or only partly:**
 

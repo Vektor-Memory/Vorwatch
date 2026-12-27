@@ -50,6 +50,8 @@ Several of these do nothing until you give a key or address.
 | `pagerduty` | events.pagerduty.com | Redacted urgent alert text and the name you chose |
 | `signed-webhook`, `google-chat` | your own address | Redacted alert text and the name you chose |
 | `jira`, `github-issues` | your Jira site; api.github.com | Redacted alert text as tickets, and your token |
+| `defectdojo` | your own DefectDojo server | Redacted findings and file paths as SARIF, and your token, only with `vorwatch send defectdojo` |
+| `finding-issues` | api.github.com | Redacted findings and file paths as issues, and your token, only with `vorwatch send issues` |
 | `key-check` | the provider that issued each key | A key found in your files, to its own provider only (see below) |
 | `engine-modules` | the module sources named in your Terraform files | Requests for the remote modules, made by your own Trivy |
 | `rpm-advisories` | dl.fedoraproject.org or cdn.amazonlinux.com | Nothing about your packages, an advisory list is downloaded when you scan such an image |
@@ -98,6 +100,16 @@ Set up in `vorwatch.conf`, then `vorwatch cloud on signed-webhook|google-chat|ji
 - **Signed webhook:** check `X-Vorwatch-Signature` (`sha256=` HMAC of `X-Vorwatch-Timestamp`, a dot, and the body) and refuse old timestamps.
 - **Tickets:** urgent alerts (all with `VORWATCH_NOTIFY_LEVEL=all`), one per alert, at most 5 new ones a run. Filed ones are kept in `tickets.json` and searched for by label first. A closed ticket is not reopened or raised again.
 - **GitHub Issues:** a public repository is refused. GitHub was run live on a test repository, Jira Cloud live with made-up scan data; Jira Data Center was not tried.
+
+## Findings to DefectDojo or GitHub Issues (off by default)
+
+`vorwatch send` reads a SARIF file made by Vorwatch. Look first with `--dry-run`: it makes no call and needs no token. **Both were tested against local stand-in servers only, never a real DefectDojo or GitHub.**
+
+- Only rule, severity, text, file path and line are sent. Secrets are masked by pattern, and patterns can miss some. In issues, a finding about a secret has its text left out entirely.
+- File paths are sent. A path inside a project is not shortened; a full path is.
+- Tokens come from the settings only, are never printed, and redirects are not followed. The address must be https, except on this machine.
+- **Issues:** a public repository is refused unless `--allow-public OWNER/NAME` names it. Earlier issues, open or closed, are found by the label `vorwatch-finding` and a hidden mark in the text, so nothing is filed twice; a file that is renamed counts as new. Issues are not closed. Ignored and extra-tier findings are never filed.
+- `github-issues` is a separate switch, for alerts and library tickets.
 
 ## Live key check (off by default)
 
