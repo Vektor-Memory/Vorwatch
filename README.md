@@ -97,8 +97,11 @@ Besides the local log, alerts can go to:
 
 - email (through Resend) and webhooks, including a signed webhook
 - Slack, Telegram, Discord, Microsoft Teams, Google Chat, ntfy, PagerDuty
+- Gotify, Mattermost, Matrix, Zulip (tested against local stand-in servers only)
 - Jira and GitHub Issues tickets
 - remote syslog
+
+Healthchecks or Uptime Kuma can get a ping when each check ends, and warn you when the pings stop (also tested against stand-ins only).
 
 Each needs your own key or address in `/etc/vorwatch/vorwatch.conf`, and every chat and ticket channel must also be switched on, for example `sudo vorwatch cloud on slack` (names: `vorwatch cloud list`). `vorwatch schedule` sends the full report daily, weekly, monthly, quarterly or on a cron line. `sudo vorwatch notify --test` sends a test message to every chat and ticket channel that is set up (not email).
 
@@ -162,7 +165,7 @@ It finds common signs and known problems. It will miss things. It is not a penet
 **Not tried live, or only partly:**
 
 - tickets: created and closed on live GitHub Issues (test repository) and Jira Cloud (made-up scan data). Jira Data Center not tried
-- Slack: one real test message only; alerts raised by `vorwatch check` itself were not sent there. Telegram and the other chat services not tried
+- Slack: one real test message only; alerts raised by `vorwatch check` itself were not sent there. Telegram and the other chat services not tried. Gotify, Mattermost, Matrix, Zulip, Healthchecks and Uptime Kuma: local stand-in servers only
 - AWS has connected, but several services were refused and are untested. Azure ran on an empty subscription only. The Google Cloud API connects, results unchecked. Hetzner and DigitalOcean not tried
 - Kubernetes: a local test cluster only
 - certificate, DNS and model endpoint checks

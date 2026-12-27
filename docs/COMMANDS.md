@@ -150,7 +150,7 @@ vorwatch verify watch LIST.json
 | `vorwatch ci --install-hook [FOLDER]` | Git pre-commit hook that stops added secrets |
 | `vorwatch notify --test` | Test every chat and ticket channel that is set up (Slack, Telegram, the second webhook and the ones below) |
 | `vorwatch-notify-more --test` | Test the signed webhook and Google Chat; check Jira and GitHub without creating a ticket |
-| `vorwatch-notify-chat --test` | Test Discord, Teams, ntfy and PagerDuty |
+| `vorwatch-notify-chat --test` | Test Discord, Teams, ntfy, PagerDuty, Gotify, Mattermost, Matrix and Zulip, and send a success ping to Healthchecks and Uptime Kuma |
 
 ## Outside calls
 

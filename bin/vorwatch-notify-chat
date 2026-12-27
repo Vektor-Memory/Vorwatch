@@ -1,18 +1,28 @@
 #!/usr/bin/env python3
-"""vorwatch-notify-chat: alerts (standard input, one per line) to Discord, Microsoft Teams, ntfy and PagerDuty.
+"""vorwatch-notify-chat: alerts (standard input, one per line) to Discord, Microsoft Teams, ntfy, PagerDuty,
+Gotify, Mattermost, Matrix and Zulip; and a "check finished" ping to Healthchecks and Uptime Kuma.
 
   vorwatch-notify-chat [--test]
-  vorwatch-notify-chat on|off discord|teams|ntfy|pagerduty
+  vorwatch-notify-chat --ping ok|fail      sent by 'vorwatch check' when it ends; reads and sends no alert text
+  vorwatch-notify-chat on|off discord|teams|ntfy|pagerduty|gotify|mattermost|matrix|zulip|healthchecks|uptime-kuma
 
 Each channel is off until turned on and set up with your own address or key:
   VORWATCH_DISCORD_WEBHOOK_URL
   VORWATCH_TEAMS_WEBHOOK_URL        a Teams "Workflows" webhook address
   VORWATCH_NTFY_URL                 https://server/topic ; optional VORWATCH_NTFY_TOKEN
   VORWATCH_PAGERDUTY_ROUTING_KEY    Events API v2 integration key (urgent alerts only)
+  VORWATCH_GOTIFY_URL               https://server ; VORWATCH_GOTIFY_TOKEN, an application token
+  VORWATCH_MATTERMOST_WEBHOOK_URL   an incoming webhook address
+  VORWATCH_MATRIX_URL               https://homeserver ; VORWATCH_MATRIX_TOKEN and VORWATCH_MATRIX_ROOM (!id, not an alias)
+  VORWATCH_ZULIP_URL                https://org.zulipchat.com ; VORWATCH_ZULIP_EMAIL, VORWATCH_ZULIP_API_KEY (a bot's),
+                                    VORWATCH_ZULIP_CHANNEL ; optional VORWATCH_ZULIP_TOPIC (default "Vorwatch")
+  VORWATCH_HEALTHCHECKS_URL         the check's ping address
+  VORWATCH_UPTIME_KUMA_URL          the push monitor's address, without the part from the "?"
 VORWATCH_NOTIFY_LEVEL: urgent (default) or all. VORWATCH_NOTIFY_NAME: what to call this server (default "server").
 Addresses, paths, e-mail and IP addresses and secrets are redacted from alert text before it leaves.
 Every call is written to the outbound ledger first. Offline mode blocks all of them.
 """
+import base64
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -21,6 +31,7 @@ import re
 import sys
 import urllib.error
 import urllib.parse
+import uuid
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -42,6 +53,12 @@ NEW = {
     "teams": "your Microsoft Teams workflow webhook",
     "ntfy": "your ntfy server",
     "pagerduty": "events.pagerduty.com",
+    "gotify": "your Gotify server",
+    "mattermost": "your Mattermost webhook",
+    "matrix": "your Matrix homeserver",
+    "zulip": "your Zulip server",
+    "healthchecks": "hc-ping.com or your Healthchecks server",
+    "uptime-kuma": "your Uptime Kuma server",
 }
 # (on by default, new, to whom, what is sent, when, script settings): added here until vorwatch-cloud lists them itself
 for _name, _to in NEW.items():
@@ -125,7 +142,124 @@ def pagerduty(name, alerts):
     return out
 
 
-CHANNELS = (("discord", discord), ("teams", teams), ("ntfy", ntfy), ("pagerduty", pagerduty))
+def server(variable, what):
+    """a server's base address; the token goes in a header, so an address that carries one is refused"""
+    u = urllib.parse.urlsplit(env(variable))
+    if not u.hostname or u.query or u.fragment or u.username is not None:
+        raise vwc.Setup("the %s address needs to be https://server, with no sign-in, ? or # part" % what)
+    return urllib.parse.urlunsplit((u.scheme, u.netloc, u.path.rstrip("/"), "", ""))
+
+
+def some_set(what, *names):
+    """False when nothing is set up; a half set-up channel is a mistake worth telling"""
+    have = [bool(env(n)) for n in names]
+    if any(have) and not all(have):
+        raise vwc.Setup("%s needs all of: %s" % (what, ", ".join(names)))
+    return all(have)
+
+
+def gotify(name, alerts):
+    if not some_set("Gotify", "VORWATCH_GOTIFY_URL", "VORWATCH_GOTIFY_TOKEN"):
+        return None
+    body = {"title": "Vorwatch on " + name, "message": "\n".join(alerts)[:3500],
+            "priority": 8 if any(a.startswith(MARK) for a in alerts) else 4}
+    return [(server("VORWATCH_GOTIFY_URL", "Gotify") + "/message", body, {"X-Gotify-Key": env("VORWATCH_GOTIFY_TOKEN")})]
+
+
+def quiet(text):
+    """alert text holds words chosen by attackers: no @all or @**name** mention, no <!channel> or <address|text>"""
+    return re.sub(r"@(?=[\w*])", "@ ", text).replace("<", "(").replace(">", ")")
+
+
+def mattermost(name, alerts):
+    url = env("VORWATCH_MATTERMOST_WEBHOOK_URL")
+    if not url:
+        return None
+    return [(url, {"text": quiet("Vorwatch on %s\n%s" % (name, "\n".join(alerts)))[:3500]}, {})]
+
+
+def matrix(name, alerts):
+    if not some_set("Matrix", "VORWATCH_MATRIX_URL", "VORWATCH_MATRIX_TOKEN", "VORWATCH_MATRIX_ROOM"):
+        return None
+    room = env("VORWATCH_MATRIX_ROOM")
+    if not re.match(r"^![^\s/?#]{1,254}$", room):
+        raise vwc.Setup("the Matrix room needs to be its internal ID, which starts with !")
+    # one transaction id for all tries of this message, so a retry does not post it twice
+    url = "%s/_matrix/client/v3/rooms/%s/send/m.room.message/%s" % (
+        server("VORWATCH_MATRIX_URL", "Matrix"), urllib.parse.quote(room, safe=""), uuid.uuid4().hex)
+    text = quiet("Vorwatch on %s\n%s" % (name, "\n".join(alerts)))[:3500]
+    return [(url, {"msgtype": "m.text", "body": text, "m.mentions": {}},
+             {"Authorization": "Bearer " + env("VORWATCH_MATRIX_TOKEN")}, "PUT")]
+
+
+def zulip(name, alerts):
+    if not some_set("Zulip", "VORWATCH_ZULIP_URL", "VORWATCH_ZULIP_EMAIL", "VORWATCH_ZULIP_API_KEY", "VORWATCH_ZULIP_CHANNEL"):
+        return None
+    sign_in = "%s:%s" % (env("VORWATCH_ZULIP_EMAIL"), env("VORWATCH_ZULIP_API_KEY"))
+    form = {"type": "stream", "to": env("VORWATCH_ZULIP_CHANNEL"), "topic": (env("VORWATCH_ZULIP_TOPIC") or "Vorwatch")[:60],
+            "content": quiet("Vorwatch on %s\n%s" % (name, "\n".join(alerts)))[:3500]}
+    return [(server("VORWATCH_ZULIP_URL", "Zulip") + "/api/v1/messages", urllib.parse.urlencode(form).encode(),
+             {"Authorization": "Basic " + base64.b64encode(sign_in.encode()).decode(),
+              "Content-Type": "application/x-www-form-urlencoded"})]
+
+
+CHANNELS = (("discord", discord), ("teams", teams), ("ntfy", ntfy), ("pagerduty", pagerduty), ("gotify", gotify),
+            ("mattermost", mattermost), ("matrix", matrix), ("zulip", zulip))
+
+
+def ping_healthchecks(good):
+    url = env("VORWATCH_HEALTHCHECKS_URL")
+    if not url:
+        return None
+    u = urllib.parse.urlsplit(url)
+    if u.query or u.fragment:
+        raise vwc.Setup("the Healthchecks address needs to be the plain ping address, with no ? or # part")
+    return urllib.parse.urlunsplit((u.scheme, u.netloc, u.path.rstrip("/") + ("" if good else "/fail"), "", ""))
+
+
+def ping_uptime_kuma(good):
+    url = env("VORWATCH_UPTIME_KUMA_URL")
+    if not url:
+        return None
+    u = urllib.parse.urlsplit(url)
+    if not re.search(r"/api/push/\w+$", u.path):
+        raise vwc.Setup("the Uptime Kuma address needs to be the push monitor's: https://server/api/push/...")
+    query = "status=up&msg=OK" if good else "status=down&msg=check+not+finished"
+    return urllib.parse.urlunsplit((u.scheme, u.netloc, u.path, query, ""))
+
+
+# both can answer 200 without counting the ping (a removed check, or the dashboard page for a wrong address)
+PINGS = (("healthchecks", ping_healthchecks, lambda a: a.strip() in (b"OK", b"Created")),
+         ("uptime-kuma", ping_uptime_kuma, lambda a: re.search(rb'"ok"\s*:\s*true', a)))
+
+
+def ping(good, tell):
+    """tell a monitor that the check ended; it raises the alarm itself when no ping comes"""
+    failed = 0
+    for service, build, counted in PINGS:
+        ok, why = vwc.allowed(service)
+        if not ok:
+            vwc.note(service, None)
+            if tell:
+                print("%s: %s" % (service, why))
+            continue
+        try:
+            url = build(good)
+            if url is None:
+                vwc.note(service, None)
+                if tell:
+                    print("%s: not set up" % service)
+                continue
+            if not counted(vwc.deliver(service, url, "a ping: check %s" % ("finished" if good else "not finished"), raw=True)):
+                raise vwc.Setup("the monitor answered but did not count the ping")
+            vwc.note(service, None)
+            print("%s: sent" % service)
+        except Exception as e:   # one monitor failing must not stop the other
+            why = vwc.failure(e)
+            vwc.note(service, why)
+            sys.stderr.write("vorwatch-notify-chat: %s failed (%s); check its settings\n" % (service, why))
+            failed = 1
+    return failed
 
 
 def main(argv):
@@ -133,6 +267,8 @@ def main(argv):
         vwc.set_value(vwc.switch_key(argv[1]), argv[0])
         print("%s is now %s" % (argv[1], argv[0]))
         return 0
+    if argv in (["--ping", "ok"], ["--ping", "fail"]):
+        return ping(argv[1] == "ok", False)
     if argv not in ([], ["--test"]):
         sys.stderr.write(__doc__)
         return 2
@@ -161,8 +297,9 @@ def main(argv):
                 if argv:
                     print("%s: not set up" % service)
                 continue
-            for url, body, extra in requests:
-                vwc.deliver(service, url, "%d redacted alert(s)" % len(alerts), dict(JSON, **extra), body, raw=True)
+            for url, body, extra, *method in requests:
+                vwc.deliver(service, url, "%d redacted alert(s)" % len(alerts), dict(JSON, **extra), body, raw=True,
+                            method=method[0] if method else None)
             if requests:
                 vwc.note(service, None)
                 print("%s: sent" % service)
@@ -172,7 +309,7 @@ def main(argv):
             vwc.note(service, why)
             sys.stderr.write("vorwatch-notify-chat: %s failed (%s); check its settings\n" % (service, why))
             failed = 1
-    return failed
+    return (ping(True, True) or failed) if argv else failed
 
 
 if __name__ == "__main__":

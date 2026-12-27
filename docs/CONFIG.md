@@ -106,13 +106,23 @@ Service switches are in `/etc/vorwatch/cloud.conf`; see [CLOUD-AND-PRIVACY.md](C
 
 ## Chat and paging channels
 
-All off until turned on with `vorwatch cloud on discord|teams|ntfy|pagerduty`. Alert text is redacted first.
+All off until turned on with `vorwatch cloud on discord|teams|ntfy|pagerduty|gotify|mattermost|matrix|zulip|healthchecks|uptime-kuma`. Alert text is redacted first.
+
+Gotify, Mattermost, Matrix, Zulip, Healthchecks and Uptime Kuma: tested against local stand-in servers only, not against the real services.
 
 | Setting | Use |
 |---|---|
 | `VORWATCH_DISCORD_WEBHOOK_URL`, `VORWATCH_TEAMS_WEBHOOK_URL`, `VORWATCH_NTFY_URL`, `VORWATCH_NTFY_TOKEN`, `VORWATCH_PAGERDUTY_ROUTING_KEY` | your own address or key |
 | `VORWATCH_NOTIFY_LEVEL` | `urgent` (default) or `all` |
+| `VORWATCH_GOTIFY_URL`, `VORWATCH_GOTIFY_TOKEN` | your server and an application token |
+| `VORWATCH_MATTERMOST_WEBHOOK_URL` | an incoming webhook |
+| `VORWATCH_MATRIX_URL`, `VORWATCH_MATRIX_TOKEN`, `VORWATCH_MATRIX_ROOM` | your homeserver, an access token, and the room ID (starts with `!`; put it in single quotes). Messages are not end-to-end encrypted, so use a room without encryption |
+| `VORWATCH_ZULIP_URL`, `VORWATCH_ZULIP_EMAIL`, `VORWATCH_ZULIP_API_KEY`, `VORWATCH_ZULIP_CHANNEL`, `VORWATCH_ZULIP_TOPIC` | your server, a bot's address and key, the channel, and the topic (default `Vorwatch`) |
+| `VORWATCH_HEALTHCHECKS_URL` | the check's ping address |
+| `VORWATCH_UPTIME_KUMA_URL` | the push monitor's address, without the part from the `?` |
 | `VORWATCH_NOTIFY_NAME` | what to call this server |
+
+The Healthchecks and Uptime Kuma pings are sent when `vorwatch check` ends and hold no alert text. If the data folder could not be written, a failure is sent instead. No ping comes when the check does not run, and your monitor raises that alarm. Set its expected interval to match your cron schedule.
 
 Monitoring: `vorwatch-check --dir DATA` (Nagios, Zabbix) and `vorwatch-exporter --dir DATA` (Prometheus textfile).
 

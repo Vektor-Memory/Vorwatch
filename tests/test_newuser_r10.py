@@ -81,7 +81,8 @@ class NewUser(unittest.TestCase):
         r = subprocess.run(["bash", os.path.join(BIN, "vorwatch"), "notify", "--test"], capture_output=True, text=True,
                            timeout=120, env=self.env)
         out = r.stdout + r.stderr
-        for name in ("slack", "telegram", "discord", "teams", "ntfy", "pagerduty", "google-chat", "jira"):
+        for name in ("slack", "telegram", "discord", "teams", "ntfy", "pagerduty", "google-chat", "jira", "gotify",
+                     "mattermost", "matrix", "zulip", "healthchecks", "uptime-kuma"):
             self.assertIn(name + ":", out)
 
     def test_empty_baseline_shows_no_blank_change(self):

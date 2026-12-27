@@ -45,6 +45,8 @@ Several of these do nothing until you give a key or address.
 | `registry-pull` | the registry you name, and hosts it signs you in or serves files from | Image name, and your registry sign-in if you set one |
 | `signature-verify` | the image registry and Sigstore, through your cosign | Image name or signature data |
 | `discord`, `teams`, `ntfy` | your own webhook or server | Redacted alert text and the name you chose |
+| `gotify`, `mattermost`, `matrix`, `zulip` | your own server or webhook | Redacted alert text and the name you chose, with your token |
+| `healthchecks`, `uptime-kuma` | hc-ping.com or your own server | That a check finished, or could not save its results; no alert text |
 | `pagerduty` | events.pagerduty.com | Redacted urgent alert text and the name you chose |
 | `signed-webhook`, `google-chat` | your own address | Redacted alert text and the name you chose |
 | `jira`, `github-issues` | your Jira site; api.github.com | Redacted alert text as tickets, and your token |
