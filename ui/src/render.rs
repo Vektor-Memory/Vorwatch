@@ -149,7 +149,9 @@ pub(crate) fn shell(c: &Ctx, active: &str, title: &str, sub: &str, body: &str, e
 }
 
 pub(crate) fn notices(s: &Snapshot, o: &mut String, open: bool) {
-    if s.sources.is_empty() {
+    if s.sources.is_empty() && !s.not_checked.is_empty() {
+        o.push_str("<section class=\"notice\"><h2>No data loaded</h2><p>There are Vorwatch results in the data folder, but none could be loaded. This does not mean the server is clean.</p></section>");
+    } else if s.sources.is_empty() {
         o.push_str("<section class=\"notice\"><h2>No data yet</h2><p>No Vorwatch results were found in the data folder. This does not mean the server is clean. Run <code>vorwatch check</code>, or point the dashboard at the right folder with <code>--data</code>.</p></section>");
     }
     if s.extra_tier > 0 {
@@ -288,8 +290,10 @@ fn severity_bar(counts: [usize; 5]) -> String {
 pub fn overview(c: &Ctx) -> String {
     let s = c.s;
     let have = !s.sources.is_empty();
-    let scanned = s.sources.iter().any(|x| x.starts_with("app-scan") || x.starts_with("app-findings"));
+    // only the JSON holds reachability, dates and fixed findings; the text results do not
     let dated = s.sources.contains(&"app-scan.json");
+    // application results exist but are not loaded: a total of nothing would be made up
+    let lost = !dated && !s.sources.contains(&"app-findings.txt") && s.not_checked.iter().any(|m| m.starts_with("app-scan.json ") || m.starts_with("app-findings.txt "));
     let num = |known: bool, n: usize| if known { n.to_string() } else { "\u{2013}".into() };
     let mut o = String::new();
     notices(s, &mut o, true);
@@ -303,9 +307,9 @@ pub fn overview(c: &Ctx) -> String {
 <a class=\"card stat\" href=\"/findings#exposure=dormant\"><h2>Dormant</h2><span class=\"num\">{}</span><p class=\"sub\">Nothing runs or serves them. Still open.{}</p></a>\
 <a class=\"card stat\" href=\"/findings\"><h2>New in 7 days</h2><span class=\"num\">{}</span><p class=\"sub\">Application findings. Other kinds carry no date.</p></a>\
 <a class=\"card stat\" href=\"/findings#fixed\"><h2>Fixed and verified</h2><span class=\"num\">{}</span><p class=\"sub\">Application findings, last 30 days.</p></a></div>",
-        num(have, total),
+        num(have && !(lost && total == 0), total),
         if have { severity_bar(count_sev(s.findings.iter())) } else { String::new() },
-        num(scanned, dormant),
+        num(dated, dormant),
         if blocked > 0 { format!(" {blocked} more blocked by the web server.") } else { String::new() },
         num(dated, fresh),
         num(dated, s.fixed.len()),
@@ -581,7 +585,11 @@ pub fn checked(s: &Snapshot, key: &str) -> (Checked, Vec<String>) {
         }
         _ => {
             if !has("app-scan.json") && !has("app-findings.txt") {
-                return (Checked::No, vec!["No application scan results were found.".into()]);
+                let mut why = starting(&["app-scan.json", "app-findings.txt"]);
+                if why.is_empty() {
+                    why.push("No application scan results were found.".into());
+                }
+                return (Checked::No, why);
             }
             let own: &[&str] = match key {
                 "code" => &["code", "env", "external"],
@@ -879,6 +887,59 @@ mod tests {
     fn pages(s: &Snapshot) -> Vec<String> {
         let c = Ctx { s, now: 1_798_016_400, demo: true, host: "h<i>", channels: &[], user: None };
         vec![overview(&c), findings(&c, "/findings"), coverage(&c), history(&c), alerts(&c), reports(&c)]
+    }
+
+    /// an application scan of one dormant finding, padded to about `pad` bytes
+    fn scan_file(pad: usize) -> String {
+        format!("{{\"time\":1798016000,\"findings\":[{{\"check\":\"code\",\"sev\":\"HIGH\",\"where\":\"/srv/a\",\"what\":\"x\",\"exposure\":\"dormant\",\"why\":\"{}\"}}],\"fixed\":[]}}", "y".repeat(pad))
+    }
+
+    #[test]
+    fn a_scan_file_that_is_too_large_is_said_to_be_not_loaded() {
+        let dir = std::env::temp_dir().join(format!("vw-ui-large-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("alerts.log"), "[2026-12-23 10:00:00 UTC] ALERT: test\n").unwrap();
+        let show = || {
+            let s = crate::data::load_cached(&dir);
+            let c = Ctx { s: &s, now: 1_798_016_400, demo: false, host: "h", channels: &[], user: None };
+            let o = overview(&c);
+            // the numbers of the four cards: open, dormant, new, fixed
+            let n: Vec<String> = o.split("<span class=\"num\">").skip(1).take(4).map(|x| x.split('<').next().unwrap().to_string()).collect();
+            (n.join(" "), o, coverage(&c))
+        };
+        // the same file at a normal size loads, and real zeros stay zeros
+        std::fs::write(dir.join("app-scan.json"), scan_file(10)).unwrap();
+        let (n, o, _) = show();
+        assert_eq!(n, "1 1 0 0");
+        assert!(!o.contains("not loaded"));
+
+        // over the limit: no number is made up, and the page says why (this also needs the kept data to be dropped)
+        std::fs::write(dir.join("app-scan.json"), scan_file(4 * 1024 * 1024)).unwrap();
+        let (n, o, cov) = show();
+        assert_eq!(n, "\u{2013} \u{2013} \u{2013} \u{2013}");
+        assert!(o.contains("app-scan.json is over 4 MB") && o.contains("not loaded"), "{o}");
+        assert!(!o.contains("damaged") && !o.contains("shown instead"));
+        assert!(cov.contains("app-scan.json is over 4 MB") && !cov.contains("No application scan results were found"));
+
+        // text results stand in, but hold no reachability or dates
+        std::fs::write(dir.join("app-findings.txt"), "HIGH APP-WATCH: files - /srv/a.sql: dump\n").unwrap();
+        let (n, o, _) = show();
+        assert_eq!(n, "1 \u{2013} \u{2013} \u{2013}");
+        assert!(o.contains("shown instead"));
+
+        // damaged and small: the same rules, other words
+        std::fs::remove_file(dir.join("app-findings.txt")).unwrap();
+        std::fs::write(dir.join("app-scan.json"), "{\"findings\":[").unwrap();
+        let (n, o, _) = show();
+        assert_eq!(n, "\u{2013} \u{2013} \u{2013} \u{2013}");
+        assert!(o.contains("app-scan.json is damaged") && !o.contains("shown instead"));
+
+        // the only file there is, and too large: not "no results were found"
+        std::fs::remove_file(dir.join("alerts.log")).unwrap();
+        std::fs::write(dir.join("app-scan.json"), scan_file(4 * 1024 * 1024)).unwrap();
+        assert!(!show().1.contains("No Vorwatch results were found"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

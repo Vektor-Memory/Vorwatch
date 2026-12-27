@@ -11,6 +11,8 @@ All notable changes to Vörwatch are documented here.
 - Current GitLab token formats (longer, with dots, and the deploy, runner and other prefixes) are found, masked, and read whole by the live key check.
 - Fixed, stalls: thousands of comparison signs in JavaScript, long chains of assignments in eight languages, and thousands of findings in one file no longer take minutes.
 - Fixed: a DigitalOcean account without databases no longer gives an error in the posture check.
+- Dashboard: pages reuse the results until a file changes, so they open faster.
+- Fixed, dashboard: a scan file over 4 MB was called damaged and its numbers were shown as 0. It is now named as too large and not loaded, with a dash instead of a number.
 - Alerts for new root sign-ins by SSH key, su or console (urgent) and first sudo use per account; repeats in a daily summary.
 - Mark lines in rule tests (`expect`, `clean`, `known-miss`); new `vorwatch userflow test`.
 - `vorwatch:ignore` comment with a reason for code findings; counted and listed, never for secrets.

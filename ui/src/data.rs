@@ -5,6 +5,7 @@ use serde::Deserialize;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 /// largest part of any one file that is read (the end of it)
 const MAX_FILE: u64 = 4 * 1024 * 1024;
@@ -271,6 +272,10 @@ pub fn clean(s: &str) -> String {
     if s.contains("PRIVATE KEY-----") {
         return "[redacted private key]".into();
     }
+    // most values hold nothing any rule below can match: no ':' or '=', no long word, no option or bearer word
+    if !s.contains([':', '=']) && s.split(' ').all(|w| w.len() < 16 && !w.starts_with("--")) && !s.as_bytes().windows(6).any(|w| w.eq_ignore_ascii_case(b"bearer")) {
+        return s;
+    }
     let mut out = Vec::new();
     let mut hide_next = false;
     for w in s.split(' ') {
@@ -288,8 +293,16 @@ pub fn clean(s: &str) -> String {
     out.join(" ")
 }
 
+fn limit(path: &Path) -> u64 {
+    if path.ends_with("cve-history.json") {
+        8 * MAX_FILE
+    } else {
+        MAX_FILE
+    }
+}
+
 fn read_tail(path: &Path) -> Option<String> {
-    let limit = if path.ends_with("cve-history.json") { 8 * MAX_FILE } else { MAX_FILE };
+    let limit = limit(path);
     // a link is not followed: whoever owns the data folder must not choose what else is shown
     let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.is_file() {
@@ -305,14 +318,67 @@ fn read_tail(path: &Path) -> Option<String> {
 }
 
 pub fn load(dir: &Path) -> Snapshot {
+    read_dir_with(dir, |_| ())
+}
+
+/// what tells one version of a file from another; anything that cannot be looked at is its own value
+type Stamp = Option<(u64, Option<std::time::SystemTime>, bool, (i64, i64, u64))>;
+
+fn stamp(path: &Path) -> Stamp {
+    let m = std::fs::symlink_metadata(path).ok()?;
+    // change time and inode also catch a permission change or a replaced file of the same size and time
+    #[cfg(unix)]
+    let more = {
+        use std::os::unix::fs::MetadataExt;
+        (m.ctime(), m.ctime_nsec(), m.ino())
+    };
+    #[cfg(not(unix))]
+    let more = (0, 0, 0);
+    Some((m.len(), m.modified().ok(), m.is_file(), more))
+}
+
+struct Kept {
+    dir: std::path::PathBuf,
+    /// set-aside decisions expire by date
+    day: i64,
+    files: Vec<(std::path::PathBuf, Stamp)>,
+    snapshot: Arc<Snapshot>,
+}
+
+/// `load`, reused while every file it looked at is as it was
+pub fn load_cached(dir: &Path) -> Arc<Snapshot> {
+    static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
+    // held while loading, so requests arriving together parse the files once
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let day = crate::server::now().div_euclid(86400);
+    if let Some(k) = kept.as_ref() {
+        if k.dir == dir && k.day == day && k.files.iter().all(|(p, s)| stamp(p) == *s) {
+            return k.snapshot.clone();
+        }
+    }
+    let decisions = crate::triage::path(dir);
+    let mut files = vec![(decisions.clone(), stamp(&decisions))];
+    // each stamp is taken before its file is read, so a write during the load is seen next time
+    let snapshot = Arc::new(read_dir_with(dir, |p| files.push((p.to_path_buf(), stamp(p)))));
+    *kept = Some(Kept { dir: dir.to_path_buf(), day, files, snapshot: snapshot.clone() });
+    snapshot
+}
+
+fn read_dir_with(dir: &Path, mut seen: impl FnMut(&Path)) -> Snapshot {
+    let seen = std::cell::RefCell::new(&mut seen);
     let mut s = from_reader(|name| {
         let p = dir.join(name);
+        (seen.borrow_mut())(&p);
+        // the end of a log is still a log; the end of a JSON file is nothing
+        if name.ends_with(".json") && std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file() && m.len() > limit(&p)) {
+            return Err(format!("is over {} MB, too large for the dashboard, so it is not loaded", limit(&p) >> 20));
+        }
         match read_tail(&p) {
             Some(t) => Ok(Some(t)),
             // "not there" is fine; anything else (usually permissions) must be shown
             None => match std::fs::symlink_metadata(&p) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                _ => Err(()),
+                _ => Err("could not be read (check file permissions)".into()),
             },
         }
     });
@@ -347,7 +413,7 @@ pub fn demo() -> Snapshot {
     })
 }
 
-fn from_reader(read: impl Fn(&str) -> Result<Option<String>, ()>) -> Snapshot {
+fn from_reader(read: impl Fn(&str) -> Result<Option<String>, String>) -> Snapshot {
     let mut s = Snapshot::default();
     let mut unreadable = Vec::new();
     let mut get = |name: &'static str, sources: &mut Vec<&'static str>| match read(name) {
@@ -356,22 +422,26 @@ fn from_reader(read: impl Fn(&str) -> Result<Option<String>, ()>) -> Snapshot {
             Some(t)
         }
         Ok(None) => None,
-        Err(()) => {
-            unreadable.push(format!("{name} could not be read (check file permissions)"));
+        Err(why) => {
+            unreadable.push(format!("{name} {why}"));
             None
         }
     };
 
+    let mut text_only = false;
     let json = get("app-scan.json", &mut s.sources);
     match json.as_deref().map(serde_json::from_str::<Scan>) {
         Some(Ok(scan)) => app_from_json(&mut s, scan),
         other => {
             if other.is_some() {
-                s.not_checked.push("app-scan.json is damaged; showing the text results instead".into());
+                // a source is a file whose results are shown
+                s.sources.retain(|x| *x != "app-scan.json");
+                s.not_checked.push("app-scan.json is damaged, so it is not loaded".into());
             }
             // written by Vorwatch without the JSON export: four lines per finding
             if let Some(t) = get("app-findings.txt", &mut s.sources) {
                 app_from_text(&mut s, &t);
+                text_only = true;
             }
         }
     }
@@ -445,6 +515,9 @@ fn from_reader(read: impl Fn(&str) -> Result<Option<String>, ()>) -> Snapshot {
         s.history = t.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
     }
     s.not_checked.extend(unreadable);
+    if text_only && s.not_checked.iter().any(|m| m.starts_with("app-scan.json ")) {
+        s.not_checked.push("app-findings.txt is shown instead; it holds no reachability, dates or fixed findings".into());
+    }
     s.findings.sort_by(|a, b| {
         let rank = |f: &Finding| match f.exposure.as_str() {
             "served" => 0,

@@ -203,10 +203,10 @@ fn login_page(second: bool, problem: &str) -> String {
 }
 
 impl App {
-    fn snapshot(&self) -> Snapshot {
+    fn snapshot(&self) -> std::sync::Arc<Snapshot> {
         match &self.dir {
-            Some(d) => data::load(d),
-            None => data::demo(),
+            Some(d) => data::load_cached(d),
+            None => std::sync::Arc::new(data::demo()),
         }
     }
 
