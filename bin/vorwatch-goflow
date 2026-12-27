@@ -68,6 +68,52 @@ def rpc_input(serves, masked, end, parts):
     return [name] if ours else ()
 
 
+# a file the program made itself, under a name the system chose: file, err := os.CreateTemp(dir, "upload-*")
+TEMP_FILE = r"\b%s\s*,\s*\w+\s*:?=\s*(?:os\.(?:CreateTemp|MkdirTemp)|ioutil\.Temp(?:File|Dir))\("
+PATHS = frozenset(("file", "include"))
+FIELD_PATH = re.compile(r"(?<![\w.)\]])([A-Za-z_]\w*)((?:\.[A-Za-z_]\w*\b(?!\s*\())+)")
+# rows of a database: what was asked for with bound values is not what comes back
+ROWS = re.compile(r"\.\s*(?:Query(?:Row)?x?Context|QueryRowx?|Queryx)\(|\.\s*(?P<bare>Query\()(?=\s*(?:\w+\s*,\s*)?(?P<text>[\"`]|\w*(?:[qQ]uery|[sS]ql|SQL|[sS]tmt)\w*\s*,))")
+SQL_TEXT = re.compile(r"[\"`]\s*(?i:select|insert|update|delete|with|replace|call|exec|show)\b")       # c.Query("name") of a web framework is not one
+# a record looked up by code that is not read here: store.GetFile(ctx, &FindFile{UID: uid}). It is what was stored, not what was asked
+LOOKUP = re.compile(r"\.\s*(?:Get|List|Find|Load|Fetch|Lookup)[A-Z]?\w*\((?=\s*(?:ctx|\w+Ctx|\w+\.ctx|\w+\.Context\(\)|context\.\w+\(\))\s*,)")
+ONLY_READS = re.compile(r"(?:\b(?:fmt|slog|log|logger|errors|proto|json|xml|yaml)\.\w+|\b(?:append|len|if|for|switch|func))$")
+LITERAL = re.compile(r"\s*&?(?:\w+\.)?[A-Za-z_]\w*(?:\[[\w.*, ]*\])?\{")
+# a pattern that allows any text checks nothing
+STRICT = re.compile(r"\bregexp\.MustCompile\(\s*[`\"]\^(?![^`\"\n]*(?:\.[*+]|\[\^))[^`\"\n]*\$[`\"]\s*\)")
+
+
+def patterns_elsewhere(reader, text):
+    """names of strict patterns this file uses and another file of the project holds: identifier.UIDMatcher"""
+    out, project = [], reader.project
+    if not project.root or not reader.path:
+        return out
+    kept = project.__dict__.setdefault("go_patterns", {})
+    for package, name in sorted(set(re.findall(r"(?<![\w.])(?:(\w+)\.)?([A-Za-z_]\w*)\.MatchString\(", text)))[:40]:
+        if package == "regexp" or name == "regexp":
+            continue
+        folders = {os.path.dirname(p) for paths in project.index(LANG).values() for p in paths if os.path.basename(os.path.dirname(p)) == package} \
+            if package else {os.path.dirname(os.path.abspath(reader.path))}
+        if len(folders) != 1:
+            continue
+        folder = folders.pop()
+        if folder not in kept:
+            kept[folder] = found = {}
+            try:
+                for f in sorted(os.listdir(folder))[:400]:
+                    path = os.path.join(folder, f)
+                    if f.endswith(".go") and not f.endswith("_test.go") and os.path.isfile(path) and not os.path.islink(path) and os.path.getsize(path) <= fc.MAX_TEXT:
+                        with open(path, encoding="utf-8", errors="replace") as handle:
+                            code = handle.read()
+                        for m in re.finditer(r"\b(\w+)\s*=\s*(?=regexp\.MustCompile\()", code):
+                            found[m.group(1)] = found.get(m.group(1), True) and bool(STRICT.match(code, m.end()))
+            except OSError:
+                pass
+        if kept[folder].get(name):
+            out.append((package + "." if package else "") + name)
+    return out
+
+
 def fixed_text(code, field):
     """the expression is made of written-out text, numbers and the field itself, so nothing from outside is in it"""
     code = code.strip().rstrip(",")
@@ -86,8 +132,9 @@ def fixed_text(code, field):
     return not re.search(r"[A-Za-z_]", masked)
 
 
-def own_fields(folder, text):
-    """{(type, field)}: fields no other package can reach (lower case) that the package itself only ever gives fixed text or numbers:
+def own_fields(folder, text, temp=None):
+    """temp, a set, is given the fields that only ever hold the name of a temporary file the package made.
+    {(type, field)}: fields no other package can reach (lower case) that the package itself only ever gives fixed text or numbers:
     conditions = append(conditions, "user_id = $" + strconv.Itoa(n))"""
     texts = [text]
     try:
@@ -100,11 +147,11 @@ def own_fields(folder, text):
                     texts.append(f.read())
     except OSError:
         return frozenset()
-    declared, good, bad, by_place = set(), set(), set(), set()
+    declared, good, bad, by_place, made, long = set(), set(), set(), set(), set(), 0
     for one in dict.fromkeys(texts):
         code = fc.uncomment(one, LANG)
         masked = fc.mask(code, "go")
-        for kind, body in re.findall(r"\btype\s+(\w+)\s+struct\s*\{([^{}]*)\}", masked):
+        for kind, body in re.findall(r"\btype\s+(\w+)(?:\[[^\]\n]*\])?\s+struct\s*\{([^{}]*)\}", masked):
             declared |= {(kind, f) for f in re.findall(r"(?m)^[ \t]*([a-z]\w*)[ \t]+(?:\[\])?string\b", body)}
         # T{a, b}: the fields are given by position, so which one gets what is not read
         by_place |= set(re.findall(r"\b([A-Za-z]\w*)\{\s*(?![\w.]+\s*:(?!=)|\})[^\s}]", masked))
@@ -113,8 +160,10 @@ def own_fields(folder, text):
         for m in WRITTEN.finditer(masked):
             field = m.group("f") or m.group("k") or m.group("p")
             for b in re.finditer(r"[{}]", masked[upto:m.start()]):
-                if b.group() == "{":
-                    name = re.search(r"(\w+)$", masked[max(0, upto + b.start() - 80):upto + b.start()])
+                if b.group() == "{" and masked[upto + b.start() - 1:upto + b.start()] == "}":
+                    opened.append("struct{}")               # struct { path string }{path: p}
+                elif b.group() == "{":
+                    name = re.search(r"(\w+)(?:\[[^\[\]\n]*\])?$", masked[max(0, upto + b.start() - 80):upto + b.start()])
                     opened.append(name.group(1) if name else "*")
                 elif opened:
                     opened.pop()
@@ -136,12 +185,28 @@ def own_fields(folder, text):
                     end < len(masked) and masked[end] == "\n" and masked[m.end():end].rstrip()[-1:] == "+":
                 depth += {"(": 1, "[": 1, "{": 1, ")": -1, "]": -1, "}": -1}.get(masked[end], 0)
                 end += 1
-                if end - m.end() > 4000:        # far longer than any clause: an unclosed bracket, not read to its end again and again
+                if end - m.end() > 4000:        # far longer than any clause: a large literal, or an unclosed bracket
+                    break
+            if end - m.end() > 4000:
+                long += 1
+                if long > 50:                   # not read again and again
                     return frozenset()
+                bad.add(field)
+                continue
+            file = re.match(r"\s*(\w+)\.Name\(\)\s*,?\s*$", masked[m.end():end])
+            if file and at_head >= 0 and re.search(TEMP_FILE % file.group(1), masked[heads[at_head][0]:m.start()]):
+                made.add(field)
+                continue
             (good if fixed_text(code[m.end():end], field[1]) else bad).add(field)
         # x.a, x.b = f(): what each one gets is not read
         for names in re.findall(r"(?m)^[ \t]*((?:[\w.\[\]]+[ \t]*,[ \t]*)+[\w.\[\]]+)[ \t]*=(?!=)", masked):
             bad |= {("*", f) for f in re.findall(r"\.([a-z]\w*)", names)}
+    if temp is not None:
+        temp |= {x for x in made & declared if x not in bad | good and ("*", x[1]) not in bad | good and x[0] not in by_place}
+        for one in dict.fromkeys(texts):        # type upload = session[state]
+            for new, old in re.findall(r"(?m)^[ \t]*(?:type[ \t]+)?(\w+)[ \t]*=[ \t]*(\w+)(?:\[[^\]\n]*\])?[ \t]*$", one) if temp else ():
+                temp |= {(new, f) for k, f in temp if k == old}
+    good -= made
     return frozenset(x for x in declared & good if x not in bad and ("*", x[1]) not in bad and x[0] not in by_place)
 
 
@@ -150,7 +215,9 @@ class Go(fc.Lang):
     keywords = KEYWORDS
     packages = frozenset()
     outer_maps = True
-    fixed_fields, receivers = frozenset(), {}
+    # return nil, status.Errorf("no such file %s", name): the caller gets an error, whose text is not its result
+    failed = re.compile(r"\s*(?:nil|\"\"|0|false)\s*,\s*(?:nil\s*$|\w*[eE]rr\w*\s*$|(?:status|errors?|fmt|connect|twirp)\.\w*(?:[eE]rror|New|Wrap|WithMessage|WithStack)\w*\(|&?(?:\w+\.)?\w*Error\w*[{(])")
+    fixed_fields, temp_fields, receivers = frozenset(), frozenset(), {}
     extensions = (".go",)
     defines = re.compile(r"(?m)^func\s*(?:\([^)\n]*\)\s*)?(\w+)")
     variable = re.compile(r"(?<![\w.])[A-Za-z_]\w*\b(?!\s*(?:\(|\{|:(?!=)))")
@@ -180,14 +247,18 @@ class Go(fc.Lang):
         reader.lang.packages = self_imports | {"http", "fmt", "os", "exec", "strings", "filepath", "path", "url", "html", "template",
                                           "context", "strconv", "io", "ioutil", "log", "time", "errors", "bytes", "sql"}
         literal = r"""[`"]\^[^`"\n]*\$[`"]"""
+        elsewhere = "|".join(re.escape(n) for n in patterns_elsewhere(reader, text)) or "(?!x)x"
         anchored = "|".join(sorted(set(re.findall(r"\b(\w+)\s*:?=\s*regexp\.MustCompile\(\s*" + literal + r"\s*\)", text)))) or "(?!x)x"
         reader.lang.guards = (
-            (re.compile(r"(?:\b(?:%s)|regexp\.MustCompile\(\s*%s\s*\))\.MatchString\(\s*(?P<x>\w+)\s*\)" % (anchored, literal)), ALL),
+            (re.compile(r"(?:\b(?:%s)|(?<![\w.])(?:%s)|regexp\.MustCompile\(\s*%s\s*\))\.MatchString\(\s*(?P<x>\w+)\s*\)" % (anchored, elsewhere, literal)), ALL),
             (re.compile(r"\bslices\.Contains\([\w.]+\s*,\s*(?P<x>\w+)\s*\)"), ALL),
             (re.compile(r"_\s*,\s*(?P<ok>\w+)\s*:?=\s*[\w.]+\[(?P<x>\w+)\]"), ALL),
             (re.compile(r"\b\w*(?:[Aa]llow|[Vv]alid|[Ww]hitelist|[Pp]ermitted)\w*\[(?P<x>\w+)\]"), ALL),
             (re.compile(r"\bstrings\.HasPrefix\(\s*(?P<x>\w+)\s*,"), frozenset(("file", "include"))),
+            (re.compile(r"\bfilepath\.IsLocal\(\s*(?P<x>\w+)\s*\)"), PATHS),
         )
+        # a check may be about one field: if !valid(request.File.Name)
+        reader.lang.guards = tuple((re.compile(rx.pattern.replace(r"(?P<x>\w+)", r"(?P<x>\w+(?:\.\w+)*)")), cats) for rx, cats in reader.lang.guards)
         scrubbers = "|".join(sorted(set(re.findall(
             r"\b(\w+)\s*:?=\s*regexp\.MustCompile\(\s*[`\"]\[\^(?:a-z|A-Z|0-9|\\w|\\d|_|\\-|-)+\]\+?[`\"]", text)))) or "(?!x)x"
         reader.lang.scrub = re.compile(r"\b(?:%s)\.ReplaceAllString\([^()]*(?:\([^()]*\))?[^()]*,\s*\"\"\s*\)" % scrubbers)
@@ -201,19 +272,119 @@ class Go(fc.Lang):
         reader.lang.source = re.compile(SOURCE % (req, ctx, ctx))
         reader.writers |= set(re.findall(r"\b(\w+)\s+http\.ResponseWriter\b", text))
         reader.lang.fixed_fields = frozenset()
-        if "strings.Join(" in text or "Sprintf(" in text or "+" in text:
+        reader.lang.temp_fields = frozenset()
+        if "strings.Join(" in text or "Sprintf(" in text or "+" in text or "os." in text:
             folder = os.path.dirname(os.path.abspath(reader.path)) if reader.path else ""
             kept = reader.project.__dict__.setdefault("go_fields", {})
             if not folder or folder not in kept:
-                kept[folder] = own_fields(folder, text)
-            reader.lang.fixed_fields = kept[folder]
+                temp = set()
+                kept[folder] = own_fields(folder, text, temp), frozenset(temp)
+            reader.lang.fixed_fields, reader.lang.temp_fields = kept[folder]
         reader.lang.receivers = {}
         for name, kind in re.findall(r"(?m)^func\s*\(\s*(\w+)\s+\*?(\w+)", text):
             reader.lang.receivers.setdefault(name, set()).add(kind)
 
     def rewrites(self, reader, code, masked):
         return [(m.start(), fc.closing(masked, masked.index("(", m.start())) + 1, ALL) for m in SPRINTF.finditer(code)
-                if masked[m.start()] == code[m.start()] and ONLY_NUMBERS.fullmatch(m.group(1) or m.group(2) or "")]
+                if masked[m.start()] == code[m.start()] and ONLY_NUMBERS.fullmatch(m.group(1) or m.group(2) or "")] + \
+               [(m.start(), fc.closing(masked, masked.index("(", m.start())) + 1, ALL) for rx in (ROWS, LOOKUP) for m in rx.finditer(masked)
+                if not (rx is ROWS and m.group("bare") and masked[m.start("text")] in "\"`" and not SQL_TEXT.match(code, m.start("text")))]
+
+    def answers(self, reader):
+        """func validName(s string) bool { if !filepath.IsLocal(s) || ... { return false } ... }"""
+        out = []
+        for unit in reader.units[1:]:
+            head = unit.body[0][3]
+            if not unit.params or not re.search(r"\)\s*bool\s*\{\s*$", head):
+                continue
+            first, cats = unit.params[0][0], frozenset()
+            for (_, _, code, masked), after in zip(unit.body[1:], unit.body[2:]):
+                if re.search(r"\breturn\b(?!\s+false\b)", masked) or re.search(r"(?<![\w.])%s\s*=(?!=)" % re.escape(first), masked):
+                    break
+                if re.match(r"\s*if\b", masked) and "&&" not in masked and re.match(r"\s*return\s+false\b", after[3]):
+                    for pattern, safe in self.guards:
+                        for m in pattern.finditer(code):
+                            if m.group("x") == first and re.search(r"!\s*(?:\w+\.)*$", code[:m.start()]) and "ok" not in m.groupdict():
+                                cats |= safe
+            if cats:
+                out.append((re.compile(r"(?<![\w$.])%s\(\s*(?P<x>\w+(?:\.\w+)*)\s*\)" % re.escape(unit.name)), cats))
+        return out + self.asked_nearby(reader)
+
+    def asked_nearby(self, reader):
+        """the same for functions of this package that are written in another file"""
+        project, out = reader.project, []
+        if not project.root or not reader.path or project.__dict__.get("go_asking"):
+            return out
+        kept, here = project.__dict__.setdefault("go_answers", {}), os.path.dirname(reader.path)
+        for name in sorted(set(re.findall(r"!\s*([a-z]\w*)\(\s*\w+(?:\.\w+)*\s*\)", reader.text)) - {u.name for u in reader.units})[:20]:
+            if (here, name) not in kept:
+                kept[here, name] = []
+                paths = [p for p in project.index(self).get(name, ()) if os.path.dirname(p) == here]
+                if len(paths) != 1:
+                    continue
+                project.go_asking = True        # one step only: that file does not ask in turn
+                try:
+                    with open(paths[0], encoding="utf-8-sig", errors="replace") as handle:
+                        other = fc.Reader(Go(), handle.read(), paths[0], project)
+                    kept[here, name] = [g for g in other.lang.answers(other) if other.local.get(name) and g[0].search("%s(x)" % name)]
+                except OSError:
+                    pass
+                finally:
+                    project.go_asking = False
+            out += kept[here, name]
+        return out
+
+    def only_reads(self, masked, at):
+        """the call this argument is in does not change what it is given"""
+        depth = 0
+        while at >= 0 and not (masked[at] == "(" and not depth):
+            depth += {")": 1, "(": -1}.get(masked[at], 0)
+            at -= 1
+        return at < 0 or not re.search(r"\w\s*$", masked[:at]) or bool(ONLY_READS.search(masked[:at].rstrip()))
+
+    def by_field(self, reader, unit, masked):
+        """(value of the fields read by name, the text without them)"""
+        v, out, at = fc.FIXED_VALUE, [], 0
+        for m in FIELD_PATH.finditer(masked):
+            held, path = unit.env.get(m.group(1)), m.group(2)[1:]
+            if held is None or not held.user:
+                continue
+            if held.parts:
+                got = held.part(path)
+            elif any(f == path for _, f in self.temp_fields) and self.kind(unit, m.group(1), path):
+                got = held.without(PATHS)
+            else:
+                continue
+            v = v | got.whole()
+            out.append(masked[at:m.start()] + "0" * (m.end() - m.start()))
+            at = m.end()
+        return v, "".join(out) + masked[at:]
+
+    def kind(self, unit, name, field):
+        """the variable is declared with a type whose field only holds the name of a temporary file"""
+        kinds = set(re.findall(r"(?:[(,]\s*|\bvar\s+)%s\s+\*?(\w+)" % re.escape(name), "\n".join(s[3] for s in unit.body)))
+        return bool(kinds) and all((k, field) in self.temp_fields for k in kinds)
+
+    def literal_fields(self, masked):
+        """[(field, start, end)] when the text is one struct literal with named fields"""
+        m = LITERAL.match(masked)
+        if not m or fc.closing(masked, m.end() - 1) != len(masked.rstrip()) - 1:
+            return []
+        cuts, depth = [m.end()], 0
+        for c in fc.PART.finditer(masked, m.end(), len(masked.rstrip()) - 1):
+            if c.group() == ",":
+                cuts += [c.start(), c.end()] if not depth else []
+            else:
+                depth += 1 if c.group() in "([{" else -1
+        cuts.append(len(masked.rstrip()) - 1)
+        out = []
+        for a, b in zip(cuts[::2], cuts[1::2]):
+            k = re.match(r"\s*([A-Za-z_]\w*)\s*:(?!=)\s*", masked[a:b])
+            if k:
+                out.append((k.group(1), a + k.end(), b))
+            elif masked[a:b].strip():
+                return []
+        return out
 
     def quiet(self, rule, text, line):
         return rule == "xss-maybe" and not_a_page(text, line)
@@ -242,6 +413,8 @@ class Go(fc.Lang):
         if not m or m.group(1) in KEYWORDS:
             return None
         names = [n.strip().split(".")[0] for n in m.group(1).split(",")]
+        self.targets = names if len(names) == len(set(names)) else ()
+        self.paths = {names[0]: m.group(1).strip().partition(".")[2]} if len(names) == 1 else {}
         names = [n for n in names if n not in ("_", "err", "ok")]
         rest, rmask = code[m.end():], masked[m.end():]
         stop = re.search(r";|\s\{\s*$", rmask)
@@ -340,6 +513,11 @@ def _query(reader, unit, code, masked, m):
     return parts[:1]
 
 
+def _sent_file(reader, unit, code, masked, m):
+    """c.File(name) of a web framework; openai.File(...) is a function of a package"""
+    return [] if m.group("on") in reader.lang.packages else fc._args(code, masked, m)[:1]
+
+
 _CONDITION = re.compile(r"\s*\w+\.(?:Like|NotLike|ILike|Equal|NotEqual|EQ|NEQ|Eq|NotEq|In|NotIn|Between|GreaterThan|LessThan|GT|LT|GTE|LTE|Gt|Lt|Gte|Lte|Re)\(")
 
 
@@ -370,7 +548,8 @@ Go.sinks = (
     ("sql", re.compile(r"\bsqlx?\.(?:Select|Get|MustExec|NamedExec|Queryx|QueryRowx)\("), _query, "built"),
     ("file", re.compile(r"\b(?:os\.(?:Open|OpenFile|ReadFile|WriteFile|Create|Remove|RemoveAll|ReadDir|Mkdir|MkdirAll|Rename|Truncate)|ioutil\.(?:ReadFile|WriteFile|ReadDir))\("), fc.arg(0), "user"),
     ("file", re.compile(r"\bhttp\.ServeFile\("), fc.arg(2), "user"),
-    ("file", re.compile(r"\b\w+\.(?:File|FileAttachment)\("), fc.arg(0), "user"),
+    ("file", re.compile(r"\b(?P<on>\w+)\.(?:File|FileAttachment)\("), _sent_file, "user"),
+    ("file", re.compile(r"\b(?:os\.(?:CreateTemp|MkdirTemp)|ioutil\.Temp(?:File|Dir))\("), fc.arg(0), "user"),
     ("xss", re.compile(r"\btemplate\.(?:HTML|JS|URL|CSS|HTMLAttr|Srcset|JSStr)\("), fc.arg(0), "audit"),
     ("xss", re.compile(r"\b(?:fmt\.Fprint(?:f|ln)?|io\.WriteString)\("), _page, "audit"),
     ("xss", re.compile(r"(?<![\w.])(?P<w>\w+)\.Write(?:String)?\("), _page, "audit"),

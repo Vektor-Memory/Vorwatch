@@ -438,7 +438,9 @@ def validated(test):
     if isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], (ast.In, ast.NotIn)):
         left, right = test.left, test.comparators[0]
         if isinstance(left, ast.Constant):                                    # '../' in x : a block list
-            name, safe_in = base_name(right), False
+            name, safe_in = None if blank(left) else base_name(right), False
+        elif ending(left):                                                    # the ending is one of a list; the rest is not
+            name, safe_in = None, True
         else:                                                                 # x in ['a', 'b'] : an allow list
             literal = isinstance(right, (ast.List, ast.Tuple, ast.Set)) or (isinstance(right, ast.Name) and right.id.isupper())
             name, safe_in = (base_name(left) if literal else None), True
@@ -504,10 +506,12 @@ class Spent(Exception):
 
 # parts of a request that hold what the visitor typed, and calls that give such text back unchanged
 TYPED_IN = {"args", "form", "values", "json", "GET", "POST", "query_params", "params", "query", "forms", "match_info", "data"}
-JOINERS = re.compile(r"(?:(?:os\.path|posixpath|path|\?)\.)?join$|\?\.format$|(?:pathlib\.)?(?:Pure)?(?:Posix)?Path$|os\.fspath$|(?:urllib\.parse\.)?unquote(?:_plus)?$")
+JOINERS = re.compile(r"(?:(?:os\.path|posixpath|path|\?)\.)?join$|(?:os\.path|posixpath|path)\.(?:abspath|normpath|realpath|expanduser)$|\?\.format$|(?:pathlib\.)?(?:Pure)?(?:Posix)?Path$|os\.fspath$|(?:urllib\.parse\.)?unquote(?:_plus)?$")
+# methods after which a name can still hold "..": a.strip(), a.lower(); for replace() see still_loose()
+LOOSE = {"strip", "lstrip", "rstrip", "lower", "upper", "casefold", "removeprefix", "removesuffix", "expandtabs"}
 # calls that say nothing about whether a name is allowed
 SAYS_NOTHING = re.compile(r"(?:(?:os|io|shutil|pathlib|posixpath|aiofiles|codecs|logging|logger|log)|[\w.]*\.log(?:ger)?)\.[\w.]+$|"
-                          r"(?:open|print|str|repr|len|bool|send_file|FileResponse|FileWrapper|jsonify|HttpResponse|Response|make_response)$")
+                          r"mimetypes\.guess_type$|(?:open|print|str|repr|len|bool|isinstance|type|send_file|FileResponse|FileWrapper|jsonify|HttpResponse|Response|make_response)$")
 THERE = re.compile(r"(?:^|\.)(?:exists|isfile|is_file|isdir|is_dir)$")
 
 
@@ -541,6 +545,65 @@ def mentioned(node):
     return out
 
 
+def loosened(node):
+    """x behind str(x), x.strip() or x.lower()"""
+    while isinstance(node, ast.Call):
+        if isinstance(node.func, ast.Attribute) and node.func.attr in LOOSE and constant(node.args):
+            node = node.func.value
+        elif isinstance(node.func, ast.Name) and node.func.id == "str" and len(node.args) == 1:
+            node = node.args[0]
+        else:
+            break
+    return node
+
+
+def ending(node):
+    """the expression is only the ending of a name: os.path.splitext(x)[1], x.rsplit(".", 1)[-1], Path(x).suffix"""
+    node = loosened(node)
+    if isinstance(node, ast.Attribute):
+        return node.attr == "suffix"
+    if not isinstance(node, ast.Subscript) or not isinstance(node.value, ast.Call):
+        return False
+    call, at = node.value, ast.unparse(node.slice)
+    if dotted(call.func).rsplit(".", 1)[-1] == "splitext":
+        return at in ("1", "-1")
+    return isinstance(call.func, ast.Attribute) and bool(call.args) and isinstance(call.args[0], ast.Constant) and call.args[0].value == "." and (
+        call.func.attr in ("split", "rsplit", "rpartition") and at == "-1" or call.func.attr == "rsplit" and at == "1" or call.func.attr == "rpartition" and at == "2")
+
+
+def blank(node):
+    """a NUL or white space: a name without it can be any path"""
+    return isinstance(node, ast.Constant) and isinstance(node.value, str) and not node.value.strip("\0 \t\r\n")
+
+
+def weak_check(n):
+    """a condition on a name that "../../etc/passwd" can meet: its length, type or ending, a first "/", a NUL in it"""
+    if isinstance(n, ast.Compare):
+        sides = [n.left] + n.comparators
+        if any(ending(s) for s in sides):
+            return True
+        if all(isinstance(s, ast.Constant) or isinstance(s, ast.Name) and s.id.isupper() or isinstance(s, ast.Call) and dotted(s.func) == "len" and
+               len(s.args) == 1 and bare(loosened(s.args[0])) for s in sides):
+            return any(isinstance(s, ast.Call) for s in sides)
+        return isinstance(n.ops[0], (ast.In, ast.NotIn)) and len(sides) == 2 and (blank(n.left) or isinstance(n.left, ast.Constant) and n.left.value == ".") \
+            and bare(loosened(n.comparators[0]))
+    if isinstance(n, ast.Call):
+        name = dotted(n.func)
+        if name == "isinstance" or name in ("os.path.isabs", "posixpath.isabs") and n.args and bare(n.args[0]):
+            return True
+        if isinstance(n.func, ast.Attribute) and bare(loosened(n.func.value)):
+            if n.func.attr in ("endswith", "startswith"):
+                return n.func.attr == "endswith" or len(n.args) == 1 and isinstance(n.args[0], ast.Constant) and n.args[0].value in ("/", "\\", "~")
+        return bare(loosened(n))
+    return False
+
+
+def still_loose(args):
+    """x.replace(a, b) leaves a path that can go up: only ".." and separators taken out change that. "../" taken out once
+    does not, because "....//" becomes "../" """
+    return len(args) == 2 and isinstance(args[0].const, str) and isinstance(args[1].const, str) and args[0].const not in ("..", ".", "/", "\\", "")
+
+
 def tested(test):
     """names whose text a condition looks at; whether there is a value, or a file of that name, says nothing about it"""
     out, todo = set(), [test]
@@ -557,7 +620,7 @@ def tested(test):
         elif isinstance(n, ast.Compare) and isinstance(n.left, ast.Constant) and all(
                 isinstance(c, ast.Attribute) and c.attr in TYPED_IN for c in n.comparators):
             pass                        # "name" in request.args
-        elif isinstance(n, ast.Call) and THERE.search(dotted(n.func)):
+        elif isinstance(n, ast.Call) and THERE.search(dotted(n.func)) or weak_check(n):
             pass
         else:
             out |= mentioned(n)
@@ -690,6 +753,10 @@ class Flow:
         keys = {n for n in names if n.startswith("<")}
         if keys:
             env["<asked>"] = env.get("<asked>", frozenset()) | keys
+        ends = env.get("<ends>", ())
+        for n in [n for n in names if n in ends]:       # ext = os.path.splitext(x)[1]: a check of ext is none of x
+            names = names - {n}
+            env[n] = env[n].copy(asis=False)
         names = {n for n in names if isinstance(env.get(n), Val) and (env[n].asis or env[n].deps)}
         for n in list(names):
             names |= env[n].deps
@@ -717,6 +784,13 @@ class Flow:
                 value = mix([before, value], kind=before.kind, prefix=before.prefix)
             for target in (st.targets if isinstance(st, ast.Assign) else [st.target]):
                 self.assign(target, value, env, st)
+                pair = isinstance(target, ast.Tuple) and len(target.elts) == 2 and isinstance(st.value, ast.Call) and dotted(st.value.func).rsplit(".", 1)[-1] == "splitext"
+                if pair or isinstance(target, ast.Name):
+                    named = target.elts[1] if pair else target
+                    if isinstance(named, ast.Name) and (pair or ending(st.value)):
+                        env["<ends>"] = frozenset(env.get("<ends>", ())) | {named.id}
+                    elif "<ends>" in env and isinstance(named, ast.Name):
+                        env["<ends>"] = env["<ends>"] - {named.id}
         elif isinstance(st, ast.Expr):
             self.ev(st.value, env)
         elif isinstance(st, ast.Return):
@@ -943,7 +1017,7 @@ class Flow:
     def clean(self, env, names):
         todo = set(names)
         for n in names:
-            if n in env:
+            if n in env and n not in env.get("<ends>", ()):
                 todo |= env[n].deps
         for n in todo:
             if n in env:
@@ -1182,9 +1256,10 @@ class Flow:
                 return Val(tainted=True, prefix="/_")           # request.path.replace("/a/", "/b/"): still a path here
             if last == "replace" and receiver.prefix == "/_" and len(args) > 1 and args[1].const is UNKNOWN and not args[1].dirty():
                 return Val(tainted=True, prefix="/_")           # a part of the path changed for a word the program holds
+        loose = receiver.asis and (last in LOOSE and not any(v.dirty() for v in every) or last == "replace" and still_loose(args))
         if receiver.kind == "request":
             out = Val(tainted=True, prefix="/_" if last == "get_full_path" else None, deps=receiver.deps)
-            out.asis = not kw.get("type") and (receiver.asis and last == "get" and not self.asked(first, env) or last == "get_json")
+            out.asis = not kw.get("type") and (receiver.asis and last == "get" and not self.asked(first, env) or last == "get_json" or loose)
             return out
         if last in ("reverse", "reverse_lazy") and name != "reversed" and "django" in self.imports and (args or kw) and not (
                 isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id in env):
@@ -1242,7 +1317,8 @@ class Flow:
             out.tainted = True
             out.answer = not any(v.raw() for v in every)
             out.whole = all(v.own() for v in every + [receiver])
-        out.asis = out.asis and bool(JOINERS.match(name) or receiver.kind == "path" and last == "joinpath" or
+        out.asis = out.asis and bool(JOINERS.match(name) or receiver.kind == "path" and last in ("joinpath", "resolve", "absolute", "expanduser") or
+                                     loose or
                                      last == "get" and receiver.asis and not any(v.dirty() for v in every) and not self.asked(first, env))
         # str(), json.loads() and the like hand input on; code of the project or a library that is not read answers it
         if out.tainted and not receiver.dirty() and not self.hands_on(name):

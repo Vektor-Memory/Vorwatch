@@ -123,13 +123,18 @@ What `--fail-on HIGH` does with input that reaches a risky call by way of other 
 | Request input traced to SQL or a command, also through a helper, a service or a model | fails |
 | SQL built from a route's parameter in a Laravel or Symfony controller, or from the message of a gRPC, Connect or Twirp method in Go | fails, unless the route, the type or a conversion allows only plain characters or numbers |
 | Python: request text handed to a helper that opens it as a file, with no condition on it and no other call that takes it | fails |
-| The same, but the text is changed, tested or handed to another call on the way, even if that check is not good enough | **passes**: extra tier |
+| The same, with only a check that cannot stop `../`: its length, type or ending, a first `/`, a NUL in it, `strip()`, `lower()`, `replace("../", "")`, or `normpath` and `resolve` with no test after them | fails |
+| The same, but the text is changed, tested or handed to another call in any other way, even if that check is not good enough | **passes**: extra tier |
 | Python: a page built from request text in a helper | passes: MEDIUM, and extra tier |
 | Go, PHP and Ruby: request input as a file path, redirect, page or fetched address | passes: MEDIUM |
 | SQL built from a function's parameter that no traced request reaches | **passes**: LOW, and extra tier |
 
 A Laravel route is known only when it is in a `routes` folder of the project. A flow the scan cannot follow is not
 reported at all, so a passing gate does not prove that there is no hole.
+
+Calls are followed 5 deep in Python, 3 files deep in JavaScript and TypeScript, and 3 deep in Go, PHP, Ruby, Kotlin,
+Rust, Swift and Scala. When request input is handed on further than that, the output has a line that starts with
+`calls not followed:` and names the first function that was not read with it. The line does not change the exit code.
 
 A `vorwatch-policy.json` in the scanned repository can only make the gate stricter. Anything in it that would
 loosen the gate is ignored and printed. In a pull request it is read from the base branch. Decisions files can

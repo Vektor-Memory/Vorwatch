@@ -50,20 +50,60 @@ for _k, (_s, _w, _y, _f) in list(INFO.items()):
 class Value:
     """user: traced to request input; dyn: not known to be fixed; built: put together into text;
     arg: the not-fixed part is (or holds) a parameter of the function, so a caller may hand in its own text;
-    own: sent with the request, but not something one visitor can choose for another (the Host header)"""
-    __slots__ = ("user", "dyn", "built", "arg", "own")
+    own: sent with the request, but not something one visitor can choose for another (the Host header);
+    parts: Go, {"Name.Of.Field": Value} for fields known better than the struct as a whole; "" stands for the fields
+    a literal left out, which are empty"""
+    __slots__ = ("user", "dyn", "built", "arg", "own", "parts")
 
-    def __init__(self, user=NONE, dyn=NONE, built=NONE, arg=NONE, own=NONE):
-        self.user, self.dyn, self.built, self.arg, self.own = user, dyn, built, arg, own
+    def __init__(self, user=NONE, dyn=NONE, built=NONE, arg=NONE, own=NONE, parts=None):
+        self.user, self.dyn, self.built, self.arg, self.own, self.parts = user, dyn, built, arg, own, parts
 
     def key(self):
-        return self.user, self.dyn, self.built, self.arg, self.own
+        parts = tuple((k, self.parts[k].key()) for k in sorted(self.parts)) if self.parts else ()
+        return self.user, self.dyn, self.built, self.arg, self.own, parts
 
     def __or__(self, o):
-        return Value(self.user | o.user, self.dyn | o.dyn, self.built | o.built, self.arg | o.arg, self.own | o.own)
+        parts = None
+        if self.parts or o.parts:
+            parts = {k: self.part(k) | o.part(k) for k in set(self.parts or ()) | set(o.parts or ())}
+        return Value(self.user | o.user, self.dyn | o.dyn, self.built | o.built, self.arg | o.arg, self.own | o.own, parts)
 
     def without(self, cats):
-        return Value(self.user - cats, self.dyn - cats, self.built - cats, self.arg - cats, self.own - cats)
+        parts = {k: v.without(cats) for k, v in self.parts.items()} if self.parts else None
+        return Value(self.user - cats, self.dyn - cats, self.built - cats, self.arg - cats, self.own - cats, parts)
+
+    def whole(self):
+        return Value(self.user, self.dyn, self.built, self.arg, self.own) if self.parts else self
+
+    def part(self, path):
+        """what is known of x.Name.Of.Field: the field itself, the nearest struct that holds it, or x as a whole"""
+        at = path
+        while at and self.parts:
+            if at in self.parts:
+                return self.parts[at]
+            at = at.rpartition(".")[0]
+        return self.parts[""] if self.parts and "" in self.parts else self.whole()
+
+    def checked(self, path, cats):
+        """x, or one field of it, once a check made it safe for these rules"""
+        if not path:
+            return self.without(cats)
+        out = self.whole() | FIXED_VALUE
+        out.parts = dict(self.parts or {}, **{path: self.part(path).without(cats)})
+        return out
+
+    def put(self, path, v):
+        """x once x.path was set to v"""
+        kept = {k: old for k, old in (self.parts or {}).items() if k != path and not k.startswith(path + ".")}
+        kept[path] = v.whole()
+        up = path.rpartition(".")[0]
+        while up:                                  # the structs around the field hold it too
+            if up in kept:
+                kept[up] = kept[up] | v.whole()
+            up = up.rpartition(".")[0]
+        out = self.whole() | v.whole()
+        out.parts = kept
+        return out
 
 
 FIXED_VALUE = Value()
@@ -120,6 +160,19 @@ class Lang:
     def choose(self, code, masked):
         """the same text with what only decides between values (the test of a ternary) blanked"""
         return code, masked
+
+    asked_key = None         # regex over code: one named part of the request, params[:sort]
+    paths = {}               # Go: the field an assignment sets, by the variable's name
+
+    targets = ()             # Go: every name an assignment gives a value to, "_" included
+
+    def each_value(self, value, vmask):
+        """a, b = x, y: the values one by one"""
+        return split_args(value, vmask)
+
+    def answers(self, reader):
+        """more functions that only answer whether their argument is allowed, like guards"""
+        return []
 
     def setting(self, code, name):
         """this property is only used here as the program's own setting"""
@@ -472,6 +525,7 @@ class Unit:
         self.cls, self.types, self.tables = "", {}, set()
         self.stored = {}                           # name -> keys user input was stored under (ruby hashes)
         self.closures = []                         # [(line of the body it comes before, closure unit, names it takes)]
+        self.pending = {}                          # Go: structs a call may have changed, as they are after the statement
         self.owner = None                          # Go: (name, type) of a method's receiver
         self.taken = {}                            # a closure: what those names held where it was written
         self.declared, self.state, self.at = {}, None, 0     # types written next to names; what a language keeps for one run
@@ -485,6 +539,7 @@ class Reader:
         self.project = project or Project(None)
         self.found = set()
         self.fields = {}          # class -> {name: Value} kept between its methods
+        self.literal = False      # inside a struct literal whose fields are being read one by one
         lang.prepare(self, text)
         self.units = [Unit("", [])]
         current, closes, classes = self.units[0], -1, []
@@ -536,7 +591,7 @@ class Reader:
                     m = pattern.search(code)
                     if m and m.group("x") == first and not code[:m.start()].rstrip().endswith("!"):
                         out.append((re.compile(r"(?<![\w$])%s\(\s*(?P<x>\$?@?\w+)\s*\)" % re.escape(unit.name)), cats))
-        return out
+        return out + self.lang.answers(self)
 
     # ---------------------------------------------------------- values
 
@@ -545,6 +600,25 @@ class Reader:
         lang.now = unit
         if lang.scrub and lang.scrub.search(code):
             return FIXED_VALUE
+        asked = [k for k in unit.env if k.startswith("params[")] if lang.asked_key else ()
+        if asked:                       # params[:sort] that was looked up in a list
+            v, code, masked = self.checked_keys(unit, asked, code, masked)
+            return v | self.value_of(unit, code, masked)
+        return self.value_of(unit, code, masked)
+
+    def checked_keys(self, unit, asked, code, masked):
+        v = FIXED_VALUE
+        for m in reversed(list(self.lang.asked_key.finditer(code))):
+            key = self.lang.same_key(m.group(0))
+            if key in asked and masked.startswith("params", m.start()):
+                v = v | unit.env[key]
+                fill = "0" * (m.end() - m.start())
+                code, masked = code[:m.start()] + fill + code[m.end():], masked[:m.start()] + fill + masked[m.end():]
+        return v, code, masked
+
+    def value_of(self, unit, code, masked):
+        lang = self.lang
+        whole = code, masked
         code, masked = lang.choose(code, masked)
         code, masked = self.drop_tables(unit, code, masked)
         code, masked, called = self.follow_calls(unit, code, masked)
@@ -584,6 +658,10 @@ class Reader:
         v = called
         for c in cleaned:
             v = v | c
+        alone = lang.name == "go" and re.match(r"\s*[&*]?\w+\s*(?:,\s*nil\s*)?$", masked)
+        if lang.name == "go":
+            fields, masked = lang.by_field(self, unit, masked)
+            v = v | fields
         if lang.not_source:
             masked = lang.not_source.sub(lambda m: "0" * len(m.group(0)), masked)
         if lang.source:
@@ -612,6 +690,17 @@ class Reader:
                 v = v | UNKNOWN
         if v.dyn and lang.concat and lang.concat.search(masked) and re.search(r"[\"'`]", code):
             v = v | Value(built=v.dyn)
+        if v.parts and not alone:
+            v = v.whole()
+        if lang.name == "go" and v.user and not self.literal:
+            parts = lang.literal_fields(whole[1])
+            if parts:
+                self.literal = True
+                try:
+                    v = Value(v.user, v.dyn, v.built, v.arg, v.own, dict(
+                        [(k, self.value(unit, whole[0][a:b], whole[1][a:b]).whole()) for k, a, b in parts], **{"": FIXED_VALUE}))
+                finally:
+                    self.literal = False
         return v
 
     def report(self, rule, line, v, mode):
@@ -803,7 +892,10 @@ class Reader:
                 end = len(masked)
                 args, amask = code[m.end():].strip(), masked[m.end():].strip()
             positional, named = self.arguments(unit, args, amask)
-            results = [r.evaluate(u, positional, named, f) for r, u, f in units]
+            results, ran = [], []
+            for r, u, f in units:
+                results.append(r.evaluate(u, positional, named, f))
+                ran.append(self.project.memo.get(r.last))
             if None in results:
                 continue
             result = results[0]
@@ -816,10 +908,37 @@ class Reader:
             total = total | result
             done.append((m.start(), end))
             at = end
+            if self.lang.name == "go":
+                self.written_back(unit, amask, ran)
+        if self.lang.name == "go":
+            self.handed_out(unit, masked, done)
         for a, b in reversed(done):
             fill = "0" * (b - a)
             code, masked = code[:a] + fill + code[b:], masked[:a] + fill + masked[b:]
         return code, masked, total
+
+    def written_back(self, unit, amask, ran):
+        """Go: a function given a pointer to a struct may set its fields. It counts from the next statement on, because
+        one statement is read more than once"""
+        for i, (_, a) in enumerate(split_args(amask, amask)):
+            name = a.strip().lstrip("&")
+            held = unit.env.get(name)
+            if held is not None and held.parts:
+                after = [r[1].get("\0%d" % i) if r else None for r in ran]
+                if any(x is None for x in after):
+                    unit.pending[name] = held.whole()
+                else:
+                    for x in after:
+                        held = held | x
+                    unit.pending[name] = held
+
+    def handed_out(self, unit, masked, done):
+        """Go: code that is not read here may set any field of a struct it is given"""
+        for name in [n for n, v in unit.env.items() if v.parts and n in masked]:
+            for m in re.finditer(r"[(,]\s*&?%s\s*(?=[,)])" % re.escape(name), masked):
+                if not any(a <= m.start() < b for a, b in done) and not self.lang.only_reads(masked, m.start()):
+                    unit.pending[name] = unit.env[name].whole()
+                    break
 
     def evaluate(self, unit, positional, named, fields, keep=None):
         """run one function with what a caller hands it; its findings go to the project, its value is returned"""
@@ -827,14 +946,19 @@ class Reader:
         key = (self.path, id(unit), tuple(v.key() for v in positional),
                tuple((k, named[k].key()) for k in sorted(named)),
                tuple((k, fields[k].key()) for k in sorted(fields or ())))
+        self.last = key
         result, kept, cut_at = project.memo.get(key, (None, None, -1))
         if len(project.active) < cut_at:         # answered from deeper down, where calls inside it were no longer followed
             del project.memo[key]
         if key not in project.memo:
             if len(project.active) >= MAX_DEPTH or (self.path, id(unit)) in project.active or project.budget <= 0:
                 project.cuts += 1
+                if (self.path, id(unit)) not in project.active and any(v.user for v in list(positional) + list(named.values())):
+                    project.short.add((self.path, unit.name))
                 return None
             project.budget -= 1
+            if any(v.user for v in list(positional) + list(named.values())):
+                project.went.add((self.path, unit.name))
             cuts, here = project.cuts, len(project.active)
             params = []
             for i, (name, _) in enumerate(unit.params):
@@ -849,12 +973,15 @@ class Reader:
                         project.found.add((rule, self.path, line))
                 result = unit.returns
                 kept = {k: v for k, v in unit.env.items() if k.startswith(("@", "$this->"))}
+                if self.lang.name == "go":
+                    kept.update(("\0%d" % i, unit.env.get(name, v)) for i, (name, v) in enumerate(params))
             finally:
                 project.active.discard((self.path, id(unit)))
                 unit.env, unit.depth, unit.returns, unit.types, unit.tables, self.found, unit.state, unit.at, self.lang.now = saved
             project.memo[key] = result, kept, here if project.cuts != cuts else -1
+            self.last = key
         if keep is not None:
-            keep.update(kept)
+            keep.update((k, v) for k, v in kept.items() if k[0] != "\0")
         return result
 
     # ---------------------------------------------------------- one pass
@@ -893,7 +1020,7 @@ class Reader:
             if name.startswith("@") and name.lstrip("@") not in self.local:
                 unit.env.setdefault(name.lstrip("@"), v)
         unit.depth, unit.types, unit.tables = {}, dict(unit.declared), set()
-        unit.stored = {}
+        unit.stored, unit.pending = {}, {}
         unit.returns = FIXED_VALUE
         branched = set()
         empty = set()              # names that began as an empty list or table
@@ -902,6 +1029,8 @@ class Reader:
         lang.begin(self, unit)
         for at, (line, indent, code, masked) in enumerate(body):
             unit.at = at
+            unit.env.update(unit.pending)
+            unit.pending = {}
             lang.enter(self, unit, indent, code, masked)
             while held and indent <= held[-1][0]:
                 release(unit, held.pop())
@@ -909,6 +1038,12 @@ class Reader:
             if re.match(r"\s*\}?\s*(?:else|elsif|elseif|case|default|when)\b", masked):
                 branched = set(unit.env)
             for name, cats, negated in self.checks(code):
+                path = ""
+                if lang.name == "go":
+                    name, _, path = name.partition(".")
+                elif lang.asked_key and lang.asked_key.fullmatch(name):
+                    name = lang.same_key(name)
+                    unit.env.setdefault(name, USER)
                 if name not in unit.env:
                     continue
                 opens = bool(re.match(r"\s*(?:\}\s*)?(?:else\s*)?(?:if|unless|elsif|elseif)\b", masked))
@@ -921,10 +1056,10 @@ class Reader:
                     # a failed check that leaves, or that sets the name back to a fixed word, before going on
                     reset = re.compile(r"\s*%s\s*=(?![=~])\s*(?:'[^'$#\n]*'|\"[^\"$#\\\n]*\"|\d+)\s*;?\s*$" % re.escape(name))
                     if EXITS.search(masked) or opens and (EXITS.search("\n".join(follows)) or any(reset.match(f) for f in follows)):
-                        unit.env[name] = unit.env[name].without(cats)
+                        unit.env[name] = unit.env[name].checked(path, cats)
                 else:
                     old = unit.env[name]
-                    unit.env[name] = old.without(cats)
+                    unit.env[name] = old.checked(path, cats)
                     held.append((indent if opens else indent - 1, name, old, unit.env[name]))
             if not re.match(r"\s*(?:def|func|function|public|private|protected|static)\b", masked):
                 self.follow_calls(unit, code, masked)
@@ -938,12 +1073,17 @@ class Reader:
             got = lang.assignment(code, masked)
             if got:
                 names, (value, vmask), adds = got
+                paths, targets = lang.paths, lang.targets
                 made = lang.creation(vmask)
                 if lang.name == "ruby" and re.match(r"(?:case|if|unless)\b", vmask):
                     v = self.choices(unit, body, at)
                 else:
                     v = self.value(unit, *self.with_arms(body, at, value, vmask))
+                each = [self.value(unit, *x) for x in lang.each_value(value, vmask)] if len(targets) > 1 else ()
+                each = dict(zip(targets, each)) if len(each) == len(targets) else {}
                 for name in names:
+                    v = each.get(name, v)
+                    unit.pending.pop(name, None)
                     if lang.name == "php" and not adds and "->" not in name:
                         for key in [k for k in unit.env if k.startswith(name + "->")]:
                             del unit.env[key]           # a new object: what was stored in the old one is gone
@@ -973,7 +1113,10 @@ class Reader:
                         unit.tables.discard(name)      # input was stored in it: no longer a table of the program
                     if not adds and old is not None and old.user and self.one_branch(body, at, name, vmask):
                         v = old | v                    # the other way through keeps the old value
-                    if adds:
+                    path = paths.get(name)
+                    if path and old is not None and old.parts and not adds:
+                        unit.env[name] = old.put(path, old.part(path) | v if deeper or name in branched else v)
+                    elif adds:
                         joined = (old or FIXED_VALUE) | v
                         if '"' in code or "'" in code or "`" in code or (old and old.built):
                             joined = joined | Value(built=joined.dyn)
@@ -993,6 +1136,8 @@ class Reader:
                 unit.returns = unit.returns | self.value(unit, code, masked)
             while held and held[-1][0] == indent - 1 and at + 1 < len(body) and body[at + 1][1] >= indent:
                 release(unit, held.pop())      # a check written on one line holds for that line
+        unit.env.update(unit.pending)
+        unit.pending = {}
         while held:
             release(unit, held.pop())
         self.take(unit, len(body))
@@ -1463,6 +1608,7 @@ class Project:
         self.memo, self.active, self.found, self.budget = {}, set(), set(), MAX_CALLS
         self.texts = None                   # a table when the caller of index() wants the text of each file too
         self.cuts = 0                       # calls not followed: too deep, already being followed, or over the budget
+        self.short, self.went = set(), set()        # functions given request input at such a call, and those it was followed into
 
     def index(self, lang):
         if lang.name in self.names:
@@ -1550,6 +1696,17 @@ class Flow:
 
     def __init__(self, project, lang):
         self.project, self.lang = project, lang
+
+    def short(self):
+        """a line about functions that were handed request input only past the limits, so were not read with it; or \"\" """
+        left = sorted(self.project.short - self.project.went)
+        if not left:
+            return ""
+        path = left[0][0]
+        if self.project.root and path:
+            path = os.path.relpath(path, self.project.root).replace("\\", "/")
+        return "calls not followed: %s, request input handed on more than %d calls deep or past %d calls in one file, to %d function(s) that were not read with it (first: %s in %s)" % (
+            self.lang.name, MAX_DEPTH - 1, MAX_CALLS, len(left), left[0][1], path)
 
     def scan_file(self, path, text):
         if len(text) > MAX_TEXT:
