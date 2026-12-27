@@ -949,6 +949,26 @@ def ticket_stand_in(b):
     return "one issue on a stand-in, none for a public repository (stand-in, not GitHub or Jira)"
 
 
+def model_steps(b):
+    """no model is asked here: the questions are built as the commands build them today, and compared with the newest saved
+    live run, whose answers are judged again. When a question or a sample changes, the row drops until the run is repeated."""
+    name = "model_check"
+    loader = importlib.machinery.SourceFileLoader(name, os.path.join(ROOT, "parity", name + ".py"))
+    mc = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    loader.exec_module(mc)
+    try:
+        asked = mc.questions(mc.Run("http://127.0.0.1:9/v1/chat/completions"))[0]
+    except mc.Wrong as e:
+        raise Failed(str(e))
+    try:
+        file, record = mc.newest_record()
+        mc.check_record(record, asked)
+    except mc.Wrong as e:
+        raise Narrow("%s; run parity/model_check.py with a model" % e)
+    return "saved live run of %s with %s at %s still matches (no live model asked in this run)" % (
+        record["time"][:10], record["model"], record["host"])
+
+
 def parity_table():
     """docs/PARITY.md, built from ROWS: written grades only, no comparison with other products"""
     lines = ["# Feature parity", "",
@@ -1027,7 +1047,7 @@ ROWS = [
     ("13", "DNS mail records", G, "", T("cloudrules"), mail_dns),
     ("14", "Subdomains from certificate records", G, "", [], subdomains),
     ("15", "Pre-commit hook", G, "", T("devflow"), None),
-    ("16", "Model explain, scan, review", P, "a complete live run of parity/model_check.py: explain passed on 2026-12-27, scan did not, review was not reached", T("aiscan review modelcheck"), None),
+    ("16", "Model explain, scan, review", G, "nothing; one live run is saved: gpt-oss-120b passed 5 of 5 steps on made-up samples. A slower-thinking model (GLM 5.3 Flash) passed 4 of 5: it used up the reply limit", T("aiscan review modelcheck"), model_steps),
     ("17", "VS Code extension", B, "marketplace publishing", [], vscode),
     ("18", "Cloudflare posture", G, "nothing; run for real on 2026-12-26 with read requests only (the token used also had write access)", T("cloudapi"), cloudflare_stand_in),
     ("19", "Pull request comments", G, "", T("prcomment"), comment_from_scan),

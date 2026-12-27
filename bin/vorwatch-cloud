@@ -744,18 +744,84 @@ def prompt_for(path, number):
         "\n".join("%s: %s" % (k, redact(v)) for k, v in fields)
 
 
+REPLY_TOKENS = 4000    # reply limit for explain and opinion, thinking included; without one, some servers stop at 256
+
+
+def ai_said(e):
+    """why a request to the model failed, with the server's own words: "HTTP 429: Rate limit reached ..." """
+    why = why_failed(e)
+    if not isinstance(e, urllib.error.HTTPError):
+        return why
+    try:
+        raw = e.read(4000).decode("utf-8", "replace")
+    except (OSError, AttributeError, ValueError, KeyError):
+        return why
+    try:
+        d = json.loads(raw)
+        d = d[0] if isinstance(d, list) and d else d
+        first = d.get("error") or (d.get("errors") or [None])[0] or d.get("detail") or d.get("message")
+        raw = first.get("message") if isinstance(first, dict) else first
+    except (ValueError, AttributeError, TypeError, KeyError, IndexError):
+        pass
+    key = os.environ.get("VORWATCH_AI_KEY", "")
+    text = str(raw or "").replace(key, "[redacted]") if key else str(raw or "")
+    text = " ".join(re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", redact(text)).split())[:200]
+    return "%s: %s" % (why, text) if text else why
+
+
+def paced(send):
+    """send(), and again after HTTP 429 or 503: the server's Retry-After when it gives one, else 5, 20 and 60 seconds.
+    A wait of more than two minutes (a daily limit) is not sat out."""
+    waits = retry_waits() if os.environ.get("VORWATCH_RETRY_WAITS") is not None else [5, 20, 60]
+    while True:
+        try:
+            return send()
+        except urllib.error.HTTPError as e:
+            if e.code not in (429, 503) or not waits:
+                raise
+            try:
+                asked = float(e.headers.get("Retry-After") or 0)
+            except (ValueError, AttributeError):
+                asked = 0
+            if asked > 120:
+                raise
+            time.sleep(max(waits.pop(0), asked))
+
+
 def ai_call(service, url, sent, headers, body):
     """one question to your model, waiting VORWATCH_AI_TIMEOUT seconds (default 600) for the answer"""
     value = os.environ.get("VORWATCH_AI_TIMEOUT", "").strip() or "600"
     if not re.fullmatch(r"[1-9][0-9]{0,4}", value):
         raise ValueError("VORWATCH_AI_TIMEOUT must be a whole number of seconds from 1 to 99999")
+    def send(body):
+        return paced(lambda: call(service, url, sent, headers, body, timeout=int(value)))
+
     try:
-        return call(service, url, sent, headers, body, timeout=int(value))
+        try:
+            return send(body)
+        except urllib.error.HTTPError as e:
+            if e.code != 400 or "max_tokens" not in body:
+                raise
+            return send({k: v for k, v in body.items() if k != "max_tokens"})     # a server that wants another name
+    except urllib.error.HTTPError as e:
+        raise OSError(ai_said(e)) from None
     except OSError as e:
         if not isinstance(getattr(e, "reason", e), (TimeoutError, socket.timeout)):
             raise
         raise OSError("no answer from the model within %s seconds. Set VORWATCH_AI_TIMEOUT higher, "
                       "or use a smaller model" % value) from None
+
+
+def ai_text(d):
+    """(the model's answer, whether it was cut off at the reply limit)"""
+    choice = d["choices"][0]
+    text, cut = choice["message"].get("content"), choice.get("finish_reason") == "length"
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("the model sent no answer" + (": the whole reply limit went on thinking" if cut else ""))
+    return text, cut
+
+
+CUT_OFF = "\n\n[The reply was cut off at the limit, so this is not the whole answer.]"
 
 
 def explain(path, number, dry):
@@ -775,10 +841,10 @@ def explain(path, number, dry):
         headers["Authorization"] = "Bearer " + os.environ["VORWATCH_AI_KEY"]
     d = ai_call("ai" if local else "ai-remote", url, "one redacted finding (%d characters)" % len(prompt), headers,
                 {"model": os.environ.get("VORWATCH_AI_MODEL", "llama3.2"), "messages": [{"role": "user", "content": prompt}],
-                 "stream": False})
-    text = d["choices"][0]["message"]["content"]
+                 "stream": False, "max_tokens": REPLY_TOKENS})
+    text, cut = ai_text(d)
     print("Written by your model, so check it before acting:")
-    print(re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", str(text))[:6000])   # no terminal control codes
+    print(re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", text)[:6000] + (CUT_OFF if cut else ""))   # no terminal control codes
 
 
 # ---------------------------------------------------------------- commands
@@ -861,7 +927,7 @@ def main(argv):
         try:
             explain(rest[0], int(rest[rest.index("--number") + 1]) if "--number" in rest[:-1] else 1, "--dry-run" in rest)
         except (OSError, ValueError, KeyError, IndexError, TypeError) as e:
-            sys.stderr.write("could not explain: %s\n" % why_failed(e))
+            sys.stderr.write("could not explain: %s\n" % str(e)[:300])
             return 1
     else:
         sys.stderr.write(__doc__)

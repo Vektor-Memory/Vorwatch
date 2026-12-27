@@ -15,6 +15,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 TOOL = os.path.join(HERE, "..", "bin", "vorwatch-review")
 SEEN = []
 ANSWER = "Likely real.\n```diff\n-a\n+b\n```"
+PLAN = []    # (status, reply body) for the next model requests, before the usual good answer
 
 
 class Fake(http.server.BaseHTTPRequestHandler):
@@ -31,9 +32,10 @@ class Fake(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"])).decode()
         SEEN.append(("POST", self.path, self.headers.get("Host"), body))
-        self.send_response(200)
+        status, reply = PLAN.pop(0) if PLAN else (200, {"choices": [{"message": {"content": ANSWER}}]})
+        self.send_response(status)
         self.end_headers()
-        self.wfile.write(json.dumps({"choices": [{"message": {"content": ANSWER}}]}).encode())
+        self.wfile.write(json.dumps(reply).encode())
 
     def log_message(self, *a):
         pass
@@ -53,6 +55,7 @@ class Review(unittest.TestCase):
 
     def setUp(self):
         SEEN.clear()
+        PLAN.clear()
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = self.tmp.name
         self.env = {"VORWATCH_DIR": self.dir, "VORWATCH_PROBE_URLS": self.base + "/|example.test",
@@ -116,6 +119,47 @@ class Review(unittest.TestCase):
             self.assertIn('"service": "ai"', f.read())
         self.assertEqual(self.run_tool("opinion", scan, "--out", scan).returncode, 1)
         self.assertEqual(len(SEEN), 1)
+
+    def opinion(self):
+        self.write("cloud.conf", "VORWATCH_CLOUD_AI=on\n")
+        self.env["VORWATCH_RETRY_WAITS"] = "0 0"
+        out = os.path.join(self.dir, "op.md")
+        r = self.run_tool("opinion", self.write("scan.txt", "OK\tx\nFIND\tcode\tHIGH\t/a.js:4\tshell call\twhy\tfix\n"), "--out", out)
+        text = ""
+        if os.path.exists(out):
+            with open(out, encoding="utf-8") as f:
+                text = f.read()
+        return r, text
+
+    def test_busy_model_is_asked_again_and_the_reply_has_a_limit(self):
+        PLAN.extend([(429, {"error": {"message": "slow down"}})])
+        r, text = self.opinion()
+        self.assertEqual((r.returncode, len(SEEN)), (0, 2), r.stderr)
+        self.assertEqual(json.loads(SEEN[0][3])["max_tokens"], 4000)
+        self.assertNotIn("cut off", text)
+
+    def test_the_servers_reason_is_shown(self):
+        PLAN.extend([(410, {"detail": "that model is retired, token=abc123def456"})])
+        r, _ = self.opinion()
+        self.assertEqual((r.returncode, len(SEEN)), (1, 1))
+        self.assertIn("HTTP 410: that model is retired", r.stderr)
+        self.assertNotIn("abc123", r.stderr)
+
+    def test_a_server_that_refuses_the_limit_is_asked_without_it(self):
+        PLAN.extend([(400, {"error": {"message": "unknown field max_tokens"}})])
+        r, _ = self.opinion()
+        self.assertEqual((r.returncode, len(SEEN)), (0, 2), r.stderr)
+        self.assertNotIn("max_tokens", json.loads(SEEN[1][3]))
+
+    def test_no_answer_is_an_error_and_a_cut_answer_says_so(self):
+        PLAN.extend([(200, {"choices": [{"message": {"content": None}, "finish_reason": "length"}]})])
+        r, text = self.opinion()
+        self.assertEqual((r.returncode, text), (1, ""))
+        self.assertIn("no answer", r.stderr)
+        PLAN.extend([(200, {"choices": [{"message": {"content": "Likely"}, "finish_reason": "length"}]})])
+        r, text = self.opinion()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("cut off", text)
 
     def test_import_strix(self):
         item = {"id": "vuln-0001", "title": "SQL\tinjection ![x](http://evil.test)", "severity": "critical",

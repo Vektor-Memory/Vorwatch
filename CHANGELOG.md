@@ -4,6 +4,7 @@ All notable changes to Vörwatch are documented here.
 
 ## Unreleased
 
+- Fixed: `cloud explain` and `opinion` now set a reply limit (some servers cut answers off at 256 tokens without one), wait and try again when the model answers HTTP 429 or 503 (so does `ai-scan`), show the server's reason when a request fails, and say so when an answer is empty or cut off.
 - New: a method call is followed into the object's class in another file, from declared types, constructor calls, factories, parent classes and interfaces, in Python, JavaScript/TypeScript, Java, C#, Go, PHP, Ruby, Kotlin and C++. A same-named method of another class is no longer taken for it. The scan takes longer: on one project each, Python went from 27 to 33 seconds, Go from 12 to 15, PHP from 4.5 to 7. It is not a compiler: what a list or map holds, and object types in Rust, Swift and Scala, stay unknown.
 - JavaScript and TypeScript: request input is followed in more common shapes. Helpers that are handed the request or read the address bar, callbacks that run at once, typed request parameters, Hono, Koa and Vue Router input, file and HTTP libraries by their import, `spawn` with a shell, whole SQL statements on any handle, and pages sent with `new Response`. Text a page already shows, put back as HTML, is in the extra tier.
 - The scripts in `.vue` and `.svelte` files are read by the code scan.
