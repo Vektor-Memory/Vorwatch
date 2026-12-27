@@ -90,8 +90,10 @@ def key_split(s):
         if after[:1] == ":" and after[1:2] in ("", " ", "\t"):
             return unquote(m.group(0)), True, after[1:].strip()
         return None
-    if s[:1] in ("[", "{", "|", ">", "#"):
+    if s[:1] in ("[", "{", "|", ">", "#") or re.match(r"!\S*[ \t]+[\[{]", s):
         return None
+    if re.match(r"!\S*[ \t]+[\"']", s):          # a tag before a quoted value: !Sub "a: b"
+        return key_split(s.split(None, 1)[1])
     m = re.search(r":(?=[ \t]|$)", s)
     if not m or re.search(r"(?:^|\s)#", s[:m.start()]):
         return None
@@ -116,8 +118,10 @@ def unquote(s):
 
 
 class Reader:
-    def __init__(self, lines, first, strict, size):
-        self.lines, self.first, self.strict, self.size = lines, first, strict, size
+    def __init__(self, lines, first, strict, size, tags=None):
+        """tags: a function (tag, value) that gives the value a !tag stands for; without it tags are ignored"""
+        self.lines, self.first, self.strict, self.size, self.tags = lines, first, strict, size, tags
+        self.tag = None
         self.i, self.anchors = 0, {}
 
     def spend(self, n):
@@ -233,13 +237,18 @@ class Reader:
 
     def props(self, rest):
         """take leading !tags and &anchor off a value"""
-        anchor = None
+        anchor = self.tag = None
         while rest[:1] in ("!", "&"):
             word = rest.split(None, 1)
             if word[0][0] == "&":
                 anchor = word[0][1:]
+            else:
+                self.tag = word[0]
             rest = word[1] if len(word) > 1 else ""
         return rest, anchor
+
+    def tagged(self, tag, value):
+        return self.tags(tag, value) if tag and self.tags else value
 
     def alias(self, name):
         if name not in self.anchors:
@@ -255,7 +264,7 @@ class Reader:
 
     def after_key(self, rest, n, depth):
         rest, anchor = self.props(rest)
-        before = self.size[0]
+        before, tag = self.size[0], self.tag
         if not rest or rest.startswith("#"):
             self.i += 1
             got = self.peek()
@@ -273,6 +282,7 @@ class Reader:
         else:
             col = len(self.lines[self.i].rstrip()) - len(rest)
             value, is_block = self.value(rest, n, col, depth + 1)
+        value = self.tagged(tag, value)
         self.keep(anchor, value, before)
         return value, is_block
 
@@ -281,7 +291,7 @@ class Reader:
         if depth > MAX_DEPTH:
             bad("YAML nested too deeply")
         rest, anchor = self.props(rest)
-        before, is_block = self.size[0], False
+        before, is_block, tag = self.size[0], False, self.tag
         self.spend(1)
         if not rest or rest.startswith("#"):
             self.i += 1
@@ -302,6 +312,7 @@ class Reader:
             self.i = pos[0] + 1
         else:
             value = self.plain(rest, n)
+        value = self.tagged(tag, value)
         self.keep(anchor, value, before)
         return value, is_block
 
@@ -374,9 +385,11 @@ class Reader:
         props = re.compile(r"(?:[!&][^\s,\[\]{}]*\s*)*").match(self.lines[pos[0]], pos[1])
         if props.end() > pos[1]:
             anchor = re.findall(r"&([^\s,\[\]{}]+)", props.group(0))
+            tag = re.findall(r"![^\s,\[\]{}]*", props.group(0))
             pos[1] = props.end()
             before = self.size[0]
             value = None if self.skip(pos) in ",]}" else self.flow(pos, depth + 1)
+            value = self.tagged(tag and tag[-1], value)
             self.keep(anchor and anchor[-1], value, before)
             return value
         m = re.compile(r"(?:[^,\[\]{}:#]|:(?![ \t,\[\]{}]|$)|(?<![ \t])#)*").match(self.lines[pos[0]], pos[1])
@@ -455,7 +468,7 @@ class Reader:
                 bad()
 
 
-def yaml_docs(text, strict=False):
+def yaml_docs(text, strict=False, tags=None):
     """the documents of a YAML text; ValueError when it cannot be read. strict: a repeated key is refused too"""
     if len(text) > MAX_TEXT:
         bad("YAML too large")
@@ -469,7 +482,7 @@ def yaml_docs(text, strict=False):
             else:
                 chunk.append("")
             continue
-        doc = Reader(chunk, start, strict, size)
+        doc = Reader(chunk, start, strict, size, tags)
         if doc.peek() is not None:
             docs.append(doc.document())
         rest = raw[3:].strip()
@@ -789,6 +802,19 @@ def large_data(path):
         return False
 
 
+def chart_docs(path, text):
+    """the documents of a manifest; a chart template is rendered with the values of its chart first"""
+    tpl = confscan.tpl
+    if not tpl.chart_of(path) or tpl.chart_values(tpl.chart_of(path)) is None:
+        return yaml_docs(text)
+    try:
+        copies, _, _ = tpl.side("vorwatch-chart").render_file(path, text, tpl.chart_values)
+    except (ValueError, RecursionError):
+        return yaml_docs(text)
+    # a line that is not known as a whole is left out: vorwatch-confscan says so
+    return [doc for shown, _ in copies for doc in yaml_docs("\n".join("" if x.strip() == tpl.FN else x for x in shown.split("\n")))]
+
+
 def files(run):
     count = 0
     for root in run.roots("k8s"):
@@ -813,7 +839,7 @@ def files(run):
                 elif re.search(r"(?m)^[^\S\n]*[{\"]*apiVersion\"?\s*:", text) or \
                         (low.endswith(".json") and re.search(r'"apiVersion"\s*:', text)):
                     try:      # one odd file must not end the check of all the others
-                        docs = [json.loads(text, object_hook=lambda o: {k: Quoted(v) if isinstance(v, str) else v for k, v in o.items()})] if low.endswith(".json") else yaml_docs(text)
+                        docs = [json.loads(text, object_hook=lambda o: {k: Quoted(v) if isinstance(v, str) else v for k, v in o.items()})] if low.endswith(".json") else chart_docs(path, text)
                         for doc in docs:
                             for obj in lst(d(doc).get("items")) or [doc]:
                                 if d(obj).get("kind"):

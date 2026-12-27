@@ -1,0 +1,1168 @@
+#!/usr/bin/env python3
+"""vorwatch-tplexpr: works out the values in CloudFormation, ARM and Bicep templates, loaded by vorwatch-tplrules.
+
+Written from the public AWS CloudFormation, Azure Resource Manager and Bicep language documentation.
+Nothing is deployed and nothing is fetched. A value only the cloud knows (a resource's own address, a unique id, a
+parameter without a default) stays unknown, and everything built from it stays unknown too.
+Work is counted: a template made to explode ends with ValueError instead of a long run.
+"""
+import base64
+import ipaddress
+import json
+import re
+
+FN = "~fn~"          # an unknown value; the same marker as vorwatch-tplrules
+MAX_STEPS, MAX_TEXT, MAX_DEPTH, MAX_COPIES = 1000000, 1000000, 60, 50
+
+
+class Unknown(Exception):
+    """the value is only known when deployed"""
+
+
+class Work:
+    def __init__(self):
+        self.left = MAX_STEPS
+
+    def spend(self, n=1):
+        self.left -= n
+        if self.left < 0:
+            raise ValueError("the template takes too much work to resolve")
+
+
+def is_unknown(v):
+    return isinstance(v, str) and v.startswith(FN)
+
+
+def solid(v, work, depth=0):
+    """v, when no part of it is unknown"""
+    work.spend(1 + (len(v) // 100 if isinstance(v, str) else 0))
+    if is_unknown(v):
+        raise Unknown()
+    if depth > MAX_DEPTH:
+        raise ValueError("nested too deeply")
+    if isinstance(v, (dict, list)):
+        for x in (v.values() if isinstance(v, dict) else v):
+            solid(x, work, depth + 1)
+    return v
+
+
+def text_of(v):
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    return "" if v is None else str(v)
+
+
+def capped(s, work):
+    if len(s) > MAX_TEXT:
+        raise ValueError("a text in the template grows too large")
+    work.spend(1 + len(s) // 100)
+    return s
+
+
+# ------------------------------------------------------------ CloudFormation
+GONE = object()      # Ref: AWS::NoValue, the property is left out
+CFN_SHORT = {"Ref": "Ref", "Condition": "Condition"}
+
+
+def cfn_tag(make):
+    """the value a short function tag stands for: !Sub x is {"Fn::Sub": x}. make: an empty mapping of the YAML reader"""
+    def tag(name, value):
+        word = name[1:]
+        if not re.fullmatch(r"[A-Za-z]\w*(?:::\w+)*", word):     # !!str and the like
+            return value
+        if word == "GetAtt" and isinstance(value, str):
+            value = value.split(".", 1)
+        out = make()
+        key = CFN_SHORT.get(word, "Fn::" + word)
+        out[key], out.line[key] = value, 1
+        return out
+    return tag
+
+
+class Cfn:
+    """one CloudFormation template with its parameters. given: values a parent stack passes in"""
+
+    def __init__(self, doc, given=None, work=None):
+        self.work = work or Work()
+        self.mappings = doc.get("Mappings") if isinstance(doc.get("Mappings"), dict) else {}
+        self.conditions = doc.get("Conditions") if isinstance(doc.get("Conditions"), dict) else {}
+        self.params, self.known = {}, {}
+        for name, p in (doc.get("Parameters") or {}).items():
+            if not isinstance(p, dict):
+                continue
+            kind, value = str(p.get("Type", "String")), p.get("Default")
+            if given is not None and name in given:
+                value = given[name]
+            elif kind.startswith("AWS::SSM::"):     # the default is the name of a stored value, not the value
+                value = None
+            if isinstance(value, (str, int, float, bool)) and not is_unknown(value):
+                if kind == "CommaDelimitedList" or kind.startswith("List<"):
+                    value = [x.strip() for x in str(value).split(",")]
+                self.params[name] = value
+            elif isinstance(value, list):
+                self.params[name] = value
+
+    def condition(self, name, depth=0):
+        """True, False, or None when it cannot be worked out"""
+        if not isinstance(name, str) or name not in self.conditions:
+            return None
+        if name not in self.known:
+            self.known[name] = None     # a condition that needs itself stays unknown
+            self.known[name] = self.test(self.conditions[name], depth + 1)
+        return self.known[name]
+
+    def test(self, node, depth):
+        self.work.spend()
+        if depth > MAX_DEPTH:
+            raise ValueError("conditions nested too deeply")
+        if not isinstance(node, dict) or len(node) != 1:
+            return None
+        op, arg = next(iter(node.items()))
+        if op == "Condition":
+            return self.condition(arg, depth)
+        if op == "Fn::Equals" and isinstance(arg, list) and len(arg) == 2:
+            a, b = self.value(arg[0], depth + 1), self.value(arg[1], depth + 1)
+            if any(is_unknown(x) or isinstance(x, (dict, list)) or x is GONE for x in (a, b)):
+                return None
+            return text_of(a) == text_of(b)
+        if op in ("Fn::And", "Fn::Or", "Fn::Not") and isinstance(arg, list) and arg:
+            got = [self.test(x, depth + 1) for x in arg]
+            if op == "Fn::Not":
+                return None if got[0] is None else not got[0]
+            stop = op == "Fn::Or"
+            return stop if stop in got else None if None in got else not stop
+        return None
+
+    def value(self, v, depth=0):
+        """v with its functions run; FN where that needs the deployed stack"""
+        self.work.spend()
+        if depth > MAX_DEPTH:
+            raise ValueError("nested too deeply")
+        if isinstance(v, list):
+            got = [self.value(x, depth + 1) for x in v]
+            return [x for x in got if x is not GONE]
+        if not isinstance(v, dict):
+            return v
+        if len(v) == 1:
+            op, arg = next(iter(v.items()))
+            if op == "Ref" or str(op).startswith("Fn::") and not str(op).startswith("Fn::ForEach::"):
+                try:
+                    return self.run(op, arg, depth + 1)
+                except (Unknown, TypeError, IndexError, KeyError, AttributeError):
+                    return FN
+        out = {}
+        for k, x in v.items():
+            if str(k).startswith("Fn::ForEach::"):
+                for name, one in self.each(x, depth):
+                    out[name] = self.value(one, depth + 1)
+                continue
+            got = self.value(x, depth + 1)
+            if got is not GONE:
+                out[k] = got
+        return out
+
+    def ref(self, name):
+        if name == "AWS::NoValue":
+            return GONE
+        if name in self.params:
+            return self.params[name]
+        raise Unknown()
+
+    def text(self, v, depth):
+        got = self.value(v, depth)
+        if isinstance(got, (dict, list)) or got is GONE or is_unknown(got):
+            raise Unknown()
+        return text_of(got)
+
+    def items(self, v, depth):
+        got = self.value(v, depth)
+        if not isinstance(got, list):
+            raise Unknown()
+        return got
+
+    def run(self, op, arg, depth):
+        if op == "Ref":
+            return self.ref(arg)
+        if op == "Fn::If":
+            on = self.condition(arg[0], depth)
+            if on is not None:
+                return self.value(arg[1 if on else 2], depth)
+            a, b = self.value(arg[1], depth), self.value(arg[2], depth)
+            if a == b:
+                return a
+            raise Unknown()
+        if op == "Fn::Sub":
+            words, own = (arg[0], arg[1]) if isinstance(arg, list) else (arg, {})
+
+            def one(m):
+                if m.group(1).startswith("!"):
+                    return "${" + m.group(1)[1:] + "}"
+                name = m.group(1).strip()
+                return self.text(own[name], depth) if name in own else self.text({"Ref": name}, depth)
+            return capped(re.sub(r"\$\{([^{}]+)\}", one, words), self.work)
+        if op == "Fn::Join":
+            return capped(self.text(arg[0], depth).join(self.text(x, depth) for x in self.items(arg[1], depth)), self.work)
+        if op == "Fn::Split":
+            return self.text(arg[1], depth).split(self.text(arg[0], depth) or None)
+        if op == "Fn::Select":
+            at, among = int(self.text(arg[0], depth)), self.items(arg[1], depth)
+            return among[at] if at >= 0 else FN
+        if op == "Fn::FindInMap":
+            try:
+                got = self.mappings
+                for key in arg[:3]:
+                    got = got[self.text(key, depth)]
+                return self.value(got, depth)
+            except (KeyError, TypeError):
+                if len(arg) > 3 and isinstance(arg[3], dict) and "DefaultValue" in arg[3]:
+                    return self.value(arg[3]["DefaultValue"], depth)
+                raise Unknown()
+        if op == "Fn::Base64":
+            return capped(base64.b64encode(self.text(arg, depth).encode("utf-8", "replace")).decode(), self.work)
+        if op == "Fn::Length":
+            return len(self.items(arg, depth))
+        if op == "Fn::ToJsonString":
+            return capped(json.dumps(solid(self.value(arg, depth), self.work), separators=(",", ":")), self.work)
+        if op == "Fn::Cidr":
+            block = ipaddress.ip_network(self.text(arg[0], depth), strict=False)
+            count, bits = int(self.text(arg[1], depth)), int(self.text(arg[2], depth)) if len(arg) > 2 else 8
+            nets = block.subnets(new_prefix=block.max_prefixlen - bits)
+            return [str(n) for n, _ in zip(nets, range(min(count, 256)))]
+        raise Unknown()
+
+    def each(self, arg, depth):
+        """(name, body) for every round of an Fn::ForEach"""
+        if not (isinstance(arg, list) and len(arg) == 3 and isinstance(arg[0], str) and isinstance(arg[2], dict)):
+            return
+        among = self.value(arg[1], depth + 1)
+        for item in (among if isinstance(among, list) else [FN])[:MAX_COPIES]:
+            body = self.put(arg[2], arg[0], text_of(item), depth)
+            for k, x in body.items():
+                if str(k).startswith("Fn::ForEach::"):
+                    yield from self.each(x, depth + 1)
+                else:
+                    yield k, x
+
+    def put(self, v, name, item, depth):
+        self.work.spend()
+        if depth > MAX_DEPTH:
+            raise ValueError("nested too deeply")
+        if isinstance(v, str):
+            return capped(v.replace("${%s}" % name, item).replace("&{%s}" % name, re.sub(r"[^A-Za-z0-9]", "", item)), self.work)
+        if isinstance(v, list):
+            return [self.put(x, name, item, depth + 1) for x in v]
+        if isinstance(v, dict):
+            if list(v) == ["Ref"] and v["Ref"] == name:
+                return item
+            return {self.put(str(k), name, item, depth + 1): self.put(x, name, item, depth + 1) for k, x in v.items()}
+        return v
+
+    def resources(self, listed):
+        """(name, resource) with every ForEach written out"""
+        for name, res in listed.items():
+            if str(name).startswith("Fn::ForEach::"):
+                yield from self.each(res, 0)
+            else:
+                yield name, res
+
+
+# ------------------------------------------------------------ Bicep and ARM expressions: text to tree
+class Token:
+    __slots__ = ("kind", "text", "at", "tight")
+
+    def __init__(self, kind, text, at, tight):
+        self.kind, self.text, self.at, self.tight = kind, text, at, tight
+
+
+WORDS = re.compile(r"(?P<space>[ \t\r]+)|(?P<note>//[^\n]*|#[^\n]*|/\*(?s:.*?)\*/)|(?P<nl>\n)|(?P<raw>'''(?s:.*?)''')|(?P<num>\d+)|(?P<name>[A-Za-z_]\w*)|"
+                   r"(?P<op>=>|==|!=|=~|!~|<=|>=|&&|\|\||\?\?|::|\.\.\.|[{}\[\]():,.=<>!?+\-*/%@|])")
+
+
+def lex(text, start=0, end=None, bicep=True):
+    out, at, end, tight = [], start, len(text) if end is None else end, False
+    while at < end:
+        if text[at] == "'" and not (bicep and text.startswith("'''", at)):
+            tok, at = quoted(text, at, end, bicep)
+            tok.tight = tight
+            out.append(tok)
+            tight = True
+            continue
+        m = WORDS.match(text, at, end)
+        if not m:
+            raise ValueError("a character that is not part of the language")
+        kind = m.lastgroup
+        if kind in ("space", "note"):
+            tight = False
+        else:
+            body = m.group(0)
+            if kind == "raw":
+                kind, body = "str", [re.sub(r"\A\r?\n", "", body[3:-3])]
+            out.append(Token(kind, body, at, tight))
+            tight = kind != "nl"
+        at = m.end()
+    out.append(Token("end", "", end, False))
+    return out
+
+
+ESC = {"n": "\n", "r": "\r", "t": "\t"}
+
+
+def quoted(text, at, end, bicep, depth=0):
+    """the token of a '...' text; its text is a list of plain parts and (start, end) of each ${...}"""
+    if depth > 10:
+        raise ValueError("texts nested too deeply")
+    parts, i, start, plain = [], at + 1, at, []
+    while True:
+        if i >= end or (bicep and text[i] == "\n"):
+            raise ValueError("a text that is not closed")
+        c = text[i]
+        if not bicep:
+            if c == "'":
+                if text[i + 1:i + 2] == "'" and i + 1 < end:
+                    plain.append("'")
+                    i += 2
+                    continue
+                break
+        elif c == "\\":
+            m = re.compile(r"\\(?:u\{([0-9a-fA-F]{1,6})\}|(.))").match(text, i, end)
+            if not m:
+                raise ValueError("a broken escape")
+            code = int(m.group(1), 16) if m.group(1) else 0
+            plain.append((chr(code) if code < 0x110000 else "") if m.group(1) else ESC.get(m.group(2), m.group(2)))
+            i = m.end()
+            continue
+        elif c == "'":
+            break
+        elif c == "$" and text[i + 1:i + 2] == "{":
+            parts.append("".join(plain))
+            plain, level, j = [], 1, i + 2
+            while level:
+                if j >= end or text[j] == "\n":
+                    raise ValueError("a ${ that is not closed")
+                if text[j] == "'":
+                    _, j = quoted(text, j, end, bicep, depth + 1)
+                    continue
+                level += {"{": 1, "}": -1}.get(text[j], 0)
+                j += 1
+            parts.append((i + 2, j - 1))
+            i = j
+            continue
+        plain.append(c)
+        i += 1
+    parts.append("".join(plain))
+    return Token("str", parts, start, False), i + 1
+
+
+LEVELS = (("??",), ("||",), ("&&",), ("==", "!=", "=~", "!~"), ("<", ">", "<=", ">="), ("+", "-"), ("*", "/", "%"))
+
+
+class Tree:
+    """reads expressions, and for Bicep whole files, into nested tuples"""
+
+    def __init__(self, text, tokens, depth=0):
+        self.text, self.tokens, self.i, self.depth = text, tokens, 0, depth
+
+    def peek(self, skip=False):
+        i = self.i
+        while skip and self.tokens[i].kind == "nl":
+            i += 1
+        return self.tokens[i]
+
+    def lines(self):
+        while self.tokens[self.i].kind == "nl":
+            self.i += 1
+
+    def at(self, op, skip=False):
+        t = self.peek(skip)
+        return t.kind == "op" and t.text == op
+
+    def take(self, op=None, skip=False):
+        if skip:
+            self.lines()
+        t = self.tokens[self.i]
+        if op is not None and not (t.kind == "op" and t.text == op):
+            raise ValueError("expected %s" % op)
+        if t.kind != "end":
+            self.i += 1
+        return t
+
+    def word(self, what=None):
+        t = self.tokens[self.i]
+        if t.kind != "name" or what and t.text != what:
+            raise ValueError("expected a name")
+        self.i += 1
+        return t.text
+
+    def deeper(self):
+        self.depth += 1
+        if self.depth > 40:
+            raise ValueError("nested too deeply")
+
+    def expr(self):
+        self.deeper()
+        try:
+            node = self.binary(0)
+            if self.at("?", True):
+                self.take("?", True)
+                self.lines()
+                a = self.expr()
+                self.take(":", True)
+                self.lines()
+                node = ("if", node, a, self.expr())
+            return node
+        finally:
+            self.depth -= 1
+
+    def binary(self, level):
+        if level == len(LEVELS):
+            return self.unary()
+        node = self.binary(level + 1)
+        while True:
+            t = self.peek(level < 4)       # an operator may start the next line; + and - may not
+            if t.kind != "op" or t.text not in LEVELS[level]:
+                return node
+            self.take(None, True)
+            self.lines()
+            node = ("op", t.text, node, self.binary(level + 1))
+
+    def unary(self):
+        if self.at("!") or self.at("-"):
+            self.deeper()
+            op = self.take().text
+            node = ("not" if op == "!" else "minus", self.unary())
+            self.depth -= 1
+            return node
+        return self.after(self.primary())
+
+    def after(self, node):
+        while True:
+            t = self.peek()
+            if t.kind != "op":
+                return node
+            if t.text in (".", "::"):
+                self.take()
+                safe = self.at("?") and bool(self.take())
+                name = self.word()
+                node = ("call", (node[1] + "." if node[0] == "name" else "?.") + name, self.args()) if self.at("(") else ("get", node, ("text", name), safe)
+            elif t.text == "[" and t.tight:
+                self.take()
+                self.lines()
+                safe = self.at("?") and bool(self.take())
+                key = self.expr()
+                self.take("]", True)
+                node = ("get", node, key, safe)
+            elif t.text == "!" and t.tight:
+                self.take()
+            else:
+                return node
+
+    def args(self):
+        self.take("(")
+        out = []
+        self.lines()
+        while not self.at(")", True):
+            out.append(self.expr())
+            self.lines()
+            if self.at(","):
+                self.take()
+                self.lines()
+            elif not self.at(")"):
+                raise ValueError("expected , or )")
+        self.take(")", True)
+        return out
+
+    def lambda_names(self):
+        """the names of `x =>` or `(a, b) =>` at this point, or None"""
+        i, names = self.i, []
+        t = self.tokens[i]
+        if t.kind == "name":
+            names, i = [t.text], i + 1
+        elif t.kind == "op" and t.text == "(":
+            i += 1
+            while self.tokens[i].kind == "name" or self.tokens[i].text == ",":
+                if self.tokens[i].kind == "name":
+                    names.append(self.tokens[i].text)
+                i += 1
+            if self.tokens[i].text != ")":
+                return None
+            i += 1
+        if self.tokens[i].kind == "op" and self.tokens[i].text == "=>":
+            self.i = i + 1
+            return names
+        return None
+
+    def string(self, t):
+        parts = []
+        for p in t.text:
+            if isinstance(p, tuple):
+                inner = Tree(self.text, lex(self.text, p[0], p[1]), self.depth + 1)
+                p = inner.expr()
+                if inner.peek(True).kind != "end":
+                    raise ValueError("text after an expression")
+                parts.append(p)
+            elif p:
+                parts.append(("text", p))
+        if not parts:
+            return ("text", "")
+        return parts[0] if len(parts) == 1 and parts[0][0] == "text" else ("join", parts)
+
+    def primary(self):
+        if self.peek().kind in ("name", "op"):
+            names = self.lambda_names()
+            if names is not None:
+                self.lines()
+                return ("lambda", names, self.expr())
+        t = self.take()
+        if t.kind == "str":
+            return self.string(t)
+        if t.kind == "num":
+            if len(t.text) > 30:
+                raise ValueError("a number that is too long")
+            return ("text", int(t.text))
+        if t.kind == "name":
+            if self.at("("):
+                return ("call", t.text, self.args())
+            if t.text in ("true", "false", "null"):
+                return ("text", {"true": True, "false": False}.get(t.text))
+            return ("name", t.text)
+        if t.kind == "op" and t.text == "(":
+            self.lines()
+            node = self.expr()
+            self.take(")", True)
+            return ("group", node)
+        if t.kind == "op" and t.text == "[":
+            return self.array()
+        if t.kind == "op" and t.text == "{":
+            return self.object()
+        raise ValueError("an expression was expected")
+
+    def array(self):
+        self.lines()
+        if self.peek().kind == "name" and self.peek().text == "for" and self.tokens[self.i + 1].text != ",":
+            node = self.loop(self.expr)
+            self.take("]", True)
+            return node
+        out = []
+        while not self.at("]", True):
+            self.lines()
+            if self.at("..."):
+                self.take()
+                out.append(("spread", self.expr()))
+            else:
+                out.append(self.expr())
+            if self.at(","):
+                self.take()
+            elif self.peek().kind != "nl" and not self.at("]"):
+                raise ValueError("expected , or ]")
+        self.take("]", True)
+        return ("array", out)
+
+    def loop(self, body):
+        """for x in list: body   or   for (x, i) in list: if (condition) body"""
+        self.word("for")
+        if self.at("("):
+            self.take()
+            item = self.word()
+            self.take(",")
+            index = self.word()
+            self.take(")")
+        else:
+            item, index = self.word(), None
+        self.word("in")
+        among = self.expr()
+        self.take(":")
+        self.lines()
+        only, node = self.guarded(body)
+        return ("for", item, index, among, only, node)
+
+    def guarded(self, body):
+        if self.peek().kind == "name" and self.peek().text == "if" and self.tokens[self.i + 1].text == "(":
+            self.take()
+            self.take("(")
+            self.lines()
+            only = self.expr()
+            self.take(")", True)
+            self.lines()
+            return only, body()
+        return None, body()
+
+    def object(self):
+        self.deeper()
+        out = []
+        while not self.at("}", True):
+            self.lines()
+            t = self.peek()
+            if t.kind == "op" and t.text == "@":
+                self.decorator()
+                continue
+            if t.kind == "op" and t.text == "...":
+                self.take()
+                out.append((None, self.expr()))
+            elif t.kind == "name" and t.text == "resource" and self.tokens[self.i + 1].kind == "name":
+                out.append(("resource", self.declared()))
+            else:
+                self.take()
+                if t.kind not in ("name", "str"):
+                    raise ValueError("a key was expected")
+                key = ("text", t.text) if t.kind == "name" else self.string(t)
+                self.take(":", True)
+                self.lines()
+                out.append((key, self.expr()))
+            if self.at(","):
+                self.take()
+            elif self.peek().kind != "nl" and not self.at("}"):
+                raise ValueError("expected a new line")
+        self.take("}", True)
+        self.depth -= 1
+        return ("object", out)
+
+    def decorator(self):
+        self.take("@")
+        self.expr()
+
+    def declared(self):
+        """resource name 'type@version' [existing] = body   or   module name 'path' = body"""
+        start = self.peek().at
+        what, name, ref = self.word(), self.word(), self.take()
+        if ref.kind != "str" or len(ref.text) != 1:
+            raise ValueError("a fixed text was expected")
+        existing = self.peek().kind == "name" and self.peek().text == "existing" and bool(self.take())
+        self.take("=")
+        self.lines()
+
+        def body():
+            self.take("{")
+            return self.object()
+        loop = None
+        if self.at("["):
+            self.take()
+            self.lines()
+            loop = self.loop(body)
+            self.take("]", True)
+            only, node = loop[4], loop[5]
+        else:
+            only, node = self.guarded(body)
+        return {"what": what, "name": name, "ref": ref.text[0], "at": start, "existing": existing, "only": only,
+                "loop": loop and loop[1:4], "body": node}
+
+    def file(self):
+        """(parameters: {name: default tree or None}, variables: {name: tree}, declared resources and modules)"""
+        params, names, listed = {}, {}, []
+        while True:
+            self.lines()
+            t = self.peek()
+            if t.kind == "end":
+                return params, names, listed
+            if t.kind == "op" and t.text == "@":
+                self.decorator()
+            elif t.kind == "name" and t.text in ("resource", "module"):
+                listed.append(self.declared())
+            elif t.kind == "name" and t.text == "param":
+                self.take()
+                name, level = self.word(), 0
+                while self.peek().kind != "end":      # the type, which may be an object type over several lines
+                    x = self.peek()
+                    if not level and (x.kind == "nl" or x.kind == "op" and x.text == "="):
+                        break
+                    level += {"{": 1, "[": 1, "(": 1, "}": -1, "]": -1, ")": -1}.get(x.text, 0) if x.kind == "op" else 0
+                    self.take()
+                params[name] = None
+                if self.at("="):
+                    self.take()
+                    self.lines()
+                    params[name] = self.expr()
+            elif t.kind == "name" and t.text == "var":
+                self.take()
+                name = self.word()
+                while self.peek().kind not in ("end", "nl") and not self.at("="):
+                    self.take()
+                self.take("=")
+                self.lines()
+                names[name] = self.expr()
+            else:                                    # targetScope, output, type, func, import, metadata: no settings here
+                level = 0
+                while self.peek().kind != "end" and (level > 0 or self.peek().kind != "nl"):
+                    x = self.take()
+                    level += {"{": 1, "[": 1, "(": 1, "}": -1, "]": -1, ")": -1}.get(x.text, 0) if x.kind == "op" else 0
+
+
+# ------------------------------------------------------------ Bicep and ARM functions
+def same(a, b):
+    if isinstance(a, bool) != isinstance(b, bool):
+        return False
+    return a == b
+
+
+def joined(a, work):
+    if all(isinstance(x, list) for x in a):
+        out = [y for x in a for y in x]
+        work.spend(len(out))
+        return out
+    return "".join(text_of(x) for x in a)
+
+
+def pick(a, n, first):
+    n = max(int(n), 0)
+    if not isinstance(a, (str, list)):
+        raise Unknown()
+    return a[:n] if first else a[n:]
+
+
+def union(a):
+    if all(isinstance(x, list) for x in a):
+        out = []
+        for x in a:
+            out += [y for y in x if y not in out]
+        return out
+
+    def merge(x, y, depth=0):
+        if depth > MAX_DEPTH:
+            raise ValueError("nested too deeply")
+        out = dict(x)
+        for k, v in y.items():
+            out[k] = merge(out[k], v, depth + 1) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+        return out
+    out = {}
+    for x in a:
+        out = merge(out, x or {})
+    return out
+
+
+def common(a):
+    if isinstance(a[0], dict):
+        return {k: v for k, v in a[0].items() if all(k in x and x[k] == v for x in a[1:])}
+    return [v for v in a[0] if all(v in x for x in a[1:])]
+
+
+def holds(a, x):
+    if isinstance(a, dict):
+        return str(x).lower() in [str(k).lower() for k in a]
+    return (str(x) if isinstance(a, str) else x) in a
+
+
+def formatted(a, work):
+    return re.sub(r"\{(\d{1,3})(?::[^{}]*)?\}", lambda m: text_of(a[int(m.group(1)) + 1]), str(a[0]))
+
+
+def to_bool(v):
+    if isinstance(v, str):
+        if v.lower() not in ("true", "false", "1", "0"):
+            raise Unknown()
+        return v.lower() in ("true", "1")
+    return bool(v)
+
+
+def count(n):
+    n = int(n)
+    if not 0 <= n <= 10000:
+        raise ValueError("a list that is too long")
+    return n
+
+
+def quotient(a, b):
+    a, b = int(a), int(b)
+    if not b:
+        raise Unknown()
+    q = abs(a) // abs(b)
+    return q if (a < 0) == (b < 0) else -q
+
+
+def flat(a):
+    return a[0] if len(a) == 1 and isinstance(a[0], list) else a
+
+
+# name: (fewest arguments, function of the list of arguments and the work counter)
+CALLS = {
+    "concat": (1, joined), "format": (1, formatted), "equals": (2, lambda a, w: same(a[0], a[1])),
+    "true": (0, lambda a, w: True), "false": (0, lambda a, w: False), "null": (0, lambda a, w: None),
+    "bool": (1, lambda a, w: to_bool(a[0])), "int": (1, lambda a, w: int(a[0])), "float": (1, lambda a, w: float(a[0])),
+    "string": (1, lambda a, w: a[0] if isinstance(a[0], str) else text_of(a[0]) if not isinstance(a[0], (dict, list)) else json.dumps(a[0], separators=(",", ":"))),
+    "json": (1, lambda a, w: json.loads(a[0])), "not": (1, lambda a, w: not to_bool(a[0])),
+    "greater": (2, lambda a, w: a[0] > a[1]), "less": (2, lambda a, w: a[0] < a[1]),
+    "greaterorequals": (2, lambda a, w: a[0] >= a[1]), "lessorequals": (2, lambda a, w: a[0] <= a[1]),
+    "empty": (1, lambda a, w: a[0] is None or len(a[0]) == 0), "contains": (2, lambda a, w: holds(a[0], a[1])),
+    "length": (1, lambda a, w: len(a[0])), "first": (1, lambda a, w: a[0][0] if a[0] else None if isinstance(a[0], list) else ""),
+    "last": (1, lambda a, w: a[0][-1] if a[0] else None if isinstance(a[0], list) else ""),
+    "take": (2, lambda a, w: pick(a[0], a[1], True)), "skip": (2, lambda a, w: pick(a[0], a[1], False)),
+    "tolower": (1, lambda a, w: a[0].lower()), "toupper": (1, lambda a, w: a[0].upper()), "trim": (1, lambda a, w: a[0].strip()),
+    "replace": (3, lambda a, w: a[0].replace(a[1], a[2]) if a[1] else a[0]),
+    "split": (2, lambda a, w: re.split("|".join(re.escape(d) for d in ([a[1]] if isinstance(a[1], str) else a[1])), a[0])),
+    "join": (2, lambda a, w: text_of(a[1]).join(text_of(x) for x in a[0])),
+    "substring": (2, lambda a, w: a[0][int(a[1]):][:int(a[2]) if len(a) > 2 else None] if int(a[1]) >= 0 else ""),
+    "indexof": (2, lambda a, w: a[0].index(a[1]) if a[1] in a[0] else -1),
+    "lastindexof": (2, lambda a, w: a[0].rindex(a[1]) if isinstance(a[0], str) and a[1] in a[0] else -1),
+    "startswith": (2, lambda a, w: a[0].lower().startswith(a[1].lower())), "endswith": (2, lambda a, w: a[0].lower().endswith(a[1].lower())),
+    "padleft": (2, lambda a, w: text_of(a[0]).rjust(count(a[1]), (a[2] if len(a) > 2 else " ")[:1] or " ")),
+    "createarray": (0, lambda a, w: list(a)), "array": (1, lambda a, w: a[0] if isinstance(a[0], list) else [a[0]]),
+    "createobject": (0, lambda a, w: dict(zip(map(str, a[::2]), a[1::2]))), "union": (1, lambda a, w: union(a)),
+    "intersection": (1, lambda a, w: common(a)), "range": (2, lambda a, w: list(range(int(a[0]), int(a[0]) + count(a[1])))),
+    "min": (1, lambda a, w: min(flat(a))), "max": (1, lambda a, w: max(flat(a))),
+    "add": (2, lambda a, w: a[0] + a[1]), "sub": (2, lambda a, w: a[0] - a[1]), "mul": (2, lambda a, w: a[0] * a[1]),
+    "div": (2, lambda a, w: quotient(a[0], a[1])), "mod": (2, lambda a, w: a[0] - quotient(a[0], a[1]) * a[1]),
+    "base64": (1, lambda a, w: base64.b64encode(a[0].encode("utf-8", "replace")).decode()),
+    "base64tostring": (1, lambda a, w: base64.b64decode(a[0]).decode("utf-8", "replace")),
+    "flatten": (1, lambda a, w: [y for x in a[0] for y in x]),
+    "items": (1, lambda a, w: [{"key": k, "value": a[0][k]} for k in sorted(a[0])]),
+    "objectkeys": (1, lambda a, w: sorted(a[0])), "shallowmerge": (1, lambda a, w: {k: v for x in a[0] for k, v in x.items()}),
+    "any": (1, lambda a, w: a[0]), "tryget": (2, lambda a, w: tryget(a)),
+}
+LOOSE = {"any", "createarray", "createobject", "length", "array", "union", "concat", "flatten", "items", "shallowmerge", "first", "last", "take",
+         "skip", "contains", "empty", "objectkeys", "tryget"}        # an unknown inside a list or object does not matter to these
+
+
+def tryget(a):
+    got = a[0]
+    for key in a[1:]:
+        try:
+            got = got[key]
+        except (KeyError, IndexError, TypeError):
+            return None
+    return got
+
+
+class Scope:
+    """the parameters and variables of one ARM or Bicep template. Trees are worked out when first used."""
+
+    def __init__(self, params, names, work, arm=False):
+        """params, names: {name: ("tree", expression), ("json", raw ARM value), ("done", value) or None}"""
+        self.params, self.names, self.work, self.arm = params, names, work, arm
+        self.kept, self.trees = {}, {}
+
+    def lookup(self, table, name):
+        entry = getattr(self, table).get(name)
+        if entry is None:
+            raise Unknown()
+        key = table, name
+        if key not in self.kept:
+            self.kept[key] = FN              # a value that needs itself stays unknown
+            kind, what = entry
+            self.kept[key] = what if kind == "done" else self.json(what) if kind == "json" else self.try_run(what)
+        return self.certain(self.kept[key])
+
+    @staticmethod
+    def certain(v):
+        if is_unknown(v):
+            raise Unknown()
+        return v
+
+    def try_run(self, node, local=None, depth=0):
+        """the value of a tree, or FN"""
+        try:
+            return self.run(node, local or {}, depth)
+        except (Unknown, KeyError, IndexError, TypeError, AttributeError, OverflowError):
+            return FN
+        except ValueError as e:
+            if str(e).startswith(("nested", "the template", "a text in", "a list that")):
+                raise
+            return FN                        # int('x'), a broken json() text
+
+    def truth(self, node, local, depth):
+        """True, False or None"""
+        got = self.try_run(node, local, depth)
+        try:
+            return None if is_unknown(got) else to_bool(got)
+        except Unknown:
+            return None
+
+    def either(self, on, a, b, local, depth):
+        if on is not None:
+            return self.run(a if on else b, local, depth)
+        x, y = self.try_run(a, local, depth), self.try_run(b, local, depth)
+        if x == y:
+            return self.certain(x)
+        raise Unknown()
+
+    def logic(self, any_of, args, local, depth):
+        got = []
+        for x in args:
+            got.append(self.truth(x, local, depth))
+            if got[-1] is any_of:
+                return any_of
+        if None in got:
+            raise Unknown()
+        return not any_of
+
+    def rounds(self, among, item, index, local, depth):
+        """the local names of each round of a loop; one round with unknown names when the list is not known"""
+        got = self.try_run(among, local, depth)
+        if not isinstance(got, list):
+            yield dict(local, **{k: FN for k in (item, index) if k})
+            return
+        for i, x in enumerate(got[:MAX_COPIES]):
+            self.work.spend()
+            yield dict(local, **dict([(item, x)] + ([(index, i)] if index else [])))
+
+    def run(self, node, local, depth=0):
+        self.work.spend()
+        if depth > MAX_DEPTH * 2:
+            raise ValueError("nested too deeply")
+        kind, d = node[0], depth + 1
+        if kind == "text":
+            return node[1]
+        if kind == "group":
+            return self.run(node[1], local, d)
+        if kind == "join":
+            return capped("".join(self.plain(self.run(p, local, d)) for p in node[1]), self.work)
+        if kind == "name":
+            if node[1] in local:
+                return self.certain(local[node[1]])
+            return self.lookup("names" if node[1] in self.names else "params", node[1])
+        if kind == "array":
+            out = []
+            for x in node[1]:
+                if x[0] == "spread":
+                    more = self.run(x[1], local, d)
+                    if not isinstance(more, list):
+                        raise Unknown()
+                    self.work.spend(len(more))
+                    out += more
+                else:
+                    out.append(self.try_run(x, local, d))
+            return out
+        if kind == "for":
+            _, item, index, among, only, body = node
+            if not isinstance(self.try_run(among, local, d), list):
+                raise Unknown()
+            return [self.try_run(body, names, d) for names in self.rounds(among, item, index, local, d)
+                    if only is None or self.truth(only, names, d) is not False]
+        if kind == "object":
+            out = {}
+            for key, x in node[1]:
+                if key == "resource":
+                    continue
+                if key is None:
+                    more = self.run(x, local, d)
+                    self.work.spend(len(more))
+                    out.update(more)
+                    continue
+                out[self.plain(self.run(key, local, d))] = self.try_run(x, local, d)
+            return out
+        if kind == "if":
+            return self.either(self.truth(node[1], local, d), node[2], node[3], local, d)
+        if kind == "not":
+            return not to_bool(self.run(node[1], local, d))
+        if kind == "minus":
+            return -self.run(node[1], local, d)
+        if kind == "get":
+            got = self.run(node[1], local, d)
+            key = self.run(node[2], local, d)
+            if got is None and node[3]:
+                return None
+            if isinstance(got, dict):
+                key = next((k for k in got if str(k).lower() == str(key).lower()), None)
+                if key is None:
+                    if node[3]:
+                        return None
+                    raise Unknown()
+            return self.certain(got[key])
+        if kind == "op":
+            return self.operator(node[1], node[2], node[3], local, d)
+        if kind == "call":
+            return self.call(node[1], node[2], local, d)
+        raise Unknown()
+
+    def plain(self, v):
+        if isinstance(v, (dict, list)):
+            return json.dumps(solid(v, self.work), separators=(",", ":"))
+        return text_of(self.certain(v))
+
+    def operator(self, op, a, b, local, d):
+        if op in ("&&", "||"):
+            return self.logic(op == "||", (a, b), local, d)
+        if op == "??":
+            got = self.run(a, local, d)
+            return self.run(b, local, d) if got is None else got
+        x, y = (solid(self.run(n, local, d), self.work) for n in (a, b))
+        if op in ("==", "!="):
+            return same(x, y) == (op == "==")
+        if op in ("=~", "!~"):
+            return (str(x).lower() == str(y).lower()) == (op == "=~")
+        if op in ("<", ">", "<=", ">="):
+            return {"<": x < y, ">": x > y, "<=": x <= y, ">=": x >= y}[op]
+        if not isinstance(x, int) or not isinstance(y, int) or max(abs(x), abs(y)) > 1 << 64:
+            raise Unknown()
+        return x + y if op == "+" else x - y if op == "-" else x * y if op == "*" else \
+            quotient(x, y) if op == "/" else x - quotient(x, y) * y
+
+    def call(self, name, args, local, d):
+        name = re.sub(r"^(?:sys|az)\.", "", name).lower()
+        if self.arm:
+            if name in ("parameters", "variables"):
+                key = self.run(args[0], local, d)
+                if name == "variables" and "copy:" + str(key) in local:
+                    return self.certain(local["copy:" + str(key)])
+                table = self.params if name == "parameters" else self.names
+                key = next((k for k in table if k.lower() == str(key).lower()), key)
+                return self.lookup("params" if name == "parameters" else "names", key)
+            if name == "copyindex":
+                given = [self.run(x, local, d) for x in args]
+                label = given[0] if given and isinstance(given[0], str) else ""
+                offset = next((x for x in given if isinstance(x, int)), 0)
+                return self.certain(local["copy:%s" % label if label else "copy"]) + offset
+            if name == "lambdavariables":
+                return self.certain(local[self.run(args[0], local, d)])
+        if name == "if":
+            return self.either(self.truth(args[0], local, d), args[1], args[2], local, d)
+        if name in ("and", "or"):
+            return self.logic(name == "or", args, local, d)
+        if name == "coalesce":
+            for x in args:
+                got = self.run(x, local, d)
+                if got is not None:
+                    return got
+            return None
+        if name == "lambda":
+            return ("lambda", [self.run(x, local, d) for x in args[:-1]], args[-1])
+        if name in ("map", "filter", "reduce", "toobject", "sort", "mapvalues"):
+            return self.with_lambda(name, args, local, d)
+        if name not in CALLS or len(args) < CALLS[name][0]:
+            raise Unknown()
+        given = [self.run(x, local, d) for x in args]
+        for x in given:
+            if name in LOOSE:
+                self.certain(x)
+            else:
+                solid(x, self.work)
+        if name == "mul" and any(isinstance(x, (str, list)) for x in given):
+            raise Unknown()
+        if name in ("json",) and len(given[0]) > 100000:
+            raise ValueError("a text in the template is too large")
+        self.work.spend(sum(len(x) for x in given if isinstance(x, (str, list, dict))) // 50)
+        if name in ("union", "intersection"):        # compares every item with every other
+            self.work.spend(sum(len(x) for x in given if x is not None) ** 2 // 50)
+        got = CALLS[name][1](given, self.work)
+        if isinstance(got, str):
+            capped(got, self.work)
+        elif isinstance(got, (list, dict)):
+            self.work.spend(len(got))
+        return self.certain(got)
+
+    def with_lambda(self, name, args, local, d):
+        among = self.run(args[0], local, d)
+
+        def fn(node):
+            if node[0] == "call" and node[1].lower() == "lambda":
+                node = self.run(node, local, d)
+            if node[0] != "lambda":
+                raise Unknown()
+            return lambda *v: self.try_run(node[2], dict(local, **dict(zip(node[1], v))), d)
+        if name == "sort" or not isinstance(among, dict if name == "mapvalues" else list):
+            raise Unknown()
+        self.work.spend(len(among))
+        if name == "mapvalues":
+            one = fn(args[1])
+            return {k: one(v) for k, v in among.items()}
+        if name == "map":
+            one = fn(args[1])
+            return [one(*(v, i)[:self.arity(args[1])]) for i, v in enumerate(among)]
+        if name == "filter":
+            one, out = fn(args[1]), []
+            for i, v in enumerate(among):
+                keep = one(*(v, i)[:self.arity(args[1])])
+                if to_bool(self.certain(keep)):
+                    out.append(v)
+            return out
+        if name == "toobject":
+            key, one = fn(args[1]), fn(args[2]) if len(args) > 2 else lambda v: v
+            return {text_of(self.certain(key(v))): one(v) for v in among}
+        got, step = self.run(args[1], local, d), fn(args[2])
+        for v in among:
+            got = step(got, v)
+        return self.certain(got)
+
+    @staticmethod
+    def arity(node):
+        return len(node[1]) if node[0] == "lambda" else len(node[2]) - 1
+
+    # ARM only: values are JSON, and a text in [ ] is an expression
+    def json(self, v, local=None, depth=0):
+        local = local or {}
+        self.work.spend()
+        if depth > MAX_DEPTH:
+            raise ValueError("nested too deeply")
+        if isinstance(v, str):
+            if v.startswith("[["):
+                return v[1:]
+            if not (v.startswith("[") and v.endswith("]")):
+                return v
+            if v not in self.trees:
+                try:
+                    reader = Tree(v, lex(v, 1, len(v) - 1, bicep=False))
+                    reader.lines()
+                    self.trees[v] = reader.expr()
+                    if reader.peek(True).kind != "end":
+                        self.trees[v] = ("unknown",)
+                except ValueError:
+                    self.trees[v] = ("unknown",)
+                self.work.spend(len(v) // 4)
+            return self.try_run(self.trees[v], local)
+        if isinstance(v, list):
+            return [self.json(x, local, depth + 1) for x in v]
+        if isinstance(v, dict):
+            out = {}
+            for k, x in v.items():
+                if k.lower() == "copy" and isinstance(x, list):
+                    out.update(self.copies(x, local, depth))
+                    continue
+                if k.startswith("[") and k.endswith("]"):
+                    k = text_of(self.json(k, local, depth + 1))
+                out[k] = self.json(x, local, depth + 1)
+            return out
+        return v
+
+    def copies(self, listed, local, depth):
+        for c in listed:
+            if isinstance(c, dict) and isinstance(c.get("name"), str) and "input" in c:
+                yield c["name"], [self.json(c["input"], names, depth + 1) for names in self.copy_rounds(c, local, depth)]
+
+    def copy_rounds(self, c, local, depth=0):
+        """the local names of each round of an ARM copy block"""
+        n = self.json(c.get("count", 1), local, depth + 1)
+        for i in (range(max(0, min(n, MAX_COPIES))) if isinstance(n, int) else [FN]):
+            yield dict(local, **{"copy": i, "copy:%s" % text_of(c.get("name")): i})
+
+
+def arm_scope(doc, given, work):
+    """the Scope of an ARM template. given: the parameters a parent template passes in, or None"""
+    params = {}
+    for name, p in (doc.get("parameters") or {}).items():
+        if given is not None and name in given:
+            params[name] = None if is_unknown(given[name]) else ("done", given[name])
+        elif isinstance(p, dict) and "defaultValue" in p:
+            params[name] = ("json", p["defaultValue"])
+    names = doc.get("variables") if isinstance(doc.get("variables"), dict) else {}
+    table = {k: ("json", v) for k, v in names.items() if k.lower() != "copy"}
+    for c in (names.get("copy") if isinstance(names.get("copy"), list) else []):
+        if isinstance(c, dict) and isinstance(c.get("name"), str):
+            table[c["name"]] = ("json", {"copy": [c]})
+    scope = Scope(params, table, work, arm=True)
+    for c in (names.get("copy") if isinstance(names.get("copy"), list) else []):
+        if isinstance(c, dict) and isinstance(c.get("name"), str):
+            table[c["name"]] = ("done", dict(scope.copies([c], {}, 0)).get(c["name"], FN))
+    return scope
+
+
+def bicep_file(text, given, work):
+    """(Scope, declared resources and modules) of a Bicep file"""
+    work.spend(len(text) // 4)
+    params, names, listed = Tree(text, lex(text)).file()
+    table = {}
+    for name, node in params.items():
+        if given is not None and name in given:
+            table[name] = None if is_unknown(given[name]) else ("done", given[name])
+        else:
+            table[name] = ("tree", node) if node else None
+    return Scope(table, {k: ("tree", v) for k, v in names.items()}, work), listed
+
+
+def size(v, limit, depth=0):
+    """how many values v holds once written out; ValueError over the limit, so shared parts cannot explode later"""
+    n = 1
+    if depth > MAX_DEPTH:
+        raise ValueError("nested too deeply")
+    if isinstance(v, (dict, list)):
+        for x in (v.values() if isinstance(v, dict) else v):
+            n += size(x, limit - n, depth + 1)
+            if n > limit:
+                raise ValueError("the template grows too large")
+    return n

@@ -11,6 +11,9 @@ Meant for a throwaway CI runner: it starts containers and uses sudo. Test keys a
 Exit: 1 when a test file fails, else 0.
 """
 import base64
+import hashlib
+import importlib.machinery
+import importlib.util
 import io
 import threading
 from http import server as httpd
@@ -674,6 +677,84 @@ def cluster_files(b):
     return "planted pod and Terraform faults found through ci, clean ones quiet"
 
 
+def tool(name):
+    path = shutil.which(name)
+    if not path:
+        raise Narrow("the real %s is not on this computer, so nothing was compared with it" % name)
+    return path
+
+
+def template_files(b):
+    """planted faults behind functions, conditions and modules; then the same samples through the real helm and bicep"""
+    sys.path.insert(0, os.path.join(ROOT, "parity"))
+    import template_samples as ts
+    rc, found, _ = ci_run(b, "chart", {"web/" + k: v for k, v in ts.CHART.items()})
+    seen = paths_found(found)
+    for name in ("templates/deploy.yaml", "templates/sides.yaml", "charts/cache/templates/pod.yaml"):
+        need("web/" + name in seen, "%s: the planted fault was not found" % name)
+    for name in ("templates/quiet.yaml", "charts/old/templates/pod.yaml"):
+        need("web/" + name not in seen, "%s: a part that is switched off was reported" % name)
+    planted_and_clean(b, {"stack.yaml": ts.CFN % "prod"}, {"stack.yaml": ts.CFN % "dev"})
+    files = {"main.bicep": ts.BICEP, "modules/registry.bicep": ts.BICEP_MODULE}
+    need("main.bicep" in paths_found(ci_run(b, "bicep-bad", files, "--allow-incomplete")[1]), "main.bicep: the planted fault was not found")
+    files["main.bicep"] = ts.BICEP.replace("string = 'prod'", "string = 'dev'").replace("enableNonSslPort: true", "enableNonSslPort: false")
+    need(not ci_run(b, "bicep-good", files, "--allow-incomplete")[1], "main.bicep: the clean file was flagged")
+
+    conf = helper("vorwatch-confscan")
+    tpl, read = conf.tpl, conf.yaml_reader().yaml_docs
+    lib = tpl.side("vorwatch-chart")
+    chart = dict(ts.CHART)
+    for i, (text, _) in enumerate(ts.ROWS):
+        chart["rows/%d.txt" % i], chart["templates/row-%d.yaml" % i] = text, ts.ROW_FILE % (i, i)
+    for name, text in chart.items():
+        b.put("whole/" + name, text)
+    out = subprocess.run([tool("helm"), "template", lib.RELEASE, b.path("whole"), "--namespace", lib.SPACE_NAME, "--kube-version", lib.KUBE], stdin=subprocess.DEVNULL,
+                         capture_output=True, text=True, timeout=120)
+    need(out.returncode == 0, "helm could not render the sample chart: " + out.stderr[-400:])
+
+    def documents(texts):
+        return sorted(json.dumps(d, sort_keys=True) for t in texts for d in read(t) if d)
+    ours = []
+    for name in chart:
+        if re.search(r"(?:^|/)templates/.*\.yaml$", name):
+            ours += [text for text, _ in lib.render_file(b.path("whole", *name.split("/")), chart[name], tpl.chart_values)[0]]
+    mine, theirs = documents(ours), documents([out.stdout])
+    wrong = [d for d in theirs if d not in mine][:3] + [d for d in mine if d not in theirs][:3]
+    need(not wrong, "helm renders this chart differently: " + " | ".join(wrong)[:900])
+
+    # the same through the optional helm setting, which takes no packed subcharts
+    simple = {k: v for k, v in chart.items() if not k.endswith((".tgz", "pid.yaml"))}
+    simple["Chart.yaml"] = simple["Chart.yaml"].replace("- name: packed\n  version: 1.x\n", "")
+    for name, text in simple.items():
+        b.put("simple/" + name, text)
+    with open(os.path.realpath(tool("helm")), "rb") as f:
+        os.environ.update(VORWATCH_HELM=os.path.realpath(tool("helm")), VORWATCH_HELM_SHA256=hashlib.sha256(f.read()).hexdigest())
+    try:
+        got = tpl.helm_render(b.path("simple"))
+    except ValueError as e:
+        raise Failed("the optional helm setting: %s" % e)
+    finally:
+        os.environ.pop("VORWATCH_HELM"), os.environ.pop("VORWATCH_HELM_SHA256")
+    need("privileged: true" in got.get("templates/deploy.yaml", ""), "the optional helm setting rendered nothing")
+
+    for name, text in (("main.bicep", ts.BICEP), ("modules/registry.bicep", ts.BICEP_MODULE)):
+        b.put("real/" + name, text)
+    main = b.path("real", "main.bicep")
+    out = subprocess.run([tool("bicep"), "build", main, "--stdout"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300)
+    need(out.returncode == 0, "bicep could not build the sample: " + out.stderr[-400:])
+    del tpl.UNSURE[:]
+    ours, theirs = ({k for k, _ in rules(text, main)} for rules, text in ((tpl.bicep, ts.BICEP), (tpl.arm, out.stdout)))
+    need(ours == theirs == {tpl.PUBLIC, tpl.AUTH} and not tpl.UNSURE, "bicep's own output gives other findings: %s and %s, %s" % (sorted(ours), sorted(theirs), tpl.UNSURE))
+    return "%d documents equal to what the real helm renders; a Bicep file and its real ARM output give the same findings" % len(mine)
+
+
+def helper(name):
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), os.path.join(BIN, name))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
 def workflow_files(b):
     path = ".github/workflows/a.yml"
     planted_and_clean(b, {path: "on: pull_request_target\npermissions: write-all\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n    - uses: actions/checkout@v4\n      with:\n        ref: ${{ github.event.pull_request.head.sha }}\n    - run: echo ${{ github.event.pull_request.title }}\n"},
@@ -919,7 +1000,7 @@ ROWS = [
     ("G13", "Custom rules", G, "", T("userrules starter_rules"), starter_rules),
     ("G14", "Docker, compose, nginx, systemd", G, "", ["tests/test_iacrules.py", "parity/test_parity.py"], service_files),
     ("G15", "Kubernetes and Terraform", G, "", T("k8sdepth yaml"), cluster_files),
-    ("G16", "CloudFormation, ARM, Bicep, Helm", B, "template functions, conditions, modules and full chart rendering", T("iacgaps helmrender iacresolve"), None),
+    ("G16", "CloudFormation, ARM, Bicep, Helm", B, "a first run of the comparison with the real Helm and Bicep; registry modules and remote templates are counted, parameter files are not read", T("iacgaps helmrender iacresolve tplfull"), template_files),
     ("G17", "CI and git posture", G, "", T("trivy_pains"), workflow_files),
     ("G18", "Checksum and signature checks", G, "", T("medium"), None),
     ("G19", "Attack paths", P, "root view and Docker containers not yet proven", T("depth"), None),

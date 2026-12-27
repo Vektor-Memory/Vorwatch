@@ -2,9 +2,10 @@
 """vorwatch-tplrules: CloudFormation, Azure ARM, Bicep and Helm chart templates, loaded by vorwatch-confscan.
 
 Written from the AWS CloudFormation and Azure resource reference documentation (property names and defaults).
-A value that is computed (Ref, Fn::*, [parameters()], a Bicep expression) is not known and is not reported.
-Helm: values.yaml is applied to plain {{ .Values.x }}, "toYaml .Values.x" and "if .Values.x"; other template logic
-is not run, so settings built by helpers are not seen.
+Functions, conditions, loops and modules kept next to the template are worked out by vorwatch-tplexpr with the
+default parameter values. A value only the cloud knows is not guessed: it is listed as not checked.
+Helm: vorwatch-chart renders the chart with its values.yaml, helpers and unpacked subcharts. A template it cannot
+render is read line by line instead, and that is said.
 Optionally a helm you installed renders the whole chart too (Linux): set VORWATCH_HELM to its full path and
 VORWATCH_HELM_SHA256 to the checksum of that file. It runs on a copy of the chart, with no network and limits.
 """
@@ -24,7 +25,7 @@ sys.dont_write_bytecode = True
 R = {}       # key: (severity, what, why, fix)
 FN = "~fn~"  # stands for a value that is only known when deployed
 SECRET = re.compile(r"(?i)(password|passwd|secret|api_?key|access_?key|token|private_?key)")
-NOT_SECRET = re.compile(r"(?i)(arn|name|id|path|file|url|uri|length|policy|expir|enabled|required|version|type|rotation|update)s?$")
+NOT_SECRET = re.compile(r"(?i)^http_?tokens$|(template|ref|arn|name|id|path|file|url|uri|length|policy|expir|enabled|required|version|type|rotation|update)s?$")
 PORTS = (22, 3389, 3306, 5432, 6379, 9200, 11211, 27017, 1433, 5984, 2375)
 MAX_JSON = 1000000
 
@@ -50,11 +51,77 @@ AUDIT = rule("cl-audit", "LOW", "a protection for logs, keys or recovery is off"
 
 
 UNSURE = []   # checked settings whose value could not be worked out; vorwatch-confscan reports them
-REF = "~ref~"   # a CloudFormation !Ref, until the parameters are read
+AWAY = []     # modules kept in a registry or at an address: never fetched, counted in the report
+OFF = []      # resources their own condition switches off with the default values
+BASE = [""]   # the folder being scanned: modules are read from inside it only
 
 
 def unsure(what):
     UNSURE.append(what)
+
+
+def side(name, cache={}):
+    """a helper next to this file, loaded on first use"""
+    if name not in cache:
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), os.path.join(os.path.dirname(os.path.realpath(__file__)), name))
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(module)
+        cache[name] = module
+    return cache[name]
+
+
+def beside(path, rel):
+    """(text, real path) of a module file named relative to the template; ValueError when it may not or cannot be read"""
+    if not path or not isinstance(rel, str) or not known(rel) or re.match(r"[\w+.\-]+:|[/\\~]", rel):
+        raise ValueError("not a file next to the template")
+    base = os.path.realpath(BASE[0] or os.path.dirname(os.path.abspath(path)))
+    real = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(path)), rel.replace("\\", "/")))
+    if not real.startswith(base.rstrip(os.sep) + os.sep):
+        raise ValueError("outside the scanned folder")
+    try:
+        return _plain(real, MAX_JSON).decode("utf-8", "replace"), real
+    except OSError:
+        raise ValueError("it could not be read")
+
+
+class Nest:
+    """the modules one template pulls in. A module's findings are shown at the line that uses it, without those the
+    module file has by itself, which are shown there"""
+
+    def __init__(self, path, work=None, depth=0, left=None):
+        self.path, self.depth, self.left, self.work = path, depth, left if left is not None else [50], work or side("vorwatch-tplexpr").Work()
+
+    def inner(self, path):
+        return Nest(path, self.work, self.depth + 1, self.left)
+
+    def file(self, label, rel, given, read):
+        """the rule keys of a local module used with these parameters. read(text, path, given, nest): (key, line) pairs"""
+        if isinstance(rel, str) and re.match(r"(?i)(?:https?|s3|arn):", rel):
+            AWAY.append(label)
+            return set()
+        self.left[0] -= 1
+        if self.depth >= 5 or self.left[0] < 0:
+            unsure("module %s (too many modules)" % label)
+            return set()
+        try:
+            text, real = beside(self.path, rel)
+        except ValueError as e:
+            unsure("module %s (%s)" % (label, e))
+            return set()
+        try:
+            found = {k for k, _ in read(text, real, given, self.inner(real))}
+            if not self.depth and found:
+                kept = UNSURE[:], OFF[:], AWAY[:]
+                try:
+                    found -= {k for k, _ in read(text, real, None, Nest(real, self.work, 1))}
+                finally:
+                    UNSURE[:], OFF[:], AWAY[:] = kept
+            return found
+        except (ValueError, AttributeError, TypeError):
+            unsure("module %s (its layout could not be read)" % label)
+            return set()
 
 
 def known(v):
@@ -86,8 +153,9 @@ def apply(obj, table):
     """table rows: (mode, path, argument, key). need: absent; on: absent or false; off: written false;
     yes: written true; is: written and matches the argument"""
     for mode, path, arg, key in table:
+        before = len(UNSURE)
         found = get(obj, path)
-        if mode in ("need", "on") and not found:
+        if mode in ("need", "on") and not found and len(UNSURE) == before:
             yield key
         for v in found:
             for x in (v if isinstance(v, list) else [v]):
@@ -110,20 +178,31 @@ def sensitive(lo, hi):
 
 
 def literal_secret(name, value):
+    if isinstance(value, str) and re.search(r"[-_.]", value) and re.sub(r"[-_.]", "", value).lower() == re.sub(r"[-_.]", "", name).lower():
+        return False        # registryPassword: 'registry-password' is the name of a secret, not the secret
     return bool(isinstance(value, str) and known(value) and len(value) >= 6 and SECRET.search(name) and not NOT_SECRET.search(name)
                 and not re.search(r"(?i)^(<.*>|\$\{.*|\{\{.*|changeme|change_me|x{4,}|\*+|your[-_ ].*)$|resolve:", value))
+
+
+SHOWN = set()   # secrets already shown at the parameter that holds them, so not again where it is used
+
+
+def shown(params, field, nest):
+    if nest is None:
+        SHOWN.clear()
+    SHOWN.update(p[field] for name, p in (params or {}).items() if isinstance(p, dict) and literal_secret(name, p.get(field)))
 
 
 def secrets_in(obj, depth=0):
     if depth > 8:
         return
     for k, v in (obj.items() if isinstance(obj, dict) else enumerate(obj) if isinstance(obj, list) else ()):
-        if literal_secret(str(k), v):
+        if literal_secret(str(k), v) and v not in SHOWN:
             yield SECRETS
         yield from secrets_in(v, depth + 1)
     if isinstance(obj, dict):       # {"Name": "DB_PASSWORD", "Value": "..."}
         names = {k.lower(): v for k, v in obj.items()}
-        if isinstance(names.get("name"), str) and literal_secret(names["name"], names.get("value")):
+        if isinstance(names.get("name"), str) and literal_secret(names["name"], names.get("value")) and names["value"] not in SHOWN:
             yield SECRETS
 
 
@@ -218,26 +297,15 @@ def cfn_resource(kind, props):
 
 
 def yaml_load(text):
-    """the first YAML document, with CloudFormation's short function tags turned into unknown values"""
-    text = re.sub(r"(?m)((?:^[ \t]*-|:)[ \t]+)![A-Za-z:]+[ \t]*([|>][+\-]?[ \t]*)$", r"\1\2", text)
-    text = re.sub(r"((?:^[ \t]*-|:|\[|,)[ \t]*)!Ref[ \t]+([\w:]+)", r'\1"~ref~\2"', text, flags=re.M)
-    text = re.sub(r"(?m)((?:^[ \t]*-|:|\[|,)[ \t]*)![A-Za-z:]+[ \t]*$", r"\1", text)
-    text = re.sub(r"(?m)((?:^[ \t]*-|:|\[|,)[ \t]*)![A-Za-z:]+[ \t]+(\[.*\]|\{.*\}|\"[^\"]*\"|'[^']*'|[^,\]\n]+)", r'\1"~fn~"', text)
-    docs = _yaml()(text)
+    """the first YAML document, with CloudFormation's short function tags written out (!Sub x: {"Fn::Sub": x})"""
+    reader = side("vorwatch-k8s")
+    docs = reader.yaml_docs(text, tags=side("vorwatch-tplexpr").cfn_tag(reader.Map))
     return docs[0] if docs else {}
 
 
-def _yaml(cache=[]):
+def _yaml():
     """the small YAML reader of vorwatch-k8s, loaded on first use (that helper itself loads vorwatch-confscan)"""
-    if not cache:
-        import importlib.machinery
-        import importlib.util
-        path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-k8s")
-        loader = importlib.machinery.SourceFileLoader("vwk8syaml", path)
-        module = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwk8syaml", loader))
-        loader.exec_module(module)
-        cache.append(module.yaml_docs)
-    return cache[0]
+    return side("vorwatch-k8s").yaml_docs
 
 
 def line_of(text, name):
@@ -246,37 +314,38 @@ def line_of(text, name):
     return text.count("\n", 0, m.start()) + 1 if m else 1
 
 
-def cfn_resolve(v, params, depth=0):
-    """Ref and ${name} replaced by the parameter's Default; anything else computed stays unknown"""
-    if depth > 30:
-        return FN
-    if isinstance(v, str) and v.startswith(REF):
-        name = v[len(REF):]
-        return params[name] if name in params else FN
-    if isinstance(v, list):
-        return [cfn_resolve(x, params, depth + 1) for x in v]
-    if isinstance(v, dict):
-        if list(v) == ["Ref"] and isinstance(v["Ref"], str):
-            return cfn_resolve(REF + v["Ref"], params, depth + 1)
-        sub = v.get("Fn::Sub")
-        if len(v) == 1 and isinstance(sub, str):
-            out = re.sub(r"\$\{([\w:]+)\}", lambda m: str(params.get(m.group(1), FN)), sub)
-            return FN if FN in out else out
-        return {k: cfn_resolve(x, params, depth + 1) for k, x in v.items()}
-    return v
+CFN_STACKS = {"AWS::CloudFormation::Stack": "TemplateURL", "AWS::Serverless::Application": "Location"}
 
 
-def cloudformation(text, path=None):
+def cloudformation(text, path=None, given=None, nest=None):
+    """given: the parameters a parent stack passes in; nest: the parent's Nest"""
     doc = json.loads(text) if text.lstrip().startswith("{") else yaml_load(text)
     if not isinstance(doc, dict):
         return
-    params = {k: p["Default"] for k, p in (doc.get("Parameters") or {}).items()
-              if isinstance(p, dict) and isinstance(p.get("Default"), (str, int, float, bool))}
-    for name, res in (doc.get("Resources") or {}).items():
-        if isinstance(res, dict) and isinstance(res.get("Type"), str):
-            props = cfn_resolve(res.get("Properties"), params)
-            for key in sorted(set(cfn_resource(res["Type"], props if isinstance(props, dict) else {}))):
-                yield key, line_of(text, name)
+    shown(doc.get("Parameters"), "Default", nest)
+    nest = nest or Nest(path)
+    stack = side("vorwatch-tplexpr").Cfn(doc, given, nest.work)
+    for name, res in stack.resources(doc.get("Resources") or {}):
+        if str(name).startswith("Fn::"):
+            unsure("resources a transform adds")
+        if not isinstance(res, dict) or not isinstance(res.get("Type"), str):
+            continue
+        if "Condition" in res and stack.condition(res["Condition"]) is False:
+            OFF.append(str(name))
+            continue
+        kind, props = res["Type"], stack.value(res.get("Properties"))
+        if isinstance(props, str) and not known(props):
+            unsure("the properties of %s" % name)
+            continue
+        props = props if isinstance(props, dict) else {}
+        found = set(cfn_resource(kind, props))
+        if kind in CFN_STACKS:
+            passed = props.get("Parameters")
+            found |= nest.file(str(name), props.get(CFN_STACKS[kind]), passed if isinstance(passed, dict) else {}, cloudformation)
+        elif kind.endswith("::MODULE"):
+            AWAY.append(str(name))
+        for key in sorted(found):
+            yield key, line_of(text, name)
     for name, p in (doc.get("Parameters") or {}).items():
         if isinstance(p, dict) and literal_secret(name, p.get("Default")):
             yield SECRETS, line_of(text, name)
@@ -310,6 +379,8 @@ def nsg_open(p):
         return False
     ranges = [p.get("destinationPortRange")] + (p.get("destinationPortRanges") or [])
     for r in ranges:
+        if r is not None and not known(r):
+            unsure("destination port")
         if r == "*":
             return True
         m = re.match(r"(\d+)(?:-(\d+))?$", str(r))
@@ -321,6 +392,10 @@ def nsg_open(p):
 def arm_resource(kind, res):
     kind = kind.lower()
     props = res.get("properties")
+    if isinstance(props, str) and not known(props):
+        if kind in ARM or kind.endswith(("/networksecuritygroups", "/securityrules", "/firewallrules")):
+            unsure("properties")
+        return
     props = props if isinstance(props, dict) else {}
     yield from apply(props, ARM.get(kind, ()))
     if kind == "microsoft.network/networksecuritygroups":
@@ -333,55 +408,84 @@ def arm_resource(kind, res):
     yield from secrets_in(props)
 
 
-def arm_walk(resources, parent=""):
-    """(type, resource) of a resources list or symbolic-name map, children included"""
+JSON_NOTES = re.compile(r"(\"(?:[^\"\\]|\\.)*\")|//[^\n]*|/\*.*?\*/", re.S)
+
+
+def json_with_notes(text):
+    return json.loads(JSON_NOTES.sub(lambda m: m.group(1) or " ", text))
+
+
+def arm_each(scope, resources, parent=""):
+    """(type, resource as written, resource worked out) for every copy, children included"""
     for res in (resources.values() if isinstance(resources, dict) else resources or []):
-        if isinstance(res, dict) and isinstance(res.get("type"), str):
-            kind = res["type"] if "/" in res["type"] else parent + "/" + res["type"]
-            yield kind, res
-            yield from arm_walk(res.get("resources"), kind)
+        if not (isinstance(res, dict) and isinstance(res.get("type"), str)):
+            continue
+        kind = res["type"] if "/" in res["type"] else parent + "/" + res["type"]
+        rounds = scope.copy_rounds(res["copy"], {}) if isinstance(res.get("copy"), dict) else [{}]
+        for local in rounds:
+            on = scope.json(res.get("condition", True), local)
+            if on is False or low(on) == "false":
+                OFF.append(str(res.get("name")))
+                continue
+            if res.get("existing") is not True:
+                own = {k: v for k, v in res.items() if k not in ("resources", "copy")}
+                if kind.lower() == "microsoft.resources/deployments":      # its template is worked out on its own
+                    own["properties"] = {k: v for k, v in (res.get("properties") or {}).items() if k != "template"}
+                yield kind, res, scope.json(own, local)
+            yield from arm_each(scope, res.get("resources"), kind)
 
 
-ARM_REF = re.compile(r"^\[\s*(parameters|variables)\(\s*'([^']+)'\s*\)\s*\]$")
+def passed_on(params):
+    """the values of a deployment's parameters object; a key vault reference stays unknown"""
+    return {k: p.get("value", FN) if isinstance(p, dict) else FN for k, p in params.items()} if isinstance(params, dict) else {}
 
 
-def arm_resolve(v, names, depth=0):
-    """[parameters('x')] and [variables('x')] replaced; other expressions stay as written (unknown)"""
-    if depth > 30:
-        return FN
-    if isinstance(v, str):
-        m = ARM_REF.match(v)
-        if m and m.group(2) in names[m.group(1)]:
-            return arm_resolve(names[m.group(1)][m.group(2)], names, depth + 1)
-        return v
-    if isinstance(v, list):
-        return [arm_resolve(x, names, depth + 1) for x in v]
-    if isinstance(v, dict):
-        return {k: arm_resolve(x, names, depth + 1) for k, x in v.items()}
-    return v
-
-
-def arm(text, path=None):
-    doc = json.loads(re.sub(r"(?m)^\s*//.*$", "", text))
+def arm(text, path=None, given=None, nest=None, doc=None, scope=None):
+    """given: the parameters a parent template passes in; doc, scope: a template written inside another one"""
+    inline = doc is not None
+    doc = doc if inline else json_with_notes(text)
+    shown(doc.get("parameters"), "defaultValue", nest)
+    nest = nest or Nest(path)
+    if nest.depth > 5:
+        unsure("a deployment inside many others")
+        return
     seen = {}
-    names = {"parameters": {k: p["defaultValue"] for k, p in (doc.get("parameters") or {}).items()
-                            if isinstance(p, dict) and "defaultValue" in p},
-             "variables": doc.get("variables") if isinstance(doc.get("variables"), dict) else {}}
-    for kind, res in arm_walk(doc.get("resources")):
+    scope = scope or side("vorwatch-tplexpr").arm_scope(doc, given, nest.work)
+    for kind, res, done in arm_each(scope, doc.get("resources")):
         name = res.get("name")
         line = 1
         if isinstance(name, str):
             at = [m.start() for m in re.finditer(r"\"name\"\s*:\s*%s" % re.escape(json.dumps(name)), text)]
+            if id(res) not in seen:
+                seen[id(res)] = name, sum(1 for other in seen.values() if other[0] == name)
             if at:
-                line = text.count("\n", 0, at[min(seen.get(name, 0), len(at) - 1)]) + 1
-            seen[name] = seen.get(name, 0) + 1
-        for key in sorted(set(arm_resource(kind, arm_resolve(res, names)))):
+                line = text.count("\n", 0, at[min(seen[id(res)][1], len(at) - 1)]) + 1
+        side("vorwatch-tplexpr").size(done, 200000)
+        for key in sorted(set(arm_resource(kind, done))):
             yield key, line
+        if kind.lower() == "microsoft.resources/deployments":
+            for key, at in arm_deployment(text, name, res, done, scope, nest):
+                yield key, at or line
     for name, p in (doc.get("parameters") or {}).items():
         if isinstance(p, dict) and p.get("defaultValue") not in (None, ""):
             d = p["defaultValue"]
             if literal_secret(name, d) or (low(p.get("type")) == "securestring" and isinstance(d, str) and known(d) and d):
                 yield SECRETS, line_of(text, name)
+
+
+def arm_deployment(text, name, res, done, scope, nest):
+    """(key, line or 0) of a nested or linked template"""
+    props, raw = done.get("properties") or {}, res.get("properties") or {}
+    template, link = raw.get("template"), props.get("templateLink")
+    if isinstance(template, dict):
+        inner = low((raw.get("expressionEvaluationOptions") or {}).get("scope")) == "inner"
+        deeper = nest.inner(nest.path)
+        yield from arm(text, nest.path, passed_on(props.get("parameters")), deeper, template, None if inner else scope)
+    elif isinstance(link, dict) and "relativePath" in link:
+        for key in sorted(nest.file(str(name), link["relativePath"], passed_on(props.get("parameters")), arm)):
+            yield key, 0
+    elif link is not None or template is not None:
+        AWAY.append(str(name))
 
 
 BICEP_TOKEN = re.compile(r"'''.*?'''|'(?:\\.|[^'\\\n])*'|//[^\n]*|/\*.*?\*/|[{}\[\]:,\n]|[ \t\r]+|[^'{}\[\]:,\n \t\r/]+|/", re.S)
@@ -441,21 +545,82 @@ def bicep_names(text):
         tokens = bicep_tokens(text[m.end():m.end() + 4000])
         if tokens:
             value = bicep_value(tokens, 0, 0, names)[0]
-            if value != FN:
+            if value != FN and len(str(value)) < 10000:     # texts built from texts can double at every line
                 names[m.group(1) or m.group(2)] = value
     return names
 
 
-def bicep(text, path=None):
+def bicep_resources(text, listed, scope, nest, local, parent=""):
+    """(key, line) of the declared resources and modules, those written inside another one included"""
+    lib = side("vorwatch-tplexpr")
+    for one in listed:
+        line = text.count("\n", 0, one["at"]) + 1
+        kind = one["ref"].split("@")[0]
+        kind = kind if "/" in kind else parent + "/" + kind
+        found = set()
+        for names in (scope.rounds(one["loop"][2], one["loop"][0], one["loop"][1], local, 0) if one["loop"] else [local]):
+            if one["only"] is not None and scope.truth(one["only"], names, 0) is False:
+                OFF.append(one["name"])
+                continue
+            body = scope.try_run(one["body"], names)
+            if not isinstance(body, dict):
+                unsure("the properties of %s" % one["name"])
+                continue
+            lib.size(body, 200000)
+            if one["what"] == "module":
+                params = body.get("params")
+                if one["ref"].startswith(("br:", "br/", "ts:", "ts/")):
+                    AWAY.append(one["name"])
+                else:
+                    found |= nest.file(one["name"], one["ref"], params if isinstance(params, dict) else {},
+                                       arm if one["ref"].endswith(".json") else bicep)
+                continue
+            if not one["existing"]:
+                found |= set(arm_resource(kind, body))
+            inside = [x for key, x in one["body"][1] if key == "resource"]
+            yield from bicep_resources(text, inside, scope, nest, names, kind)
+        for key in sorted(found):
+            yield key, line
+
+
+def bicep(text, path=None, given=None, nest=None):
+    """given: the parameters a parent file passes in"""
+    shown({m.group(1): {"is": m.group(2)} for m in BICEP_TEXT.finditer(text)}, "is", nest)
+    nest = nest or Nest(path)
+    kept = UNSURE[:], OFF[:], AWAY[:]
+    try:
+        scope, listed = side("vorwatch-tplexpr").bicep_file(text, given, nest.work)
+        found = sorted(set(bicep_resources(text, listed, scope, nest, {})), key=lambda x: (x[1], x[0]))
+    except (ValueError, RecursionError):
+        UNSURE[:], OFF[:], AWAY[:] = kept
+        unsure("expressions (this file is not laid out as expected)")
+        yield from bicep_lines(text)
+        return
+    yield from found
+    yield from bicep_secrets(text)
+
+
+def bicep_lines(text):
+    """the simple reading, for a file the full reader does not understand"""
     names = bicep_names(text)
     for m in re.finditer(r"(?m)^[ \t]*resource\s+\w+\s+'([^'@]+)@[^']*'[^={\n]*=\s*(?:\[\s*for\b[^:\n]*:\s*)?(?:if\s*\([^{\n]*\)\s*)?\{", text):
         res, _ = bicep_value(bicep_tokens(text[m.end() - 1:m.end() + 40000]), 0, 0, names)
         line = text.count("\n", 0, m.start()) + 1
         for key in sorted(set(arm_resource(m.group(1), res))):
             yield key, line
-    for m in re.finditer(r"(?m)^[ \t]*param\s+(\w+)\s+string\s*=\s*'([^'\n]*)'", text):
-        before = text[:m.start()].rstrip().rsplit("\n", 3)
-        secure = any(x.strip() == "@secure()" for x in before[-3:])
+    yield from bicep_secrets(text)
+
+
+BICEP_TEXT = re.compile(r"(?m)^[ \t]*param\s+(\w+)\s+string\s*=\s*'([^'\n]*)'")
+
+
+def bicep_secrets(text):
+    for m in BICEP_TEXT.finditer(text):
+        secure = False
+        for x in reversed(text[max(0, m.start() - 2000):m.start()].split("\n")):     # its own decorators, not the ones above another line
+            if re.match(r"\s*(?:param|var|resource|module|output|type|func|targetScope)\b", x):
+                break
+            secure = secure or x.strip() == "@secure()"
         if literal_secret(m.group(1), m.group(2)) or (secure and m.group(2) and "${" not in m.group(2)):
             yield SECRETS, text.count("\n", 0, m.start()) + 1
 
@@ -594,7 +759,32 @@ def helm(text, rules, path):
     if values is None:
         VALUES_UNREAD.add(chart_of(path))
         values = {}
+    elif path:
+        lib = side("vorwatch-chart")
+        try:
+            copies, notes, packed = lib.render_file(path, text, chart_values)
+        except (ValueError, RecursionError) as e:
+            unsure("template logic (%s)" % (e if isinstance(e, ValueError) else "nested too deeply"))
+        else:
+            for note in notes:
+                unsure(note)
+            AWAY.extend(packed)
+            if not copies:
+                OFF.append("the chart %s" % os.path.basename(chart_of(path)))
+            seen = set()
+            if copies and "{{" in text and not any(rendered.strip() for rendered, _ in copies) and not os.path.basename(path).startswith("_"):
+                OFF.append(os.path.basename(path))
+            for rendered, at in copies:
+                for found in helm_found(rendered, at, rules):
+                    if found not in seen:
+                        seen.add(found)
+                        yield found
+            return
     rendered, at = render(text, values)
+    yield from helm_found(rendered, at, rules)
+
+
+def helm_found(rendered, at, rules):
     for line in rendered.split("\n"):
         m = HELM_CHECKED.match(line)
         if m and FN in m.group(2):
