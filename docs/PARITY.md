@@ -52,7 +52,7 @@ green: shipped and tested. basic: works, but narrower. partial: not fully run fo
 | 19 | Pull request comments | green |  |
 | 20 | CI templates | green |  |
 | 21 | Image and file signatures | green |  |
-| 22 | Live key check | partial | a throwaway key that should pass |
+| 22 | Live key check | green | nothing; live with Groq only on 2026-12-27: a real throwaway key passed and a made-up one was rejected (parity/records). The other providers are tested with a mocked network |
 | 23 | Ticket creation | green | nothing; run live on GitHub Issues, and on Jira Cloud with made-up scan data (Jira Data Center not tried) |
 | 24 | Ticket closing | green | nothing; run live on GitHub Issues, and on Jira Cloud with made-up scan data (Jira Data Center not tried) |
 | 25 | Sign-in through a proxy | green |  |

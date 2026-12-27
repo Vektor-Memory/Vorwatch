@@ -127,3 +127,5 @@ Set up in `vorwatch.conf`, then `vorwatch cloud on signed-webhook|google-chat|ji
 ## Live key check (off by default)
 
 `vorwatch cloud on key-check`, then `vorwatch keycheck` (`--dry-run` sends nothing). It sends each found GitHub, Slack, Hugging Face, DigitalOcean, npm, SendGrid, GitLab, Stripe, OpenAI, Anthropic, OpenRouter, Groq, Replicate, Linear, Notion, Figma, Postman, Brevo or Pulumi key to that provider's read-only identity or scopes request, and records the call without the key. The provider may log the request. Do not turn it on where keys belong to self-hosted copies of these services.
+
+Tried live with Groq only, on 2026-12-27: a working throwaway key was reported as working, and a made-up key as rejected. The deleted key was not checked again. The other providers are tested with a mocked network. Record: `parity/records/key-check-2026-12-27.json`.

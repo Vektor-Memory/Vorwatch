@@ -1096,7 +1096,7 @@ ROWS = [
     ("19", "Pull request comments", G, "", T("prcomment"), comment_from_scan),
     ("20", "CI templates", G, "", T("ci_hosts"), None),
     ("21", "Image and file signatures", G, "", T("pull_sig"), signatures),
-    ("22", "Live key check", P, "a throwaway key that should pass", T("keycheck"), None),
+    ("22", "Live key check", G, "nothing; live with Groq only on 2026-12-27: a real throwaway key passed and a made-up one was rejected (parity/records). The other providers are tested with a mocked network", T("keycheck"), None),
     ("23", "Ticket creation", G, "nothing; run live on GitHub Issues, and on Jira Cloud with made-up scan data (Jira Data Center not tried)", T("ticketpath"), ticket_stand_in),
     ("24", "Ticket closing", G, "nothing; run live on GitHub Issues, and on Jira Cloud with made-up scan data (Jira Data Center not tried)", T("ticketclose"), None),
     ("25", "Sign-in through a proxy", G, "", [], sso_proxy),
