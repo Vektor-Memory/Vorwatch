@@ -4,6 +4,7 @@ All notable changes to Vörwatch are documented here.
 
 ## Unreleased
 
+- Passive web checks can also look at your own public sites: list the host in `VORWATCH_PROBE_OWN_HOSTS` and the https address in `VORWATCH_PROBE_URLS`. Off by default. One GET per address, certificate verified, no redirects followed, private addresses refused. Active checks stay loopback only.
 - New: `vorwatch data` finds 30 more kinds of numbers: identity, tax, health and social insurance numbers of 25 more countries and regions, UK driving licences, US DEA prescriber numbers, vehicle (VIN) and phone (IMEI) numbers. A check digit is verified where the number has one, and most need their name in the file. These new number types are proven on made-up data only.
 - New: `vorwatch data` reads the columns of CSV files, JSON records and SQL dumps: names, birth dates, addresses, health data, ethnicity, belief or orientation, passport and driving licence numbers, bank accounts, pay, IP addresses and exact locations. Most count only beside people's names or e-mail addresses. Bitcoin addresses are found too.
 - Changed: `vorwatch data` reports one or two national numbers only when their name stands close before one of them.

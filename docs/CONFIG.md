@@ -39,13 +39,14 @@ File: `/etc/vorwatch/vorwatch.conf` (another path: `VORWATCH_CONFIG`). It is run
 | `VORWATCH_LIB_ROOTS` | `/home /opt /srv /var/www` | Folders searched for lockfiles |
 | `VORWATCH_LIB_MIN_SEVERITY` | `HIGH` | Lowest library severity that alerts |
 | `VORWATCH_PROBE_URLS` | unset | Your sites on this machine, for `posture`: one GET each plus TLS handshakes; headers, cookies, certificate and page content are checked |
+| `VORWATCH_PROBE_OWN_HOSTS` | unset | Host names you own, e.g. `example.com`, that `VORWATCH_PROBE_URLS` may also name. Exact match, https with a verified certificate, one GET each, no redirects followed; no old TLS test and no active checks. Names that lead to private addresses are refused |
 | `VORWATCH_PROBE_SITES` | unset | Sites `probe` may check |
 
 ## Opt-in checks
 
 | Setting | What it turns on |
 |---|---|
-| `VORWATCH_PROBE_ACTIVE=true` | GET-only open redirect, CORS, echo and debug-page checks on your `VORWATCH_PROBE_URLS` sites |
+| `VORWATCH_PROBE_ACTIVE=true` | GET-only open redirect, CORS, echo and debug-page checks on your `VORWATCH_PROBE_URLS` sites (loopback only) |
 | `VORWATCH_TOKEN_ENV_FILE`, `VORWATCH_TOKEN_NAMES`, `VORWATCH_TOKEN_MAX_AGE_DAYS` | Watch the age and validity of named tokens in a file (names default `CF_API_TOKEN`, 90 days) |
 | `VORWATCH_VERIFY_LIST` | JSON list for `verify watch`, checked with the daily posture run |
 | `VORWATCH_CERT_HOSTS` | Extra hosts whose certificates are watched |

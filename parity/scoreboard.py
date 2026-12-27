@@ -852,7 +852,7 @@ ROWS = [
     ("G18", "Checksum and signature checks", G, "", T("medium"), None),
     ("G19", "Attack paths", P, "root view and Docker containers not yet proven", T("depth"), None),
     ("G20", "Personal data exposure", G, "nothing; names, addresses and health words inside running text are not read, only in named columns, keys and dumps; the number types added in 0.17.0 are proven on made-up data only", T("dataclass"), personal_data),
-    ("G21", "Passive web checks", B, "checks beyond loopback sites", T("web_real"), None),
+    ("G21", "Passive web checks", G, "nothing; own public sites are opt-in, one GET each. Run for real on 2026-12-27 on two public sites the owner approved: one redirect and one page, with header findings on both; the page content was read and nothing was found in it, so content findings are proven on local servers only", T("web_real webprobe_slow webprobe_own"), None),
     ("G22", "Merge gate, new findings only", G, "", T("policy"), merge_gate),
     ("G23", "SARIF and GitLab reports", G, "", T("devflow"), report_formats),
     ("G24", "Triage and ignore", G, "", T("devflow falsealarm"), ignore_applied),

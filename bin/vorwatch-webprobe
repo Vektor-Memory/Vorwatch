@@ -1,14 +1,23 @@
 #!/usr/bin/env python3
-"""vorwatch-webprobe: a passive look at your own sites on this machine: headers, cookies, TLS, page content.
+"""vorwatch-webprobe: a passive look at your own sites: headers, cookies, TLS, page content.
 
   VORWATCH_PROBE_URLS="https://127.0.0.1/|example.com http://127.0.0.1:3000/" vorwatch-webprobe
 
-One GET per address, no redirects followed, nothing sent but the Host name. Only loopback addresses are accepted.
+One GET per address, no redirects followed, nothing sent but the Host name. Only loopback addresses are accepted,
+unless you name a site of your own:
+
+  VORWATCH_PROBE_OWN_HOSTS="example.com" VORWATCH_PROBE_URLS="https://example.com/" vorwatch-webprobe
+
+List only hosts you own. The name must match exactly (no wildcards, no subdomains). Such an address must be https,
+its certificate is verified before anything is asked, and it gets one GET with the User-Agent "vorwatch-probe" and
+nothing else: no old TLS test and no active checks. A name that leads to a private, loopback, link-local or metadata
+address is refused. Offline mode stops these requests.
+
 Cookie values are never printed. The one answer is also read (first 256 KB) for plain HTTP content on HTTPS pages,
 outside scripts without integrity, password forms sent in the clear, directory listings and error traces. Nothing
 it links to is fetched. With "|host" set, the certificate must name that host.
 
-VORWATCH_PROBE_ACTIVE=true also asks each listed address a few more GET questions: open redirect, cross-origin
+VORWATCH_PROBE_ACTIVE=true also asks each listed loopback address a few more GET questions: open redirect, cross-origin
 trust, unescaped echo of an inert marker, and debug endpoints. Redirects are never followed, at most 30 requests
 per address, VORWATCH_PROBE_DELAY seconds apart (0.5; not under 0.1); it stops on "429". Use it only on your own
 apps: an app that changes data on GET would still do so.
@@ -216,6 +225,12 @@ def certificate_info(der):
         os.remove(path)
 
 
+def verified_context():
+    ctx = ssl.create_default_context()      # checks the chain and the host name
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    return ctx
+
+
 def context_for(version=None):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE   # loopback: trust is judged by browsers, not here
@@ -224,6 +239,46 @@ def context_for(version=None):
         ctx.set_ciphers("DEFAULT:@SECLEVEL=0")
         ctx.minimum_version = ctx.maximum_version = version
     return ctx
+
+
+HOST_NAME = re.compile(r"(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9\-]{0,61}[a-z0-9])")
+
+
+def own_hosts():
+    """the host names the user says are theirs; addresses, wildcards and single labels never count"""
+    names = os.environ.get("VORWATCH_PROBE_OWN_HOSTS", "").lower().split()
+    return {n for n in names if HOST_NAME.fullmatch(n)}
+
+
+def refusal(u, host):
+    """why an address outside this machine is not asked, or ''. Nothing is looked up or sent here."""
+    if u.hostname not in own_hosts():
+        return "only loopback addresses, and hosts listed in VORWATCH_PROBE_OWN_HOSTS, are probed"
+    if u.scheme != "https":
+        return "a site outside this machine must be https"
+    if host:
+        return "a |host name is for loopback addresses only"
+    if u.query or u.fragment:
+        return "query strings are not sent; list the plain address"
+    try:
+        cloud = vwp.load("vorwatch-cloud")
+    except (ImportError, OSError):
+        return "the offline switch could not be read"
+    return "offline mode is on" if cloud.offline(cloud.settings()[0]) else ""
+
+
+def connect_own(name, port, timeout):
+    """connect to an address that was checked, so the name cannot lead elsewhere between check and use"""
+    public = vwp.load("vorwatch-pull").public
+    found = list(dict.fromkeys(a[4][0] for a in socket.getaddrinfo(name, port, type=socket.SOCK_STREAM)))
+    if not found or not all(public(a) for a in found):
+        raise ValueError("the name leads to a private, loopback or metadata address, which is refused")
+    for a in found[:3]:
+        try:
+            return socket.create_connection((a, port), timeout)
+        except OSError as e:
+            problem = e
+    raise problem
 
 
 def probe(run, entry, timeout=8):
@@ -235,14 +290,17 @@ def probe(run, entry, timeout=8):
         run.err("web", "a configured address could not be read")
         return
     shown = "%s://%s%s" % (u.scheme, u.netloc.rsplit("@", 1)[-1], u.path) + (" (host %s)" % host if host else "")
-    if u.scheme not in ("http", "https") or u.hostname not in LOOPBACK or "@" in u.netloc:
-        run.err("web", "%s was not tested: only loopback addresses are probed" % shown)
+    outside = u.hostname not in LOOPBACK
+    why = "it is not a plain web address" if u.scheme not in ("http", "https") or "@" in u.netloc else \
+        refusal(u, host) if outside else ""
+    if why:
+        run.err("web", "%s was not tested: %s" % (shown, why))
         return
     https = u.scheme == "https"
     address = "127.0.0.1" if u.hostname == "localhost" else u.hostname
     name = host or u.hostname
     try:
-        sock = socket.create_connection((address, port), timeout)
+        sock = connect_own(name, port, timeout) if outside else socket.create_connection((address, port), timeout)
         # the socket timeout is per read: an answer that trickles one byte at a time would never end
         fired = []
         cutoff = threading.Timer(timeout * 3, lambda: (fired.append(1), sock.shutdown(socket.SHUT_RDWR)))
@@ -250,8 +308,11 @@ def probe(run, entry, timeout=8):
         cutoff.start()
         try:
             if https:
-                sock = context_for().wrap_socket(sock, server_hostname=name)
-                info = certificate_info(sock.getpeercert(True))
+                ctx = verified_context() if outside else context_for()
+                # the handshake is a step of its own, so the cutoff can end a slow one
+                sock = ctx.wrap_socket(sock, server_hostname=name, do_handshake_on_connect=False)
+                sock.do_handshake()
+                info = sock.getpeercert() if outside else certificate_info(sock.getpeercert(True))
                 try:
                     days = int((ssl.cert_time_to_seconds(info["notAfter"]) - time.time()) // 86400)
                 except (KeyError, TypeError, ValueError):
@@ -268,24 +329,40 @@ def probe(run, entry, timeout=8):
             conn = http.client.HTTPConnection(address, port, timeout=timeout)
             conn.sock = sock
             conn.putrequest("GET", u.path or "/", skip_host=True)
-            conn.putheader("Host", name)
+            conn.putheader("Host", name if not outside or port == 443 else "%s:%d" % (name, port))
+            if outside:
+                conn.putheader("User-Agent", "vorwatch-probe")
             conn.putheader("Connection", "close")
             conn.endheaders()
             response = conn.getresponse()
             headers = response.getheaders()
-            found = list(judge(headers, https))
+            to = response.getheader("Location", "") if outside and 300 <= response.status < 400 else ""
+            if to:      # browsers never show a redirect's own body, so what only matters for a page is left out
+                headers = [(k, v) for k, v in headers if k.lower() != "content-type"]
+            found = [f for f in judge(headers, https) if not (to and "nosniff" in f[1])]
             found += judge_page(headers, read_start(response, timeout), https, name)
             if fired:
                 raise ValueError("the answer took longer than %d seconds" % (timeout * 3))
             for sev, what, why, fix in found:
                 run.find("web", sev, shown, what, why, fix)
+            if outside and response.status >= 400:
+                run.err("web", "%s answered with status %d: only that answer was checked, not your page" % (shown, response.status))
+            elif to:
+                run.stats.append("not checked: the page behind %s, which redirects to %s (not followed; list that address if it is yours)"
+                                 % (shown, vwp.clean(host_of(to) or "another path on the same host")[:253]))
         finally:
             cutoff.cancel()
             sock.close()
-    except (OSError, http.client.HTTPException, ValueError) as e:
+    except ssl.SSLCertVerificationError as e:   # outside sites only; nothing was asked
+        # an incomplete chain can also be this machine's own old list of authorities
+        run.find("web", "MEDIUM" if e.verify_code in (2, 19, 20, 21) else "HIGH", shown, "the certificate did not pass verification (%s)" % str(e.verify_message)[:120],
+                 "visitors will see a warning and leave", "install a valid certificate with its full chain (and keep this machine's ca-certificates current)")
+        run.err("web", "%s was not asked for its page: its certificate did not pass verification" % shown)
+        return
+    except (OSError, http.client.HTTPException, ValueError, ImportError) as e:
         run.err("web", "%s could not be tested (%s)" % (shown, str(e)[:80]))
         return
-    if not https:
+    if not https or outside:     # an outside site gets the one request above and nothing more
         return
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -321,7 +398,9 @@ def active(run, entry, timeout=8):
         run.err("web", "an address or VORWATCH_PROBE_DELAY could not be read, so no active check was made")
         return
     if u.scheme not in ("http", "https") or u.hostname not in LOOPBACK or "@" in u.netloc:
-        return      # probe() has already said why
+        if u.hostname in own_hosts():
+            run.stats.append("not run: active checks of %s (loopback addresses only)" % u.hostname)
+        return      # otherwise probe() has already said why
     address = "127.0.0.1" if u.hostname == "localhost" else u.hostname
     name, path = host or u.hostname, u.path or "/"
     shown = "%s://%s%s" % (u.scheme, u.netloc, u.path)
@@ -398,7 +477,7 @@ def active(run, entry, timeout=8):
 
 
 def scan(run):
-    urls = os.environ.get("VORWATCH_PROBE_URLS", "").split()
+    urls = list(dict.fromkeys(os.environ.get("VORWATCH_PROBE_URLS", "").split()))   # listed twice is asked once
     if urls == ["none"]:
         return
     if not urls:
