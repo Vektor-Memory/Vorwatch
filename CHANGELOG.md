@@ -37,6 +37,11 @@ All notable changes to Vörwatch are documented here.
 - Current GitLab token formats (longer, with dots, and the deploy, runner and other prefixes) are found, masked, and read whole by the live key check.
 - Fixed, stalls: thousands of comparison signs in JavaScript, long chains of assignments in eight languages, and thousands of findings in one file no longer take minutes.
 - Fixed, stalls: crafted Go, Java and PHP files no longer hold up a scan.
+- Fixed, stalls: crafted Kotlin, Swift, Scala and Rust files, and a named pipe in the scanned folder, no longer hold up a scan. A pipe with a code file's name, and a code file that takes more than 30 seconds, are named in the report, and the rest of the scan goes on.
+- Fixed: Rust files with a byte order mark, and Kotlin, Scala and Swift files with old Mac line ends, are followed like any other file.
+- Helm: LOW hardening results from rendered chart templates (no seccomp profile, a writable root filesystem and the like) moved to the extra tier. MEDIUM and HIGH results, and all results from plain manifests, are listed as before.
+- Fixed: Google Cloud projects without Cloud SQL databases are read as having none, not as an error, and an answer that cannot be read is named with its reason. Tested with stand-in answers only, not yet against a live project.
+- The Rust, Kotlin, Swift and Scala readers skip files that request input cannot reach, so projects that are not web applications scan faster.
 - Fixed: secrets in pull request comments and in commands Tracee records are masked.
 - Fixed: a sign-in log too large to read in full raises an urgent alert, as a sign-in may have been missed.
 - New: `install.sh --with-dashboard` downloads a preview build of the dashboard for Linux x86_64 or aarch64 and checks its SHA-256 first. Nothing is downloaded without that option.

@@ -256,6 +256,15 @@ def work(job):
         return None   # done again in the main process, where the error is reported
 
 
+def timed(job):
+    """work in a worker process, stopped after FILE_SECONDS: "slow" then, so that it is not tried again"""
+    try:
+        with alarm_after(FILE_SECONDS):
+            return work(job)
+    except TooLong:
+        return "slow"
+
+
 def idle_priority():
     try:
         os.nice(5)
@@ -266,6 +275,9 @@ def idle_priority():
         ctypes.CDLL(None).prctl(1, 9)
     except (ImportError, AttributeError, OSError):
         pass
+
+
+FILE_SECONDS = 30     # one file: far more than any real one takes, so a crafted one cannot use up the whole scan
 
 
 class TooLong(BaseException):   # not an Exception: a rule's own error handling must not swallow it
@@ -298,7 +310,7 @@ class FileCache:
     def __init__(self, ledger):
         on = ledger and os.environ.get("VORWATCH_APP_CACHE", "true") != "false"
         self.path = os.path.join(os.path.dirname(os.path.abspath(ledger)), "file-cache.json") if on else ""
-        self.old, self.new, self.hits, self.pool = {}, {}, 0, None
+        self.old, self.new, self.hits, self.pool, self.slow = {}, {}, 0, None, set()
         self.version = ""
         if self.path:
             try:
@@ -348,25 +360,34 @@ class FileCache:
                 import concurrent.futures, multiprocessing
                 wanted = int(os.environ.get("VORWATCH_APP_JOBS") or min(cpus - 1, 4))
                 self.pool = concurrent.futures.ProcessPoolExecutor(max(wanted, 1), multiprocessing.get_context("fork"), idle_priority)
-            for (key, _), value in zip(todo, self.pool.map(work, [j for _, j in todo], chunksize=4, timeout=min(left, 120))):
-                if value is not None:
+            for (key, _), value in zip(todo, self.pool.map(timed, [j for _, j in todo], chunksize=4, timeout=min(left, 120))):
+                if value == "slow":
+                    self.slow.add(key)
+                elif value is not None:
                     self.new[key] = value
         except Exception:      # no pool here, or out of time: the files are done one at a time
             self.stop()
 
-    def one(self, key, job, scan):
+    def one(self, key, job, scan, path=""):
         value = self.get(key)
         if value is None:
+            check = "secrets" if job[0] == "secrets" else "code"
             try:
-                with alarm_after(scan.deadline - time.monotonic()):
+                if key in self.slow:
+                    raise TooLong()
+                with alarm_after(min(FILE_SECONDS, scan.deadline - time.monotonic())):
                     value = work(job)
                     if value is None:   # run it again so that the error is seen
                         kind, args = job
                         value = secret_kinds(*args) if kind == "secrets" else list(coderules.check_file(*args)) if kind == "rules" \
                             else sorted(MORE.scan_text(args[0], args[1], []))
             except TooLong:
+                if scan.deadline - time.monotonic() > 1:       # only this file: the others are still read
+                    self.slow.add(key)
+                    scan.err(check, "%s took too long to read, so it was not checked to the end" % (path or "one file"))
+                    return []
                 scan.deadline = min(scan.deadline, time.monotonic() - 1)
-                scan.out_of_time("secrets" if job[0] == "secrets" else "code")
+                scan.out_of_time(check)
                 return []   # not kept: the file was not finished
             self.put(key, value)
         return value
@@ -440,6 +461,8 @@ class Scan:
     def read(self, path, check):
         try:
             if not os.path.isfile(path):
+                if os.path.exists(path) and not os.path.isdir(path):
+                    self.err(check, "%s is a pipe or a device, not a file, so it was not checked" % path)
                 return None
             with open(path, "rb") as f:
                 data = f.read(MAX_READ)
@@ -800,7 +823,7 @@ def check_web_secrets(scan, roots):
         for path, key in found:
             if scan.out_of_time("secrets"):
                 return
-            for kind in scan.cache.one(key, jobs[key], scan):
+            for kind in scan.cache.one(key, jobs[key], scan, path):
                 rel = os.path.relpath(path, next((r for r in roots if path.startswith(r + os.sep)), os.path.dirname(path))).replace("\\", "/")
                 sev = secret_severity(kind, rel)
                 what = "looks like it contains a %s" % kind
@@ -1220,7 +1243,12 @@ def check_code(scan, roots, extra_files):
         if kept is not None and all(now(p) == h for p, h in kept[1].items()):
             return kept[0]
         linked = jsflow.Linked(path, root)
-        rows = [list(x) for x in jsflow.check_project(path, text, linked)]
+        try:
+            with alarm_after(min(FILE_SECONDS, scan.deadline - time.monotonic())):
+                rows = [list(x) for x in jsflow.check_project(path, text, linked)]
+        except TooLong:
+            scan.err("code", "%s took too long to follow, so it was not checked to the end" % path)
+            return []
         if not linked.indexed:       # an answer that rests on class headers anywhere in the project is worked out again
             scan.cache.put(key, [rows, {p: now(p) for p in linked.flows if p != path}])
         return rows
@@ -1230,7 +1258,7 @@ def check_code(scan, roots, extra_files):
             return
         text, key, job = rules_job(path, app)
         said = set()
-        for rule, detail, line in scan.cache.one(key, job, scan):
+        for rule, detail, line in scan.cache.one(key, job, scan, path):
             said.add((line, "code" if rule == "injection" else rule))
             where, sev, route = "%s:%d" % (path, line), "HIGH", None
             if rule == "env-compare":
@@ -1405,7 +1433,7 @@ def check_more(scan, roots, cache=None):
             for path, lang, text, key in ready:
                 if scan.out_of_time("code"):
                     return
-                lines = {(rule, line) for rule, line in scan.cache.one(key, jobs[key], scan)}
+                lines = {(rule, line) for rule, line in scan.cache.one(key, jobs[key], scan, path)}
                 if lang in more.FOLLOWERS:
                     name_, label = more.FOLLOWERS[lang]
                     reader = readers.get(name_)
@@ -1415,7 +1443,12 @@ def check_more(scan, roots, cache=None):
                             scan.err("code", "self-test failed: " + reader.problem)
                     app = app_of(path, root, markers)
                     began = time.monotonic()
-                    got = reader.findings(app, path, text, lines, lang if label == "c" else label)
+                    try:
+                        with alarm_after(min(FILE_SECONDS, scan.deadline - began)):
+                            got = reader.findings(app, path, text, lines, lang if label == "c" else label)
+                    except TooLong:
+                        scan.err("code", "%s took too long to follow, so only the line rules read it" % path)
+                        got = reader.dropped(app, path, lines, lang if label == "c" else label)
                     whole = whole and time.monotonic() - began < 2.5   # a reader that ran out of time may find more next run
                     for where, line, sev, what, why, fix in got:
                         MORE_ADVICE[what] = (why, fix)

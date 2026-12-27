@@ -204,6 +204,23 @@ class Test(unittest.TestCase):
         _, errors = self.scan("gcp", lambda r: (403, off))
         self.assertTrue(errors and all("(SERVICE_DISABLED: this Google service is switched off" in e for e in errors), errors)
 
+    def test_gcp_project_without_databases(self):
+        self.on()
+
+        def only_sql(answer):
+            return lambda r: answer if "sqladmin" in r.full_url else gcp_answer(r)
+        finds, errors = self.scan("gcp", only_sql({}))          # Cloud SQL leaves empty fields out
+        self.assertEqual(([], 3), (errors, len(finds)))
+        for answer, reason in (({"warnings": [{"code": "REGION_UNREACHABLE", "message": "secret-name"}]}, "may not be complete (REGION_UNREACHABLE)"),
+                               ({"error": {"status": "UNAVAILABLE", "message": "secret-name"}}, "Google answered UNAVAILABLE"),
+                               ({"other": "secret-name"}, "the answer held no list"), ([], "the answer was not a list")):
+            finds, errors = self.scan("gcp", only_sql(answer))
+            self.assertEqual((1, 3), (len(errors), len(finds)), errors)
+            self.assertIn(reason, errors[0])
+            self.assertNotIn("secret-name", errors[0])
+        _, errors = self.scan("gcp", lambda r: {} if "/firewalls" in r.full_url else gcp_answer(r))
+        self.assertEqual(1, len(errors), errors)                # Compute always names its list
+
     def test_aws_organisation_block_is_named(self):
         self.on()
         denied = ('<ErrorResponse><Error><Code>AccessDenied</Code><Message>secret-name is not authorized with an '

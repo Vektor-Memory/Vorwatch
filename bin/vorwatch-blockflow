@@ -14,6 +14,7 @@ import importlib.util
 import os
 import re
 import sys
+import time
 
 sys.dont_write_bytecode = True
 _l = importlib.machinery.SourceFileLoader("flowcore", os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-flowcore"))
@@ -93,6 +94,19 @@ def normal(text, lang, i=0, closer="", deep=0):
             string, i = _string(text, m, lang, deep, "".join(out[-6:])[-80:])
             out.append(string)
     return "".join(out), n
+
+
+_COMMON = {}
+
+
+def common(text, lang):
+    """normal() of a whole file; the last few are kept, because a file is looked at once more when it is worth following"""
+    key = lang.name, text
+    if key not in _COMMON:
+        while len(_COMMON) >= 4:
+            del _COMMON[next(iter(_COMMON))]
+        _COMMON[key] = normal(text, lang)[0]
+    return _COMMON[key]
 
 
 def _string(text, m, lang, deep, before):
@@ -219,6 +233,7 @@ class Block(fc.Lang):
     head = None                                        # regex: a function's first line up to and with its "("; group 1 the name
     classes = re.compile(r"\s*(?:[\w@]+\s+)*?(?:class|object|interface|trait|struct|enum|extension|actor)\s+(\w+)")
     named = None                                       # regex: name of an argument given by name
+    given = None                                       # regex: what else than source makes a name request input
     continues = re.compile(r"(?:[.+,&|?]|\?:|(?<![=<>!])=|\bin|\bby)$")
     leads = re.compile(r"(?:\?*\.\w|\?:|:|\+|&&|\|\||\?\s|else\b|\{)")
     fetched = re.compile(r"\s*(?:\w*(?:[rR]epo(?:sitory|s)?|[dD]ao|[jJ]dbcTemplate|[jJ]dbc)|db|database)\.\w+\(")
@@ -235,6 +250,18 @@ class Block(fc.Lang):
         """(prefix, closing quote, raw, interpolation mark, ends at the line break) for the string that starts at m"""
         raise NotImplementedError
 
+    def asks(self, text):
+        """request input can come from this file: without that in it, or in a file its calls lead to, nothing is traced"""
+        flat = re.sub(r"(?<!\s)\s+(?=\.)", "", common(text, self))
+        return bool(self.source.search(flat) or self.given and self.given.search(flat))
+
+    def outline(self, text):
+        """(words of a file, names of its functions, names in the first lines of its classes)"""
+        kinds = set()
+        for head in re.findall(r"\b(?:impl|struct|trait|enum|class|extension|actor|object|interface)\b([^{;]{0,300})", common(text, self)):
+            kinds.update(re.findall(r"\w+", re.sub(r"<[^<>]*>|\[[^\[\]]*\]", " ", head)))
+        return set(re.findall(r"\w+", text)), set(re.findall(r"\b(?:fn|fun|func|def)\s+(\w+)", text) if self.name != "kotlin" else self.defines.findall(text)), kinds - self.keywords
+
     def literal(self, head):
         """the bracket after this text opens a value (a struct), not a block"""
         return False
@@ -245,7 +272,7 @@ class Block(fc.Lang):
     # ------------------------------------------------------------ statements
 
     def split(self, text):
-        text = self.braces(normal(text, self)[0])
+        text = self.braces(common(text, self))
         masked = fc.mask(text, self.name)
         pair, breaks = _pairs(masked), [m.start() for m in re.finditer("\n", text)]
         out, blocks = [], []
@@ -825,12 +852,68 @@ def when(test, picker):
     return pick
 
 
+ASK_SECONDS = 10
+
+
+class Handed:
+    """the functions that may hand out request input, because their file asks for it or calls one that does. A call to
+    another file is followed to the only function of that name, or to one of a class that is named, so nothing else is
+    looked for here. In Kotlin a class can be worked out from other files, so there every name counts"""
+
+    def __init__(self, everything=False):
+        self.everything, self.names, self.classes = everything, set(), {}
+
+    def add(self, made, kinds, single):
+        self.names |= made if single is None else made & single
+        for kind in kinds if single is not None else ():
+            self.classes.setdefault(kind, []).append(made)
+
+    def reach(self, words):
+        """a file with these words may call one of them"""
+        return self.everything or not self.names.isdisjoint(words) or \
+            any(not made.isdisjoint(words) for kind in self.classes.keys() & words for made in self.classes[kind])
+
+
 def flow(module_name, lang):
     class Flow(fc.Flow):
         def __init__(self, project):
             fc.Flow.__init__(self, project, lang)
+            self.names, self.asked = None, {}
+
+        def asks(self, path, text):
+            key, had = hash(text), self.asked.get(path)
+            if not had or had[0] != key:
+                had = self.asked[path] = key, lang.asks(text)
+            return had[1]
+
+        def handing(self):
+            """the functions request input can come out of, over the whole project; looked for once"""
+            if self.names is None:
+                self.names = Handed(True)       # kept when the time runs out below, or the caller stops this
+                end, names, rest, self.project.texts = time.monotonic() + ASK_SECONDS, Handed(), {}, {}
+                index = self.project.index(lang)
+                texts, self.project.texts = self.project.texts, None
+                single = None if lang.name in fc.TYPE_HEAD else {n for n, paths in index.items() if len(paths) == 1}
+                fresh = []
+                for path, text in texts.items():
+                    if time.monotonic() > end:
+                        return self.names
+                    rest[path] = lang.outline(text)
+                    if self.asks(path, text):
+                        fresh.append(path)
+                while fresh:
+                    for path in fresh:
+                        names.add(rest[path][1], rest.pop(path)[2], single)
+                    fresh = [p for p, (words, _, _) in rest.items() if names.reach(words)]
+                self.names = names
+            return self.names
 
         def scan_file(self, path, text):
+            if len(text) > fc.MAX_TEXT:
+                return set()
+            names = self.handing()              # before the first file is followed
+            if not self.asks(path, text) and not names.reach(set(re.findall(r"\w+", text))):
+                return set()
             return {x for x in fc.Flow.scan_file(self, path, text) if not x[0].endswith("-maybe")}
 
     def scan_text(text):
