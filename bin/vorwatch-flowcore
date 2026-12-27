@@ -22,6 +22,7 @@ MAX_TEXT = 600000
 MAX_STATEMENT = 4000
 MAX_FILES, MAX_BYTES = 3000, 30000000     # how much of a project is indexed for calls between files
 INDEX_SECONDS = 8                         # and how long that may take
+MAX_HELD = 6000000                        # characters of source whose files are kept as read; about 8 bytes of memory each
 PARTIAL = "calls not followed: %s, the project is too large to list in full; calls into files past the first %d were not looked for"
 MAX_DEPTH, MAX_CALLS = 4, 400             # calls followed: how deep, and how many for one file
 SKIP_DIRS = frozenset((".git", "node_modules", "vendor", "dist", "build", "test", "tests", "spec", "testdata", "tmp", "log", "coverage"))
@@ -58,6 +59,7 @@ for _k, (_s, _w, _y, _f) in list(INFO.items()):
 
 # a record looked up in a store by a key: bookRepository.findById(id), userDao.get(id)
 STORED = re.compile(r"\b(?:\w+\.)?\w{0,60}(?:[Rr]epository|[Rr]epo|[Dd]ao|DAO)\??\.(?:find|get|fetch|load|select|read)(?:\w{0,60}?(?:By|One|All|First|Id)\w{0,60})?\(")
+SETS = {}
 
 
 class Value:
@@ -71,7 +73,15 @@ class Value:
     def __init__(self, user=NONE, dyn=NONE, built=NONE, arg=NONE, own=NONE, parts=None):
         self.user, self.dyn, self.built, self.arg, self.own, self.parts = user, dyn, built, arg, own, parts
 
+    def slim(self):
+        """the same value, with sets shared by all values that hold the same rules: there are few, and answers are kept by the thousand"""
+        self.user, self.dyn, self.built, self.arg, self.own = [SETS.setdefault(s, s) for s in (self.user, self.dyn, self.built, self.arg, self.own)]
+        for v in (self.parts or {}).values():
+            v.slim()
+        return self
+
     def key(self):
+        self.slim()
         parts = tuple((k, self.parts[k].key()) for k in sorted(self.parts)) if self.parts else ()
         return self.user, self.dyn, self.built, self.arg, self.own, parts
 
@@ -152,6 +162,7 @@ class Lang:
     split = None             # a language may cut its text into statements itself: split(text) -> [(line, indent, code)]
     failed = None            # regex: "return" with this gives back an error, not a value
     named = None             # regex with group 1: the name of an argument that is given by name
+    spaced = None            # a name and the space before the "(" of its call, group 1, where the language allows one
     suffix_cleaners = False  # x.clean() that is safe for some rules only still carries x for the others
     now = None               # the function whose value is being read
 
@@ -474,6 +485,14 @@ def statements(text, lang):
     return out
 
 
+def close_up(code, masked, spaced):
+    """json_encode ($x) is the call json_encode($x): the space goes, outside strings only, so that one spelling is read"""
+    gaps = [m.span(1) for m in spaced.finditer(masked)]
+    for a, b in reversed(gaps):
+        code, masked = code[:a] + code[b:], masked[:a] + masked[b:]
+    return code, masked
+
+
 def release(unit, held):
     """a check stops holding: the value is as before unless it was given a new one"""
     _, name, old, cleaned = held
@@ -540,6 +559,7 @@ def split_args(code, masked):
 class Unit:
     def __init__(self, name, params):
         self.name, self.params = name, params      # [(name, Value)]
+        self.id = None                             # (path, text, place in the file): the same in every run, unlike id()
         self.body = []                             # [(line, indent, code, masked)]
         self.env, self.depth, self.returns = {}, {}, FIXED_VALUE
         self.cls, self.types, self.tables = "", {}, set()
@@ -568,6 +588,8 @@ class Reader:
             if len(code) > MAX_STATEMENT:
                 continue
             masked = mask(code, lang.name)
+            if lang.spaced:
+                code, masked = close_up(code, masked, lang.spaced)
             cls = lang.container(masked)
             if cls:
                 classes = [c for c in classes if c[0] < indent] + [(indent, cls)]
@@ -595,6 +617,8 @@ class Reader:
             current.body.append((line, indent, code, masked))
             if current is not self.units[0] and head is None and indent <= closes and re.match(r"(?:end|\})\s*;?$", masked):
                 current, closes = around.pop() if around else (self.units[0], closes)
+        for n, unit in enumerate(self.units):
+            unit.id = path, hash(text), n
         lang.ready(self)
         self.local = {u.name: u for u in self.units if u.name}
         self.guards = list(lang.guards) + self.predicates()
@@ -983,7 +1007,7 @@ class Reader:
     def evaluate(self, unit, positional, named, fields, keep=None):
         """run one function with what a caller hands it; its findings go to the project, its value is returned"""
         project = self.project
-        key = (self.path, id(unit), tuple(v.key() for v in positional),
+        key = (unit.id, tuple(v.key() for v in positional),
                tuple((k, named[k].key()) for k in sorted(named)),
                tuple((k, fields[k].key()) for k in sorted(fields or ())))
         self.last = key
@@ -991,9 +1015,9 @@ class Reader:
         if len(project.active) < cut_at:         # answered from deeper down, where calls inside it were no longer followed
             del project.memo[key]
         if key not in project.memo:
-            if len(project.active) >= MAX_DEPTH or (self.path, id(unit)) in project.active or project.budget <= 0:
+            if len(project.active) >= MAX_DEPTH or unit.id in project.active or project.budget <= 0:
                 project.cuts += 1
-                if (self.path, id(unit)) not in project.active and any(v.user for v in list(positional) + list(named.values())):
+                if unit.id not in project.active and any(v.user for v in list(positional) + list(named.values())):
                     project.short.add((self.path, unit.name, (unit.cls, unit.body[0][0] if unit.body else 0), handed(positional, named)))
                 return None
             project.budget -= 1
@@ -1005,18 +1029,18 @@ class Reader:
                 params.append((name, named[name] if name in named else positional[i] if i < len(positional) else FIXED_VALUE))
             saved = unit.env, unit.depth, unit.returns, unit.types, unit.tables, self.found, unit.state, unit.at, self.lang.now
             self.found = set()
-            project.active.add((self.path, id(unit)))
+            project.active.add(unit.id)
             try:
                 self.run_unit(unit, params, fields)
                 for rule, line in self.found:
                     if not rule.endswith("-maybe"):
                         project.found.add((rule, self.path, line))
-                result = unit.returns
-                kept = {k: v for k, v in unit.env.items() if k.startswith(("@", "$this->"))}
+                result = unit.returns.slim()
+                kept = {k: v.slim() for k, v in unit.env.items() if k.startswith(("@", "$this->"))}
                 if self.lang.name == "go":
-                    kept.update(("\0%d" % i, unit.env.get(name, v)) for i, (name, v) in enumerate(params))
+                    kept.update((sys.intern("\0%d" % i), unit.env.get(name, v).slim()) for i, (name, v) in enumerate(params))
             finally:
-                project.active.discard((self.path, id(unit)))
+                project.active.discard(unit.id)
                 unit.env, unit.depth, unit.returns, unit.types, unit.tables, self.found, unit.state, unit.at, self.lang.now = saved
             project.memo[key] = result, kept, here if project.cuts != cuts else -1
             self.last = key
@@ -1485,7 +1509,7 @@ class Classes:
                 wanted = set(re.findall(r"(?m)^[ \t]*(\w+)\(", decl.body))
                 if name in wanted and len(paths) <= 40:
                     have = {}
-                    for other in wanted:
+                    for other in sorted(wanted):        # a set has another order in every run
                         for p in self.project.names["go"].get(other, [])[:40]:
                             for u in self.project.reader(self.lang, p).units:
                                 if u.name == other and u.owner:
@@ -1526,7 +1550,7 @@ class Classes:
 
     def variable(self, reader, unit, name, depth):
         """the type of a parameter or local variable: every value it is given has to agree"""
-        key = "variable", id(unit), name
+        key = "variable", unit.id, name
         if key in self.memo:
             return self.memo[key]
         self.memo[key] = None
@@ -1614,7 +1638,7 @@ class Classes:
 
     def returned(self, reader, unit, depth=0, decl=None):
         """the type a function gives back"""
-        key = "returned", id(unit)
+        key = "returned", unit.id
         if key in self.memo or depth > 5 or not unit.body:
             return self.memo.get(key)
         self.memo[key] = None
@@ -1698,7 +1722,7 @@ class Project:
 
     def __init__(self, root):
         self.root = root
-        self.names, self.readers = {}, {}
+        self.names, self.readers, self.held = {}, {}, 0
         self.types, self.children, self.kinds = {}, {}, {}      # by language: files that declare a type; classes built on a name
         self.memo, self.active, self.found, self.budget = {}, set(), set(), MAX_CALLS
         self.texts = None                   # a table when the caller of index() wants the text of each file too
@@ -1768,12 +1792,23 @@ class Project:
                         text = handle.read()
                 except OSError:
                     text = ""
-            if len(self.readers) > (600 if lang.name in FAR else 256):
-                self.readers.clear()
-                self.memo.clear()
-                self.kinds.clear()
-            got = self.readers[path] = Reader(lang.__class__(), text, path, self)
+            if self.held > MAX_HELD:
+                self.let_go()
+            got = Reader(lang.__class__(), text, path, self)
+            self.held += len(text) - len(self.readers.pop(path).given if path in self.readers else "")
+            self.readers[path] = got
+        elif next(reversed(self.readers)) != path:
+            self.readers[path] = self.readers.pop(path)         # the last one used is the last to go
         return got
+
+    def let_go(self):
+        """the half of the files that was not used for longest; what their functions answered is kept"""
+        for path in list(self.readers):
+            if self.held <= MAX_HELD // 2:
+                break
+            self.held -= len(self.readers.pop(path).given)
+        for kinds in self.kinds.values():       # these name readers, and would keep them
+            kinds.memo = {k: v for k, v in kinds.memo.items() if k[0] != "methods"}
 
     def classes(self, lang):
         if lang.name not in self.kinds:
