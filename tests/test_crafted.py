@@ -13,6 +13,10 @@ import unittest
 sys.dont_write_bytecode = True
 BIN = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin")
 
+PIPES = ("pipe.py", "pipe.js", "pipe.kt", "pipe.go", "pipe.yaml", "pipe.tf", ".env", "package.json", "package-lock.json", "tsconfig.json",
+         "composer.lock", "go.mod", "requirements.txt", "Dockerfile", "manifest.json", "sub/tsconfig.json", "sub/lib.ts", "nginx.conf",
+         "chart/values.yaml", "sub/.terraform/modules/modules.json", "no-extension")
+
 
 def load(name):
     loader = importlib.machinery.SourceFileLoader("crafted_" + name.replace("-", "_"), os.path.join(BIN, name))
@@ -149,10 +153,9 @@ class Crafted(unittest.TestCase):
                          "chart/Chart.yaml": "apiVersion: v2\nname: c\nversion: 1.0.0\n",
                          "chart/templates/a.yaml": "apiVersion: v1\nkind: Pod\nmetadata: {name: {{ .Values.a }}}\n"})
         os.makedirs(self.dir + "/sub/.terraform/modules")
-        for name in ("pipe.py", "pipe.js", "pipe.kt", "pipe.go", "pipe.yaml", "pipe.tf", ".env", "package.json", "package-lock.json", "tsconfig.json",
-                     "composer.lock", "go.mod", "requirements.txt", "Dockerfile", "manifest.json", "sub/tsconfig.json", "sub/lib.ts",
-                     "chart/values.yaml", "sub/.terraform/modules/modules.json"):
+        for name in PIPES:
             os.mkfifo(os.path.join(self.dir, name))
+        os.symlink(os.devnull, self.dir + "/odd.conf")
         with tempfile.TemporaryDirectory() as out:
             env = {k: v for k, v in os.environ.items() if not k.startswith(("VORWATCH_", "GITHUB_", "CI_"))}
             try:
@@ -163,8 +166,9 @@ class Crafted(unittest.TestCase):
             text = r.stdout.decode("utf-8", "replace")
         for name in ("main.py", "main.kt", "main.ts"):
             self.assertIn(name, text)
-        for name in ("pipe.py", "pipe.js", "pipe.kt", "pipe.go"):
-            self.assertRegex(text, r"not checked: .*%s is a pipe or a device" % re.escape(name))
+        for name in PIPES:           # each is named, once
+            self.assertEqual(1, len(re.findall(r"not checked: \w+: %s is a pipe or a device" % re.escape(self.dir + "/" + name), text)), name + "\n" + text)
+        self.assertNotIn("odd.conf is a pipe", text)       # a link to /dev/null is an empty file on purpose
         self.assertEqual(1, r.returncode, text)
 
     def test_chart_defaults_are_in_the_extra_tier(self):

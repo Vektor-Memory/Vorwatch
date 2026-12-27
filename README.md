@@ -163,7 +163,7 @@ It finds common signs and known problems. It will miss things. It is not a penet
 
 - the 106 extra cloud posture checks
 - registry sign-in
-- `vorwatch send` (DefectDojo upload, and GitHub issues from findings)
+- `vorwatch send` (DefectDojo upload, GitHub issues from findings, Splunk, Elasticsearch and Datadog)
 
 **Not tried live, or only partly:**
 
@@ -238,7 +238,7 @@ sudo vorwatch uninstall --purge      # deletes them too
 
 Run one of the two. After a plain uninstall the `vorwatch` command is gone; to delete the settings and data later, run `sudo bash bin/vorwatch uninstall --purge` in your Vorwatch folder (`/usr/local/src/Vorwatch`).
 
-`--purge` deletes the files Vörwatch made in its data folders. A data folder, or `/etc/vorwatch`, that also holds files of yours is kept, and it says so.
+`--purge` deletes the files Vörwatch made in its data folders. Another user's own `~/.vorwatch` is kept, with a message. A data folder, or `/etc/vorwatch`, that also holds files of yours is kept, and it says so.
 
 The npm package `@vektormemory/vorwatch` gives an earlier version until 0.17.0 is released.
 

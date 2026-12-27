@@ -8,7 +8,7 @@ missing  not built
 
 A row never ranks above the grade written for it below. A check that fails or cannot run lowers it to partial.
 Meant for a throwaway CI runner: it starts containers and uses sudo. Test keys are made at run time, never stored.
-Exit: 1 when a test file fails, else 0.
+Exit: 1 when a test file or a live check fails, else 0.
 """
 import base64
 import hashlib
@@ -24,6 +24,7 @@ import os
 import random
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1024,6 +1025,13 @@ def ticket_stand_in(b):
     return "one issue on a stand-in, none for a public repository (stand-in, not GitHub or Jira)"
 
 
+def hosted(host):
+    """a public name such as api.groq.com; not an address, a bare name or a name for a private network"""
+    host = str(host or "").lower().rstrip(".")
+    return bool(re.fullmatch(r"(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]+", host)) and not re.search(
+        r"(?:^|\.)(?:local|localhost|localdomain|internal|intranet|lan|home|corp|private|test|example|invalid|arpa)$", host)
+
+
 def model_steps(b):
     """no model is asked here: the questions are built as the commands build them today, and compared with the newest saved
     live run, whose answers are judged again. When a question or a sample changes, the row drops until the run is repeated."""
@@ -1038,6 +1046,11 @@ def model_steps(b):
     try:
         file, record = mc.newest_record()
         mc.check_record(record, asked)
+        # a few lines of script on this machine can give the judged words: only a hosted model's run is counted here
+        mc.need(record.get("host") not in ("", None, "this machine"), "the newest saved run was against a model on this machine, "
+                "which a stand-in can pass")
+        mc.need(hosted(record.get("host")), "the newest saved run names no public host: %s" % str(record.get("host"))[:80])
+        mc.need(file[len("model-check-"):-len(".json")] == str(record.get("time", ""))[:10], "the record's file name and its time differ")
     except mc.Wrong as e:
         raise Narrow("%s; run parity/model_check.py with a model" % e)
     return "saved live run of %s with %s at %s still matches (no live model asked in this run)" % (
@@ -1062,6 +1075,28 @@ def parity_doc(b):
         raise Failed("docs/PARITY.md is missing")
     need(text == parity_table(), "docs/PARITY.md does not match the rows; run scoreboard.py --write-doc")
     return "docs/PARITY.md matches the rows"
+
+
+LIVE_KEY = ("Groq", "https://api.groq.com/openai/v1/models")   # what the saved live run of row 22 asked
+
+
+def key_record(b):
+    """no key is sent here: the newest saved live run is read back, and the provider it was run against must still be asked
+    the same way. A changed address, or no record, drops the row until the run is repeated."""
+    folder = os.path.join(ROOT, "parity", "records")
+    names = sorted(n for n in os.listdir(folder) if re.fullmatch(r"key-check-\d{4}-\d\d-\d\d\.json", n)) if os.path.isdir(folder) else []
+    if not names:
+        raise Narrow("there is no record of a live key check")
+    with open(os.path.join(folder, names[-1]), encoding="utf-8") as f:
+        record = json.load(f)
+    said = {(x.get("provider"), x.get("said")) for x in record.get("live") or []}
+    if not {(LIVE_KEY[0], "1 key(s) work"), (LIVE_KEY[0], "1 rejected by the provider")} <= said:
+        raise Narrow("the saved live key check does not show a key that passed and one that was rejected")
+    kc = helper("vorwatch-keycheck")
+    asked = [p for p in kc.PROVIDERS if p[0] == LIVE_KEY[0]]
+    if not asked or asked[0][3] != LIVE_KEY[1]:
+        raise Narrow("%s is now asked at another address than in the saved live run; run it again" % LIVE_KEY[0])
+    return "saved live run of %s with %s still matches the provider's address (no key sent in this run)" % (record.get("date"), LIVE_KEY[0])
 
 
 def vscode(b):
@@ -1092,7 +1127,15 @@ u=http://127.0.0.1:7913; sleep 2
 echo "closed=$(curl -s -o /dev/null -w '%{http_code}' $u/findings)"
 echo "login=$(curl -s -c /jar -o /dev/null -w '%{http_code}' -d "token=$VORWATCH_UI_TOKEN" $u/login)"
 for p in / /findings /cves; do echo "open $p=$(curl -s -b /jar -o /page -w '%{http_code}' $u$p) $(grep -ci '<h1' /page)"; done
-echo "listens=$(ss -ltnH 'sport = :7913' | awk '{print $4}' | tr '\n' ' ')"
+echo "listens=$(python3 -c 'import sys
+for f, six in (("/proc/net/tcp", 0), ("/proc/net/tcp6", 1)):
+    for l in open(f).read().splitlines()[1:]:
+        a, st = l.split()[1], l.split()[3]
+        h, p = a.split(":")
+        if st == "0A" and int(p, 16) == 7913:
+            ip = ".".join(str(int(h[i:i + 2], 16)) for i in (6, 4, 2, 0)) if not six else ("[::1]" if h.endswith("1000000") else "[" + h + "]")
+            sys.stdout.write("%s:7913 " % ip)
+')"
 kill $app; vorwatch uninstall >/dev/null; echo "left=$(ls /usr/local/bin /usr/local/share/vorwatch 2>/dev/null | grep -ci -e vorwatch-ui -e notices)"
 '''
 
@@ -1103,8 +1146,11 @@ def dashboard_install(b):
     for d in "uwm":
         os.makedirs(os.path.join(base, d))
     try:
+        # env -i in the box drops the caller's proxy, so a run meant to stay offline would reach GitHub: pass it on
+        proxy = "".join("export %s=%s\n" % (k, shlex.quote(os.environ[k])) for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY",
+                                                                                  "no_proxy", "NO_PROXY") if os.environ.get(k))
         r = subprocess.run(["sudo", "unshare", "--mount", "--pid", "--fork", "--propagation", "private", "bash", "-c", BOX, "_", base,
-                            DASHBOARD.replace("REPO", ROOT)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
+                            proxy + DASHBOARD.replace("REPO", ROOT)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
     finally:
         subprocess.run(["sudo", "rm", "-rf", base])
     out = r.stdout.decode(errors="replace")
@@ -1215,7 +1261,7 @@ ROWS = [
     ("19", "Pull request comments", G, "", T("prcomment"), comment_from_scan),
     ("20", "CI templates", G, "", T("ci_hosts"), None),
     ("21", "Image and file signatures", G, "", T("pull_sig"), signatures),
-    ("22", "Live key check", G, "nothing; live with Groq only on 2026-12-27: a real throwaway key passed and a made-up one was rejected (parity/records). The other providers are tested with a mocked network", T("keycheck"), None),
+    ("22", "Live key check", G, "nothing; live with Groq only on 2026-12-27: a real throwaway key passed and a made-up one was rejected (parity/records). The other providers are tested with a mocked network", T("keycheck"), key_record),
     ("23", "Ticket creation", G, "nothing; run live on GitHub Issues, and on Jira Cloud with made-up scan data (Jira Data Center not tried)", T("ticketpath"), ticket_stand_in),
     ("24", "Ticket closing", G, "nothing; run live on GitHub Issues, and on Jira Cloud with made-up scan data (Jira Data Center not tried)", T("ticketclose"), None),
     ("25", "Sign-in through a proxy", G, "", [], sso_proxy),

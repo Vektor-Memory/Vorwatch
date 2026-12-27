@@ -4,6 +4,7 @@
 Confinement: each test runs as root in its own mount and process namespace, in an overlay whose lower layer is
 this machine's root folder and whose upper layer is a new temporary folder, entered with chroot. Every write lands
 in that temporary folder, which is deleted afterwards. Not run unless root, with unshare, overlayfs and chroot.
+VORWATCH_NEED_BOX=1 (the CI job that runs this as root) makes "could not run" a failure, never a quiet skip.
 """
 import os
 import shutil
@@ -39,6 +40,9 @@ def _usable():
 
 
 WHY = _usable()
+NEEDED = os.environ.get("VORWATCH_NEED_BOX") == "1"
+if WHY and NEEDED:
+    sys.exit("the install tests could not run: " + WHY)
 
 
 @unittest.skipIf(bool(WHY), WHY or "runs")
@@ -52,6 +56,7 @@ class InstallBox(unittest.TestCase):
                             "bash", "-c", OUTER, "_", base, "set -u; cd /; " + CLEAN + script.replace("REPO", REPO)],
                            capture_output=True, text=True, timeout=600)
         if r.returncode == 97:
+            self.assertFalse(NEEDED, "the overlay could not be mounted here: " + r.stderr)
             self.skipTest("the overlay could not be mounted here")
         return r.stderr + r.stdout
 

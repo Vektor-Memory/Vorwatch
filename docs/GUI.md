@@ -1,6 +1,6 @@
 # Dashboard (vorwatch-ui)
 
-A small web page for reading Vorwatch results. It changes nothing Vorwatch watches. It can save a finding set aside (`decisions.json`), team work notes (`ui-work.json`) and, for a team admin, which add-on checks are on. `install.sh` installs it only with `--with-dashboard`; you can also build it from the `ui` folder.
+A small web page for reading Vorwatch results. It changes nothing Vorwatch watches. It can save a finding set aside (`decisions.json`), team work notes (`ui-work.json`) and, for a team admin, which add-on checks are on. `install.sh` downloads it only with `--with-dashboard`; you can also build it from the `ui` folder. A program named `vorwatch-ui` put next to `install.sh` (your own build) is installed as it is, without a checksum, and `install.sh` says so.
 
 ## Pages
 

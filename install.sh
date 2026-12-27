@@ -80,7 +80,10 @@ fi
 # the dashboard: a program put next to this installer, or the pinned preview when asked for. Fetched before anything is
 # installed, so a failed or changed download leaves the server as it was.
 UI_SRC=""; UI_NOTICES=""
-[ ! -f "$SCRIPT_DIR/vorwatch-ui" ] || UI_SRC="$SCRIPT_DIR/vorwatch-ui"
+if [ -f "$SCRIPT_DIR/vorwatch-ui" ] && [ -z "$WITH_UI" ]; then
+  UI_SRC="$SCRIPT_DIR/vorwatch-ui"
+  echo "[WARN] Installing $SCRIPT_DIR/vorwatch-ui as the dashboard: a program put next to this installer, for example your own build. Its checksum is not checked; remove it first if you did not put it there."
+fi
 if [ -n "$WITH_UI" ]; then
   UI_TMP="$(mktemp -d)" || exit 1
   trap 'rm -rf "$UI_TMP"' EXIT

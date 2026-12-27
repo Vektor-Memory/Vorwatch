@@ -128,7 +128,7 @@ Your own model reads your code. Turn it on with `vorwatch cloud on ai-code`; a m
 
 ```
 vorwatch verify sha256 FILE EXPECTED_HEX
-vorwatch verify sums SHA256SUMS
+vorwatch verify sums SHA256SUMS                (file names in it are read from the folder of SHA256SUMS, not the current one)
 vorwatch verify gpg FILE SIGNATURE KEYRING FINGERPRINT
 vorwatch verify ssh FILE SIGNATURE ALLOWED_SIGNERS IDENTITY [NAMESPACE]
 vorwatch verify key FILE SIGNATURE PUBLIC_KEY.pem

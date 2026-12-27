@@ -365,6 +365,38 @@ _LATE = (
     (re.compile(r"(?i)(<([\w.\-]{0,30}?" + _NAME + r")>)([^<]*)(?=</\2>)"),
      lambda m: m.group(0) if "\n" not in m.group(3) else m.group(1) + ("[redacted]" if m.group(3).strip() else "") + "\n" * m.group(3).count("\n")),
 )
+_ARG = r"(?:\"[^\"\n]*\"|'[^'\n]*'|(?!\[redacted)[^\s\"'|;&)]+)"
+# run before the rules above: they would take only the first word of a quoted value
+CMD_FIRST = (
+    (re.compile(r"(<\([ \t]*(?:echo|printf)\b)[^)\n]*"), r"\1 [redacted]"),
+    (re.compile(r"(<<<[ \t]*)" + _ARG), r"\1[redacted]"),
+    # a flag that names a secret, its value quoted (spaces kept inside) or bare; not --password-stdin or --token-file
+    (re.compile(r"(?i)((?:^|[\s\"'(])--?[\w-]*(?:pass(?:word|wd|phrase)?|pwd|pw|secret|token|key|auth|credential|body)"
+                r"(?<!stdin)(?<!file)(?<!env)(?<!fd)(?<!path)(?:=|[ \t]+))(?!-)" + _ARG), r"\1[redacted]"),
+)
+# bounded, as a long line repeating a command name would otherwise take minutes
+# secrets on command lines (Tracee alerts, logs) and in other tools' messages, in shapes the rules above miss
+CMD_SECRETS = (
+    (re.compile(r"(\b(?:zip|unzip|7z|7za|7zr|ssh-keygen|sqlcmd|bcp|osql|isql|az)\b[^|;&\n]{0,300}?\s-(?:P|p|N|password)[ \t]*)(?!-)" + _ARG), r"\1[redacted]"),
+    # curl -u :TOKEN (no user name); not docker -u 1000:1000
+    (re.compile(r"(\b(?:curl|wget|lftp|svn|http)\b[^|;&\n]{0,300}?\s(?:-u|--user)(?:=|[ \t]+)[\"']?[^\s:\"']*:)" + _ARG), r"\1[redacted]"),
+    (re.compile(r"(\bsqlplus\b[ \t]+(?:-\S+[ \t]+)*[\"']?[\w.$#-]+/)[^\s@\"']+"), r"\1[redacted]"),
+    (re.compile(r"(\b(?:echo|printf)[ \t]+(?:-[ne]+[ \t]+)?(?:'%s\\n'[ \t]+|\"%s\\n\"[ \t]+)?)" + _ARG +
+                r"(?=[ \t]*\|[^|;&\n]*?(?:\s-S\b|--password-stdin|--stdin\b|\bsqlplus\b|\bsshpass\b))"), r"\1[redacted]"),
+    (re.compile(r"(\bgh[ \t]+secret[ \t]+set\b[^|;&\n]{0,300}?\s-b(?:=|[ \t]+))" + _ARG), r"\1[redacted]"),
+    (re.compile(r"(?i)(\b_(?:auth(?:token)?|password)[ \t]+)" + _ARG), r"\1[redacted]"),
+    (re.compile(r"(\buser-secrets[ \t]+set[ \t]+\S+[ \t]+)" + _ARG), r"\1[redacted]"),
+    (re.compile(r"(?i)(\brclone[ \t]+config[ \t]+(?:create|update)\b[^|;&\n]{0,300}?\b\w{0,40}?(?:secret|pass|key|token)\w{0,40}[ \t]+)" + _ARG), r"\1[redacted]"),
+    (re.compile(r"(\bmc[ \t]+alias[ \t]+set[ \t]+\S+[ \t]+\S+[ \t]+\S+[ \t]+)" + _ARG), r"\1[redacted]"),
+    (re.compile(r"(\b(?:vault|bao)[ \t]+(?:kv[ \t]+(?:put|patch)|write)\b(?:[ \t]+-\S+)*[ \t]+[^\s=]+)((?:[ \t]+[\w.-]+=\S+)+)"), r"\1 [redacted]"),
+    # query values that sign someone in
+    (re.compile(r"(?i)([?&;](?:code|[\w-]*session[\w-]*|sid|jwt|id_token|refresh_token|access_token|token|sig|signature|auth)=)[^&\s#\"'<>]+"),
+     r"\1[redacted]"),
+    # "token value X", "DB_PASSWORD contains "X"", "key material: X": a value named in a tool's own words
+    (re.compile(r"(?i)((?:secret|token|passw(?:or)?d|passwd|credential|api[-_ ]?key|private[ _-]?key)\w{0,40}"
+                r"(?:[ \t]+(?:value|material|contains|was|of|found|is))+[ \t]*[:=]?[ \t]*)"
+                r"(\"[^\"\n]{4,}\"|'[^'\n]{4,}'|(?=[^\s\"']*\d)(?=[^\s\"']*[A-Za-z])[^\s\"',;]{8,})"), r"\1[redacted]"),
+)
 
 
 def _value_lines(text):
@@ -406,6 +438,8 @@ def _joined(text):
 
 
 def redact_more(text):
+    for pattern, repl in CMD_FIRST:
+        text = pattern.sub(repl, text)
     text = _value_lines(text)
     text = _CONTINUED.sub(lambda m: m.group(1) + "[redacted]\\" + m.group(2) + "[redacted]", text)
     text = _ENV_PAIR.sub(r"\1[redacted]", text)
@@ -417,6 +451,8 @@ def redact_more(text):
     for pattern, repl in MORE:
         text = re.sub(pattern, repl, text)
     for pattern, repl in _LATE:
+        text = pattern.sub(repl, text)
+    for pattern, repl in CMD_SECRETS:
         text = pattern.sub(repl, text)
     return _joined(_REST.sub(r"\1[redacted]", text))
 
@@ -479,8 +515,12 @@ def deliver(service, url, sent, headers=None, body=None, **options):
             time.sleep(waits.pop(0))
 
 
-def call(service, url, sent, headers=None, body=None, timeout=20, raw=False, opted=False, method=None):
-    """the only way this helper reaches the network over HTTP"""
+MAX_ANSWER = 8 * 1024 * 1024
+
+
+def call(service, url, sent, headers=None, body=None, timeout=20, raw=False, opted=False, method=None, limit=None):
+    """the only way this helper reaches the network over HTTP. limit: for a whole file that may be larger than 8 MB;
+    one that stops short of the length the server gave is then an error"""
     _http()
 
     class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -503,9 +543,13 @@ def call(service, url, sent, headers=None, body=None, timeout=20, raw=False, opt
                                  headers=dict({"User-Agent": "vorwatch"}, **(headers or {})), method=method)
     record(service, u.hostname or "?", sent)
     with urllib.request.build_opener(*handlers).open(req, timeout=timeout) as r:
-        data = r.read(8 * 1024 * 1024 + 1)
-    if len(data) > 8 * 1024 * 1024:
-        raise ValueError("the answer was larger than 8 MB")
+        most = limit or MAX_ANSWER
+        data = r.read(most + 1)
+        length = (r.headers.get("Content-Length") or "") if limit else ""
+    if len(data) > most:
+        raise ValueError("the answer was larger than %d MB" % (most >> 20))
+    if length.isdigit() and len(data) < int(length):     # read() with a size does not say so itself
+        raise ConnectionResetError("the download stopped after %d of %s bytes" % (len(data), length))
     return data if raw else json.loads(data.decode("utf-8"))   # raw: some receivers answer "ok", not JSON
 
 

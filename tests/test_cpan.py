@@ -1,4 +1,6 @@
 """CPAN advisories: version ranges, matching, and the scan itself. Made-up data, no network."""
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -54,4 +56,56 @@ with tempfile.TemporaryDirectory() as top:
         f.write("<html>")
     text = scan(VORWATCH_CPANSA_FILE=path, VORWATCH_OSV_DB=osv)
     assert "ERR\t1 CPAN package(s) NOT checked" in text, text
+
+# the download itself, from a stand-in server on this machine: it may pass 8 MB, and a failure says why and is not kept
+import http.server
+import threading
+
+BIG = json.dumps(dict(DB, padding="x" * (9 << 20))).encode()
+ANSWERS = {"/big": (200, BIG, 0), "/cut": (200, BIG, 1000), "/html": (200, b"<html>", 0), "/gone": (404, b"", 0)}
+
+
+class Stand(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        code, body, missing = ANSWERS[self.path]
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        with contextlib.suppress(OSError):       # the reader stops at its limit
+            self.wfile.write(body[:len(body) - missing])
+        self.close_connection = True
+
+    def log_message(self, *a):
+        pass
+
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Stand)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+with tempfile.TemporaryDirectory() as top:
+    os.environ.update(VORWATCH_CLOUD_CONF=os.path.join(top, "cloud.conf"), VORWATCH_CLOUD_LEDGER=os.path.join(top, "out.jsonl"),
+                      VORWATCH_CONFIG=os.path.join(top, "none"), VORWATCH_DIR=top, VORWATCH_LIB_CACHE=os.path.join(top, "c.json"))
+    for name in ("VORWATCH_OFFLINE", "VORWATCH_CPANSA_FILE"):
+        os.environ.pop(name, None)
+    with open(os.environ["VORWATCH_CLOUD_CONF"], "w") as f:
+        f.write("VORWATCH_CLOUD_CPAN_ADVISORIES=on\n")
+    _l = importlib.machinery.SourceFileLoader("lib", os.path.join(BIN, "vorwatch-libscan"))
+    lib = importlib.util.module_from_spec(importlib.util.spec_from_loader("lib", _l))
+    _l.exec_module(lib)
+    saved = os.path.join(top, "vorwatch-cpansa.json")
+
+    def fetch(path, limit=lib.CPANSA_MAX):
+        lib.CPANSA_URL, lib.CPANSA_MAX = "http://127.0.0.1:%d%s" % (server.server_port, path), limit
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            found = lib.cpan_scan([("CPAN", "Made-Up", "1.0", "f")])[0]
+        return found, said.getvalue()
+    for path, limit, why in (("/cut", 32 << 20, "stopped after %d of %d bytes" % (len(BIG) - 1000, len(BIG))), ("/html", 32 << 20, "not JSON"),
+                             ("/gone", 32 << 20, "HTTP Error 404"), ("/big", 1 << 20, "larger than 1 MB")):
+        found, said = fetch(path, limit)
+        assert not found and "1 CPAN package(s) NOT checked" in said and why in said, (path, said)
+        assert not os.path.exists(saved), path
+    found, said = fetch("/big", 32 << 20)
+    assert found and not said and os.path.getsize(saved) == len(BIG), said
+server.shutdown()
+server.server_close()
 print("ok  cpan")

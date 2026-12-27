@@ -39,7 +39,7 @@ INFO = {
 
 # ---------------------------------------------------------------- reading Java
 
-TOKEN = re.compile(r'''(?P<ws>[ \t\r\f]+)|(?P<nl>\n)|(?P<com>//[^\n]*|/\*.*?(?:\*/|\Z))|(?P<text>"""(?:\\.|[^\\])*?(?:"""|\Z))
+TOKEN = re.compile(r'''(?P<ws>[ \t\r\f]+)|(?P<nl>\n)|(?P<com>//[^\n\r]*|/\*.*?(?:\*/|\Z))|(?P<text>"""(?:\\.|[^\\])*?(?:"""|\Z))
 |(?P<str>"(?:\\.|[^"\\\n])*")|(?P<chr>'(?:\\.|[^'\\\n])+')|(?P<num>(?:0[xXbB][0-9a-fA-F_]+|\d[\d_]*(?:\.\d*)?(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?)[lLfFdD]?)
 |(?P<id>[A-Za-z_$\u0080-\uffff][\w$]*)|(?P<op>>>>=|<<=|>>=|\.\.\.|->|::|\+\+|--|&&|\|\||==|!=|<=|>=|\+=|-=|\*=|/=|%=|&=|\|=|\^=|<<|[-+*/%&|^!~=<>?:;,.(){}\[\]@])''', re.S | re.X)
 
@@ -53,7 +53,23 @@ class Bad(Exception):
     pass
 
 
+# Java reads \uXXXX escapes before anything else, also in comments: "// \u000a code" runs the code. A line break
+# written so becomes "\r", which ends a comment as Java does without moving the line numbers of what follows
+UNICODE_ESCAPE = re.compile(r"(?<!\\)((?:\\\\)*)\\u+([0-9a-fA-F]{4})")
+
+
+def unicode_escapes(text):
+    if "\\u" not in text:
+        return text
+
+    def one(m):
+        ch = chr(int(m.group(2), 16))
+        return m.group(1) + ("\r" if ch in "\n\r" else ch)
+    return UNICODE_ESCAPE.sub(one, text)
+
+
 def tokens(text):
+    text = unicode_escapes(text)
     out, line, at, end = [], 1, 0, len(text)
     while at < end:
         m = TOKEN.match(text, at)
@@ -485,9 +501,11 @@ class Parser:
             else:
                 self.need("case")
                 while True:
-                    labels.append(self.ternary())
+                    labels.append(self.label())
                     if not self.take(","):
                         break
+                if self.take("when"):          # case Type name when condition ->
+                    self.expr()
                 if self.take("default"):
                     labels.append(None)
             body = []
@@ -506,6 +524,34 @@ class Parser:
                     body.append(self.statement())
             cases.append((labels, body))
         return ("switch", line, value, cases, arrow)
+
+    def label(self):
+        """one case label: a constant, or a pattern (Type name, Type<A> name, Record(Type a, var b) name)"""
+        start = self.i
+        if self.kind() == "id" and self.peek() not in ("null", "default"):
+            depth, k = 0, self.i
+            while True:                     # a pattern is a type followed by a name, or a record pattern
+                s = self.t[k][1]
+                if self.t[k][0] == "eof":
+                    break
+                if s in ("(", "<", "["):
+                    depth += 1
+                elif s in (")", ">", "]"):
+                    depth -= 1
+                elif depth == 0 and s in (",", "->", ":", "when"):
+                    break
+                k += 1
+            words = [t for t in self.t[self.i:k] if t[1] not in (".",)]
+            pattern = any(t[1] == "(" for t in self.t[self.i:k]) and any(
+                self.t[j][0] == "id" and self.t[j + 1][0] == "id" for j in range(self.i, k - 1)) or (
+                len(words) >= 2 and self.t[k - 1][0] == "id" and self.t[k - 2][0] in ("id", "op") and self.t[k - 2][1] not in (
+                    "+", "-", "*", "/", "%", "&&", "||", "!", "==", "!=", "?", "(", ",", "."))
+            if pattern:
+                node = ("name", self.line(), self.t[self.i][1])
+                self.i = k
+                return node
+        self.i = start
+        return self.ternary()
 
     # ---- expressions
 
@@ -799,6 +845,16 @@ FOLDER = frozenset(("folder",))       # a fixed text that ends like a folder pat
 # what comes from this machine (settings, files, its own database): dangerous in a command or query, but choosing
 # a path with it is ordinary, so it does not count there
 LOCAL = ALL - {"path"}
+
+
+def plain_getter(method):
+    """String getName() { return name; }  or  return this.name;"""
+    body = method.body
+    if not body or body[0] != "block" or len(body[2]) != 1 or body[2][0][0] != "return" or len(body[2][0]) < 3:
+        return False
+    e = body[2][0][2]
+    name = e[2] if e and e[0] == "name" else e[3] if e and e[0] == "field" and e[2] and e[2][:3] == ("name", e[2][1], "this") else None
+    return bool(name and name in getattr(method.cls, "fields", {}))
 
 
 class V:
@@ -1217,6 +1273,11 @@ class Flow:
                 a.type = ptype
             env[name] = a
         value, out = self.run_method(method, env)
+        # a getter of an object that came from outside whole (@RequestBody Dto dto; dto.getName()): what it gives
+        # back came from outside too, when nothing set that field here
+        if not same and this.taint and not value.taint and not method.params and plain_getter(method) \
+                and not (method.rtype and NUMERIC.match(method.rtype)) and not (this.obj and any(this.obj.values())):
+            value = V(this.taint, type=value.type or method.rtype)
         for k, v in out.items():
             if "." in k:
                 if k.startswith("this."):
@@ -1907,7 +1968,7 @@ class Flow:
         for m in found[:6]:
             own = this
             if this is not None and this.cls is not m.cls and this.obj is None:
-                own = V(obj={}, cls=m.cls)
+                own = V(this.taint, obj={}, cls=m.cls)      # an object from outside stays from outside
             got = self.invoke(m, vals, own, fr)
             if got is None:
                 return None
