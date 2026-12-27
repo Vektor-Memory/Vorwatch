@@ -209,7 +209,7 @@ class Grading(unittest.TestCase):
         for row in ("G19", "G21", "G25", "10", "18", "23", "24"):
             self.assertIn(saved[row]["date"] + " (parity/records)", notes[row], row)
             self.assertTrue(saved[row]["seen"] and saved[row]["limits"], row)
-        self.assertNotIn("confirmed received", notes["10"])
+        self.assertIn("the owner confirmed on %s that both arrived" % saved["10"]["date"], saved["10"]["seen"])
 
     def test_unknown_only_is_refused(self):
         argv = sys.argv
