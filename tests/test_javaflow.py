@@ -93,7 +93,7 @@ class Tiers(unittest.TestCase):
         ld.exec_module(self.rules)
 
     def test_null_dereference_is_extra(self):
-        # a hand check of 20 alerts on maintained projects found none true (_dev/bench-owasp/LABELS.md)
+        # a hand check of 20 alerts on maintained projects found none true
         for what in ("x [java-nullderef]", "x [csharp-null]", "x [c-null]"):
             self.assertEqual(self.rules.tier("A.java", 1, what, ["x"]), "extra", what)
 
