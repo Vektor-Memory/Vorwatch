@@ -11,6 +11,7 @@ gets "-maybe" and belongs to the extra tier. Nothing is compiled or run, standar
 import os
 import re
 import sys
+import time
 
 sys.dont_write_bytecode = True   # no cache folder beside the installed scripts
 
@@ -20,8 +21,16 @@ NONE = frozenset()
 MAX_TEXT = 600000
 MAX_STATEMENT = 4000
 MAX_FILES, MAX_BYTES = 3000, 30000000     # how much of a project is indexed for calls between files
+INDEX_SECONDS = 8                         # and how long that may take
+PARTIAL = "calls not followed: %s, the project is too large to list in full; calls into files past the first %d were not looked for"
 MAX_DEPTH, MAX_CALLS = 4, 400             # calls followed: how deep, and how many for one file
 SKIP_DIRS = frozenset((".git", "node_modules", "vendor", "dist", "build", "test", "tests", "spec", "testdata", "tmp", "log", "coverage"))
+# languages in which a call that leaves the folder is followed only when the calling file says whose function it is
+FAR = frozenset(("kotlin", "rust", "swift", "scala"))
+OWNS = re.compile(r"\b(?:class|struct|enum|object|interface|trait|protocol|actor|extension)\s+(?:\w+\.)*([A-Z]\w*)")
+WRITTEN = frozenset("String Vec Option Result Arc Rc Box Self Fn FnMut FnOnce Error Seq List Map Set Int Long Double Bool Boolean Any Array Dictionary Data URL Date".split())   # types of the languages themselves
+HEADER = re.compile(r"\b(?:class|struct|enum|object|interface|trait|protocol|actor|extension)\s+([A-Z]\w*)([^{};]{0,400})")
+IMPL = re.compile(r"\bimpl\b([^{};]{0,400})")
 # names too many libraries define: never matched across files by the name alone
 COMMON = frozenset("""build create update delete destroy insert select execute query where write close start process handle
 perform render format parse fetch value values params count first last find find_by search order load save send""".split())
@@ -45,6 +54,10 @@ INFO = {
 }
 for _k, (_s, _w, _y, _f) in list(INFO.items()):
     INFO[_k + "-maybe"] = ("LOW", "a value that is not fixed reaches a risky call (%s); request input was not traced to it" % _k, _y, _f)
+
+
+# a record looked up in a store by a key: bookRepository.findById(id), userDao.get(id)
+STORED = re.compile(r"\b(?:\w+\.)?\w{0,60}(?:[Rr]epository|[Rr]epo|[Dd]ao|DAO)\??\.(?:find|get|fetch|load|select|read)(?:\w{0,60}?(?:By|One|All|First|Id)\w{0,60})?\(")
 
 
 class Value:
@@ -622,6 +635,10 @@ class Reader:
         code, masked = lang.choose(code, masked)
         code, masked = self.drop_tables(unit, code, masked)
         code, masked, called = self.follow_calls(unit, code, masked)
+        if lang.name in FAR:            # a stored record is not what the visitor wrote, though a value of his picked it
+            for m in reversed(list(STORED.finditer(masked))):
+                end = closing(masked, m.end() - 1) + 1
+                code, masked = code[:m.start()] + "0" * (end - m.start()) + code[end:], masked[:m.start()] + "0" * (end - m.start()) + masked[end:]
         removed, cleaned = [], []
         for pattern, cats in lang.cleaners:
             for m in pattern.finditer(masked):
@@ -784,7 +801,7 @@ class Reader:
                 # a method of the same object sees what the object holds now (@params given to its constructor)
                 held = {k: v for k, v in unit.env.items() if k.startswith(("@", "$this->")) and v.user} if same else {}
                 return self, (same or here)[-1], held or None
-            got = project.lookup(self, name, cls=unit.cls if recv else None, bare=not recv)
+            got = project.lookup(self, name, cls=unit.cls if recv else None, bare=not recv, inside=unit.cls)
             return (got[0], got[1], None) if got else None
         if lang.name == "go" and unit.owner and recv == unit.owner[0] and sep == ".":
             # a method of the same type, called on the receiver; usually in this file
@@ -797,8 +814,12 @@ class Reader:
             cls = re.split(r"::|\\", new.group(1))[-1]
             if new.group(2) is not None:
                 fields = self.construct(unit, cls, new.group(2), mask(new.group(2), lang.name))
-        elif recv[0].isupper():
+        elif recv[0].isupper() or lang.name == "rust" and re.search(r"::[A-Z]\w*$", recv):
             cls = re.split(r"::|\\", recv)[-1]
+        elif lang.name == "rust" and sep == "::":
+            got = project.lookup(self, name, module=recv)
+            if got:
+                return got[0], got[1], None
         else:
             known = unit.types.get(recv) or self.units[0].types.get(recv)
             if known:
@@ -812,13 +833,13 @@ class Reader:
         if cls:
             got = project.lookup(self, name, cls=cls) or project.lookup(self, name, package=cls)
             if got is None and lang.split and name not in COMMON and len(name) >= 4:
-                got = project.lookup(self, name, only=True)      # an interface or trait: the one place that has it
+                got = project.lookup(self, name, only=True, face=cls)      # an interface or trait: the one place that has it
         else:
             got = project.lookup(self, name, package=recv) if sep == "." and lang.name == "go" else None
             if lang.name == "go" and recv in lang.packages:
                 return (got[0], got[1], None) if got else None     # strings.Contains() is never a method of ours that is called Contains
             if got is None and not sure and name not in COMMON and len(name) >= 4:
-                got = project.lookup(self, name, only=True)
+                got = project.lookup(self, name, only=True, recv=recv)
         return (got[0], got[1], fields) if got else None
 
     def construct(self, unit, cls, code, masked):
@@ -841,6 +862,12 @@ class Reader:
             else:
                 positional.append(self.value(unit, a, am))
         return positional, named
+
+    def cold(self, unit, code):
+        """no name holds request input here and the statement asks for none: a call can only matter for what it hands back"""
+        lang = self.lang
+        return not (any(v.user for k, v in unit.env.items() if k != "vwsegment") or any(v.user for v in self.units[0].env.values())
+                    or lang.source.search(code) or lang.given and lang.given.search(code))
 
     def follow_calls(self, unit, code, masked):
         """each call of a project function is followed; its text is replaced so that only what it returns counts"""
@@ -881,6 +908,10 @@ class Reader:
                     continue
                 if recv and re.match(r"\s*(?:=(?![=~])|\{)", masked[m.end():]):
                     continue
+            if self.lang.name in FAR and self.project.hands is not None:
+                self.project.cold = self.cold(unit, code)
+                if self.project.cold and self.project.makers is not None and name not in self.project.makers:
+                    continue            # nothing goes in and nothing comes out
             units = [u for u in self.resolve(unit, recv, m.group("sep"), name) if u[1] is not unit]
             if not units:
                 continue
@@ -905,6 +936,8 @@ class Reader:
                 # SQL text another method of the program puts together: a visitor's value is still followed through it,
                 # but a parameter nobody was seen filling is that method's own business, not a finding at each caller
                 result = Value(result.user, result.dyn, result.built, NONE, result.own)
+            if self.lang.name in FAR and recv and STORED.match("%s.%s(" % (recv, name)):
+                result = FIXED_VALUE
             total = total | result
             done.append((m.start(), end))
             at = end
@@ -1383,6 +1416,8 @@ class Classes:
         for keep in (lambda d: d.path == near, lambda d: os.path.dirname(d.path) == here):
             if len(found) > 1 and any(keep(d) for d in found):
                 found = [d for d in found if keep(d)]
+        if self.name in FAR and near:
+            found = self.project.fitting(near, self.text(near)[0], [(d, d.path) for d in found], parts[-1], self.name)
         if len(found) > 1 and near:
             for used in re.findall(r"(?m)^\s*(?:use|import)\s+\\?([\w\\.]+[\\.]%s)\b" % re.escape(parts[-1]), self.text(near)[0]):
                 tail = re.split(r"[\\.]", used)[-3:-1]           # the folder the name is taken from
@@ -1598,6 +1633,53 @@ class Classes:
         return self.memo[key]
 
 
+def _spread(text, depth=0):
+    """a.{b, c.{d, e}} -> a.b, a.c.d, a.c.e; a, b -> both"""
+    parts, level, start = [], 0, 0
+    for i, c in enumerate(text):
+        level += (c == "{") - (c == "}")
+        if c == "," and not level:
+            parts.append(text[start:i])
+            start = i + 1
+    parts.append(text[start:])
+    out = []
+    for part in parts:
+        head, brace, rest = part.partition("{")
+        if brace and depth < 8:
+            out += [head.strip() + inner.strip() for inner in _spread(rest.rpartition("}")[0], depth + 1)]
+        elif part.strip():
+            out.append(part.strip())
+    return out[:400]
+
+
+def _module(path, name):
+    """the Rust module a file holds: users.rs, users/mod.rs"""
+    folder, stem = os.path.split(path)
+    stem = stem.rsplit(".", 1)[0]
+    return stem == name or stem == "mod" and os.path.basename(folder) == name
+
+
+def _owned(text, lang):
+    """the types a file declares or adds methods to"""
+    out = set(OWNS.findall(text))
+    for head in IMPL.findall(text) if lang == "rust" else ():
+        kind = re.search(r"\b[A-Z]\w*(?!\w*::)", re.sub(r"^\s*<[^<>]*(?:<[^<>]*>[^<>]*)*>", " ", re.split(r"\bfor\b", head)[-1]))
+        out.update([kind.group(0)] if kind else ())
+    return out
+
+
+def _built_on(text, lang):
+    """[(class, name in its first line of what it is built on)] of a file"""
+    out = []
+    for name, rest in HEADER.findall(text):
+        rest = re.sub(r"\([^()]*\)", " ", rest)
+        out += [(name, base) for base in re.findall(r"(?:[:,&]|\bextends|\bwith)\s*(?:\w+\.)*([A-Z]\w*)", rest)]
+    for head in IMPL.findall(text) if lang == "rust" else ():
+        trait, on, kind = head.partition(" for ")
+        out += [(name, base) for name in re.findall(r"\b[A-Z]\w*", kind)[:4] for base in re.findall(r"\b[A-Z]\w*", trait)]
+    return out
+
+
 class Project:
     """the functions of a folder, by name; files are read only when a call leads to them"""
 
@@ -1607,6 +1689,13 @@ class Project:
         self.types, self.children, self.kinds = {}, {}, {}      # by language: files that declare a type; classes built on a name
         self.memo, self.active, self.found, self.budget = {}, set(), set(), MAX_CALLS
         self.texts = None                   # a table when the caller of index() wants the text of each file too
+        self.owners, self.owned, self.faces = {}, {}, {}        # type: files that write it; file: its types; type: files with one built on it
+        self.scopes, self.far_memo, self.last, self.words = {}, {}, (None, ""), {}
+        self.hands = None                   # names of the functions request input can come out of; None: not known
+        self.makers = None                  # the same, with those that only call one of them
+        self.cold = False                   # the call being looked up is handed no request input
+        self.bases = {}                     # class: what it is built on
+        self.partial = ""                   # a line for the output, when the project was too large to list whole
         self.cuts = 0                       # calls not followed: too deep, already being followed, or over the budget
         self.short, self.went = set(), set()        # functions given request input at such a call, and those it was followed into
 
@@ -1617,7 +1706,12 @@ class Project:
         if not self.root or not os.path.isdir(self.root) or not lang.defines:
             return names
         files = size = 0
+        wide = 4 if lang.name in FAR else 1
+        end = time.monotonic() + INDEX_SECONDS
         for base, dirs, found in os.walk(self.root):
+            if time.monotonic() > end:          # a large tree with hardly any file of this language
+                self.partial = PARTIAL % (lang.name, files)
+                return names
             dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not os.path.islink(os.path.join(base, d)))
             for f in sorted(found):
                 if not f.endswith(lang.extensions) or f.endswith("_test.go"):
@@ -1635,13 +1729,20 @@ class Project:
                     self.texts[path] = text
                 for name in set(lang.defines.findall(text)):
                     names.setdefault(name, []).append(path)
+                for kind in _owned(text, lang.name) if lang.name in FAR else ():
+                    self.owners.setdefault((lang.name, kind), set()).add(path)
+                    self.owned.setdefault(path, set()).add(kind)
+                for kind, face in _built_on(text, lang.name) if lang.name in FAR else ():
+                    self.faces.setdefault((lang.name, face), {}).setdefault(path, set()).add(kind)
+                    self.bases.setdefault((lang.name, kind), set()).add(face)
                 for m in TYPE_HEAD[lang.name].finditer(text) if lang.name in TYPE_HEAD else ():
                     self.types.setdefault(lang.name, {}).setdefault(m.group("name"), []).append(path)
                     if lang.name in ("php", "kotlin"):
                         rest = m.group("rest") or text[m.end():m.end() + 600].partition("{")[0]
                         for word in set(re.findall(r"\b[A-Z]\w*", rest)):
                             self.children.setdefault(lang.name, {}).setdefault(word, []).append((path, m.group("name")))
-                if files >= MAX_FILES or size >= MAX_BYTES:
+                if files >= MAX_FILES * wide or size >= MAX_BYTES * wide:
+                    self.partial = PARTIAL % (lang.name, files)
                     return names
         return names
 
@@ -1654,7 +1755,7 @@ class Project:
                         text = handle.read()
                 except OSError:
                     text = ""
-            if len(self.readers) > 256:
+            if len(self.readers) > (600 if lang.name in FAR else 256):
                 self.readers.clear()
                 self.memo.clear()
                 self.kinds.clear()
@@ -1666,9 +1767,183 @@ class Project:
             self.kinds[lang.name] = Classes(self, lang)
         return self.kinds[lang.name]
 
-    def lookup(self, asker, name, cls=None, package=None, bare=False, only=False):
+    # -------------------------------------------- calls that leave the folder (Kotlin, Rust, Swift, Scala)
+
+    def raw(self, path):
+        """the text of a file as it is written; the last one is kept"""
+        if self.last[0] != path:
+            try:
+                with open(path, encoding="utf-8-sig", errors="replace") as handle:
+                    self.last = path, handle.read(MAX_TEXT)
+            except OSError:
+                self.last = path, ""
+        return self.last[1]
+
+    def scope(self, path, text, name):
+        """(package, {name: [full names it is imported from]}, [packages or modules imported whole]) of a file"""
+        if path in self.scopes:
+            return self.scopes[path]
+        text = self.raw(path) if text is None else text
+        rust, ones, whole = name == "rust", {}, []
+        package = ".".join(re.findall(r"(?m)^[ \t]*package[ \t]+([\w.]+)[ \t;{\r]*$", text)) if not rust else ""
+        lines = re.findall(r"\buse\s([^;]{1,1000});", text) if rust else re.findall(r"(?m)^[ \t]*import[ \t]+((?:[^\n{]|\{[^{}]{0,1000}\})+)", text)
+        sep = "::" if rust else "."
+        for line in lines[:400] if name != "swift" else ():
+            for full in _spread(re.sub(r"\s+", " ", line.partition("//")[0]).strip()):
+                full, _, alias = re.sub(r"\s*(?:=>|\bas\b)\s*", " ", full.strip()).partition(" ")
+                head, _, last = full.rpartition(sep)
+                if last in ("*", "_", "given"):
+                    whole.append(head)
+                elif last == "self":
+                    ones.setdefault(alias.strip() or head.rpartition(sep)[2], []).append(head)
+                elif last:
+                    ones.setdefault(alias.strip() or last, []).append(full)
+        self.scopes[path] = package, ones, whole
+        return self.scopes[path]
+
+    def sees(self, near, near_text, path, name, lang):
+        """whether the file at near can mean what the file at path declares under this name: True, False, or None when
+        nothing in it speaks for or against that"""
+        if lang == "swift":
+            return None
+        own, ones, whole = self.scope(near, near_text, lang)
+        words, tails = self.said(near, near_text)
+        if lang == "rust":
+            for full in ones.get(name, ()):
+                parts = full.split("::")
+                if parts[0] not in ("crate", "self", "super") and not self.in_path(parts[0], path):
+                    return False
+                return len(parts) < 3 or _module(path, parts[-2]) or None
+            return None if whole or name in tails or name not in words else False
+        there = self.scope(path, None, lang)[0]
+        fits = lambda head: head == there or there.endswith("." + head) and lang == "scala" or head.startswith(there + ".")
+        if name in ones:
+            return any(fits(full.rpartition(".")[0]) for full in ones[name])
+        if there == own or lang == "scala" and own.startswith(there + ".") or any(fits(head) for head in whole):
+            return True
+        if there and there + "." + name in near_text:
+            return True
+        return False if name in words else None
+
+    def said(self, path, text):
+        """(the words of a file, those that stand after ::)"""
+        if path not in self.words:
+            if len(self.words) > 60:
+                self.words.clear()
+            self.words[path] = set(re.findall(r"\w+", text)), set(re.findall(r"::(\w+)", text))
+        return self.words[path]
+
+    def above(self, lang, kind):
+        """the classes and traits a class is built on, and what those are built on"""
+        out, fresh = set(), {kind}
+        for _ in range(6):
+            fresh = {b for k in fresh for b in self.bases.get((lang, k), ())} - out
+            if not fresh or len(out) > 100:
+                break
+            out |= fresh
+        return out
+
+    def in_path(self, crate, path):
+        parts = os.path.relpath(path, self.root).replace("\\", "/").split("/")
+        return crate.replace("-", "_") in [p.replace("-", "_") for p in parts[:-1]]
+
+    def fitting(self, near, near_text, found, name, lang):
+        """of [(thing, path)] the things the file at near can mean: those in its own folder, else those it names"""
+        here = os.path.join(os.path.dirname(near), "")
+        close = [x for x, path in found if path.startswith(here)]
+        if close:
+            return close
+        said = [(x, self.sees(near, near_text, path, name, lang)) for x, path in found]
+        return [x for x, sure in said if sure] or [x for x, sure in said if sure is None]
+
+    def far(self, asker, name, paths, cls, bare, only, face, recv, module, inside):
+        """the one definition outside the folder of the asking file that this file points to, by its imports, by the
+        type it writes, or by the module in front of the call; never by the name alone"""
+        lang, text = asker.lang.name, asker.text
+        owners = lambda kind: self.owners.get((lang, kind), ())
+        if cls:
+            paths = [p for p in paths if p in owners(cls)]
+        elif face:
+            built = self.faces.get((lang, face), {})
+            paths = [p for p in paths if p in built]
+            if not owners(face):
+                return None         # a type of a library: what our own classes call the same is something else
+        elif module:
+            parts = module.split("::")
+            ones = self.scope(asker.path, text, lang)[1]
+            full = (ones.get(parts[0]) or [parts[0]])[0].split("::") + parts[1:]
+            known = full[0] in ("crate", "self", "super") or re.search(r"\bmod\s+%s\s*;" % re.escape(full[0]), text)
+            paths = [p for p in paths if _module(p, full[-1]) and (known or self.in_path(full[0], p))
+                     or len(full) == 1 and _module(p, "lib") and self.in_path(full[0], p)]
+        plain = lambda t: re.sub(r"[\W_]", "", t).lower()
+        _, ones, whole = self.scope(asker.path, text, lang)
+        words, on = self.said(asker.path, text)[0], plain(recv or "")
+        above = self.above(lang, inside) if bare and inside else ()
+        means = lambda path, word: self.sees(asker.path, text, path, word, lang)
+
+        def fits(path, kind):
+            """True or None (nothing against it) when the calling file means a function of this type at path, else False"""
+            if cls:
+                return means(path, cls) if kind == cls else False
+            if face:
+                return kind in built[path]
+            if module:
+                return not kind
+            if bare and not kind:
+                if lang == "rust" and name not in ones and not any(_module(path, w.split("::")[-1]) for w in whole):
+                    return False
+                return means(path, name)
+            if bare:
+                if lang == "rust":
+                    return False
+                if kind in above:
+                    return means(path, kind) or None        # the class between may be the one that imports it
+                return any(("." + w).endswith("." + kind) for w in whole) or any(("." + f).endswith("." + kind + "." + name) for f in ones.get(name, ()))
+            if kind and (kind in words or on == plain(kind)):
+                return means(path, kind)
+            return False
+        # told from the words of each file first: taking a file apart costs far more
+        said = {}
+        for path in paths if len(paths) <= 400 else ():
+            for kind in self.owned.get(path, set()) | {""}:
+                sure = fits(path, kind)
+                if sure is not False:
+                    said[path, kind] = sure
+        for sure in (True, None):
+            at = sorted({path for (path, _), v in said.items() if v is sure})
+            if len(at) > 12:
+                return None
+            got = []
+            for path in at:
+                other = self.reader(asker.lang, path)
+                got += [(other, u) for u in other.units if u.name == name and said.get((path, u.cls), False) is sure]
+            if got:
+                return got[0] if len(got) == 1 or cls and len({r.path for r, _ in got}) == 1 else None
+        return None
+
+    def lookup(self, asker, name, cls=None, package=None, bare=False, only=False, face=None, recv=None, module=None, inside=None):
         """(reader, unit) for the one definition that fits, else None"""
         paths = self.index(asker.lang).get(name, ())
+        if asker.lang.name in FAR and paths and not package:
+            here = os.path.join(os.path.dirname(asker.path), "")
+            close = [p for p in paths if p.startswith(here)]
+            got = None if module else self.pick(asker, name, close, cls, None, bare, only)
+            if got or len(close) == len(paths):
+                return got
+            if self.cold and name not in self.hands:
+                return None
+            key = asker.path, name, cls, bare, only, face, recv, module, inside
+            if key not in self.far_memo:
+                got = self.far(asker, name, [p for p in paths if not p.startswith(here)], cls, bare, only, face, recv, module, inside)
+                self.far_memo[key] = got and (got[0].path, got[0].units.index(got[1]))
+            got = self.far_memo[key]
+            if not got:
+                return None
+            other = self.reader(asker.lang, got[0])
+            return other, other.units[got[1]]
+        return None if module else self.pick(asker, name, paths, cls, package, bare, only)
+
+    def pick(self, asker, name, paths, cls, package, bare, only):
         if len(paths) > 40:
             return None
         go = asker.lang.name == "go"

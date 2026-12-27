@@ -136,6 +136,16 @@ Calls are followed 5 deep in Python, 3 files deep in JavaScript and TypeScript, 
 Rust, Swift and Scala. When request input is handed on further than that, the output has a line that starts with
 `calls not followed:` and names the first function that was not read with it. The line does not change the exit code.
 
+In Java, Kotlin, C#, Rust, Swift and Scala a call into another folder is followed only when the calling file says which
+function it is, by an import, a package or namespace, a module or a written type. Where it does not, the call is not
+followed, and no line says so. A record that a `...Repository` or `...Dao` looks up by a visitor's key does not count
+as request input; the lookup's own query is still checked. When a project is too large to list in full (8 seconds, or a
+limit on files), a `calls not followed:` line says so.
+
+This costs time. In one run on large projects, with only the code readers timed, Java took almost three times as long
+(thingsboard at 5b2d31e, 5537 files: 34 to 99 seconds), Swift 34 to 59, Rust 138 to 167, Kotlin 14 to 16 and C# 72 to
+74. Scala went from 194 to 43. Allow for it in the job's time limit.
+
 A `vorwatch-policy.json` in the scanned repository can only make the gate stricter. Anything in it that would
 loosen the gate is ignored and printed. In a pull request it is read from the base branch. Decisions files can
 still set single findings aside, as before; the job prints how many are ignored.

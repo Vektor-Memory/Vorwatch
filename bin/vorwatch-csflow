@@ -10,6 +10,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 
 sys.dont_write_bytecode = True   # no cache folder beside the installed scripts
 
@@ -50,6 +51,9 @@ NUMBER = re.compile(r"^(int|long|short|byte|sbyte|uint|ulong|ushort|float|double
 jf.MODIFIERS = jf.MODIFIERS | {"internal", "override", "virtual", "async", "readonly", "const", "partial", "unsafe", "extern", "ref", "out", "in", "params", "this"}
 jf.PRIMITIVE = jf.PRIMITIVE | {"uint", "ulong", "ushort", "sbyte", "decimal", "bool"}
 jf.ANNOTATED = {"FromQuery", "FromBody", "FromRoute", "FromForm", "FromHeader", "FromUri", "QueryStringParameter"}
+# List<Guid?>, IEnumerable<int>: a collection that holds no text
+NUMBERS = re.compile(r"(?:List|Enumerable|Collection|Set|\bArray)<(?:%s)\??>$" % NUMBER.pattern[2:-5])
+
 jf.PLAIN_TYPES = jf.PLAIN_TYPES | {"File", "Directory", "Console", "Environment", "Process", "Convert", "Encoding", "Path", "Regex", "Guid", "DateTime",
                                   "SqlCommand", "SqlConnection", "StreamReader", "StreamWriter", "TcpClient", "TcpListener", "WebClient", "HttpRequest",
                                   "HttpResponse", "HttpCookie", "DirectorySearcher", "DirectoryEntry", "Dictionary", "Hashtable", "Int32", "Int64"}
@@ -267,7 +271,10 @@ class Parser(jf.Parser):
         out = []
         while not self.take(")"):
             notes = self.annotations()
+            start = self.i
             ptype = self.type()
+            if NUMBERS.search("".join(t[1] for t in self.t[start:self.i])):
+                notes = list(notes) + ["of numbers"]
             name = self.name()
             if self.take("="):
                 self.ternary()
@@ -643,13 +650,41 @@ class Parser(jf.Parser):
 
 
 class Project(jf.Project):
+    PACKAGE = re.compile(r"(?m)^[ \t\ufeff]*namespace[ \t]+([\w.]+)")
+    USING = re.compile(r"(?m)^[ \t\ufeff]*(global[ \t]+)?using[ \t]+(?:static[ \t]+)?(?:(\w+)[ \t]*=[ \t]*)?([\w.]+)[ \t]*;")
+    everywhere = None           # namespaces the project imports for all its files
+
+    def scope(self, path):
+        if path not in self.scopes:
+            text = self.read(path) or ""
+            used = self.USING.findall(text)
+            self.scopes[path] = self.PACKAGE.findall(text) or [""], [(a, f) for _, a, f in used if a], [f for _, a, f in used if not a]
+        return self.scopes[path]
+
+    def means(self, name, near, path):
+        """as in Java, with namespaces: a file sees its own, those around it, and those it or the project imports"""
+        text = self.read(near)
+        if not text or not re.search(r"\b%s\b" % re.escape(name), text):
+            return None
+        self.index()
+        if self.everywhere is None:
+            files = [p for n, paths in self.names.items() if "using" in n.lower() or "global" in n.lower() for p in paths]
+            self.everywhere = {f for p in files[:200] for g, _, f in self.USING.findall(self.read(p) or "") if g}
+        own, ones, whole = self.scope(near)
+        there = self.scope(path)[0]
+        for alias, full in ones:
+            if alias == name:
+                return any(full == p + "." + name for p in there)
+        return any(not p or any(o == p or o.startswith(p + ".") for o in own) or p in self.everywhere or p + "." + name in text
+                   or any(p == w or p.endswith("." + w) for w in whole) for p in there)
+
     def look(self, name, near):
         """C# lets a type live in a file of any name: when no file is called like it, the one file that declares it"""
         got = jf.Project.look(self, name, near)
         if got is not None or not name[:1].isupper():
             return got
         self.headers()
-        paths = self.declares.get(name, [])
+        paths = self.fitting(name, near, self.declares.get(name, []))
         parsed = self.file(paths[0]) if len(paths) == 1 else None
         return next((c for c in parsed[0] if c.name == name), None) if isinstance(parsed, tuple) else None
 
@@ -657,7 +692,7 @@ class Project(jf.Project):
         if self.names is not None:
             return
         self.names, self.props = {}, []
-        count = 0
+        count, end = 0, time.monotonic() + jf.INDEX_SECONDS
         for base, dirs, names in os.walk(self.root):
             dirs[:] = sorted(d for d in dirs if d.lower() not in (".git", "bin", "obj", "node_modules", "test", "tests"))
             for name in sorted(names):
@@ -665,7 +700,8 @@ class Project(jf.Project):
                 if name.endswith(".cs") and os.path.isfile(os.path.join(base, name)):
                     self.names.setdefault(name[:-3], []).append(os.path.join(base, name))
                     count += 1
-            if count > 20000:
+            if count > 20000 or time.monotonic() > end:
+                self.partial = jf.PARTIAL % ("csharp", count)
                 break
 
     def file(self, path, text=None):
@@ -755,7 +791,12 @@ class Flow(jf.Flow):
     def invoke(self, method, args, this, fr):
         if not OPT["calls"]:
             return None
+        for i, (_, _, notes) in enumerate(method.params[:len(args)]):
+            if "of numbers" in notes and args[i].all() - NUMS:
+                args = args[:i] + [V(args[i].taint & NUMS, type=args[i].type)] + args[i + 1:]
         return jf.Flow.invoke(self, method, args, this, fr)
+
+    numeric = NUMBER
 
     def guards(self, cond, fr):
         if not OPT["guards"]:
@@ -935,6 +976,12 @@ class Flow(jf.Flow):
                 return V(const=len(holder.items) if holder.items is not None else UNK, type="int")
             if name == "Value" and holder.obj is None:
                 return V(holder.all(), type="string")
+            if got.taint and holder.type and self.p.root is not None:
+                cls, up = holder.cls or self.p.find(holder.type, fr.path), 0
+                while cls is not None and name not in cls.fields and cls.bases and up < 4:
+                    cls, up = self.p.find(cls.bases[0], cls.path), up + 1
+                if cls is not None and name in cls.fields and NUMBER.match((cls.fields[name][0] or "").rstrip("?")):
+                    return self.typed(got, cls.fields[name][0])      # organization.Id, where the class says it is a Guid
         return got
 
     def combine(self, op, a, b):

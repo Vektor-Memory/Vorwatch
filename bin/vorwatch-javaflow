@@ -968,6 +968,13 @@ class Frame:
 
 CLASS_HEAD = re.compile(r"\b(?:class|record|struct)\s+(\w+)\b([^{};]{1,600})\{")
 DECLARES = re.compile(r"\b(?:class|interface|record|struct)\s+([A-Z]\w*)")
+# types that are never one another, so they tell overloads apart
+ONE_TYPE = {"string", "byte[]", "char[]", "string[]", "int", "long", "boolean", "bool", "double", "float", "file", "path", "url", "uri", "inputstream",
+            "stream", "reader", "integer", "guid", "uuid", "jsonnode", "fileinfo"}
+STORE = re.compile(r"(?:[Rr]epository|[Rr]epo|[Dd]ao|DAO)$")                      # userRepository.findById(id)
+LOOKUP = re.compile(r"(?i:find|get|fetch|load|select|read)(?:\w*(?:By|One|All|First|Id)\w*)?(?:Async)?$")
+PARTIAL = "calls not followed: %s, the project is too large to list in full; calls into files past the first %d were not looked for"
+INDEX_SECONDS = 8                                  # the longest a project's file names are collected
 MAX_HEADS, MAX_HEAD_BYTES = 6000, 40000000         # files read to learn which classes implement an interface
 
 
@@ -978,6 +985,8 @@ class Project:
         self.root, self.names, self.parsed, self.properties = os.path.abspath(root), None, {}, None
         self.read = read or self.read_inside
         self.heirs, self.kin, self.folders, self.found = {}, {}, {}, {}
+        self.partial = ""                       # a line for the output, when the project was too large to list whole
+        self.scopes = {}                        # {file: its package and what it imports}
         self.heads = None                       # {name in a class header: [files]}, read once an interface needs it
 
     def read_inside(self, path):
@@ -989,7 +998,7 @@ class Project:
             return
         self.names, self.props = {}, []
         skip = {".git", "node_modules", "target", "build", "out", "test", "tests"}
-        count = 0
+        count, end = 0, time.monotonic() + INDEX_SECONDS
         for base, dirs, names in os.walk(self.root):
             dirs[:] = sorted(d for d in dirs if d.lower() not in skip)
             for name in sorted(names):
@@ -998,7 +1007,8 @@ class Project:
                     count += 1
                 elif name.endswith(".properties"):
                     self.props.append(os.path.join(base, name))
-            if count > 20000:
+            if count > 20000 or time.monotonic() > end:
+                self.partial = PARTIAL % ("java", count)
                 break
 
     def file(self, path, text=None):
@@ -1046,11 +1056,46 @@ class Project:
             here = os.path.dirname(near)
             wanted = got[1].get(name, "").replace(".", os.sep) + ".java" if isinstance(got, tuple) else ""
             paths = sorted(paths, key=lambda p: (not (wanted and p.endswith(os.sep + wanted)), os.path.dirname(p) != here, len(p)))
+        paths = self.fitting(name, near, paths)
+        if not paths:
+            return None
         parsed = self.file(paths[0])
         if isinstance(parsed, tuple):
             for c in parsed[0]:
                 if c.name == name:
                     return c
+
+    PACKAGE = re.compile(r"(?m)^[ \t]*package[ \t]+([\w.]+)\s{0,9};")
+    IMPORT = re.compile(r"(?m)^[ \t]*import[ \t]+(?:static[ \t]+)?([\w.]+(?:\.\*)?)\s{0,9};()")
+
+    def scope(self, path):
+        """(packages a file declares, full names it imports, packages it imports whole)"""
+        if path not in self.scopes:
+            text = self.read(path) or ""
+            used = [(full, alias) for full, alias in self.IMPORT.findall(text)]
+            self.scopes[path] = self.PACKAGE.findall(text) or [""], [f for f, _ in used if not f.endswith(".*")], [f[:-2] for f, _ in used if f.endswith(".*")]
+        return self.scopes[path]
+
+    def means(self, name, near, path):
+        """whether the file at near can mean the type of that name at path: True, False, or None when it does not write the name"""
+        text = self.read(near)
+        if not text or not re.search(r"\b%s\b" % re.escape(name), text):
+            return None
+        own, ones, whole = self.scope(near)
+        there = self.scope(path)[0]
+        said = [f for f in ones if f.rpartition(".")[2] == name]
+        if said:
+            return any(f == p + "." + name or p and f.startswith(p + ".") for f in said for p in there)
+        return any(p in own or p in whole or p and p + "." + name in text for p in there)
+
+    def fitting(self, name, near, paths):
+        """of these files, best first, those the file at near can mean: under its own folder, else by package and import"""
+        here = os.path.join(os.path.dirname(near), "")
+        if any(p.startswith(here) for p in paths):
+            return sorted(paths, key=lambda p: not p.startswith(here))[:1] if not paths[0].startswith(here) and not self.means(name, near, paths[0]) else paths
+        said = [(p, self.means(name, near, p)) for p in paths[:40]]
+        unsure = [p for p, sure in said if sure is None]
+        return [p for p, sure in said if sure] or (unsure if len(unsure) == 1 else [])
 
     def headers(self):
         """read every class header once: which files declare a type, and which name it in a header"""
@@ -1251,11 +1296,15 @@ class Flow:
                 value = merge(value, v)
         return value, out
 
+    numeric = NUMERIC
+
     def invoke(self, method, args, this, fr):
         """run a project method with these values; this is the object V or None when it is the current one"""
         if method.body is None or len(self.stack) > self.depth or self.stack.count(method) > 1:
             return None
         same = this is None
+        # a field that a framework fills in looks like null, so "known to be null" is not carried from one folder to another
+        away = self.java and os.path.dirname(method.cls.path) != os.path.dirname(fr.path)
         env = {}
         for k, v in fr.env.items():
             if "." in k and (same or not k.startswith("this.")):
@@ -1267,12 +1316,16 @@ class Flow:
             a = args[i] if i < len(args) else V()
             if ptype.endswith("[]") and i == len(method.params) - 1 and len(args) > len(method.params):
                 a = V(items=args[i:])
-            if self.java and a.const is None and len(method.params) > 1:
+            if self.java and a.const is None and (away or len(method.params) > 1):
                 a = V(a.taint, type=a.type)         # which overload gets it is not certain
+            if a.taint and self.numeric.match(ptype or ""):
+                a = self.typed(a, ptype)            # a number, or a GUID, holds no path and no query
             if a.type is None:
                 a.type = ptype
             env[name] = a
         value, out = self.run_method(method, env)
+        if away and value.const is None:
+            value = V(value.taint, type=value.type)
         # a getter of an object that came from outside whole (@RequestBody Dto dto; dto.getName()): what it gives
         # back came from outside too, when nothing set that field here
         if not same and this.taint and not value.taint and not method.params and plain_getter(method) \
@@ -1954,6 +2007,20 @@ class Flow:
                     return found
         return []
 
+    def overload(self, found, vals, fr):
+        """of several methods with one name in another folder, the one the written types choose; [] when they do not say"""
+        def fits(want, v):
+            want, got = [re.sub(r"<.*|[?\s]", "", t or "").rpartition(".")[2].lower() for t in (want, v.type)]
+            if want == got and got:
+                return True
+            if got in ONE_TYPE and want in ONE_TYPE or got in ONE_TYPE and v.cls is None and want.endswith("[]") != got.endswith("[]"):
+                return False
+        rows = [(m, [fits(p[0], v) for p, v in zip(m.params, vals)]) for m in found]
+        rows = [x for x in rows if False not in x[1]]
+        sure = [x for x in rows if None not in x[1]]
+        rows = sure or rows
+        return [rows[0][0]] if len(rows) == 1 else []
+
     def project_call(self, cls, name, vals, this, fr):
         """the value of a call into the project, or None when there is no such method here"""
         found = self.methods_of(cls, name, len(vals), fr)
@@ -1962,6 +2029,11 @@ class Flow:
             for impl in self.p.implementations(cls):
                 found += self.methods_of(impl, name, len(vals), fr)[:1]
         found = [m for m in found if m.body is not None]
+        kin = {}
+        for m in found:                 # the same name and number of values twice in one class: an overload
+            kin.setdefault(id(m.cls), []).append(m)
+        found = [m for ms in kin.values() for m in (
+            ms if len(ms) == 1 or os.path.dirname(ms[0].cls.path) == os.path.dirname(fr.path) else self.overload(ms, vals, fr))]
         if not found:
             return None
         out = None
@@ -2014,6 +2086,8 @@ class Flow:
         if got is not None:
             return got
 
+        # a stored record is not what the visitor wrote, though a value of his picked it
+        stored = recv is not None and recv[0] in ("name", "field") and STORE.search(recv[-1]) and LOOKUP.match(name)
         owner = None
         if recv is None:
             owner = fr.cls
@@ -2034,7 +2108,9 @@ class Flow:
         if owner is not None:
             got = self.project_call(owner, name, vals, this, fr)
             if got is not None:
-                return got
+                return V(got.taint & NUMTAGS, type=got.type, cls=got.cls) if stored and got.all() - NUMTAGS else got
+        if stored:
+            return V()
         if name in CLEANING or (cls is not None and NUMERIC.match(cls.name)):
             return V()
         # a setter on a class the scan cannot see keeps its value for the matching getter
