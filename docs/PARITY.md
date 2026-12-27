@@ -46,7 +46,7 @@ green: shipped and tested. basic: works, but narrower. partial: not fully run fo
 | 13 | DNS mail records | green |  |
 | 14 | Subdomains from certificate records | green |  |
 | 15 | Pre-commit hook | green |  |
-| 16 | Model explain, scan, review | partial | a live model check that can be rerun |
+| 16 | Model explain, scan, review | partial | a complete live run of parity/model_check.py: explain passed on 2026-12-27, scan did not, review was not reached |
 | 17 | VS Code extension | basic | marketplace publishing |
 | 18 | Cloudflare posture | green | nothing; run for real on 2026-12-26 with read requests only (the token used also had write access) |
 | 19 | Pull request comments | green |  |

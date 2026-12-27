@@ -122,6 +122,7 @@ Your own model reads your code. Turn it on with `vorwatch cloud on ai-code`; a m
 - Code can contain text meant to mislead a model. It may hide a finding this way. The other checks are not affected.
 - Replies are kept in `ai-cache.json`, so an unchanged file is not sent again.
 - Not read: test, build and dependency folders, hidden files, files over 200 KB, and the later part of very long files.
+- To see that `cloud explain`, `ai-scan` and `opinion` work with your model, run `python3 parity/model_check.py` from a git copy. It sends only small made-up samples, and says `skipped` when no model or key is set. It does not measure how good the model is.
 
 ## Verify downloads (no outside calls)
 

@@ -873,7 +873,7 @@ ROWS = [
     ("13", "DNS mail records", G, "", T("cloudrules"), mail_dns),
     ("14", "Subdomains from certificate records", G, "", [], subdomains),
     ("15", "Pre-commit hook", G, "", T("devflow"), None),
-    ("16", "Model explain, scan, review", P, "a live model check that can be rerun", T("aiscan review"), None),
+    ("16", "Model explain, scan, review", P, "a complete live run of parity/model_check.py: explain passed on 2026-12-27, scan did not, review was not reached", T("aiscan review modelcheck"), None),
     ("17", "VS Code extension", B, "marketplace publishing", [], vscode),
     ("18", "Cloudflare posture", G, "nothing; run for real on 2026-12-26 with read requests only (the token used also had write access)", T("cloudapi"), cloudflare_stand_in),
     ("19", "Pull request comments", G, "", T("prcomment"), comment_from_scan),
