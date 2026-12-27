@@ -5,11 +5,14 @@ import contextlib
 import importlib.machinery
 import importlib.util
 import io
+import json
 import os
 import re
 import sys
 import tempfile
 import unittest
+import urllib.error
+import zipfile
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 _l = importlib.machinery.SourceFileLoader("sb", os.path.join(ROOT, "parity", "scoreboard.py"))
@@ -144,6 +147,44 @@ class Grading(unittest.TestCase):
             self.assertEqual(rc, 1, out)
             self.assertIn("| Z1 | z | partial | live check failed:", out)
         self.assertEqual(self.run_row(lambda b: "fine")[0], 0)
+
+    def test_marketplace_listing(self):
+        """the same files pass; another file, no listing and an outage make the row basic and never break the run"""
+        def package(change=""):
+            out = io.BytesIO()
+            with zipfile.ZipFile(out, "w") as z:
+                for name in os.listdir(os.path.join(ROOT, "vscode")):
+                    with open(os.path.join(ROOT, "vscode", name), "rb") as f:
+                        z.writestr("extension/" + {"LICENSE": "LICENSE.txt"}.get(name, name), f.read() + (b"x" if name == change else b""))
+            return out.getvalue()
+
+        def listing(extensions):
+            return json.dumps({"results": [{"extensions": extensions}]}).encode()
+        one = [{"flags": "validated, public", "versions": [{"version": "9.9", "files": [
+            {"assetType": "Microsoft.VisualStudio.Services.VSIXPackage", "source": "https://x.gallerycdn.vsassets.io/p"}]}]}]
+        real = sb.web
+        try:
+            for extensions, vsix, want in ((one, package(), None), (one, package("extension.js"), "extension.js"), ([], b"", "not listed"), (one, b"no zip", "could not be read")):
+                sb.web = lambda url, body=None: listing(extensions) if body else vsix
+                if want is None:
+                    self.assertIn("9.9 is public", sb.marketplace_copy())
+                else:
+                    with self.assertRaisesRegex(sb.Narrow, want):
+                        sb.marketplace_copy()
+        finally:
+            sb.web = real
+        opened, slept = sb.urllib.request.urlopen, sb.time.sleep
+
+        def down(*a, **k):
+            raise urllib.error.URLError("no network")
+        try:
+            sb.urllib.request.urlopen, sb.time.sleep = down, lambda s: None
+            rc, out = self.run_row(lambda b: sb.marketplace_copy())
+        finally:
+            sb.urllib.request.urlopen, sb.time.sleep = opened, slept
+        self.assertEqual(rc, 0, out)
+        self.assertIn("gave no answer in this run (URLError)", out)
+        self.assertIn("| Z1 | z | basic |", out)
 
     def test_every_command_a_check_runs_exists(self):
         with open(os.path.join(ROOT, "parity", "scoreboard.py"), encoding="utf-8") as f:

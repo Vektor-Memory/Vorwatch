@@ -69,4 +69,6 @@ Off unless `VORWATCH_UI_PROXY_HEADER` and `VORWATCH_UI_PROXY_SECRET` (24 or more
 
 ## VS Code: Scan workspace
 
+Install [Vorwatch findings](https://marketplace.visualstudio.com/items?itemName=vektor-memory.vorwatch-findings) from the Visual Studio Marketplace, or run `code --install-extension vektor-memory.vorwatch-findings`. The extension does not include Vorwatch, and Vorwatch 0.17.0 is not released yet: until then, scan with a git copy of the `release-0.17.0` branch.
+
 Set `vorwatch.ciPath` in your user settings to the full path of `vorwatch-ci`. It runs only in a trusted workspace. Run in VS Code 1.151 on Windows; not yet on Linux or macOS.

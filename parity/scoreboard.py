@@ -17,6 +17,7 @@ import importlib.util
 import io
 import threading
 from http import server as httpd
+from http.client import HTTPException
 import contextlib
 import json
 import os
@@ -992,7 +993,49 @@ def parity_doc(b):
 def vscode(b):
     for name in ("test_vscode.js", "test_vscode_run.js"):
         sh(["node", os.path.join(ROOT, "tests", name)], cwd=ROOT, ok=(0,))
-    return "extension tests pass"
+    return "extension tests pass; " + marketplace_copy()
+
+
+LISTING = "vektor-memory.vorwatch-findings"
+
+
+def web(url, body=None):
+    """a public answer; an outage there is tried three times and then lowers the row, but is no fault of ours"""
+    req = urllib.request.Request(url, body, {"Content-Type": "application/json", "Accept": "application/json;api-version=7.2-preview.1"} if body else {})
+    for wait in (5, 15, 0):
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                return resp.read(20000000)
+        except (OSError, HTTPException) as e:
+            why = type(e).__name__ + (" %s" % e.code if isinstance(e, urllib.error.HTTPError) else "")
+            time.sleep(wait)
+    raise Narrow("the extension's own tests pass; the Visual Studio Marketplace gave no answer in this run (%s)" % why)
+
+
+def marketplace_copy():
+    """the public listing, and its package compared with vscode/ in memory: nothing is saved, installed or run"""
+    ask = {"filters": [{"criteria": [{"filterType": 7, "value": LISTING}]}], "flags": 0x1 | 0x2 | 0x80 | 0x100}   # versions and their files
+    raw = web("https://marketplace.visualstudio.com/_apis/public/gallery/extensionquery", json.dumps(ask).encode())
+    try:
+        found = json.loads(raw)["results"][0]["extensions"]
+        if not found:
+            raise Narrow("the extension's own tests pass; it is not listed in the Visual Studio Marketplace")
+        version = found[0]["versions"][0]
+        source = next(f["source"] for f in version["files"] if f["assetType"] == "Microsoft.VisualStudio.Services.VSIXPackage")
+        if "public" not in found[0]["flags"] or not re.match(r"https://[\w.\-]+\.vsassets\.io/", source):
+            raise Narrow("the extension's own tests pass; its Marketplace listing is not public")
+        with zipfile.ZipFile(io.BytesIO(web(source))) as z:
+            listed = {n[10:].lower(): z.read(n) for n in z.namelist() if n.startswith("extension/")}
+    except (ValueError, KeyError, IndexError, TypeError, StopIteration, zipfile.BadZipFile) as e:
+        raise Narrow("the extension's own tests pass; the Marketplace answer could not be read (%s)" % type(e).__name__)
+    ours = {}
+    for name in os.listdir(os.path.join(ROOT, "vscode")):
+        with open(os.path.join(ROOT, "vscode", name), "rb") as f:
+            ours["license.txt" if name == "LICENSE" else name.lower()] = f.read()      # vsce adds the .txt
+    differ = sorted(n for n in set(ours) | set(listed) if ours.get(n) != listed.get(n))
+    if differ:
+        raise Narrow("the extension's own tests pass; the Marketplace package (%s) is not the one in vscode/: %s" % (version["version"], ", ".join(differ)[:200]))
+    return "%s %s is public in the Visual Studio Marketplace and its %d files are the ones in vscode/" % (LISTING, version["version"], len(listed))
 
 
 # ---------------------------------------------------------------- rows: id, title, best grade, what is still needed, tests, live check
@@ -1048,7 +1091,7 @@ ROWS = [
     ("14", "Subdomains from certificate records", G, "", [], subdomains),
     ("15", "Pre-commit hook", G, "", T("devflow"), None),
     ("16", "Model explain, scan, review", G, "nothing; one live run is saved: gpt-oss-120b passed 5 of 5 steps on made-up samples. A slower-thinking model (GLM 5.3 Flash) passed 4 of 5: it used up the reply limit", T("aiscan review modelcheck"), model_steps),
-    ("17", "VS Code extension", B, "marketplace publishing", [], vscode),
+    ("17", "VS Code extension", G, "nothing; public in the Visual Studio Marketplace since 2026-12-27. Run in VS Code on Windows only", [], vscode),
     ("18", "Cloudflare posture", G, "nothing; run for real on 2026-12-26 with read requests only (the token used also had write access)", T("cloudapi"), cloudflare_stand_in),
     ("19", "Pull request comments", G, "", T("prcomment"), comment_from_scan),
     ("20", "CI templates", G, "", T("ci_hosts"), None),

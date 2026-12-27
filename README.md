@@ -125,9 +125,9 @@ A local web dashboard shows findings, CVEs, projects, attack paths, coverage, hi
 - templates in `templates/ci/` for GitHub Actions, GitLab, Bitbucket, Azure Pipelines, Jenkins and CircleCI
 - a merge gate file for severity limits, known-exploited findings, new findings and licences
 - a GitHub workflow for line notes on pull requests
-- a small VS Code extension in `vscode/`
+- a small VS Code extension: [Vorwatch findings](https://marketplace.visualstudio.com/items?itemName=vektor-memory.vorwatch-findings) in the Visual Studio Marketplace, source in `vscode/`
 
-The GitHub Actions and GitLab templates have run on hosted runners; the other four have not. The extension has run in VS Code on Windows only, and is not in the marketplace. See [docs/CI.md](docs/CI.md).
+The GitHub Actions and GitLab templates have run on hosted runners; the other four have not. The extension has run in VS Code on Windows only. It shows results; to scan from it you also need Vorwatch 0.17.0, which is not released yet, so use a git copy of this branch. See [docs/CI.md](docs/CI.md).
 
 ## Privacy and outside calls
 
