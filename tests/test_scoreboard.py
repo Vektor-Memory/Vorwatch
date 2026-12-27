@@ -148,6 +148,12 @@ class Grading(unittest.TestCase):
             self.assertIn("| Z1 | z | partial | live check failed:", out)
         self.assertEqual(self.run_row(lambda b: "fine")[0], 0)
 
+    def test_only_an_outage_of_the_cpan_list_is_excused(self):
+        said = "ERR\t2 CPAN package(s) NOT checked: the advisory database could not be used (%s)"
+        for why, down in (("HTTPError: HTTP Error 429: Too Many Requests", True), ("HTTPError: HTTP Error 503: x", True), ("URLError: timed out", True),
+                          ("HTTPError: HTTP Error 404: Not Found", False), ("ValueError: the answer was larger than 8 MB", False)):
+            self.assertEqual(bool(sb.CPAN_DOWN.search(said % why)), down, why)
+
     def test_marketplace_listing(self):
         """the same files pass; another file, no listing and an outage make the row basic and never break the run"""
         def package(change=""):

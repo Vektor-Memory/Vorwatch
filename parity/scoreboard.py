@@ -122,6 +122,11 @@ def library_scan(b):
     return "%d advisories for an old django, live" % found
 
 
+# the scan's own words when the download failed at the other end; a wrong address or an unreadable list is still a failure
+CPAN_DOWN = re.compile(r"CPAN package\(s\) NOT checked: the advisory database could not be used "
+                       r"\((HTTPError: HTTP Error (?:429|5\d\d)|URLError|TimeoutError|RemoteDisconnected|ConnectionResetError|IncompleteRead)\b")
+
+
 def more_locks(b):
     """one old and one fixed or harmless package for each of the three files, against the real sources"""
     b.put("app/renv.lock", json.dumps({"Packages": {n: {"Package": n, "Version": v, "Source": "Repository", "Repository": "CRAN"}
@@ -131,8 +136,16 @@ def more_locks(b):
           "SPEC REPOS:\n  trunk:\n    - libavif\n    - SwiftNIOHTTP1\n    - SnapKit\n")
     for service in ("cocoapods-specs", "cpan-advisories"):
         b.on(service)
-    out = no_crash("libscan", sh([sys.executable, os.path.join(BIN, "vorwatch-libscan")], ok=(0,),
-                                 env=dict(b.env, VORWATCH_LIB_ROOTS=b.path("app"), VORWATCH_LIB_MAX_DETAIL="100")))[1]
+    for wait in (10, 30, 0):
+        out = no_crash("libscan", sh([sys.executable, os.path.join(BIN, "vorwatch-libscan")], ok=(0,),
+                                     env=dict(b.env, VORWATCH_LIB_ROOTS=b.path("app"), VORWATCH_LIB_MAX_DETAIL="100")))[1]
+        down = CPAN_DOWN.search(out)
+        if not down:
+            break
+        time.sleep(wait)
+    print("\n".join(line for line in out.splitlines() if line.startswith(("ERR", "GAP"))))
+    if down:
+        raise Narrow("the CPAN advisory list could not be downloaded in this run (%s); the scan says so" % down.group(1))
     found = {tuple(line.split("\t")[1:3]) for line in out.splitlines() if line.startswith("FIND\t")}
     for want in (("CRAN", "commonmark"), ("CPAN", "YAML-LibYAML"), ("CocoaPods", "libavif"), ("CocoaPods", "SwiftNIOHTTP1")):
         need(want in found, "no advisory came back for an old %s (%s)" % want[::-1])
