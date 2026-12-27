@@ -655,7 +655,9 @@ def sboms(b):
     docs = {}
     for fmt in ("cyclonedx", "spdx"):
         out = b.path(fmt + ".json")
-        b.vw("sbom", "--format", fmt, "--out", out, ok=(0, 1), env={"VORWATCH_LIB_ROOTS": b.path("app")})
+        # only the planted lockfiles: a runner's own thousand packages would use up the time limit
+        b.vw("sbom", "--format", fmt, "--out", out, ok=(0, 1),
+             env={"VORWATCH_LIB_ROOTS": b.path("app"), "VORWATCH_PAR_NO_PIP": "1"})
         with open(out, encoding="utf-8") as f:
             docs[fmt] = json.load(f)
     want = {("lodash", "4.17.21"), ("django", "2.0.0"), ("zorblib", "1.2.3")}
