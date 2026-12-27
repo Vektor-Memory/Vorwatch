@@ -118,6 +118,26 @@ def library_scan(b):
     return "%d advisories for an old django, live" % found
 
 
+def more_locks(b):
+    """one old and one fixed or harmless package for each of the three files, against the real sources"""
+    b.put("app/renv.lock", json.dumps({"Packages": {n: {"Package": n, "Version": v, "Source": "Repository", "Repository": "CRAN"}
+                                                    for n, v in (("commonmark", "1.7"), ("R6", "2.5.1"))}}))
+    b.put("app/cpanfile.snapshot", "# carton snapshot format: version 1.0\nDISTRIBUTIONS\n  YAML-LibYAML-0.38\n    pathname: x\n  Try-Tiny-0.31\n    pathname: x\n")
+    b.put("app/Podfile.lock", "PODS:\n  - libavif (0.11.1)\n  - SwiftNIOHTTP1 (2.40.0)\n  - SnapKit (5.6.0)\n\n"
+          "SPEC REPOS:\n  trunk:\n    - libavif\n    - SwiftNIOHTTP1\n    - SnapKit\n")
+    for service in ("cocoapods-specs", "cpan-advisories"):
+        b.on(service)
+    out = no_crash("libscan", sh([sys.executable, os.path.join(BIN, "vorwatch-libscan")], ok=(0,),
+                                 env=dict(b.env, VORWATCH_LIB_ROOTS=b.path("app"), VORWATCH_LIB_MAX_DETAIL="100")))[1]
+    found = {tuple(line.split("\t")[1:3]) for line in out.splitlines() if line.startswith("FIND\t")}
+    for want in (("CRAN", "commonmark"), ("CPAN", "YAML-LibYAML"), ("CocoaPods", "libavif"), ("CocoaPods", "SwiftNIOHTTP1")):
+        need(want in found, "no advisory came back for an old %s (%s)" % want[::-1])
+    for quiet in (("CRAN", "R6"), ("CPAN", "Try-Tiny"), ("CocoaPods", "SnapKit")):
+        need(quiet not in found, "%s (%s) was reported" % quiet[::-1])
+    need("3 of 3 public pod(s) were compared" in out, "not every pod was compared")
+    return "old R, Perl and CocoaPods packages found against the real sources, harmless ones quiet"
+
+
 def licence_online(b):
     lock = {"name": "d", "lockfileVersion": 3, "packages": {"": {"name": "d"}, "node_modules/lodash": {"version": "4.17.21"}}}
     b.put("app/package-lock.json", json.dumps(lock))
@@ -938,7 +958,7 @@ ROWS = [
     ("25", "Sign-in through a proxy", G, "", [], sso_proxy),
     ("26", "Dashboard install", P, "a published binary and an installer step", [], None),
     ("27", "Runtime detections (Tracee)", G, "", T("tracee"), tracee),
-    ("28", "renv, Podfile, cpanfile", P, "CocoaPods advisories: only pods matching a Swift advisory repository", T("cpan morelocks cocoapods"), None),
+    ("28", "renv, Podfile, cpanfile", B, "an open advisory source that lists pods by name; public pods are matched by repository and tag (164 of 171 compared in four public apps, 2026-12-27), and known holes stay open: libwebp before 1.3.2 (CVE-2023-4863) is not reported", T("cpan morelocks cocoapods"), more_locks),
     ("29", "Your own data-flow records", G, "", T("userflow userflow_langs"), custom_flows),
     ("30", "OpenVEX import", G, "", T("openvex"), openvex_applied),
     ("31", "AWS, Azure, Google Cloud", P, "read-only cloud credentials", T("cloudapi"), None),

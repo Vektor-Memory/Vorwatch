@@ -1305,9 +1305,14 @@ def fixed_of(detail, eco, name):
     fixed = []
     for a in detail.get("affected") or []:
         pk = a.get("package") or {}
-        if pk.get("name", "").lower() != name.lower():
-            continue
+        same = pk.get("name", "").lower() == re.sub(r"^https://", "", name.lower()) if eco == "CocoaPods" else pk.get("name", "").lower() == name.lower()
         for rng in a.get("ranges") or []:
+            if eco == "CocoaPods" and str(rng.get("repo") or "").lower() == name.lower():    # a CVE record: versions stand beside the commits
+                fixed += [ev["fixed"] for x in (rng.get("database_specific") or {}).get("extracted_events") or []
+                          for ev in x.get("range") or [] if re.match(r"^v?\d+(\.\d+)+$", str(ev.get("fixed")))]
+                continue
+            if not same:
+                continue
             for ev in rng.get("events") or []:
                 if "fixed" in ev:
                     fixed.append(ev["fixed"])
@@ -1704,6 +1709,8 @@ def main():
                 continue
             if d.get("withdrawn"):
                 continue
+            if eco == "CocoaPods" and any(vid in ((cache.get(o) or {}).get("aliases") or []) for o in ids if o.startswith("GHSA-")):
+                continue      # the CVE record of an advisory already listed
             cves = ",".join(a for a in (d.get("aliases") or []) if a.startswith("CVE-"))
             print("FIND\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s" % tuple(map(field, (
                 eco, name, ver, vid, sev_of(d), fixed_of(d, eco, POD_REPOS.get((name, ver), name)), src, cves))))
@@ -1767,7 +1774,7 @@ def cpan_scan(items):
 
 
 def pod_scan(pods, local, down):
-    """hits for public pods whose source repository has a Swift advisory. No pod is ever reported clear."""
+    """hits for public pods whose source repository and tag have a Swift advisory or a CVE record. No pod is ever reported clear."""
     if not pods:
         return []
     why = "OSV.dev could not be used" if down else "the offline database cannot match pods" if local else ""
@@ -1783,33 +1790,50 @@ def pod_scan(pods, local, down):
         if not url:
             continue
         try:
-            repo = _more.pod_repo(cloud.call("cocoapods-specs", url, "a public pod name and version", raw=True, timeout=30), ver)
+            found = _more.pod_source(cloud.call("cocoapods-specs", url, "a public pod name and version", raw=True, timeout=30), ver)
         except Exception:
             failed += 1
             continue
-        if repo:
-            mapped.append((name, ver, src, repo))
-    hits, asked = [], 0
-    for i in range(0, len(mapped), 500):
-        chunk = mapped[i:i + 500]
-        try:
-            results = post("/querybatch", {"queries": [{"package": {"name": r, "ecosystem": "SwiftURL"}, "version": v}
-                                                       for _, v, _, r in chunk]}, timeout=60).get("results", [])
-            if len(results) != len(chunk):
-                raise ValueError("short answer")
-        except Exception as e:
-            print("ERR\tCocoaPods advisory query failed (%s)" % field(e)[:80])
+        if found:
+            mapped.append((name, ver, src) + found)
+    asks = [(i, {"package": {"name": n, "ecosystem": e}, "version": v})
+            for i, (_, ver, _, repo, tag, swift) in enumerate(mapped) for e, n, v in _more.pod_queries(repo, tag, ver, swift)]
+    ids, unread = {}, set()
+    for _ in range(10):      # OSV pages long answers
+        again = []
+        for at in range(0, len(asks), 500):
+            chunk = asks[at:at + 500]
+            try:
+                results = post("/querybatch", {"queries": [q for _, q in chunk]}, timeout=60).get("results", [])
+                if len(results) != len(chunk):
+                    raise ValueError("short answer")
+            except Exception as e:
+                print("ERR\tCocoaPods advisory query failed (%s)" % field(e)[:80])
+                unread.update(i for i, _ in chunk)
+                continue
+            for (i, q), rr in zip(chunk, results):
+                ids.setdefault(i, set()).update(v["id"] for v in (rr or {}).get("vulns", []))
+                if (rr or {}).get("next_page_token"):
+                    again.append((i, dict(q, page_token=rr["next_page_token"])))
+        asks = again
+        if not asks:
             break
-        asked += len(chunk)
-        for (name, ver, src, repo), rr in zip(chunk, results):
-            ids = [v["id"] for v in (rr or {}).get("vulns", [])]
-            if ids:
-                POD_REPOS[(name, ver)] = repo
-                hits.append(("CocoaPods", name, ver, src, ids))
+    unread.update(i for i, _ in asks)
+    hits = []
+    for i, (name, ver, src, repo, _, _) in enumerate(mapped):
+        if ids.get(i):
+            POD_REPOS[(name, ver)] = repo
+            hits.append(("CocoaPods", name, ver, src, sorted(ids[i])))
+    asked = {(name, ver) for i, (name, ver, *_) in enumerate(mapped) if i not in unread}
+    public = {(name, ver) for name, ver, _ in pods} & _more.TRUNK
+    left = sorted({name for name, _ in public - asked})
     if failed:
         print("ERR\t%d pod(s) NOT checked: the podspec could not be read" % failed)
-    print("GAP\tCocoaPods: partial check only. %d of %d pod(s) were compared with Swift advisories by source repository, "
-          "%d matched; the rest were not checked, and no pod is cleared" % (asked, len(pods), len(hits)))
+    names = ", ".join(left[:8]) + (" and %d more" % (len(left) - 8) if len(left) > 8 else "")
+    print("GAP\tCocoaPods: %d of %d public pod(s) were compared with Swift advisories and CVE records by source repository and tag, "
+          "%d matched%s. An advisory that names no repository is not seen, so no pod is cleared. %d pod(s) from local folders or "
+          "other sources were not looked up" % (len(asked), len(public), len(hits), " (not compared: %s)" % field(names) if left else "",
+                                               len({(name, ver) for name, ver, _ in pods} - public)))
     return hits
 
 

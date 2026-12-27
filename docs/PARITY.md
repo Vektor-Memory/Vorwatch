@@ -58,7 +58,7 @@ green: shipped and tested. basic: works, but narrower. partial: not fully run fo
 | 25 | Sign-in through a proxy | green |  |
 | 26 | Dashboard install | partial | a published binary and an installer step |
 | 27 | Runtime detections (Tracee) | green |  |
-| 28 | renv, Podfile, cpanfile | partial | CocoaPods advisories: only pods matching a Swift advisory repository |
+| 28 | renv, Podfile, cpanfile | basic | an open advisory source that lists pods by name; public pods are matched by repository and tag (164 of 171 compared in four public apps, 2026-12-27), and known holes stay open: libwebp before 1.3.2 (CVE-2023-4863) is not reported |
 | 29 | Your own data-flow records | green |  |
 | 30 | OpenVEX import | green |  |
 | 31 | AWS, Azure, Google Cloud | partial | read-only cloud credentials |
