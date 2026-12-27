@@ -272,7 +272,31 @@ def reach_calls(b):
     got = {f[4]: f[6] for f in (l.split("\t") for l in out.splitlines()) if f[0] == "REACH" and len(f) > 6}
     need("seen" in got.get("R1", "") and "seen: Boom" in got.get("G1", ""), "a called affected function was not reported")
     need("unknown" in got.get("R2", ""), "a record with no function list was not reported unknown")
-    return "Go and Rust calls found on invented records"
+    return "Go and Rust calls found on invented records; " + reach_paths(b)
+
+
+def reach_paths(b):
+    """two real npm packages with real advisories that list no function: the fix commit says which, the library files say how"""
+    b.on("fix-commits")
+    lock = {"lockfileVersion": 3, "packages": {}}
+    for name, version in (("minimist", "1.2.5"), ("ini", "1.3.5")):
+        with urllib.request.urlopen("https://registry.npmjs.org/%s/-/%s-%s.tgz" % (name, name, version), timeout=60) as resp:
+            data = resp.read(5000000)
+        with tarfile.open(fileobj=io.BytesIO(data)) as tar:       # read as text, never run
+            for m in tar.getmembers():
+                if m.isfile() and re.match(r"^package/[\w./-]+$", m.name) and ".." not in m.name:
+                    b.put("app/node_modules/%s/%s" % (name, m.name[8:]), tar.extractfile(m).read().decode("utf-8", "replace"))
+        lock["packages"]["node_modules/" + name] = {"version": version}
+    b.put("app/package-lock.json", json.dumps(lock))
+    b.put("app/a.js", "const parse = require('minimist')\nconst ini = require('ini')\nfunction run (x) { return ini.stringify(parse(x)) }\n")
+    out = b.vw("reach", env={"VORWATCH_LIB_ROOTS": b.path("app"), "VORWATCH_PAR_NO_PIP": "1", "VORWATCH_OSV_DB": "",
+                             "VORWATCH_LIB_CACHE": b.path("data", "osv.json")}, ok=(0,))[1]
+    rows = {(f[2], f[4]): f[5:] for f in (l.split("\t") for l in out.splitlines()) if f[0] == "REACH" and len(f) > 6}
+    got = rows.get(("minimist", "GHSA-xvch-5gv4-984h"), ["", ""])
+    need(got[0] == "called" and "a.js:run > " in got[1] and "setKey" in got[1], "no call path into minimist's setKey was found")
+    got = rows.get(("ini", "GHSA-qqgx-2p2h-9c37"), ["", ""])
+    need(got[0] == "imported" and got[1].startswith("no call path found to ini/ini.js:decode"), "ini.stringify was not told apart from ini.parse")
+    return "call path from an app into real minimist found, and none from ini.stringify into ini's decode (functions read from the fix commits)"
 
 
 def images(b):
@@ -888,7 +912,8 @@ ROWS = [
     ("G26", "MCP server, read only", G, "", T("mcp"), None),
     ("1", "Secrets in git history", G, "", T("deepsecrets packedsecrets"), history_secrets),
     ("2", "Secrets in image layers", G, "", T("deepsecrets"), image_secrets),
-    ("3", "Reachability", B, "a call graph; npm and PyPI advisories rarely list functions", T("reach reach_fn"), reach_calls),
+    ("3", "Reachability", B, "call graphs for Go, Rust, Java and Ruby (Python and JavaScript have one); "
+     "the affected functions of the advisories whose fix commit is missing or does not match", T("reach reach_fn callgraph"), reach_calls),
     ("4", "Go programs", G, "", T("image"), go_binary),
     ("5", "Published parity table", G, "", [], parity_doc),
     ("6", "Image package scan", G, "", T("image oci"), images),

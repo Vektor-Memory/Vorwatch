@@ -68,7 +68,7 @@ Opt-in commands, run when you ask:
 | Command | What it does | Limits |
 |---|---|---|
 | `vorwatch deep-secrets history` or `image` | secrets in git history and container image layers | binary and large files are skipped and said so; zstd layers untried |
-| `vorwatch reach` | says which vulnerable packages your code imports | reads imports; for Python and JavaScript also notes listed affected functions (none of 486 real npm and PyPI records checked listed any, so it rarely helps yet); no time limit of its own |
+| `vorwatch reach` | says which vulnerable packages your code imports, and for Python and JavaScript whether a chain of calls leads into the affected function | reads imports and the installed libraries, runs nothing; most npm and PyPI advisories need `vorwatch cloud on fix-commits` to know the function; other languages have no call graph |
 | `vorwatch gobin` | module versions inside Go programs, checked against OSV.dev | |
 | `vorwatch userflow` | your own data-flow sources, sinks and sanitisers (Python, JavaScript/TypeScript, Go, Ruby, PHP) | not part of `ci` or `app` |
 | `vorwatch ticket-close` | closes library tickets whose finding is gone | run on live GitHub Issues, and on Jira Cloud with made-up scan data |

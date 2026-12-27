@@ -4,6 +4,7 @@
 Usage: vorwatch-libscan | vorwatch-reach
 Every input line is passed through unchanged; no finding is removed. After each Python, JavaScript, Go, Rust, Ruby or
 Java FIND line comes:   REACH  <ecosystem>  <name>  <version>  <advisory id>  <label>  <detail>
+  called    a chain of calls leads from the project's own code into an affected function (Python, JavaScript)
   imported  an import of the package is in the project's own code
   not seen  the code was read and holds no direct import (the package may still be used by another package)
   unknown   it could not be told (no project code, unread files, dynamic loading, unclear package name)
@@ -14,6 +15,12 @@ crate with no import found is 'unknown', never 'not seen'.
 Python and JavaScript advisories that list functions add one of these to an 'imported' detail:
   affected function seen / affected functions not seen (in your code, not inside libraries)
   affected functions unknown (none listed, or the use cannot be followed)
+When the libraries are installed beside the project (a virtual environment, node_modules), vorwatch-callgraph also follows
+calls through them, for packages used by other packages too. An advisory that lists no function is compared by the
+functions its fix commit changes; commits are fetched only when the service fix-commits is on. The detail then says:
+  call path: ... > ...       each step is a call to a known function, or an import that runs its file
+  possible call path ...     a step matches by method name only
+  no call path found ...     none, not even by name (code picked at run time is not followed)
 """
 import ast
 import importlib.machinery
@@ -441,7 +448,36 @@ def projects(wanted):
     return found
 
 
-def label(finds, cache, listed):
+def owner_of(path):
+    """the project folder around a virtual environment or node_modules, or None"""
+    path = path.replace("\\", "/")
+    if "/node_modules/" in path:
+        return path.split("/node_modules/")[0]
+    m = re.match(r"(.+)/(?:lib/python[\d.]+|Lib)/site-packages/", path)
+    return os.path.dirname(m.group(1)) if m and os.path.isfile(m.group(1) + "/pyvenv.cfg") else None
+
+
+def follow(graphs, eco, name, version, folder, advisory, result):
+    """the (label, detail) of judge(), sharpened by a call path into the installed library"""
+    if graphs is None or eco not in ("PyPI", "npm") or not advisory or name.startswith("@types/"):
+        return result
+    now, detail = result
+    try:
+        state, text = graphs.answer(eco, folder, name, version, advisory, sorted(listed_functions(advisory, name)[0]))
+    except Exception as e:      # one odd project must not take the other labels with it
+        state, text = "unknown", "the call graph failed: %s" % type(e).__name__
+    if state == "called":
+        return "called", text
+    if detail.startswith("affected function seen"):
+        return result
+    if state == "possible":
+        return "unknown" if now == "not seen" else now, text
+    if state == "none":
+        return now, text
+    return now, (detail + "; " if detail else "") + "call path unknown: " + text
+
+
+def label(finds, cache, listed, graphs=None):
     """finds: [(eco, name, version, id, where)] -> [(eco, name, version, id, label, detail)]"""
     codes, out = {}, []
     for eco, name, version, vid, where in finds:
@@ -451,12 +487,18 @@ def label(finds, cache, listed):
             parts = path.replace("\\", "/").split("/")
             if "node_modules" in parts or "site-packages" in parts or not os.path.isfile(path) \
                     or not libscan.is_manifest(folder, base):
-                results.append(("unknown", "installed package, not tied to a project"))
-                continue
+                folder = owner_of(path)
+                if folder and (folder, eco) not in codes:
+                    codes[(folder, eco)] = Code(folder, eco)
+                if not folder or not codes[(folder, eco)].files:
+                    results.append(("unknown", "installed package, not tied to a project"))
+                    continue
             if (folder, eco) not in codes:
                 codes[(folder, eco)] = Code(folder, eco)
-            results.append(judge(eco, name, codes[(folder, eco)], cache.get(vid)))
-        best = min(results, key=lambda r: (("imported", "unknown", "not seen").index(r[0]),
+            code = codes[(folder, eco)]
+            result = judge(eco, name, code, cache.get(vid))
+            results.append(follow(graphs, eco, name, version, folder, cache.get(vid), result) if code.files else result)
+        best = min(results, key=lambda r: (("called", "imported", "unknown", "not seen").index(r[0]),
                                            0 if " seen: " in r[1] else 1 if "unknown" in r[1] else 2))
         out.append((eco, name, version, vid) + best)
     return out
@@ -476,6 +518,17 @@ def offline_records(folder, finds):
         except Exception:
             unread.add(eco)
     return records, unread
+
+
+def call_graphs():
+    """the call graph helper, or None in a partial install"""
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-callgraph")
+    if not os.path.isfile(path):
+        return None
+    loader = importlib.machinery.SourceFileLoader("vw_callgraph", path)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("vw_callgraph", loader))
+    loader.exec_module(mod)
+    return mod.Reach(libscan)
 
 
 def main():
@@ -502,7 +555,7 @@ def main():
             cache = json.load(open(libscan.CACHE))
         except Exception:
             cache = {}
-    for row in label(finds, cache, projects({f[:3] for f in finds})):
+    for row in label(finds, cache, projects({f[:3] for f in finds}), call_graphs()):
         print("REACH\t" + "\t".join(map(libscan.field, row)))
     return failed
 

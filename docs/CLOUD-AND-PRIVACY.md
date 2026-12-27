@@ -39,6 +39,7 @@ Several of these do nothing until you give a key or address.
 | Name | To | What is sent |
 |---|---|---|
 | `cpan-advisories` | raw.githubusercontent.com | Nothing: the CPAN Security Advisory list (Artistic-2.0) is downloaded |
+| `fix-commits` | github.com | The address of the public fix commit an advisory names, when `vorwatch reach` runs and the advisory lists no function. The patch is kept in the data folder |
 | `cocoapods-specs` | cdn.jsdelivr.net | Names and versions of public pods in `Podfile.lock`; matched pods' repository names then go to api.osv.dev |
 | `maven-central` | repo.maven.apache.org or `VORWATCH_MAVEN_URL` | Names and versions of Maven parent and BOM files that are not on this machine |
 | `registry-pull` | the registry you name, and hosts it signs you in or serves files from | Image name, and your registry sign-in if you set one |

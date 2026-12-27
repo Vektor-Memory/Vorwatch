@@ -33,7 +33,7 @@ green: shipped and tested. basic: works, but narrower. partial: not fully run fo
 | G26 | MCP server, read only | green |  |
 | 1 | Secrets in git history | green |  |
 | 2 | Secrets in image layers | green |  |
-| 3 | Reachability | basic | a call graph; npm and PyPI advisories rarely list functions |
+| 3 | Reachability | basic | call graphs for Go, Rust, Java and Ruby (Python and JavaScript have one); the affected functions of the advisories whose fix commit is missing or does not match |
 | 4 | Go programs | green |  |
 | 5 | Published parity table | green |  |
 | 6 | Image package scan | green |  |
