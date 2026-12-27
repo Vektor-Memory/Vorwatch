@@ -84,22 +84,22 @@ check("the short ternary", "sql", True, "$x = $_GET['b'] ?: 'c';\n" + QUERY)
 check("input joined before a ternary", "sql", True, "$x = $_GET['b'] . ($y ? 'c' : 'd');\n" + QUERY)
 check("a sink inside the test", "command", True, "$x = system($_GET['c']) ? 'a' : 'b';\n")
 check("a match on a parameter, fixed arms", "sql", False, MATCH % "'x.b'")
-check("a match that gives the parameter back", "sql", True, MATCH % "$s")
+check("a match that gives the parameter back (extra tier)", "sql-maybe", True, MATCH % "$s")
 check("a match arm with input", "sql", True, "$x = match ($y) { 'a' => 'q', 'c', 'd' => $_GET['b'], };\n" + QUERY)
 check("input added after a match", "sql", True, "$x = match ($s) {\n\t'a' => 'x.a',\n};\n$x .= $_GET['x'];\n" + QUERY)
 
 # ---- a table prefix from the object's settings, against a value, a visitor's prefix and a bare parameter
 check("a table prefix from the constructor", "sql", False,
       CLASS % "    $this->db->query('CREATE TABLE `' . $this->p . 'x`');\n")
-check("the same property as a value", "sql", True,
+check("the same property as a value (extra tier)", "sql-maybe", True,
       CLASS % "    $this->db->query('SELECT 1 FROM `' . $this->p . \"x` WHERE a='\" . $this->p . \"'\");\n")
 check("a table prefix from the request", "sql", True,
       "class A {\n  function f() {\n    $this->p = $_GET['p'];\n    $this->db->query('DROP TABLE `' . $this->p . 'x`');\n  }\n}\n")
-check("a column name in a parameter", "sql", True,
+check("a column name in a parameter (extra tier)", "sql-maybe", True,
       "function f($p) {\n  $db->query('SELECT 1 FROM t ORDER BY `' . $p . '`');\n}\n")
 
 # ---- input that reaches the query through a constructor, a named argument or a framework's getter
-check("a constructor's value used in another method", "sql", True,
+check("a constructor's value used in another method (extra tier)", "sql-maybe", True,
       "class U {\n  function __construct($i) {\n    $this->id = $i;\n  }\n  function load() {\n"
       "    $this->db->query(\"SELECT * FROM t WHERE id=\" . $this->id);\n  }\n}\n")
 check("a named argument", "sql", True,

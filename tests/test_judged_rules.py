@@ -48,9 +48,9 @@ def ruby(*lines):
 
 BUILD = "def cond(user)\n  \"x.owner = #{user}\"\nend\n"
 pair("SQL from another method", rb, "sql", BUILD + ruby("Item.where(cond(user))"), BUILD + ruby("Item.where(cond(params[:u]))"))
-pair("a parameter put into SQL here", rb, "sql", ruby("Item.where('a = ?', q)"), ruby("Item.where(\"a = '#{q}'\")"))
+pair("a parameter put into SQL here", rb, "sql", ruby("Item.where('a = ?', q)"), ruby("Item.where(\"a = '#{params[:q]}'\")"))
 pair("a declared column with a bound value", rb, "sql", ruby("Item.where(\"#{options[:column]} >= ?\", q)"),
-     ruby("Item.where(\"name = '#{options[:column]}'\")"))
+     ruby("Item.where(\"name = '#{params[:column]}'\")"))
 pair("a column a visitor names", rb, "sql", ruby("Item.where(\"#{options[:column]} >= ?\", q)"), ruby("Item.where(\"#{params[:column]} >= ?\", q)"))
 pair("a ternary's test", rb, "redirect", ruby("redirect_to(params[:next] ? new_group_path : groups_path)"),
      ruby("redirect_to(q ? params[:next] : groups_path)"))
@@ -72,8 +72,8 @@ for text in ("'SELECT v FROM '.$this->t.' WHERE a=?'", "\"UPDATE {$this->t} SET 
     pair("a table name of the program " + text[:24], php, "sql", cls("$this->db->query(%s);" % text),
          cls("$this->t = $_GET['t']; $this->db->query(%s);" % text))
 pair("a property used as a value", php, "sql", cls("$this->db->query('SELECT v FROM '.$this->t);"),
-     cls("$this->db->query(\"SELECT v FROM x WHERE a = '\".$this->t.\"'\");"))
-pair("a parameter as a table name", php, "sql", cls("$this->db->query('SELECT v FROM '.$this->t);"), cls("$this->db->query('SELECT v FROM '.$v);"))
+     cls("$this->t = $_GET['t']; $this->db->query(\"SELECT v FROM x WHERE a = '\".$this->t.\"'\");"))
+pair("a parameter as a table name", php, "sql", cls("$this->db->query('SELECT v FROM '.$this->t);"), cls("$v = $_GET['v']; $this->db->query('SELECT v FROM '.$v);"))
 pair("a database layer's escape()", php, "sql", cls("$this->db->query('SELECT v FROM '.$this->escape($_GET['t']));"),
      cls("$this->db->query('SELECT v FROM '.$this->render($_GET['t']));"))
 pair("its own escape() that changes nothing", php, "sql", cls("$this->db->query('SELECT v FROM '.$this->escape($_GET['t']));"),

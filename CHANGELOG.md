@@ -4,6 +4,8 @@ All notable changes to Vörwatch are documented here.
 
 ## Unreleased
 
+- Changed: weak forms of some rules moved to the extra tier, after reading their findings on public projects the rules were not tuned on: more than 70% were false. They are SQL text built from a value not traced to a request (Go, PHP, Ruby), Python file paths and pages reached through another function, and values only local scoring reads as a secret. Input traced straight to the risky call stays in the default tier. Extra-tier findings do not fail the CI gate; use `--extra-tier` to list and count them.
+- `vorwatch explain` knows the tags of extra-tier findings.
 - Ruby and PHP: fewer false alarms on real applications. Rails redirects to route helpers, records and checked hosts are quiet; SQL text built only from the program's own state (no request input, no function parameter) moves to the extra tier; PHP's own `count()` is no longer read as a method of the class; `in_array(..., true) ? $x : 'word'`, anchored `preg_match` checks that reset the value, `$_FILES[...]['tmp_name']`, `print_r(..., true)` and a driver's own `parent::prepare()` are quiet. Secrets: example and template files, PHP translation arrays and a database's stock password in a test service are not in the default tier.
 - Fixed: `uninstall --purge` as root deleted all of `/etc/vorwatch`, also files Vörwatch did not make. It now deletes its own settings and keeps the rest.
 - PHP: `match` arms and ternary branches are read as results and their tests are not; named arguments, constructor values and framework request getters are followed; a page that prints the Host header moves to the extra tier.

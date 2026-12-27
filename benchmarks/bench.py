@@ -183,7 +183,8 @@ def scan(args):
                 errors += 1
     if taint:
         seen = {(os.path.normcase(f), n, r) for f, n, r, _ in found}
-        hits, problems, _ = load(bin_dir, "taint").scan(root, os.path.join(bin_dir, "vorwatch-coderules"), 900)
+        follower = load(bin_dir, "taint")
+        hits, problems, _ = follower.scan(root, os.path.join(bin_dir, "vorwatch-coderules"), 900)
         errors += len(problems)
         for path, n, rule, _ in hits:
             path = path if os.path.isabs(path) else os.path.join(root, path)
@@ -194,7 +195,8 @@ def scan(args):
         if path not in texts:
             texts[path] = read(path).split("\n")
         out.append((os.path.relpath(path, root).replace("\\", "/"), line, category(rule, detail),
-                    cr.tier(path, line, "x [x-%s]" % rule, texts[path])))
+                    cr.tier(path, line, "%s through another function" % follower.TAINT[rule][1] if detail == "taint" and rule in follower.TAINT
+                            else "x [x-%s]" % rule, texts[path])))
     return out, errors
 
 
@@ -206,7 +208,7 @@ GROUPS = {"cmdi": (78, 77, 88), "codeinj": (94, 95), "sqli": (89, 564, 943), "pa
 CWECAT = {c: k for k, v in GROUPS.items() for c in v}
 RULES = {"command": "cmdi", "injection": "cmdi", "sql": "sqli", "sqli": "sqli", "nosqli": "sqli", "code": "codeinj", "ssti": "codeinj",
          "unsafe-load": "deser", "deserialization": "deser", "unsafe-config": "deser", "include": "pathtraver", "file": "pathtraver",
-         "unsafe-call": "buffer"}
+         "unsafe-call": "buffer", "pathtraver-call-maybe": "pathtraver"}
 
 
 def category(rule, detail):

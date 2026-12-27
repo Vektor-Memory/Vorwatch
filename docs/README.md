@@ -87,7 +87,7 @@ Full list: [CLOUD-AND-PRIVACY.md](CLOUD-AND-PRIVACY.md).
 
 - It finds common signs and known problems, and will miss things.
 - The first baseline accepts anything already compromised. Activity between runs can be missed. An attacker with root can edit Vorwatch and its records.
-- Code results have two precision tiers. The default shows the higher-precision ones. The extra tier is always counted and is shown with `--extra-tier`; it finds more, with more false alarms in some categories.
+- Code results have two precision tiers. The default shows the higher-precision ones. The extra tier is always counted and is shown with `--extra-tier`; it finds more, with more false alarms. Without that option it does not fail the CI gate.
 - Coverage for JavaScript, TypeScript, Go, PHP and Ruby is **basic**: expect missed problems. None of the benchmarks measures these languages.
 - The rules were tuned on the benchmarks they are measured with, so those figures are not detection rates for your code. See [BENCHMARKS.md](BENCHMARKS.md).
 - Severity, confidence and ranking are judgements, not measured rates.

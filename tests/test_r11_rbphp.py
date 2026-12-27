@@ -75,7 +75,7 @@ got = ruby(M % "    newest = \"(SELECT max(updated_at) FROM t WHERE id IN (#{sto
                "    ReadRibbon.where(story: x).where(\"updated_at < #{newest}\").update_all(\"updated_at = #{newest}\")")
 report("a query built from the program's own text: not in the default tier", "sql" not in got, got)
 got = ruby("class T\n  def f(name)\n    User.where(\"name = '#{name}'\")\n  end\nend\n")
-report("a query built from a caller's text: still reported", "sql" in got, got)
+report("a query built from a caller's text: listed in the extra tier", "sql-maybe" in got and "sql" not in got, got)
 got = ruby(C % "    User.where(\"name = '#{params[:n]}'\")")
 report("a query built from request input: still reported", "sql" in got, got)
 
@@ -88,7 +88,7 @@ report("a long chained assignment is read quickly", time.time() - t < 10, time.t
 pair("SQL built from a property and a method's result", "sql", pphp,
      "class A {\n\tfunction f(bool $r, int $n) {\n\t\t$idx = $this->pdo->dbType() === 'mysql' ? 'USE INDEX (i)' : '';\n"
      "\t\t$sql = \"SELECT 1 FROM t {$idx} WHERE n = \" . $this->limit;\n\t\t$stm = $this->pdo->prepare($sql);\n\t}\n}\n",
-     "class A {\n\tfunction f(string $name) {\n\t\t$sql = \"SELECT 1 FROM t WHERE name = '\" . $name . \"'\";\n\t\t$stm = $this->pdo->prepare($sql);\n\t}\n}\n")
+     "class A {\n\tfunction f() {\n\t\t$sql = \"SELECT 1 FROM t WHERE name = '\" . $_GET['name'] . \"'\";\n\t\t$stm = $this->pdo->prepare($sql);\n\t}\n}\n")
 pair("count() is PHP's count, not a method of the class", "sql", pphp,
      "class A {\n\tpublic function count(): int { return $_GET['n']; }\n\tfunction f(array $ids) {\n"
      "\t\t$p = str_repeat('?,', count($ids) - 1) . '?';\n\t\t$sql = \"UPDATE t SET a=1 WHERE id IN ({$p})\";\n\t\t$stm = $this->pdo->prepare($sql);\n\t}\n}\n",
@@ -99,7 +99,7 @@ pair("an order word picked from a list", "sql", pphp,
      "function f() {\n\t$o = $_GET['o'];\n\t$o = in_array($o, ['ASC', 'DESC'], true) ? $_GET['p'] : 'DESC';\n\t$db->query(\"SELECT 1 ORDER BY id {$o}\");\n}\n")
 pair("parent::prepare inside a driver's own prepare()", "sql", pphp,
      "class P extends PDO {\n\tpublic function prepare(string $query, array $options = []) {\n\t\treturn parent::prepare('/* a */ ' . $query, $options);\n\t}\n}\n",
-     "class P extends PDO {\n\tpublic function other(string $q) {\n\t\treturn parent::query('SELECT ' . $q);\n\t}\n}\n")
+     "class P extends PDO {\n\tpublic function other(string $q) {\n\t\treturn parent::query('SELECT ' . $_GET['q']);\n\t}\n}\n")
 got = pphp("class U {\n\tfunction f() {\n\t\t$this->pdo->prepare(\"SELECT 1 FROM t WHERE a = '\" . $_GET['a'] . \"'\");\n\t}\n}\n")
 report("a wrapper's caller with request input: still reported", "sql" in got, got)
 pair("a name checked by an anchored pattern and reset when it fails", "file", pphp,
@@ -119,7 +119,7 @@ B = ("package a\ntype q struct {\n\tdb *sql.DB\n\tconditions []string\n}\n"
      "func (b *q) Raw(c string) {\n\tb.conditions = append(b.conditions, c)\n}\n"
      "func (b *q) Run() {\n\ts := fmt.Sprintf(\"SELECT 1 FROM t WHERE %s\", strings.Join(b.conditions, \" AND \"))\n\tb.db.Query(s)\n}\n")
 got = {r for r, _ in go.scan_text(B)}
-report("Go: a caller's text kept in a field reaches a query", "sql" in got, got)
+report("Go: a caller's text kept in a field reaches a query: listed in the extra tier", "sql-maybe" in got, got)
 
 # ---- secrets: example files, translations written in code, a database's stock password
 PW = "Zq7" + "pL2" + "vX9" + "w"

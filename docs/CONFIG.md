@@ -100,7 +100,7 @@ Service switches are in `/etc/vorwatch/cloud.conf`; see [CLOUD-AND-PRIVACY.md](C
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `VORWATCH_SHOW_EXTRA_TIER` | false | Also show lower-precision code results. One command: `--extra-tier` on app, report, triage, evidence, sarif or ci. They are always counted. |
+| `VORWATCH_SHOW_EXTRA_TIER` | false | Also show lower-precision results. One command: `--extra-tier` on app, report, triage, evidence, sarif or ci. They are always counted. Left off, they do not fail the CI gate; turned on, they do. |
 | `VORWATCH_PAR_ROOTS` | see below | Folders for SBOM and posture helpers. Unset: the LIB_ROOTS, APP_DIRS and WEB_ROOTS folders if LIB_ROOTS or APP_DIRS is set, else /home /opt /srv /var/www. |
 
 ## Chat and paging channels

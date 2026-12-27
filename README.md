@@ -85,7 +85,11 @@ There are two kinds of code check.
 
 Most pattern languages have only a handful of rules, and for most of them false alarms have not been measured on real code.
 
-Results come in two tiers. The default shows the higher-precision ones. `--extra-tier` shows more, with more false alarms in some categories.
+Results come in two tiers. The default shows the higher-precision ones. `--extra-tier` shows more, with more false alarms.
+
+**Extra-tier findings do not fail the CI gate** and do not change the grade. They are counted in the output and kept in `vorwatch-triage.json`. With `--extra-tier` they are listed and do count.
+
+The extra tier holds, among others: SQL text built from a value that was not traced to a request (Go, PHP, Ruby), Python file paths and pages reached through another function, and values that only local scoring reads as a secret. Such a finding can still be a real hole, for example when a controller hands input to a query in another class.
 
 ## Alerts
 
@@ -171,28 +175,39 @@ The package behaviour checks read text signs. They are not proof, and hidden var
 
 **The high scores below do not carry over to real code.** Vörwatch's rules were tuned on these five suites. On real vulnerabilities it had not been tuned on, the default tier finds very little.
 
-Independent tests, with our own line-matching scorers, on earlier 0.17.0 code (2026-12-23 and 2026-12-25):
+Independent tests, with our own line-matching scorers. The CrossVul rows are from 2026-12-27, the others from earlier 0.17.0 code (2026-12-23 and 2026-12-25):
 
 | Real-world or third-party test | Default | With `--extra-tier` |
 |---|--:|--:|
 | OpenSSF CVE Benchmark, JavaScript and TypeScript: flagged on the exact line, of 218 CVEs | 0.9% | 17.0% |
 | CrossVul PHP fix pairs: found, by file (177 injection-type) | 2.3% | 9.0% |
-| CrossVul Ruby (55) | 7.3% | 12.7% |
+| CrossVul Ruby (55) | 3.6% | 12.7% |
 | CrossVul JavaScript and TypeScript (66) | 3.0% | 19.7% |
 | CrossVul Go (6, too few to measure) | 0% | 0% |
 | CASTLE C250, hand-written C programs: recall | 18.0% | 22.7% |
 
+CrossVul Ruby fell from 7.3% when SQL text not traced to a request moved to the extra tier.
+
 The OpenSSF row is from earlier code. A rerun on 2026-12-26 (commit c16aa80) flagged 7.8% on the exact line (18.3% with `--extra-tier`), and 9.6% (24.3%) within 5 lines.
 
-False alarms are common too. On CASTLE, 17 of 100 clean programs were flagged (22 with `--extra-tier`). Of the patched CrossVul files, 6.8% to 20.3% still had a finding (31.4% to 37.7% with `--extra-tier`); these were not checked by hand.
+False alarms are common too. On CASTLE, 17 of 100 clean programs were flagged (22 with `--extra-tier`). Of the patched CrossVul files in PHP, Ruby and JavaScript, 6.8% to 13.6% still had a finding (31.1% to 34.9% with `--extra-tier`); these were not checked by hand.
 
-For secrets: `vorwatch ci` also runs the second pass. Measured by running `vorwatch ci` on the whole data folder of Samsung CredData (commit 0d706cd) on 2026-12-25. Recall is the share of labelled secrets found; precision is the share of scored findings that are labelled secrets. By default it listed 33.3% at 97.3% precision over all repositories, and 34.7% at 93.2% on the half not used for development. Earlier 0.17.0 code listed 7.5% at 94.7% (that half: 12.9% at 91.7%); the gain is mostly findings in test, document and example files, now listed as LOW. With `--extra-tier`: 45.6% at 84.0% (that half: 45.7% at 88.3%). Folders more than 7 levels down are not read. Our own line-matching scorer; the data had been scored before, so this is not an independent test. The default build-failing level (`--fail-on HIGH`) is unchanged.
+Before the last change, an AI model judged about 95% of the default code findings on projects the rules were not tuned on to be false. The weakest forms have since moved to the extra tier; this has not been judged again. Treat each one as a place to look, not as a confirmed hole.
 
-Tuned suites, held-out halves, measured on 2026-12-25 on earlier 0.17.0 code (Windows, Python 3.13). Score is true positive rate minus false positive rate, averaged over categories.
+For secrets: `vorwatch ci` also runs the second pass. Measured by running `vorwatch ci` on the whole data folder of Samsung CredData (commit 0d706cd) on 2026-12-27. Recall is the share of labelled secrets found; precision is the share of scored findings that are labelled secrets.
+
+| CredData | Default: found | Default: precision | With `--extra-tier`: found | With `--extra-tier`: precision |
+|---|--:|--:|--:|--:|
+| All repositories | 13.2% | 96.4% | 45.9% | 84.3% |
+| The half not used for development | 12.6% | 92.2% | 45.7% | 89.1% |
+
+The default finds far less than the 33.3% this page gave for the code of 2026-12-25. Most of that drop came from earlier changes that moved findings in test, example and sample files to the extra tier (14.1% before the last change). High findings, which fail a build with `--fail-on HIGH`, are 2.5% of the labelled secrets, at 95.5% precision. Folders more than 7 levels down are not read. Our own line-matching scorer; the data had been scored before, so this is not an independent test.
+
+Tuned suites, held-out halves (Windows, Python 3.13). The two OWASP rows were measured on 2026-12-27, the Juliet rows on 2026-12-25 on earlier 0.17.0 code. Score is true positive rate minus false positive rate, averaged over categories.
 
 | Held-out half | Default | With `--extra-tier` |
 |---|--:|--:|
-| OWASP BenchmarkPython | 78.8 | 85.9 |
+| OWASP BenchmarkPython | 81.0 | 87.6 |
 | OWASP BenchmarkJava | 87.5 | 87.5 |
 | NIST Juliet Java | 79.7 | 89.0 |
 | NIST Juliet C/C++ | 62.9 | 80.8 |

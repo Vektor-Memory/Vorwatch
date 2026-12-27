@@ -111,6 +111,10 @@ The person who owns the CI job sets the gate in a JSON file, kept outside the re
 - An explicit `--fail-on` applies as well as the file. The CI templates pass `--fail-on` only when
   `VORWATCH_FAIL_ON` is set; leave it empty to let your file allow high findings.
 
+Findings in the extra tier (lower precision) do not fail the gate and do not change the grade. The job prints how
+many there are and `vorwatch-triage.json` lists them. To make them count, add `--extra-tier` or set
+`VORWATCH_SHOW_EXTRA_TIER=true`.
+
 A `vorwatch-policy.json` in the scanned repository can only make the gate stricter. Anything in it that would
 loosen the gate is ignored and printed. In a pull request it is read from the base branch. Decisions files can
 still set single findings aside, as before; the job prints how many are ignored.

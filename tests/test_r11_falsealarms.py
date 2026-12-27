@@ -117,9 +117,10 @@ for why, more in (("a caller's text is appended", "func (b *q) Raw(c string) {\n
                   ("given when it is made", "func made(c []string) *q {\n\treturn &q{conditions: c}\n}\n"),
                   ("given by position", "func made(c []string) *q {\n\treturn &q{nil, c, nil}\n}\n"),
                   ("its address is handed out", "func (b *q) Raw() {\n\tfill(&b.conditions)\n}\n")):
-    report("a query builder, %s: reported" % why, "sql" in golang(B + more), golang(B + more))
+    # not traced to a request: the extra tier
+    report("a query builder, %s: listed" % why, golang(B + more) & {"sql", "sql-maybe"}, golang(B + more))
 pair("a group of web routes", "sql", golang, "package a\nfunc f(r *R, t string) {\n\tr.mux.Group(t+\"/\", need())\n}\n",
-     "package a\nfunc f(db *R, t string) {\n\tdb.Group(\"a, \" + t)\n}\n")
+     "package a\nfunc f(db *R, r *http.Request) {\n\tdb.Group(\"a, \" + r.FormValue(\"t\"))\n}\n")
 pair("template.HTML of a value not traced to a request", "xss", golang,
      "package a\nfunc icon(n string) template.HTML {\n\treturn template.HTML(\"<i class=\" + n + \">\")\n}\n",
      "package a\nfunc h(w http.ResponseWriter, r *http.Request) {\n\tx := template.HTML(\"<i class=\" + r.FormValue(\"n\") + \">\")\n\tuse(x)\n}\n")
