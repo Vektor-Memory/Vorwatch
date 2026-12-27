@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""vorwatch-swiftflow: follows request input through Swift code (Vapor, Hummingbird, Kitura, SwiftNIO), with vorwatch-blockflow.
+
+Only input that can be traced is reported. The one-line Swift rules stay as they were; this adds to them.
+Not read: inferred types, property wrappers, key paths, extensions on the value, and state kept in other objects.
+A value put into a query with \\(bind: x), or into the text of a query call that binds it by itself, is safe.
+"""
+import importlib.machinery
+import importlib.util
+import os
+import re
+import sys
+
+sys.dont_write_bytecode = True
+_l = importlib.machinery.SourceFileLoader("blockflow", os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-blockflow"))
+bf = importlib.util.module_from_spec(importlib.util.spec_from_loader("blockflow", _l))
+_l.exec_module(bf)
+fc = bf.fc
+
+COVERS = frozenset()     # replaces none of the line rules
+INFO = fc.INFO
+ALL = fc.RULES
+Project = fc.Project
+_r = bf._r
+
+
+class Swift(bf.Block):
+    name = "swift"
+    extensions = (".swift",)
+    declares = r"(?:let|var)"
+    modifiers = r"(?:(?:private|fileprivate|public|internal|static|lazy|weak|final|open|async)\s+)*"
+    arrow = ":"
+    token = re.compile(r"//|/\*|#*\"\"\"|#*\"|`|[{}()]")
+    source = re.compile(r"(?<![\w.])(?:req|request|httpRequest)\.(?:query|parameters|content|headers|body|url|cookies|uri|queryParameters|param|"
+                        r"params|urlURL|parsedURL|postBodyString|file|files)\b|(?<![\w.])context\.(?:parameters\b|request\.uri\b)")
+    not_source = re.compile(r"\.(?:get|require|query|param|decode)\([^()]*\bas:\s*(?:%s)\b[^()]*\)|\[(?:%s)\.self\b[^\]]*\]" % ((bf.NUMBER_TYPES,) * 2))
+    variable = re.compile(r"(?<![\w.@$])(?:\$\d|[a-z_]\w*(?![\w(:]))")
+    defines = re.compile(r"\b(?:func|struct|class)\s+(\w+)")
+    fields = re.compile(r"\b(?:let|var)\s+(\w+)\s*:\s*([\w.<>?\[\]]+)")
+    head = re.compile(r"\s*(?:@\w+(?:\([^()\n]*\))?\s*)*(?:(?:public|private|fileprivate|internal|open|static|class|final|override|mutating|nonmutating|"
+                      r"required|convenience)\s+)*func\s+(\w+)\s*(?:<[^()]*>)?\s*\(")
+    classes = re.compile(r"\s*(?:@\w+(?:\([^()\n]*\))?\s*)*(?:(?:public|private|fileprivate|internal|open|final|indirect)\s+)*"
+                         r"(?:class|struct|enum|extension|actor|protocol)\s+(?!func\b|var\b)(\w+)")
+    keywords = frozenset("""as associatedtype async await break case catch class continue default defer deinit do else enum extension
+false fileprivate for func guard if import in init inout internal is let nil open operator private protocol public repeat rethrows
+return self static struct subscript super switch throw throws true try typealias unowned var weak where while""".split())
+    lambda_head = re.compile(r"\s*(?:\[[^\]\n]*\]\s*)?(?:\([^()\n]*\)|[\w, ]+?)?\s*(?:async\s*|throws\s*)*(?:->\s*[\w.<>\[\]?]+\s*)?\bin\b")
+    default_name = "$0"
+    transforms = r"map|flatMap|compactMap|reduce"
+    continues = re.compile(r"(?:[.+,&|]|\?\?|(?<![=<>!])=|\bin|->)$")
+    leads = re.compile(r"(?:\.\w|\?|:|\+|&&|\|\||else\b|\{)")
+    fetched = re.compile(r"\s*(?:\w*(?:[rR]epo(?:sitory)?|[dD]ao)|db|database)\.\w+\(|\s*[A-Z]\w*\.(?:find|query)\([^()]*\bon:")
+    cleaners = bf.FIXED_STARTS + (
+        (re.compile(r"(?<![\w.])(?:U?Int\d*|Double|Float|Bool|UUID|Date|SHA\d+\.hash)\(|\.(?:count|isEmpty|hashValue|uuidString|intValue)\b(?!\()|"
+                    r"\.(?:contains|hasPrefix|hasSuffix)\(|\b[A-Z]\w+\(rawValue:"), ALL),
+        (re.compile(r"\.lastPathComponent\b(?!\()"), _r("file")),
+        (re.compile(r"\.addingPercentEncoding\("), _r("xss", "redirect", "ssrf")),
+        (re.compile(r"\.(?:htmlEscaped|addingHTMLEntities|escapedHTML|htmlEncoded)\(|\b(?:escapeHTML|htmlEscape)\("), _r("xss")),
+    )
+    guards = bf.constants()
+
+    def tidy(self, code):
+        code = re.sub(r"\btry[?!]?\s+|\bawait\s+", "", code)
+        code = re.sub(r"(?<=[\w)\]])<[A-Z][\w., <>?]*>(?=\()", "", code)
+        code = re.sub(r"(?<=[\w)\]>])\?(?=\s*(?:[.,)\]>\[={(]|$))(?!\?)", "", code)
+        code = re.sub(r"(?<=[\w)\]])!(?=\s*(?:[.,)\]\[:;}+]|$))", "", code)
+        return re.sub(r"(?<![\w.])self\.(?=\w)", "", code)
+
+    def string(self, m, before):
+        text = m.group(0)
+        marks = text[:text.index('"')]
+        triple = text.endswith('"""')
+        return "", ('"""' if triple else '"') + marks, bool(marks), "\\" + marks + "(", not triple
+
+    def prepare(self, reader, text):
+        bf.Block.prepare(self, reader, text)
+        self.binds = bool(re.search(r"\bPostgresQuery\b|\bimport PostgresNIO\b", text)) or not re.search(r"(?i)import \w*(?:sql|postgres|grdb|fmdb)", text)
+        if re.search(r"\b(?:standardized|standardizedFileURL|resolvingSymlinksInPath|standardizingPath|resolvingSymlinks)\b", text):
+            self.guards, self.resolves = self.guards + (bf.rooted(),), True
+        else:
+            self.cleaners = self.cleaners + (bf.paths(r"URL(?=\(\s*fileURLWithPath)"),)
+
+    def arm_starts(self, text):
+        return bool(re.match(r"\s*(?:@unknown\s+)?(?:case|default)\b", text))
+
+    def waits(self, statement):
+        return False
+
+    def split(self, text):
+        """guard is turned into the if it stands for"""
+        out = []
+        for line, indent, code in bf.Block.split(self, text):
+            m = re.match(r"guard\b\s*(.*?)\s*\belse\s*\{$", code, re.S)
+            if m and len(code) < fc.MAX_STATEMENT:
+                inner = m.group(1)
+                parts = [p[0] for p in fc.split_args(inner, fc.mask(inner, "swift"))]
+                turned = [p if re.match(r"(?:let|var|case)\b", p) else p[1:] if p.startswith("!") else "!(%s)" % p for p in parts]
+                lines = code.count("\n")
+                code = "if guard " + ", ".join(turned) + " {"
+                code = code.replace("\n", " ") + "\n" * lines
+            out.append((line, indent, code))
+        return out
+
+    def tests(self, reader, unit, indent, code, masked):
+        m = re.match(r"\s*(?:\}\s*else\s+)?(?:if|while)\s+(guard\b)?\s*", masked)
+        if not m:
+            return
+        end = self.opens(masked)
+        end = end if end >= 0 else len(masked)
+        for text, part in fc.split_args(code[m.end():end], masked[m.end():end]):
+            b = re.match(r"(?:case\s+)?(?:let|var)\s+([^=:]+?)\s*(?::\s*([^=]+?))?\s*(?:=(?!=)\s*|$)|case\s+([^=]+?)\s*=(?!=)\s*", part, re.S)
+            if not b:
+                continue
+            names = self.pattern_names(b.group(1) or b.group(3))
+            rest = b.end() < len(part)
+            value = reader.value(unit, text[b.end():], part[b.end():]) if rest else None
+            for name in names:
+                if rest:
+                    self.bind(unit, name, value, indent - 1 if m.group(1) else indent)
+
+    def pattern_names(self, pattern):
+        return [n for n in re.findall(r"(?<![\w.:$\"])[a-z_]\w*(?![\w(:])", pattern) if n not in self.keywords and n != "_"]
+
+    def arm(self, reader, unit, indent, code, masked, value):
+        for m in re.finditer(r"\b(?:let|var)\s+(\w+)", masked):
+            self.bind(unit, m.group(1), value, indent)
+
+    def gives_result(self, masked):
+        return bool(re.search(r"->\s*[^{]+\{\s*$", masked))
+
+    def body_start(self, masked):
+        return None
+
+    def parameters(self, reader, code, masked):
+        m = self.head.match(masked)
+        if not m or self.opens(masked) < 0:
+            return None
+        end = fc.closing(masked, m.end() - 1)
+        names = []
+        for _, part in fc.split_args(code[m.end():end], masked[m.end():end]):
+            w = re.match(r"(?:\w+\s+)?(\w+)\s*:\s*(.*)$", part, re.S)
+            if w:
+                names.append((w.group(1), fc.FIXED_VALUE if bf.SAFE_TYPE.match(w.group(2)) else fc.UNKNOWN))
+        return m.group(1), names
+
+    def assignment(self, code, masked):
+        got = bf.Block.assignment(self, code, masked)
+        m = re.search(r"\.decode\(\s*([A-Z]\w*)\.self", masked)
+        if m:
+            self.learn(m.group(1))
+        return got
+
+
+LANG = Swift()
+
+
+def _arguments(reader, unit, code, masked, m):
+    """process.arguments = [...] counts when a shell runs them"""
+    on = re.match(r"\s*(\w+)\.arguments", masked)
+    if '"-c"' in code or bf.SHELL.search(code) or on and on.group(1) in unit.state.shells:
+        return [(code[m.end():], masked[m.end():])]
+    return []
+
+
+def _rest(reader, unit, code, masked, m):
+    return [(code[m.end():], masked[m.end():])]
+
+
+def _label(reader, unit, code, masked, m):
+    """the value of one labelled argument"""
+    depth, i = 0, m.end()
+    while i < len(masked):
+        c = masked[i]
+        depth += (c in "([{") - (c in ")]}")
+        if depth < 0 or c == "," and not depth:
+            break
+        i += 1
+    return [(code[m.end():i], masked[m.end():i])]
+
+
+def _query(reader, unit, code, masked, m):
+    """query("... \\(x)") binds x by itself (PostgresNIO); text that was put together before does not"""
+    parts = fc._args(code, masked, m)[:1]
+    return [] if reader.lang.binds or not parts or parts[0][0].lstrip().startswith('"') or re.match(r"\s*on:", parts[0][1]) else parts
+
+
+Swift.sinks = (
+    ("command", re.compile(r"\.arguments\s*=\s*"), _arguments, "user"),
+    ("command", re.compile(r"\.(?:launchPath|executableURL)\s*=\s*"), _rest, "user"),
+    ("command", re.compile(r"(?<![\w.])(?:system|popen)\("), fc.arg(0), "user"),
+    ("command", re.compile(r"\bshellOut\(\s*to:"), _label, "user"),
+    ("sql", re.compile(r"\.(?:raw|simpleQuery|unsafeRaw)\("), fc.arg(0), "user"),
+    ("sql", re.compile(r"\bunsafeSQL:"), _label, "user"),
+    ("sql", re.compile(r"\.query\("), _query, "user"),
+    ("sql", re.compile(r"\bsqlite3_(?:exec|prepare(?:_v\d)?)\("), fc.arg(1), "user"),
+    ("sql", re.compile(r"(?<=[(,\s])sql:(?=\s)"), _label, "user"),
+    ("sql", re.compile(r"\.(?:executeQuery|executeUpdate|executeStatements|prepare)\("), fc.arg(0), "user"),
+    ("sql", re.compile(r"\bNSPredicate\(\s*format:"), _label, "user"),
+    ("file", re.compile(r"\b(?:contentsOfFile|fileURLWithPath|atPath|toPath|toFile|forReadingAtPath|forWritingAtPath|forUpdatingAtPath):"), bf.unless_rooted(_label), "user"),
+    ("file", re.compile(r"\b(?:fileio\.(?:readFile|streamFile|asyncStreamFile|collectFile|writeFile)|asyncStreamFile|streamFile)\("), fc.arg(-1), "user"),
+    ("redirect", re.compile(r"\b(?:req|request|response|Response)\.redirect\("), fc.arg(0), "user"),
+    ("redirect", re.compile(r"\bheaders:\s*(?:HTTPHeaders\()?\["), bf.location, "user"),
+    ("redirect", re.compile(r"\bname:\s*\.location\s*,\s*value:"), _label, "user"),
+    ("ssrf", re.compile(r"(?<![\w.])(?:URL|URI)\(\s*string:"), _label, "user"),
+    ("ssrf", re.compile(r"\b(?:client|httpClient)\.(?:get|post|put|delete|patch|send)\("), fc.arg(0), "user"),
+    ("xss", re.compile(r"\bloadHTMLString\("), fc.arg(0), "user"),
+    ("xss", re.compile(r"\bstring:"), bf.when(re.compile(r"text/html|contentType:\s*\.html|\bHTML\("), _label), "user"),
+    ("code", re.compile(r"\b(?:evaluateJavaScript|evaluateScript|NSExpression)\("), fc.arg(0), "user"),
+    ("unsafe-load", re.compile(r"\bNSKeyedUnarchiver\.unarchive(?:Object|TopLevelObjectWithData)\("), fc.arg(0), "user"),
+)
+
+Flow, scan_text = bf.flow(__name__, LANG)
+
+
+_H = "func h(req: Request) async throws -> Response {\n    guard let a = req.query[String.self, at: \"a\"] else { throw Abort(.badRequest) }\n"
+SAMPLES = (
+    ("sql", _H + "    let q = \"select * from t where n = '\\(a)'\"\n    try await db.raw(SQLQueryString(q)).run()\n}",
+     _H + "    try await db.raw(\"select * from t where n = \\(bind: a)\").run()\n}", "sql"),
+    ("command", _H + "    let p = Process()\n    p.arguments = [\"-c\", \"ping \\(a)\"]\n}", _H + "    let p = Process()\n    p.arguments = [\"-c1\", a]\n}", "command"),
+    ("call", _H + "    return load(a)\n}\nfunc load(_ n: String) -> Data? {\n    FileManager.default.contents(atPath: \"/srv/\" + n)\n}",
+     _H + "    guard ALLOWED.contains(a) else { throw Abort(.notFound) }\n    return load(a)\n}\nfunc load(_ n: String) -> Data? {\n    FileManager.default.contents(atPath: \"/srv/\" + n)\n}", "file"),
+    ("closure", "app.get(\"x\") { req in\n    let u = req.query[\"u\"]\n    return u.map { req.redirect(to: $0) }\n}",
+     "app.get(\"x\") { req in\n    let u = req.query[\"u\"].flatMap { Int($0) }\n    return req.redirect(to: \"/users/\\(u)\")\n}", "redirect"),
+)
+
+
+def self_test():
+    return fc.check(LANG, SAMPLES)
+
+
+if __name__ == "__main__":
+    sys.exit(bf.main(sys.modules[__name__], ".swift"))

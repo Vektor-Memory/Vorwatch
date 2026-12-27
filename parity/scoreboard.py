@@ -187,6 +187,34 @@ def starter_rules(b):
     return "starter rules test themselves and find a planted line"
 
 
+def more_languages(b):
+    # request input crosses two functions in two files; the clean copy differs only by the check or the bound value
+    flows = {
+        "kotlin": ({"A.kt": "@GetMapping(\"/u\")\nfun u(@RequestParam n: String): String {\n    val q = n.trim().let { it.lowercase() }\n    return userRows(q)\n}\n",
+                    "B.kt": "fun userRows(n: String): String {\n    return st.executeQuery(\"select '$n'\").toString()\n}\n"},
+                   "B.kt:2", "B.kt", "\"select '$n'\"", "\"select ?\", n"),
+        "rust": ({"a.rs": "async fn h(Query(p): Query<Find>) -> String {\n    let Some(n) = p.name else { return String::new() };\n    user_rows(&n)\n}\n",
+                  "b.rs": "pub fn user_rows(n: &str) -> String {\n    sqlx::query(&format!(\"select '{n}'\")).to_string()\n}\n"},
+                 "b.rs:2", "b.rs", "&format!(\"select '{n}'\")).to_string()", "\"select $1\").bind(n).to_string()"),
+        "swift": ({"a.swift": "func h(req: Request) throws -> Response {\n    guard let n = req.query[String.self, at: \"n\"] else { throw Abort(.badRequest) }\n    return userRows(n)\n}\n",
+                   "b.swift": "func userRows(_ n: String) -> Response {\n    return db.raw(\"select '\\(raw: n)'\")\n}\n"},
+                  "b.swift:2", "b.swift", "'\\(raw: n)'", "\\(bind: n)"),
+        "scala": ({"A.scala": "class A extends Controller {\n  def h(name: String) = Action { request =>\n    Ok(Hosts.pingHost(name))\n  }\n}\n",
+                   "B.scala": "object Hosts {\n  def pingHost(n: String) =\n    s\"ping $n\".!!\n}\n"},
+                  "B.scala:3", "B.scala", "s\"ping $n\".!!", "Seq(\"ping\", n).!!"),
+    }
+    for lang, (files, where, changed, old, new) in flows.items():
+        for kind in ("bad", "good"):
+            top = "%s-%s" % (lang, kind)
+            for name, text in files.items():
+                b.put("%s/%s" % (top, name), text.replace(old, new) if kind == "good" and name == changed else text)
+            out = no_crash("vorwatch-coderules-more", sh([sys.executable, os.path.join(BIN, "vorwatch-coderules-more")],
+                                                         env=dict(b.env, VORWATCH_PAR_ROOTS=b.path(top)), ok=(0, 1, 2)))[1]
+            hits = [f for f in find_lines(out) if len(f) > 3 and any(c.endswith(where) for c in f)]
+            need(out.startswith("OK") and (len(hits) == 1 if kind == "bad" else not find_lines(out)), "the %s %s sample was judged wrongly" % (kind, lang))
+    return "Kotlin, Rust, Swift and Scala flows found across two files, their checked copies quiet"
+
+
 def history_secrets(b):
     key = fake_key()
     repo = b.path("repo")
@@ -843,7 +871,7 @@ ROWS = [
     ("G9", "Public files and admin addresses", G, "", T("web_real"), public_files),
     ("G10", "Code scan, request to sink", B, "better recall on unseen code", T("taint code jsrecall pyrecall"), None),
     ("G11", "Cross-file flow", G, "nothing; types are read from declarations, constructor calls and return types across the project, not worked out as a compiler does: list and map contents, conflicting or generated types stay unknown, and object types in Rust, Swift and Scala are not resolved", T("xfile typeflow"), None),
-    ("G12", "More languages", B, "deeper Kotlin, Rust, Swift and Scala flow", T("langrules ktflow"), None),
+    ("G12", "More languages", B, "Kotlin, Rust, Swift and Scala are followed through functions and files, without type inference. Rust paths, redirects and pages are in the extra tier: they were noisy on projects not seen before. First-run recall on small sample apps was 23 of 36 by our own count (Rust, Swift and Scala; none measured for Kotlin); the other added languages keep pattern rules", T("langrules ktflow blockflow"), more_languages),
     ("G13", "Custom rules", G, "", T("userrules starter_rules"), starter_rules),
     ("G14", "Docker, compose, nginx, systemd", G, "", ["tests/test_iacrules.py", "parity/test_parity.py"], service_files),
     ("G15", "Kubernetes and Terraform", G, "", T("k8sdepth yaml"), cluster_files),

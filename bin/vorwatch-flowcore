@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""vorwatch-flowcore: the value follower shared by vorwatch-goflow, -phpflow and -rbflow.
+"""vorwatch-flowcore: the value follower shared by vorwatch-goflow, -phpflow and -rbflow, and through vorwatch-blockflow by
+-ktflow, -rsflow, -swiftflow and -scalaflow.
 
 Cuts a file into statements and functions, and follows values from request input (source) through assignments and
 calls to a dangerous call (sink), unless a check or encoder (sanitiser) is in the way. A call to a function or method
@@ -13,6 +14,7 @@ import sys
 
 sys.dont_write_bytecode = True   # no cache folder beside the installed scripts
 
+DOLLAR = ("kotlin", "rust", "swift", "scala")     # their strings are read, or rewritten, with ${...} for what is put into them
 RULES = frozenset(("command", "sql", "code", "unsafe-load", "include", "file", "xss", "redirect", "ssrf", "ldapi", "xpathi"))
 NONE = frozenset()
 MAX_TEXT = 600000
@@ -94,6 +96,11 @@ class Lang:
     outer_maps = False       # an unknown name that is indexed is a fixed table of the program
     continues = None         # regex: the line goes on
     leads = None             # regex: the line belongs to the one before
+    split = None             # a language may cut its text into statements itself: split(text) -> [(line, indent, code)]
+    failed = None            # regex: "return" with this gives back an error, not a value
+    named = None             # regex with group 1: the name of an argument that is given by name
+    suffix_cleaners = False  # x.clean() that is safe for some rules only still carries x for the others
+    now = None               # the function whose value is being read
 
     def parameters(self, head):
         """[(name, Value)] for a function's first line, or None when it does not start a function"""
@@ -133,6 +140,19 @@ class Lang:
     def extra(self, flow, unit, line, code, masked):
         pass
 
+    def ready(self, flow):
+        """after the file is cut into functions"""
+
+    def begin(self, flow, unit):
+        """before a function is run"""
+
+    def enter(self, flow, unit, indent, code, masked):
+        """before a statement is read"""
+
+    def fresh(self, masked):
+        """the statement declares its names anew, whatever an outer block called by the same name"""
+        return False
+
 
 def mask(code, lang, deep=0):
     """same length, string contents blanked except what is interpolated into them; comments blanked"""
@@ -150,7 +170,7 @@ def mask(code, lang, deep=0):
                     j += 2
                     continue
                 if interp and (code.startswith("#{", j) and lang == "ruby" or code.startswith("{$", j) and lang == "php"
-                               or code.startswith("${", j) and lang == "kotlin"):
+                               or code.startswith("${", j) and lang in DOLLAR):
                     depth, k = 0, j + (1 if lang != "php" else 0)
                     while k < n:
                         depth += {"{": 1, "}": -1}.get(code[k], 0)
@@ -163,7 +183,7 @@ def mask(code, lang, deep=0):
                     out[at:at + len(inside)] = mask(inside, lang, deep + 1) if deep < 20 else re.sub(r"[^\n]", " ", inside)
                     j = k
                     continue
-                if interp and lang in ("php", "kotlin") and code[j] == "$":
+                if interp and (lang == "php" or lang in DOLLAR) and code[j] == "$":
                     m = re.compile(r"\$\w+(?:\[[^\]\n]*\]|->\w+)*" if lang == "php" else r"\$[A-Za-z_]\w*").match(code, j)
                     if m:
                         j = m.end()
@@ -446,6 +466,7 @@ class Unit:
         self.closures = []                         # [(line of the body it comes before, closure unit, names it takes)]
         self.owner = None                          # Go: (name, type) of a method's receiver
         self.taken = {}                            # a closure: what those names held where it was written
+        self.declared, self.state, self.at = {}, None, 0     # types written next to names; what a language keeps for one run
 
 
 class Reader:
@@ -458,7 +479,8 @@ class Reader:
         lang.prepare(self, text)
         self.units = [Unit("", [])]
         current, closes, classes = self.units[0], -1, []
-        for line, indent, code in statements(text, lang):
+        around = []               # functions a nested one is written in, for languages that cut their own statements
+        for line, indent, code in lang.split(text) if lang.split else statements(text, lang):
             if len(code) > MAX_STATEMENT:
                 continue
             masked = mask(code, lang.name)
@@ -466,9 +488,16 @@ class Reader:
             if cls:
                 classes = [c for c in classes if c[0] < indent] + [(indent, cls)]
                 current = self.units[0]
+            if lang.split:
+                while current is not self.units[0] and indent <= closes and not masked.startswith("}"):
+                    current, closes = around.pop() if around else (self.units[0], -1)     # a function without brackets
+                if cls:
+                    current, closes, around = self.units[0], -1, []
             head = lang.parameters(self, code, masked)
             if head is not None:
                 outer, current = current, Unit(head[0], head[1])
+                if lang.split:
+                    around.append((outer, closes))
                 use = lang.name == "php" and head[0] == "{closure}" and re.search(r"\)\s*use\s*\(([^()]*)\)", masked)
                 if use:
                     outer.closures.append((len(outer.body), current, re.findall(r"\$\w+", use.group(1))))
@@ -481,7 +510,8 @@ class Reader:
                 self.units.append(current)
             current.body.append((line, indent, code, masked))
             if current is not self.units[0] and head is None and indent <= closes and re.match(r"(?:end|\})\s*;?$", masked):
-                current = self.units[0]
+                current, closes = around.pop() if around else (self.units[0], closes)
+        lang.ready(self)
         self.local = {u.name: u for u in self.units if u.name}
         self.guards = list(lang.guards) + self.predicates()
 
@@ -503,6 +533,7 @@ class Reader:
 
     def value(self, unit, code, masked):
         lang = self.lang
+        lang.now = unit
         if lang.scrub and lang.scrub.search(code):
             return FIXED_VALUE
         code, masked = lang.choose(code, masked)
@@ -516,8 +547,10 @@ class Reader:
                 else:
                     end = m.end()
                 start = m.start()
-                if cats == RULES and masked[start:start + 1] == ".":
+                if masked[start:start + 1] == "." and (cats == RULES or lang.suffix_cleaners):
                     start = receiver_start(masked, start)      # x.to_i: what x was no longer matters
+                    if cats != RULES and start < m.start():
+                        cleaned.append(self.value(unit, code[start:m.start()], masked[start:m.start()]).without(cats))
                 removed.append((start, end, cats))
         removed += lang.rewrites(self, code, masked)
         if removed:
@@ -674,8 +707,14 @@ class Reader:
                 cls, fields = known
         if name in ("perform_later", "perform_async", "perform_now"):
             name = "perform"
+        if cls and lang.split:
+            here = [u for u in self.units if u.name == name and u.cls == cls]
+            if len(here) == 1:
+                return self, here[0], fields
         if cls:
             got = project.lookup(self, name, cls=cls) or project.lookup(self, name, package=cls)
+            if got is None and lang.split and name not in COMMON and len(name) >= 4:
+                got = project.lookup(self, name, only=True)      # an interface or trait: the one place that has it
         else:
             got = project.lookup(self, name, package=recv) if sep == "." and lang.name == "go" else None
             if lang.name == "go" and recv in lang.packages:
@@ -697,8 +736,8 @@ class Reader:
     def arguments(self, unit, code, masked):
         positional, named = [], {}
         for a, am in split_args(code, masked):
-            k = re.match(r"([A-Za-z_]\w*):(?!:)\s*", am.lstrip())
-            if k and self.lang.name in ("ruby", "php"):
+            k = (self.lang.named or re.compile(r"([A-Za-z_]\w*):(?!:)\s*")).match(am.lstrip())
+            if k and (self.lang.named or self.lang.name in ("ruby", "php")):
                 at = len(am) - len(am.lstrip()) + k.end()
                 named[("$" if self.lang.name == "php" else "") + k.group(1)] = self.value(unit, a[at:], am[at:])
             else:
@@ -791,7 +830,7 @@ class Reader:
             params = []
             for i, (name, _) in enumerate(unit.params):
                 params.append((name, named[name] if name in named else positional[i] if i < len(positional) else FIXED_VALUE))
-            saved = unit.env, unit.depth, unit.returns, unit.types, unit.tables, self.found
+            saved = unit.env, unit.depth, unit.returns, unit.types, unit.tables, self.found, unit.state, unit.at, self.lang.now
             self.found = set()
             project.active.add((self.path, id(unit)))
             try:
@@ -803,7 +842,7 @@ class Reader:
                 kept = {k: v for k, v in unit.env.items() if k.startswith(("@", "$this->"))}
             finally:
                 project.active.discard((self.path, id(unit)))
-                unit.env, unit.depth, unit.returns, unit.types, unit.tables, self.found = saved
+                unit.env, unit.depth, unit.returns, unit.types, unit.tables, self.found, unit.state, unit.at, self.lang.now = saved
             project.memo[key] = result, kept, here if project.cuts != cuts else -1
         if keep is not None:
             keep.update(kept)
@@ -824,6 +863,8 @@ class Reader:
                 negated = bool(re.search(r"!\s*(?:(?:%[wi])?\[[^\]\n]*\]\.?|[\w:$>\-]+\.?|\(\s*)?$", before)) \
                     or bool(re.search(r"(?:^|\s)unless\s", before)) or "!~" in m.group(0) or " !in " in m.group(0) \
                     or bool(re.match(r"[^;{&|]*?(?:===?\s*(?:false|0)\b|!==?\s*(?:true|1)\b)", after))
+                if m.groupdict().get("bad"):      # the check names what is refused
+                    negated = not negated
                 if m.groupdict().get("ok"):
                     negated = bool(re.search(r"!\s*%s\b" % m.group("ok"), code))
                 if ".exclude?" in m.group(0):
@@ -842,14 +883,17 @@ class Reader:
             unit.env.setdefault(name, v)
             if name.startswith("@") and name.lstrip("@") not in self.local:
                 unit.env.setdefault(name.lstrip("@"), v)
-        unit.depth, unit.types, unit.tables = {}, {}, set()
+        unit.depth, unit.types, unit.tables = {}, dict(unit.declared), set()
         unit.stored = {}
         unit.returns = FIXED_VALUE
         branched = set()
         empty = set()              # names that began as an empty list or table
         held = []                  # (indent, name, value) for checks that hold inside a block or a line only
         body = unit.body
+        lang.begin(self, unit)
         for at, (line, indent, code, masked) in enumerate(body):
+            unit.at = at
+            lang.enter(self, unit, indent, code, masked)
             while held and indent <= held[-1][0]:
                 release(unit, held.pop())
             self.take(unit, at)
@@ -925,14 +969,16 @@ class Reader:
                         if '"' in code or "'" in code or "`" in code or (old and old.built):
                             joined = joined | Value(built=joined.dyn)
                         unit.env[name] = joined
-                    elif old is not None and (deeper or name in branched):
+                    elif old is not None and (deeper or name in branched) and not lang.fresh(masked):
                         unit.env[name] = old | v      # another branch may have set it
                     else:
                         unit.env[name] = v
                         unit.depth[name] = indent
                     branched.discard(name)
             m = re.match(r"\s*return\b(.*)", masked, re.S)
-            if m:
+            if m and lang.failed and lang.failed.match(m.group(1)):
+                pass
+            elif m:
                 unit.returns = unit.returns | self.value(unit, code[m.start(1):], m.group(1))
             elif lang.name == "ruby" and unit.name and at and self.last_of_branch(body, at):
                 unit.returns = unit.returns | self.value(unit, code, masked)
