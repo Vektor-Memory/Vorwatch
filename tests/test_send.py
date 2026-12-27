@@ -23,7 +23,7 @@ PW = "Tr0ub4dor" + "Horse9x"   # a made-up secret inside a finding
 
 
 class StandIn(http.server.BaseHTTPRequestHandler):
-    seen, issues, private, redirect, keep_label, status = [], [], True, "", True, 200
+    seen, issues, private, redirect, keep_label, status, docs = [], [], True, "", True, 200, set()
 
     def log_message(self, *a):
         pass
@@ -38,7 +38,18 @@ class StandIn(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             return
         data = {}
-        if self.path == "/dojo/api/v2/reimport-scan/":
+        if self.path == "/sp/services/collector/event":
+            data = {"text": "Success", "code": 0}
+        elif self.path == "/es/vorwatch-findings/_bulk":
+            items = []
+            for action in body.decode().split("\n")[:-1:2]:
+                key = json.loads(action)["create"]["_id"]
+                items.append({"create": {"status": 409 if key in me.docs else 201}})
+                me.docs.add(key)
+            data = {"errors": False, "items": items}
+        elif self.path == "/dd/api/v2/events":
+            me.status, data = 202, {"data": {"type": "event"}}
+        elif self.path == "/dojo/api/v2/reimport-scan/":
             data = {"test_id": 7}
         elif self.path == "/repos/me/ops":
             data = {"private": me.private}
@@ -83,7 +94,7 @@ class Send(unittest.TestCase):
         self.addCleanup(t.cleanup)
         self.t = t.name
         s = StandIn
-        s.seen, s.issues, s.private, s.redirect, s.keep_label, s.status = [], [], True, "", True, 200
+        s.seen, s.issues, s.private, s.redirect, s.keep_label, s.status, s.docs = [], [], True, "", True, 200, set()
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("VORWATCH_")}
         self.env.update(VORWATCH_CLOUD_CONF=os.path.join(self.t, "cloud.conf"), VORWATCH_DIR=self.t,
                         VORWATCH_CONFIG=os.path.join(self.t, "none"), VORWATCH_RETRY_WAITS="",
@@ -292,6 +303,73 @@ class Send(unittest.TestCase):
             f.write("FIND\tcode\tHIGH\tapp/a.py:4\tSQL text built from input\twhy\tbind values\nOK\tcomplete\n")
         made = subprocess.run([sys.executable, "-I", os.path.join(BIN, "vorwatch-sarif"), rows], capture_output=True, text=True, timeout=60)
         self.assertIn("app/a.py, line 4", self.run_tool("issues", made.stdout, "--dry-run"))
+
+    KEYS = ("made-up-splunk-value", "made-up-elastic-value", "made-up-dd-value")
+    MIXED = [result("code/a1", "SQL text built from input. Fix: bind values", "app/a.py"),
+             result("secrets/s", "may contain a thing " + PW, "app/b.py"),
+             result("code/x", "extra one", "app/x.py", properties={"tier": "extra"}),
+             result("code/i", "ignored one", "app/i.py", suppressions=[{"kind": "inSource"}])]
+
+    def exports(self):
+        self.env.update(VORWATCH_SPLUNK_HEC_URL=self.base + "/sp", VORWATCH_SPLUNK_HEC_TOKEN=self.KEYS[0],
+                        VORWATCH_ELASTIC_URL=self.base + "/es", VORWATCH_ELASTIC_API_KEY=self.KEYS[1],
+                        VORWATCH_DATADOG_API_KEY=self.KEYS[2], VORWATCH_DATADOG_API_BASE=self.base + "/dd")
+
+    def test_exports_are_off_and_dry_run_is_silent(self):
+        self.exports()
+        for what in ("splunk", "elastic", "datadog"):
+            self.assertIn("is off", self.run_tool(what, sarif(self.MIXED), code=1))
+            self.assertIn("dry run", self.run_tool(what, sarif(self.MIXED), "--dry-run"))
+        self.assertEqual(StandIn.seen, [])
+
+    def test_exports_send_no_secret_and_print_no_key(self):
+        self.exports()
+        self.on("splunk", "elasticsearch", "datadog")
+        out = ""
+        for what, auth, value in (("splunk", "Authorization", "Splunk " + self.KEYS[0]),
+                                  ("elastic", "Authorization", "ApiKey " + self.KEYS[1]), ("datadog", "DD-API-KEY", self.KEYS[2])):
+            out += self.run_tool(what, sarif(self.MIXED))
+            headers = {k.lower(): v for k, v in StandIn.seen[-1][2].items()}
+            self.assertEqual(headers[auth.lower()], value)
+            body = StandIn.seen[-1][3].decode()
+            self.assertIn("SQL text built from input", body)
+            for never in (PW, "extra one", "ignored one"):
+                self.assertNotIn(never, body)
+        self.assertIn("0 document(s) added, 2 already there", self.run_tool("elastic", sarif(self.MIXED)))
+        for key in self.KEYS:
+            self.assertNotIn(key, out + self.ledger())
+        event = json.loads(StandIn.seen[-2][3])["data"]["attributes"]
+        self.assertEqual((event["category"], event["attributes"]["status"]), ("alert", "error"))
+
+    def test_export_redirects_are_not_followed_and_hosts_are_checked(self):
+        self.exports()
+        self.on("splunk", "elasticsearch", "datadog")
+        StandIn.redirect = self.base + "/elsewhere"
+        for what in ("splunk", "elastic", "datadog"):
+            self.assertIn("HTTP 302", self.run_tool(what, sarif(self.ONE), code=1))
+        self.assertEqual([p for _, p, _, _ in StandIn.seen if p == "/elsewhere"], [])
+        StandIn.seen.clear()
+        self.env.update(VORWATCH_DATADOG_API_BASE="https://example.com", VORWATCH_SPLUNK_HEC_URL="http://example.com")
+        self.assertIn("this machine", self.run_tool("datadog", sarif(self.ONE), code=1))
+        self.assertIn("https", self.run_tool("splunk", sarif(self.ONE), code=1))
+        self.env.update(VORWATCH_DATADOG_API_BASE="", VORWATCH_DATADOG_SITE="example.com")
+        self.assertIn("must be one of", self.run_tool("datadog", sarif(self.ONE), code=1))
+        self.assertEqual(StandIn.seen, [])
+
+    def test_sonarqube_file(self):
+        out = os.path.join(self.t, "sonar.json")
+        self.run_tool("sonarqube", sarif(self.MIXED), "--out", out)
+        with open(out, encoding="utf-8") as f:
+            text = f.read()
+        doc = json.loads(text)
+        self.assertNotIn(PW, text)
+        self.assertEqual(sorted(i["primaryLocation"]["filePath"] for i in doc["issues"]), ["app/a.py", "app/b.py"])
+        for r in doc["rules"]:
+            self.assertEqual((r["engineId"], r["impacts"][0]["softwareQuality"]), ("vorwatch", "SECURITY"))
+            self.assertTrue(r["id"] and r["name"] and r["description"])
+        self.assertEqual({i["ruleId"] for i in doc["issues"]}, {r["id"] for r in doc["rules"]})
+        self.assertIn("--out", self.run_tool("sonarqube", sarif(self.ONE), code=1))
+        self.assertEqual(StandIn.seen, [])
 
 
 if __name__ == "__main__":

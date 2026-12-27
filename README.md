@@ -73,6 +73,7 @@ Opt-in commands, run when you ask:
 | `vorwatch userflow` | your own data-flow sources, sinks and sanitisers (Python, JavaScript/TypeScript, Go, Ruby, PHP) | not part of `ci` or `app` |
 | `vorwatch ticket-close` | closes library tickets whose finding is gone | run on live GitHub Issues, and on Jira Cloud with made-up scan data |
 | `vorwatch send defectdojo` or `issues` | findings from a SARIF file to your DefectDojo, or as GitHub issues | off by default; tested against local stand-ins only |
+| `vorwatch send splunk`, `elastic`, `datadog` or `sonarqube` | findings to your Splunk, Elasticsearch or Datadog, or into a SonarQube import file | off by default; tested against local stand-ins only |
 
 ## Languages
 

@@ -52,6 +52,9 @@ Several of these do nothing until you give a key or address.
 | `jira`, `github-issues` | your Jira site; api.github.com | Redacted alert text as tickets, and your token |
 | `defectdojo` | your own DefectDojo server | Redacted findings and file paths as SARIF, and your token, only with `vorwatch send defectdojo` |
 | `finding-issues` | api.github.com | Redacted findings and file paths as issues, and your token, only with `vorwatch send issues` |
+| `splunk` | your own Splunk HTTP Event Collector | Redacted findings and file paths as events, and your token, only with `vorwatch send splunk` |
+| `elasticsearch` | your own Elasticsearch server | Redacted findings and file paths as documents, and your API key, only with `vorwatch send elastic` |
+| `datadog` | your Datadog site | One event with redacted findings and file paths, and your API key, only with `vorwatch send datadog` |
 | `key-check` | the provider that issued each key | A key found in your files, to its own provider only (see below) |
 | `engine-modules` | the module sources named in your Terraform files | Requests for the remote modules, made by your own Trivy |
 | `rpm-advisories` | dl.fedoraproject.org or cdn.amazonlinux.com | Nothing about your packages, an advisory list is downloaded when you scan such an image |
@@ -110,6 +113,16 @@ Set up in `vorwatch.conf`, then `vorwatch cloud on signed-webhook|google-chat|ji
 - Tokens come from the settings only, are never printed, and redirects are not followed. The address must be https, except on this machine.
 - **Issues:** a public repository is refused unless `--allow-public OWNER/NAME` names it. Earlier issues, open or closed, are found by the label `vorwatch-finding` and a hidden mark in the text, so nothing is filed twice; a file that is renamed counts as new. Issues are not closed. Ignored and extra-tier findings are never filed.
 - `github-issues` is a separate switch, for alerts and library tickets.
+
+## Findings to Splunk, Elasticsearch, Datadog or a SonarQube file
+
+**Tested against local stand-in servers only, never a real Splunk, Elasticsearch, Datadog or SonarQube.** Formats follow the vendor documentation read on 2026-12-27.
+
+- Sent: rule, severity, text, file path and line. The text of a finding about a secret is replaced. Masking is by pattern and can miss some. Ignored and extra-tier findings are left out.
+- **Splunk:** every send adds the events again. A server with a self-signed certificate is refused.
+- **Elasticsearch:** a finding already in the same index is not added twice. A data stream or rollover may hold it again.
+- **Datadog:** one summary event a run, HIGH only unless `--min` says less.
+- **SonarQube:** nothing is sent; the file is for your scanner. It uses the `impacts` form, which older SonarQube versions do not read. Paths must be relative to the project folder.
 
 ## Live key check (off by default)
 
