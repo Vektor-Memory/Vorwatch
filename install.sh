@@ -6,6 +6,8 @@
 # Usage:
 #   sudo bash install.sh            interactive wizard (recommended)
 #   sudo bash install.sh --defaults skip prompts, write example conf as-is
+#   add --with-dashboard to either  also download the pinned preview of the
+#                                   web dashboard (checked by SHA-256)
 #
 # What it does:
 #   1. Copies ./bin/vorwatch to /usr/local/bin/vorwatch
@@ -19,12 +21,18 @@ set -uo pipefail
 
 # resolve links first: npm runs this as "vorwatch-install", a link to this file
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
-MODE="${1:-wizard}"
-case "$MODE" in
-  --defaults|wizard) ;;
-  --help|-h) echo "usage: sudo bash install.sh [--defaults]   (--defaults asks nothing and keeps an existing config)"; exit 0 ;;
-  *) echo "install.sh: unknown option '$MODE'. Nothing was installed." >&2; exit 2 ;;
-esac
+MODE=wizard; WITH_UI=""
+for _a in "$@"; do
+  case "$_a" in
+    --defaults|wizard) MODE="$_a" ;;
+    --with-dashboard) WITH_UI=1 ;;
+    --help|-h) echo "usage: sudo bash install.sh [--defaults] [--with-dashboard]"
+      echo "  --defaults        asks nothing and keeps an existing config"
+      echo "  --with-dashboard  also downloads the dashboard preview for Linux x86_64 or aarch64 from GitHub and checks its SHA-256"
+      exit 0 ;;
+    *) echo "install.sh: unknown option '$_a'. Nothing was installed." >&2; exit 2 ;;
+  esac
+done
 # home folder of the person who ran sudo (or of root when run directly); never relies on $USER being set
 if [ -n "${SUDO_USER:-}" ]; then RUN_HOME="$(getent passwd "$SUDO_USER" | cut -d: -f6)"; fi
 RUN_HOME="${RUN_HOME:-${HOME:-/root}}"
@@ -69,6 +77,19 @@ if [ -d "$SCRIPT_DIR/parity/fixtures" ] || [ -d "$SCRIPT_DIR/tests" ]; then
   esac
 fi
 
+# the dashboard: a program put next to this installer, or the pinned preview when asked for. Fetched before anything is
+# installed, so a failed or changed download leaves the server as it was.
+UI_SRC=""; UI_NOTICES=""
+[ ! -f "$SCRIPT_DIR/vorwatch-ui" ] || UI_SRC="$SCRIPT_DIR/vorwatch-ui"
+if [ -n "$WITH_UI" ]; then
+  UI_TMP="$(mktemp -d)" || exit 1
+  trap 'rm -rf "$UI_TMP"' EXIT
+  # the call record goes with that folder: the data folder is not chosen yet, and the address is printed here
+  VORWATCH_CLOUD_LEDGER="$UI_TMP/calls" python3 "$SCRIPT_DIR/bin/vorwatch-engines" dashboard "$UI_TMP" \
+    || { echo "[FAIL] The dashboard could not be fetched and checked, so nothing was installed. Run again, or leave out --with-dashboard." >&2; exit 1; }
+  UI_SRC="$UI_TMP/vorwatch-ui"; UI_NOTICES="$UI_TMP/THIRD-PARTY-NOTICES.txt"
+fi
+
 FILES="vorwatch vorwatch-apicheck vorwatch-hostaudit vorwatch-exclude vorwatch-explain vorwatch-malware vorwatch-newthings vorwatch-agentaudit vorwatch-aiscan vorwatch-appscan vorwatch-artifactscan vorwatch-attackpath vorwatch-ci vorwatch-cicheck vorwatch-cloud vorwatch-cloudapi vorwatch-cloudposture vorwatch-cvehistory vorwatch-callgraph vorwatch-cflow vorwatch-coderules vorwatch-coderules-more vorwatch-confscan vorwatch-csflow vorwatch-context vorwatch-dataclass vorwatch-deprisk vorwatch-dkim vorwatch-engines vorwatch-eolscan vorwatch-export vorwatch-firewall vorwatch-fleetview vorwatch-flowcore vorwatch-gcommon vorwatch-goflow vorwatch-phpflow vorwatch-rbflow vorwatch-iacrules vorwatch-tplrules vorwatch-tplexpr vorwatch-chart vorwatch-iam vorwatch-imagescan vorwatch-inventory vorwatch-javaflow vorwatch-jsflow vorwatch-ktflow vorwatch-blockflow vorwatch-rsflow vorwatch-scalaflow vorwatch-swiftflow vorwatch-k8s vorwatch-langrules vorwatch-libscan vorwatch-markup vorwatch-mcp vorwatch-notify vorwatch-notify-more vorwatch-nxcommon vorwatch-ociscan vorwatch-onboard vorwatch-pcommon vorwatch-policy vorwatch-prcomment vorwatch-projects vorwatch-probe vorwatch-pull vorwatch-sigverify vorwatch-quantum vorwatch-review vorwatch-rules vorwatch-runtime vorwatch-sarif vorwatch-sbom vorwatch-schedule vorwatch-secrets2 vorwatch-taint vorwatch-tracee vorwatch-triage vorwatch-verify vorwatch-web vorwatch-webprobe vorwatch-notify-chat vorwatch-exporter vorwatch-check vorwatch_state.py vorwatch-keycheck vorwatch-bundle vorwatch-attest vorwatch-slim vorwatch-checks vorwatch-doctor vorwatch-patterns vorwatch-cloudrules vorwatch-cloudrules.json vorwatch-behave vorwatch-xfile vorwatch-deepsecrets vorwatch-reach vorwatch-gobin vorwatch-ticketclose vorwatch-send vorwatch-morelocks vorwatch-openvex vorwatch-userflow vorwatch-ignore vorwatch-osvdb vorwatch-fixplan"
 for f in $FILES; do
   src="$SCRIPT_DIR/bin/$f"; dst="/usr/local/bin/$f"
@@ -92,6 +113,8 @@ install -m 644 "$SCRIPT_DIR"/checks-examples/*.json /usr/local/share/vorwatch/ch
 # starter code rules; none is used until you name it: VORWATCH_CUSTOM_RULES
 mkdir -p /usr/local/share/vorwatch/rules
 install -m 644 "$SCRIPT_DIR"/rules/*.json /usr/local/share/vorwatch/rules/
+# a dashboard installed earlier stays on the list, so uninstall still removes it
+UI_LISTED="$(grep -x -e /usr/local/bin/vorwatch-ui -e /usr/local/share/vorwatch/DASHBOARD-NOTICES.txt /usr/local/share/vorwatch/installed-files 2>/dev/null)"
 # read by: vorwatch uninstall
 { for f in $FILES; do echo "/usr/local/bin/$f"; done
   echo /usr/local/bin/vorwatch-jsspecs.json
@@ -103,11 +126,16 @@ install -m 644 "$SCRIPT_DIR"/rules/*.json /usr/local/share/vorwatch/rules/
 } > /usr/local/share/vorwatch/installed-files
 chmod 644 /usr/local/share/vorwatch/installed-files
 
-# the dashboard, only when a built program sits next to this installer (none is shipped yet: see ui/README.md)
-if [ -f "$SCRIPT_DIR/vorwatch-ui" ]; then
-  install -m 755 "$SCRIPT_DIR/vorwatch-ui" /usr/local/bin/vorwatch-ui || { echo "[FAIL] could not install the dashboard" >&2; exit 1; }
+if [ -n "$UI_SRC" ]; then
+  install -m 755 "$UI_SRC" /usr/local/bin/vorwatch-ui || { echo "[FAIL] could not install the dashboard" >&2; exit 1; }
   echo /usr/local/bin/vorwatch-ui >> /usr/local/share/vorwatch/installed-files
+  if [ -n "$UI_NOTICES" ]; then
+    install -m 644 "$UI_NOTICES" /usr/local/share/vorwatch/DASHBOARD-NOTICES.txt
+    echo /usr/local/share/vorwatch/DASHBOARD-NOTICES.txt >> /usr/local/share/vorwatch/installed-files
+  fi
   echo "[OK] Installed /usr/local/bin/vorwatch-ui (start it yourself; it listens on this machine only)"
+elif [ -n "$UI_LISTED" ]; then
+  echo "$UI_LISTED" >> /usr/local/share/vorwatch/installed-files
 fi
 
 mkdir -p /etc/vorwatch

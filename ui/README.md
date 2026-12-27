@@ -22,6 +22,8 @@ always come with a shape and a word. Library, software and host items are not as
 
 ## Run
 
+A preview build for Linux: `sudo bash install.sh --with-dashboard` in the folder above (see `docs/GUI.md`). Or build it:
+
 ```
 cargo build --release -j 4
 ./target/release/vorwatch-ui --demo                      # sample data

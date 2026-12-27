@@ -171,7 +171,7 @@ def quiet(call):
 e = load_engines()
 check("every pinned download is https, sized and has a full SHA-256",
       all(p[4].startswith("https://") and p[2] > 10 ** 6 and re.fullmatch("[0-9a-f]{64}", p[3])
-          for p in (e.pin(n, a) for n in e.INSTALLABLE for a in ("amd64", "arm64"))))
+          for p in (e.pin(n, a) for n in e.INSTALLABLE + ("vorwatch-ui",) for a in ("amd64", "arm64"))))
 with tempfile.TemporaryDirectory() as tmp:
     root = os.path.join(tmp, "engines")
     os.environ.update(VORWATCH_ENGINES_DIR=root, VORWATCH_CLOUD_CONF=os.path.join(tmp, "cloud.conf"),
@@ -218,8 +218,34 @@ with tempfile.TemporaryDirectory() as tmp:
         os.chmod(os.path.join(root, "bin"), 0o777)
         check("not from a folder others can change", e.command("hadolint") is None)
         os.environ["PATH"] = path
+    ui = os.path.join(tmp, "ui")
+    os.mkdir(ui)
+    packed = io.BytesIO()
+    with tarfile.open(fileobj=packed, mode="w:gz") as tar:
+        for name, body in (("vorwatch-ui", program), ("THIRD-PARTY-NOTICES.txt", b"notices"), ("../outside", b"no")):
+            info = tarfile.TarInfo(name)
+            info.size = len(body)
+            tar.addfile(info, io.BytesIO(body))
+    good = blobs["vorwatch-ui.tar.gz"] = packed.getvalue()
+    real, e.pin = e.pin, lambda n, a: ("1", n + ".tar.gz", len(good), hashlib.sha256(good).hexdigest(), "https://example.invalid/%s.tar.gz" % n)
+    blobs["vorwatch-ui.tar.gz"] = good[:-1] + b"x"
+    code, out = quiet(lambda: e.main(["dashboard", ui]))
+    check("dashboard: a changed download leaves nothing", code == 1 and "does not match" in out and os.listdir(ui) == [], out)
+    blobs["vorwatch-ui.tar.gz"] = good
+    code, out = quiet(lambda: e.main(["dashboard", ui]))
+    check("dashboard: the program and its notices only", code == 0 and sorted(os.listdir(ui)) == ["THIRD-PARTY-NOTICES.txt", "vorwatch-ui"]
+          and not os.path.exists(os.path.join(tmp, "outside")), out)
+
+    def no_answer(url, path, size):
+        raise OSError("no route")
+    e.fetch = no_answer
+    code, out = quiet(lambda: e.main(["dashboard", ui]))
+    check("dashboard: no answer has its own exit code", code == 3 and "could not be downloaded" in out, out)
+    e.pin, e.fetch = real, fake_fetch
     del asked[:]
     os.environ["VORWATCH_OFFLINE"] = "true"
+    code, out = quiet(lambda: e.main(["dashboard", ui]))
+    check("dashboard: offline mode blocks it", code == 2 and "offline" in out and not asked, out)
     code, out = quiet(lambda: e.main(["install", "hadolint", "--yes"]))
     check("offline mode blocks it", code == 2 and "offline" in out and not asked, out)
     os.environ.pop("VORWATCH_OFFLINE")

@@ -1,6 +1,6 @@
 # Dashboard (vorwatch-ui)
 
-A small web page for reading Vorwatch results. It changes nothing Vorwatch watches. It can save a finding set aside (`decisions.json`), team work notes (`ui-work.json`) and, for a team admin, which add-on checks are on. `install.sh` does not install it; build it from the `ui` folder.
+A small web page for reading Vorwatch results. It changes nothing Vorwatch watches. It can save a finding set aside (`decisions.json`), team work notes (`ui-work.json`) and, for a team admin, which add-on checks are on. `install.sh` installs it only with `--with-dashboard`; you can also build it from the `ui` folder.
 
 ## Pages
 
@@ -8,7 +8,16 @@ Overview, Findings, CVEs, Projects, Attack paths, Coverage, Checks, History, Rep
 
 `vorwatch-ui --help` lists all options and user commands. Set `VORWATCH_UI_TOKEN` (24 or more letters and digits) to keep the same token across restarts.
 
-## Run
+## Install the preview
+
+```bash
+sudo bash install.sh --with-dashboard      # add --defaults for no questions
+sudo vorwatch-ui --data /var/lib/vorwatch  # your data folder (VORWATCH_DIR)
+```
+
+This downloads one file from the [dashboard-preview-0.17.0](https://github.com/Vektor-Memory/Vorwatch/releases/tag/dashboard-preview-0.17.0) pre-release on GitHub, for Linux x86_64 or aarch64. The installer holds its size and SHA-256, and installs nothing if they differ. The file is not signed. It is a preview: Vorwatch 0.17.0 is not released yet. `vorwatch uninstall` removes it. Licences of the software in it: `/usr/local/share/vorwatch/DASHBOARD-NOTICES.txt`.
+
+## Build and run
 
 ```bash
 cd ui
@@ -21,7 +30,7 @@ Use the folder set in `VORWATCH_DIR`. The setup questions suggest `/var/lib/vorw
 
 It prints an address with a new access token. The default port is 7878 (`--port N`).
 
-The only ready-built binary is for aarch64 (ARM), and `install.sh` and the npm package do not include it. On an x86_64 server, build it with the commands above; this needs Rust 1.85 or newer, `cargo` and a C linker on that machine (on Ubuntu 24.04: `sudo apt install cargo-1.91 rustc-1.91 gcc libc6-dev`, then `RUSTC=rustc-1.91 cargo-1.91 build --release -j 4`; the plain `cargo` package is too old), or build on another x86_64 Linux machine and copy `target/release/vorwatch-ui` across.
+The npm package does not include the dashboard. To build it with the commands above you need Rust 1.85 or newer, `cargo` and a C linker on that machine (on Ubuntu 24.04: `sudo apt install cargo-1.91 rustc-1.91 gcc libc6-dev`, then `RUSTC=rustc-1.91 cargo-1.91 build --release -j 4`; the plain `cargo` package is too old), or build on another Linux machine of the same kind and copy `target/release/vorwatch-ui` across.
 
 ## From another computer: SSH tunnel
 
@@ -61,7 +70,7 @@ New CRITICAL and HIGH findings can be sent to a webhook, Slack or Telegram while
 
 Editor and CI integration from inside the dashboard (both exist outside it), managing users from the web, undoing a set-aside early. Operating system packages are listed on the CVEs page, not on Findings.
 
-The dashboard runs on Linux: a static aarch64 build is installed on one server. The CVE, Projects and Attack paths pages have not been confirmed there.
+The dashboard runs on Linux: a static aarch64 build is installed on one server. The CVE, Projects and Attack paths pages have not been confirmed there. The preview builds are opened with sample data in CI.
 
 ## Sign-in through a reverse proxy
 

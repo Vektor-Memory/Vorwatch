@@ -999,6 +999,51 @@ def vscode(b):
 LISTING = "vektor-memory.vorwatch-findings"
 
 
+BOX = r'''
+B="$1"; S="$2"
+mount -t overlay overlay -o lowerdir=/,upperdir=$B/u,workdir=$B/w $B/m && mount -t proc proc $B/m/proc \
+  && mount --rbind /dev $B/m/dev && mount --rbind /run $B/m/run || exit 97
+exec chroot $B/m env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root bash -c "$S"
+'''
+DASHBOARD = r'''
+cd /; pins=REPO/bin/vorwatch-engines; cp "$pins" /pins
+sed -i 's/"151a2822/"051a2822/; s/"2c00ce61/"0c00ce61/' "$pins"
+bash REPO/install.sh --defaults --with-dashboard; echo "changed-pin rc=$? installed=$(ls /usr/local/bin | grep -c vorwatch)"
+cp /pins "$pins"
+bash REPO/install.sh --defaults --with-dashboard; echo "install rc=$?"
+bash REPO/install.sh --defaults >/dev/null; echo "again rc=$?"
+export VORWATCH_UI_TOKEN=$(od -An -N20 -tx1 /dev/urandom | tr -d ' \n')
+/usr/local/bin/vorwatch-ui --demo --port 7913 >/dev/null & app=$!
+u=http://127.0.0.1:7913; sleep 2
+echo "closed=$(curl -s -o /dev/null -w '%{http_code}' $u/findings)"
+echo "login=$(curl -s -c /jar -o /dev/null -w '%{http_code}' -d "token=$VORWATCH_UI_TOKEN" $u/login)"
+for p in / /findings /cves; do echo "open $p=$(curl -s -b /jar -o /page -w '%{http_code}' $u$p) $(grep -ci '<h1' /page)"; done
+echo "listens=$(ss -ltnH 'sport = :7913' | awk '{print $4}' | tr '\n' ' ')"
+kill $app; vorwatch uninstall >/dev/null; echo "left=$(ls /usr/local/bin /usr/local/share/vorwatch 2>/dev/null | grep -ci -e vorwatch-ui -e notices)"
+'''
+
+
+def dashboard_install(b):
+    """the public pre-release through the real installer, as root in a throwaway copy of this machine's root folder"""
+    base = b.path("box")
+    for d in "uwm":
+        os.makedirs(os.path.join(base, d))
+    try:
+        r = subprocess.run(["sudo", "unshare", "--mount", "--pid", "--fork", "--propagation", "private", "bash", "-c", BOX, "_", base,
+                            DASHBOARD.replace("REPO", ROOT)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
+    finally:
+        subprocess.run(["sudo", "rm", "-rf", base])
+    out = r.stdout.decode(errors="replace")
+    print(out)
+    need(r.returncode != 97, "the throwaway folder could not be mounted")
+    if "could not be downloaded" in out and "HTTP Error 404" not in out:
+        raise Narrow("the installer step is there; GitHub gave no download in this run")
+    for want in ("changed-pin rc=1 installed=0", "does not match the pinned", "install rc=0", "again rc=0", "closed=401", "login=303", "open /=200 1",
+                 "open /findings=200 1", "open /cves=200 1", "listens=127.0.0.1:7913 \n", "left=0"):
+        need(want in out, "installing the public dashboard: expected %r" % want)
+    return "install.sh downloaded the public preview, checked it and installed it; sign-in and pages work on loopback, uninstall removes it, a wrong checksum installs nothing"
+
+
 def web(url, body=None):
     """a public answer; an outage there is tried three times and then lowers the row, but is no fault of ours"""
     req = urllib.request.Request(url, body, {"Content-Type": "application/json", "Accept": "application/json;api-version=7.2-preview.1"} if body else {})
@@ -1066,13 +1111,13 @@ ROWS = [
     ("G16", "CloudFormation, ARM, Bicep, Helm", G, "nothing; compared with the real Helm and Bicep on made-up samples. Registry modules and remote templates are counted, parameter files are not read", T("iacgaps helmrender iacresolve tplfull"), template_files),
     ("G17", "CI and git posture", G, "", T("trivy_pains"), workflow_files),
     ("G18", "Checksum and signature checks", G, "", T("medium"), None),
-    ("G19", "Attack paths", P, "root view and Docker containers not yet proven", T("depth"), None),
+    ("G19", "Attack paths", G, "nothing; run as root on 2026-12-27 on a local WSL2 sandbox with systemd, nginx and Docker, made-up apps only, not an internet server. A container is matched by its mounted or compose folder, root inside a container is not counted as root, and a secret file only its owner can read gives no path", T("depth attackpath_live"), None),
     ("G20", "Personal data exposure", G, "nothing; names, addresses and health words inside running text are not read, only in named columns, keys and dumps; the number types added in 0.17.0 are proven on made-up data only", T("dataclass"), personal_data),
     ("G21", "Passive web checks", G, "nothing; own public sites are opt-in, one GET each. Run for real on 2026-12-27 on two public sites the owner approved: one redirect and one page, with header findings on both; the page content was read and nothing was found in it, so content findings are proven on local servers only", T("web_real webprobe_slow webprobe_own"), None),
     ("G22", "Merge gate, new findings only", G, "", T("policy"), merge_gate),
     ("G23", "SARIF and GitLab reports", G, "", T("devflow"), report_formats),
     ("G24", "Triage and ignore", G, "", T("devflow falsealarm"), ignore_applied),
-    ("G25", "Many servers", B, "live collection from real servers", T("next"), None),
+    ("G25", "Many servers", G, "nothing; collected over real SSH on 2026-12-27 from two local WSL2 sandbox servers, one of them the collecting machine itself, not internet servers. Application, library and software findings are collected; attack paths and posture findings are not. With an SSH key locked to the export command use `fleet pull`: the live `fleet` page says such a server did not answer", T("next fleetpull"), None),
     ("G26", "MCP server, read only", G, "", T("mcp"), None),
     ("1", "Secrets in git history", G, "", T("deepsecrets packedsecrets"), history_secrets),
     ("2", "Secrets in image layers", G, "", T("deepsecrets"), image_secrets),
@@ -1100,7 +1145,7 @@ ROWS = [
     ("23", "Ticket creation", G, "nothing; run live on GitHub Issues, and on Jira Cloud with made-up scan data (Jira Data Center not tried)", T("ticketpath"), ticket_stand_in),
     ("24", "Ticket closing", G, "nothing; run live on GitHub Issues, and on Jira Cloud with made-up scan data (Jira Data Center not tried)", T("ticketclose"), None),
     ("25", "Sign-in through a proxy", G, "", [], sso_proxy),
-    ("26", "Dashboard install", P, "a published binary and an installer step", [], None),
+    ("26", "Dashboard install", G, "nothing; `install.sh --with-dashboard` gets a preview for Linux x86_64 or aarch64, a GitHub pre-release since 2026-12-27, pinned by SHA-256 and not signed. The x86_64 file is downloaded, installed and opened in every scoreboard run; the aarch64 program was run when it was built, not downloaded again since. Not in the npm package", T("engines"), dashboard_install),
     ("27", "Runtime detections (Tracee)", G, "", T("tracee"), tracee),
     ("28", "renv, Podfile, cpanfile", B, "an open advisory source that lists pods by name; public pods are matched by repository and tag (164 of 171 compared in four public apps, 2026-12-27), and known holes stay open: libwebp before 1.3.2 (CVE-2023-4863) is not reported", T("cpan morelocks cocoapods"), more_locks),
     ("29", "Your own data-flow records", G, "", T("userflow userflow_langs"), custom_flows),

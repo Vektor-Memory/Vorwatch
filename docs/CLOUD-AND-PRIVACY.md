@@ -89,6 +89,7 @@ Comments, recognised secrets, email addresses and IP addresses are removed by pa
 
 - Requests to your own servers: `probe`, `posture` for the sites in `VORWATCH_PROBE_OWN_HOSTS` (one GET each), `fleet` over SSH, certificate checks and admin address checks. Offline mode still stops `fleet`, `posture` requests to those sites, and probes of other machines.
 - `vorwatch engines install` downloads release files from GitHub and PyPI (pip then fetches Checkov's dependencies from your package index) only when you run it. Offline mode blocks it; each download is recorded.
+- `install.sh --with-dashboard` downloads one dashboard file from this project's GitHub releases. Only with that option; offline mode blocks it. It prints the address and is not written to the call record.
 - Scanners you installed yourself (`gitleaks`, `trivy`, `hadolint`, `checkov`, `semgrep`, `opengrep`) are started with downloads and usage reports switched off where they have such a switch. They are separate programs, so Vorwatch cannot block their network use. Trivy is kept from Terraform with remote modules unless you turn on `engine-modules` (listed above); each such run is recorded. Turn them all off with `VORWATCH_APP_EXTERNAL=false`.
 - Cloud CLIs may contact their vendor to sign in.
 
