@@ -1,7 +1,10 @@
 """Weak forms of rules are in the extra tier, the traced form of the same rule stays in the default tier, and only the
 default tier fails the gate. Each case is a pair: weak (listed as extra) and its traced twin (default)."""
+import importlib.machinery
+import importlib.util
 import json
 import os
+import struct
 import subprocess
 import sys
 import tempfile
@@ -18,6 +21,7 @@ def report(name, ok, detail=""):
         print("      " + str(detail)[:600])
 
 
+PLAIN = "Hq7" + "vT2mXz9" + "Lr4"
 SCORED = "Vb7" + "qLx92" + "TzRm" + "Pw4Kc" + "Hd81Ns"
 FILES = {
     "go/weak.go": 'package a\nfunc f(db *sql.DB, name string) {\n\tdb.Query("SELECT 1 FROM t WHERE n = \'" + name + "\'")\n}\n',
@@ -34,8 +38,21 @@ FILES = {
                  '@app.route("/d")\ndef d():\n    return "<p>" + request.args["n"] + "</p>"\n',
     "py/helper.py": 'from other import dress\n\n\ndef load(n):\n    return open("/srv/d/" + n).read()\n\n\n'
                     'def page(**kw):\n    return dress("<p>", **kw)\n',
+    "db/upgrade.sql": "SET @sql = 'DELETE FROM [t] WHERE [Id] = ' + @id\nEXEC sp_executesql @sql\n",
+    "testing/run.py": 'password = "%s"\n' % PLAIN,
+    "App.Core.Test/a.py": 'password = "%s"\n' % PLAIN,
+    "src/latest/run.py": 'password = "%s"\n' % PLAIN,
+    "web/.env": "PORT=5000\nNODE_ENV=production\nAPI_URL=http://localhost:1\n",
+    "api/.env": "PORT=5000\nDB_PASSWORD=%s\n" % PLAIN,
     "conf/scored.yml": 'cookie: "%s"\n' % SCORED,
 }
+
+
+def load(name):
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), os.path.join(BIN, name))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
 
 
 def ci(files, *more):
@@ -46,6 +63,12 @@ def ci(files, *more):
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "w", encoding="utf-8", newline="\n") as f:
                 f.write(text)
+        os.makedirs(os.path.join(root, ".git"))
+        with open(os.path.join(root, ".git", "index"), "wb") as f:       # a version 2 index with these names
+            f.write(struct.pack(">4sII", b"DIRC", 2, len(files)))
+            for rel in sorted(files):
+                raw = rel.encode()
+                f.write((b"\0" * 60 + struct.pack(">H", len(raw)) + raw).ljust((62 + len(raw) + 8) // 8 * 8, b"\0"))
         env = {k: v for k, v in os.environ.items() if not k.startswith("VORWATCH_")}
         p = subprocess.run([sys.executable, "-I", os.path.join(BIN, "vorwatch-ci"), root, "--out", out, "--fail-on", "HIGH"] + list(more),
                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300, env=env)
@@ -75,10 +98,22 @@ for name, path, line, word, want in (
         ("Python: a page made in a helper", "py/app.py", 13, "", "extra"),
         ("Python: a page made from a request", "py/app.py", 23, "HTML", "default"),
         ("Python: a file path from a request", "py/app.py", 18, "file", "default"),
+        ("SQL: text joined in a database script", "db/upgrade.sql", 1, "sql", "extra"),
+        ("a password in a testing folder", "testing/run.py", 1, "hard-coded", "extra"),
+        ("a password in a .Test folder", "App.Core.Test/a.py", 1, "hard-coded", "extra"),
+        ("a password in the program", "src/latest/run.py", 1, "hard-coded", "default"),
         ("a value only local scoring calls a secret", "conf/scored.yml", 1, "secret", "extra")):
     got = tiers(path, line, word)
     report("%s: %s tier" % (name, want), got == {want}, (got, [(e["path"], e["line"], e["tier"], e["what"]) for e in found]))
 
+cic = load("vorwatch-cicheck")
+for name, text, want in (("ports and addresses", FILES["web/.env"], False), ("a password", FILES["api/.env"], True),
+                         ("a password in an address", "URL=mysql://a:%s@db/x\n" % PLAIN, True), ("a long mixed value", "A=%sAb1\n" % (PLAIN * 2), True),
+                         ("an empty password", "DB_PASSWORD=\nPORT=1\n", False), ("a file that could not be read", None, True)):
+    report("environment file, %s: %s" % (name, want), cic.may_hold_secret(text) == want)
+for name, want in (("web/.env", "extra"), ("api/.env", "default")):
+    got = {e["tier"] for e in found if "environment file" in e["what"] and e["path"].replace("\\", "/").endswith(name)}
+    report("committed %s: %s tier" % (name, want), got == {want}, (got, [(e["path"], e["what"]) for e in found]))
 report("a traced high finding fails the gate", code == 1, (code, said[-500:]))
 weak = {k: v for k, v in FILES.items() if "weak" in k or "scored" in k}
 code, found, said = ci(weak)

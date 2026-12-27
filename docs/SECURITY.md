@@ -28,7 +28,7 @@ It is not designed to survive an attacker who already has root. Such an attacker
 - `vorwatch app` also has pattern rules for PHP, Go, Ruby, Java, Kotlin, Scala, C#, Swift, Rust, C, C++, shell and Dart. They follow input only inside one function of one file.
 - Pattern rules also cover PowerShell, Windows batch, Perl, Lua, R, Julia, Tcl, Groovy, Visual Basic .NET, VBScript and VBA, classic ASP, Objective-C, Elixir, Erlang, Clojure, SQL dialects, F#, OCaml, Haskell, Nim, Crystal, Apex, Solidity, ColdFusion, Pascal, GDScript and Zig. They look at one line at a time and do not prove that outside input reaches it. Most have a handful of rules, and their false alarms have not been measured on real code for most of these languages. `vorwatch doctor` lists which languages are read by data-flow and which by pattern rules.
 - Exposure ranking can be wrong: unusual start paths, code baked into container images or uncommon tunnels can make live code look unused.
-- SQL built from a function's parameter (Go, PHP, Ruby), and Python file paths or pages reached through another function, are in the extra tier: not listed by default and not counted by the CI gate. A real hole of that shape is missed unless you use `--extra-tier`.
+- SQL built from a function's parameter (Go, PHP, Ruby), and Python file paths or pages reached through another function, are in the extra tier: not listed by default and not counted by the CI gate. A real hole of that shape is missed unless you use `--extra-tier`, and the SQL ones are LOW there.
 - "Served" proof covers files the web server hands out, not application routes.
 - Attack paths are likely chains, not proven ones.
 - Rootkit signs are a short list. Install rkhunter or chkrootkit for signature scans.

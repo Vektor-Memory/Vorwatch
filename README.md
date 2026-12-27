@@ -87,9 +87,9 @@ Most pattern languages have only a handful of rules, and for most of them false 
 
 Results come in two tiers. The default shows the higher-precision ones. `--extra-tier` shows more, with more false alarms.
 
-**Extra-tier findings do not fail the CI gate** and do not change the grade. They are counted in the output and kept in `vorwatch-triage.json`. With `--extra-tier` they are listed and do count.
+**Extra-tier findings do not fail the CI gate** and do not change the grade. They are counted in the output and kept in `vorwatch-triage.json`. With `--extra-tier` they are listed and count at their own severity. SQL findings with no traced request are LOW, so `--fail-on HIGH` passes them even then.
 
-The extra tier holds, among others: SQL text built from a value that was not traced to a request (Go, PHP, Ruby), Python file paths and pages reached through another function, and values that only local scoring reads as a secret. Such a finding can still be a real hole, for example when a controller hands input to a query in another class.
+The extra tier holds, among others: SQL text built from a value that was not traced to a request (Go, PHP, Ruby), Python file paths and pages reached through another function, values that only local scoring reads as a secret, SQL joined inside `.sql` scripts, committed `.env` files in which nothing looks like a secret, and hard-coded secrets in more kinds of test files. Such a finding can still be a real hole, for example when a controller hands input to a query in another class.
 
 ## Alerts
 

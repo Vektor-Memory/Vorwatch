@@ -67,7 +67,7 @@ The kit calls the same rule and follower functions as the app scan, without the 
 
 ## Rules moved to the extra tier (2026-12-27)
 
-Findings were read by hand from 15 public projects the rules were not tuned on. The limit was set first: a form of a rule moves when more than 70% of at least 10 findings read are false. One reader; some forms were seen in one project only.
+Findings were read by hand from public projects the rules were not tuned on (15 for the first seven rows, 30 for the last three). The limit was set first: a form of a rule moves when more than 70% of at least 10 findings read are false. One reader; some forms were seen in one project only.
 
 | Form of the rule | Read | False |
 |---|--:|--:|
@@ -78,8 +78,13 @@ Findings were read by hand from 15 public projects the rules were not tuned on. 
 | Python file path, reported where the helper is called (one project) | 16 | 16 |
 | Python page through another function (one project) | 14 | 14 |
 | A value only local scoring reads as a secret | 15 | 13 |
+| SQL text joined in a `.sql` script (one project) | 11 | 11 |
+| A committed `.env` file | 10 | 9 |
+| "Hard-coded secret" | 12 | 10 |
 
-For the last one the labels disagree: on CredData most of the values that moved are marked as real secrets.
+For the last two only the weak form moved: `.env` files in which nothing looks like a secret, and hard-coded secrets in test places (7 of the 12, all false). A secret in a `.env` file or in program code still fails the gate.
+
+For the values found by local scoring the labels disagree: on CredData most of the values that moved are marked as real secrets.
 
 Effect on the default tier:
 

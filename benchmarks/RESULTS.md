@@ -34,9 +34,9 @@ Categories scoring under 90 on all cases, with `--extra-tier` / default.
 
 ## OWASP BenchmarkPython 0.1
 
-Run 2026-12-27. Windows 11, AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD, 12 logical CPUs. Python 3.13.3. Vorwatch 0.17.0, code digest `213dea1a6b739b1a`.
+Run 2026-12-27. Windows 11, AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD, 12 logical CPUs. Python 3.13.3. Vorwatch 0.17.0, code digest `a837d16f28cef460`.
 
-1230 cases. Vorwatch scan 5 s. Files or problems skipped: 0.
+1230 cases. Vorwatch scan 4 s. Files or problems skipped: 0.
 
 | category (all cases: caught % / false alarms %) | Vorwatch default | Vorwatch with --extra-tier |
 |---|--:|--:|
@@ -57,9 +57,9 @@ Run 2026-12-27. Windows 11, AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD, 1
 
 ## OWASP BenchmarkJava 1.2
 
-Run 2026-12-27. Windows 11, AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD, 12 logical CPUs. Python 3.13.3. Vorwatch 0.17.0, code digest `213dea1a6b739b1a`.
+Run 2026-12-27. Windows 11, AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD, 12 logical CPUs. Python 3.13.3. Vorwatch 0.17.0, code digest `a837d16f28cef460`.
 
-2740 cases. Vorwatch scan 18 s. Files or problems skipped: 0.
+2740 cases. Vorwatch scan 12 s. Files or problems skipped: 0.
 
 | category (all cases: caught % / false alarms %) | Vorwatch default | Vorwatch with --extra-tier |
 |---|--:|--:|
@@ -171,7 +171,7 @@ The code digest covers all of `package/bin`; it differs when any file there chan
 | scanning file | SHA-256 |
 |---|---|
 | vorwatch-cflow | `8750d6e20ffcff4780eeb49c31e82428f3563aa823523ff1b8d867ed7fd3a3f5 / fcbb24d6fb200c9d692746d3b89b2ba8b5f036918e7965f3f8f8800e2acb8dc4` |
-| vorwatch-coderules | `3c8531c4cb436a5090c0fa363828494b0378442c19691a8e4757ed8fa5fd4d3e / b9402186e769ea67d4e1ac96f26e5c7c4f1d684a0c44bb9351465d0b2be98627 / dc5bf74d0ba22f8d1ad043f11cd1f83034f10d4dda74a3156d8316e4fd1dc419` |
+| vorwatch-coderules | `3c8531c4cb436a5090c0fa363828494b0378442c19691a8e4757ed8fa5fd4d3e / dc5bf74d0ba22f8d1ad043f11cd1f83034f10d4dda74a3156d8316e4fd1dc419 / e25ae11f16b195003eea0150f93f417e63491499553fbd816f004525a940b037` |
 | vorwatch-coderules-more | `8135ef1cf69a5a56856c154475c292b0b2e71785cd8c04ca05efc47b0121cf36 / ec8f314b9376a5d7a94632769c523d64ad9e8f95f2b8482b30350365cb97a95a / ecfa76caa79cbe01679aa880cb5dd5207baf3ab691540e93c6cd5fdb861fde7a` |
 | vorwatch-csflow | `01f6dfab64a504d1d9195a8b533609a5637be8401708a31cc78707ad966d5c6e / e949e904f952d26123d1e1ef403840ecb6ccb44c79e2679d1d580a3ba3819048` |
 | vorwatch-flowcore | `436211aa1f545bac29baa9abef628586ab7f63458b31d50fdde4abc6ccb90b06 / 680e82482d051fb4337160741543f3a250e599bee9774da34d2aea1ddbdd838c` |
