@@ -13,6 +13,7 @@ All notable changes to Vörwatch are documented here.
 - Fixed, stalls: crafted Go, Java and PHP files no longer hold up a scan.
 - Fixed: secrets in pull request comments and in commands Tracee records are masked.
 - Fixed: a sign-in log too large to read in full raises an urgent alert, as a sign-in may have been missed.
+- The VS Code extension has a README, a licence file and an icon. It is not in the marketplace.
 - `install.sh` warns when a git copy of Vörwatch is in a folder the checks read.
 - Fixed: a DigitalOcean account without databases no longer gives an error in the posture check.
 - Dashboard: pages reuse the results until a file changes, so they open faster.

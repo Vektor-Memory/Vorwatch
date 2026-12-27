@@ -69,4 +69,4 @@ Off unless `VORWATCH_UI_PROXY_HEADER` and `VORWATCH_UI_PROXY_SECRET` (24 or more
 
 ## VS Code: Scan workspace
 
-Set `vorwatch.ciPath` in your user settings to the full path of `vorwatch-ci`. It runs only in a trusted workspace. Not yet run inside VS Code.
+Set `vorwatch.ciPath` in your user settings to the full path of `vorwatch-ci`. It runs only in a trusted workspace. Run in VS Code 1.151 on Windows; not yet on Linux or macOS.
