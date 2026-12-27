@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """python3 parity/model_check.py [--tries N] [--out FILE]  - do explain, scan and review work with a real model?
 
-Runs the real commands against YOUR model, on four small made-up files in parity/model-samples:
+Runs the real commands against YOUR model, on four small made-up files in parity/model-samples (kept as
+.txt so that no other tool takes the two weak ones for real code; unpacked into a temporary folder for the run):
   explain   vorwatch cloud explain   names the danger and the right fix, for two different findings
   scan      vorwatch ai-scan --send  finds both planted weaknesses, and is quiet on their fixed twins
   review    vorwatch opinion         calls both findings real, and gives a patch that fixes them; no file is changed
@@ -116,6 +117,11 @@ class Run:
         # the person's own Vorwatch settings and switches are not used or changed
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("VORWATCH_") or k.startswith("VORWATCH_AI_")}
         self.env.update(VORWATCH_CONFIG=self.path("none.conf"), VORWATCH_CLOUD_CONF=self.path("cloud.conf"), VORWATCH_AI_URL=url)
+        self.samples = self.path("samples")
+        os.makedirs(self.samples)
+        for name, text in sample_files().items():
+            with open(os.path.join(self.samples, name), "w", encoding="utf-8", newline="\n") as f:
+                f.write(text)
         self.fresh()
 
     def path(self, *names):
@@ -145,7 +151,7 @@ class Run:
 
     def findings(self):
         """the findings that explain and review are asked about: Vorwatch's own, from the samples"""
-        rows = [l for l in self.vw("taint", SAMPLES.replace("\\", "/"), ok=(0, 1)).splitlines() if l.startswith("FIND\t")]
+        rows = [l for l in self.vw("taint", self.samples, ok=(0, 1)).splitlines() if l.startswith("FIND\t")]
         self.file = self.path("findings.txt")
         with open(self.file, "w", encoding="utf-8", newline="\n") as f:
             f.write("\n".join(rows) + "\n")
@@ -173,12 +179,18 @@ def digest(*parts):
     return hashlib.sha256("\0".join(parts).replace("\r\n", "\n").encode()).hexdigest()
 
 
-def sample_digest():
-    out = []
-    for name in sorted(os.listdir(SAMPLES)):
-        with open(os.path.join(SAMPLES, name), encoding="utf-8") as f:
-            out += [name, f.read()]
-    return digest(*out)
+def sample_files(folder=SAMPLES, end=".txt"):
+    """{name without .txt: text}"""
+    out = {}
+    for name in sorted(os.listdir(folder)):
+        if name.endswith(end):
+            with open(os.path.join(folder, name), encoding="utf-8") as f:
+                out[name[:len(name) - len(end)]] = f.read()
+    return out
+
+
+def sample_digest(files=None):
+    return digest(*[part for pair in sorted((files or sample_files()).items()) for part in pair])
 
 
 def questions(run):
@@ -190,8 +202,8 @@ def questions(run):
         parts.append(run.vw("cloud", "explain", run.file, "--number", number[kind], "--dry-run"))
         parts.append(run.vw("opinion", run.file, "--number", number[kind], "--dry-run"))
     for url in ("http://127.0.0.1:9/v1", "https://model.example.invalid/v1"):    # strings are only replaced for another machine
-        for name in sorted(os.listdir(SAMPLES)):
-            parts.append(run.vw("ai-scan", SAMPLES.replace("\\", "/"), "--show", name, env={"VORWATCH_AI_URL": url}))
+        for name in sorted(sample_files()):
+            parts.append(run.vw("ai-scan", run.samples, "--show", name, env={"VORWATCH_AI_URL": url}))
     loader = importlib.machinery.SourceFileLoader("vw_aiscan", os.path.join(ROOT, "bin", "vorwatch-aiscan"))
     ai = importlib.util.module_from_spec(importlib.util.spec_from_loader("vw_aiscan", loader))
     loader.exec_module(ai)
@@ -204,7 +216,7 @@ def step(run, name, number):
     answer = ""
     try:
         if name == "scan":
-            out = run.vw("ai-scan", SAMPLES.replace("\\", "/"), "--send", "--json", ok=(0, 2))
+            out = run.vw("ai-scan", run.samples, "--send", "--json", ok=(0, 2))
             need(out.strip(), "ai-scan did not run")
             report = json.loads(out)
             answer = {"files": report["files"], "notes": report["notes"]}
@@ -264,7 +276,7 @@ def live(tries=2, say=print):
                 row["passed"] = True
                 break
         steps.append(row)
-    unchanged = sample_digest() == before
+    unchanged = sample_digest(sample_files(run.samples, "")) == before
     sent = run.sends()
     with open(os.path.join(ROOT, "package.json"), encoding="utf-8") as f:
         version = json.load(f)["version"]
