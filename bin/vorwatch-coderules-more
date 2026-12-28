@@ -147,18 +147,24 @@ CLEAN = {
 _JVM = {
     "command": r"\bRuntime\.getRuntime\(\)\.exec\(|\bProcessBuilder\(",
     "sql": r"(?:\.(?:executeQuery|executeUpdate|execute|prepareStatement|prepareCall|createQuery|createNativeQuery|queryForObject|queryForList|queryForMap)|\bjdbcTemplate\.(?:query|update))\(",
-    "code": r"\b(?:engine|scriptEngine|shell|GroovyShell\(\))\.(?:eval|evaluate)\(|\b\w+\.parse(?:Expression|Raw)\(|\bSpelExpressionParser\(\)\.parse(?:Expression|Raw)\(",
-    "unsafe-load": r"\bObjectInputStream\(|\bXMLDecoder\(|\.fromXML\(|\byaml\.load\(",
+    "code": r"\b(?:engine|scriptEngine|shell|GroovyShell\(\))\.(?:eval|evaluate)\(|\b\w+\.parse(?:Expression|Raw)\(|\bSpelExpressionParser\(\)\.parse(?:Expression|Raw)\("
+            # template text given to Velocity or FreeMarker: both run code written in a template
+            r"|\b(?:Velocity|\w*[vV]elocity\w*|ve)\.evaluate\(|\bnew\s+(?:freemarker\.template\.)?Template\((?=[^;]*\bStringReader\()"
+            r"|\b\w*[lL]oader\.putTemplate\(",
+    # x.load(): scan_text keeps only yaml and the names a plain new Yaml() was put in
+    "unsafe-load": r"\bObjectInputStream\(|\bXMLDecoder\(|\.fromXML\(|\b(?:\w+|new\s+Yaml\(\s*\))\.load(?:All)?\(",
     "file": r"\b(?:File|FileInputStream|FileOutputStream|FileReader|FileWriter|RandomAccessFile)\(|\b(?:Paths\.get|Path\.of|Source\.fromFile)\(",
     "xss": r"\bgetWriter\(\)\.(?:print|println|write|printf)\(|\bcall\.respondText\((?=[\s\S]*\bText\.Html\b)",
     "redirect": r"\b(?:sendRedirect|respondRedirect|RedirectView)\(",
-    "ssrf": r"\b(?:URL|HttpGet|HttpPost)\(|\bURI\.create\(|\brestTemplate\.\w+\(",
+    "ssrf": r"\b(?:URL|HttpGet|HttpPost)\(|\bURI\.create\(|\brestTemplate\.\w+\(|\.(?:uri|baseUrl)\(|\bRequest\.Builder\(\)\.url\(",
 }
 SINKS = {
     "php": {
         "command": r"(?<![\w>:$])(?:system|exec|shell_exec|passthru|popen|proc_open|pcntl_exec)\s*\(|`",
         "sql": r"(?:->|::)(?:query|exec|prepare|whereRaw|selectRaw|orderByRaw|raw|unprepared)\s*\(|\b(?:mysqli_query|mysql_query|pg_query)\s*\(",
-        "code": r"(?<![\w>:$])(?:eval|assert|create_function)\s*\(",
+        "code": r"(?<![\w>:$])(?:eval|assert|create_function)\s*\("
+                # template text compiled by Twig, Blade or Smarty: each can run code written in it
+                r"|->createTemplate\s*\(|\bBlade::render\s*\(|->fetch\s*\(\s*[\"'](?:string|eval):",
         "unsafe-load": r"(?<![\w>:$])unserialize\s*\(",
         "include": r"(?<![\w>$])(?:include|require)(?:_once)?\b",
         "file": r"(?<![\w>:$])(?:file_get_contents|file_put_contents|fopen|readfile|unlink|move_uploaded_file)\s*\(",
@@ -526,6 +532,9 @@ def operand(rule, lang, stmt, match):
         if rule == "ssrf":          # only an address that is wholly the variable
             return " ".join(re.findall(r"(?:^|\s)\"?(\$\{?\w+\}?)\"?(?=\s|$)", re.sub(r"\s-[a-zA-Z]\s+\S+", " ", part)))
         return part
+    if lang == "php" and rule == "code" and not re.match(r"(?:eval|assert|create_function)\b", found):
+        parts = arguments(tail)       # only the template text: values passed to render() later are data
+        return parts[0] if parts else ""
     if lang == "php" and rule != "sql":
         return tail.split(";")[0].split("?>")[0] if rule in ("xss", "include") else tail
     if lang == "ruby":
@@ -572,6 +581,9 @@ def operand(rule, lang, stmt, match):
             return ""          # separate arguments: no shell
     if lang == "ruby" and rule == "redirect" and re.match(r"\s*\(?\s*[\"']/", tail):
         return ""
+    if rule == "ssrf" and lang in JVM and re.match(r"\.(?:uri|baseUrl)\($", found):
+        parts = arguments(tail)       # .uri("/users/{id}", id): later arguments fill a fixed path
+        return parts[0] if parts else ""
     if rule in ("file", "redirect", "ssrf", "unsafe-load", "code") and lang not in ("ruby", "go"):
         return ",".join(arguments(tail))     # the call's own arguments, not the rest of the line
     return tail
@@ -612,6 +624,7 @@ SPEL_CALL = re.compile(r"(\w+)\.parse(?:Expression|Raw)\($")
 # the names a .NET formatter that reads any type is kept under: var bf = new BinaryFormatter(); BinaryFormatter f = new(...)
 _CS_FORMATTER = r"(?:BinaryFormatter|SoapFormatter|NetDataContractSerializer|LosFormatter|ObjectStateFormatter)"
 CS_FORMATTER_NAME = re.compile(r"\b(\w+)\s*=\s*new\s+(?:[\w.]*\.)?%s\s*\(|\b%s\s+(\w+)\s*=" % (_CS_FORMATTER, _CS_FORMATTER))
+YAML_NAME = re.compile(r"\b(\w+)\s*(?::\s*[\w.]+\s*)?=\s*(?:new\s+)?(?:org\.yaml\.snakeyaml\.)?Yaml\s*\(\s*\)")
 SPEL_NAME = re.compile(r"\b(\w+)\s*(?::\s*[\w.]+\s*)?=\s*(?:new\s+)?(?:org\.springframework\.expression\.spel\.standard\.)?SpelExpressionParser\s*\(")
 
 
@@ -644,6 +657,9 @@ def scan_text(text, lang, skipped=None):
     params, fixed, sinks, any_sink = compiled(lang)
     # the names a SpEL parser is kept under: parser = new SpelExpressionParser(), val p = SpelExpressionParser()
     spel = {"parser"} | set(SPEL_NAME.findall(plain)) if lang in JVM else set()
+    # the names a SnakeYAML parser with no SafeConstructor is kept under: Yaml y = new Yaml(); val y = Yaml()
+    yamls = {"yaml", "new Yaml()"} | set(YAML_NAME.findall(plain)) if lang in JVM else set()
+    yamls = {re.sub(r"\s+", " ", y) for y in yamls}
     formatters = {"formatter", "binaryFormatter", "BinaryFormatter()"}
     if lang == "csharp":
         formatters |= {a or b for a, b in CS_FORMATTER_NAME.findall(strip_comments(text, lang))}
@@ -679,6 +695,9 @@ def scan_text(text, lang, skipped=None):
                     if rule == "code" and lang in JVM and SPEL_CALL.match(m.group(0)) \
                             and SPEL_CALL.match(m.group(0)).group(1) not in spel:
                         continue           # x.parseExpression() of another parser than SpEL's
+                    if rule == "unsafe-load" and lang in JVM and re.match(r"(?:\w+|new\s+Yaml\(\s*\))\.load(?:All)?\($", m.group(0)) \
+                            and re.sub(r"\s+", " ", m.group(0).split(".")[0]) not in yamls:
+                        continue           # x.load() of something that is not a plain SnakeYAML parser
                     if rule == "unsafe-load" and lang == "csharp" and m.group(0).split(".")[0] not in formatters:
                         continue           # x.Deserialize() of a serializer that reads only its own type
                     if dirty(operand(rule, lang, part, m), lang, followed):
