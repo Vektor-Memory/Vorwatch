@@ -457,6 +457,41 @@ def server_checks(b):
     return "root end-to-end run: %s passed, %s failed, %s skipped" % tail[-1]
 
 
+def account_audit(b):
+    """a made-up server with planted accounts, and the same server set up well"""
+    def server(name, passwd, shadow, sudo, sshd):
+        root = b.path(name)
+        for path, text in (("etc/passwd", passwd), ("etc/shadow", shadow), ("etc/sudoers", sudo), ("etc/ssh/sshd_config", sshd),
+                           ("etc/group", "sudo:x:27:amy\n"), ("var/log/auth.log", "")):
+            b.put(name + "/" + path, text)
+        return sh([sys.executable, os.path.join(BIN, "vorwatch-iam")], env=dict(b.env, VORWATCH_SYS_ROOT=root), ok=(0,))[1]
+    base = "root:x:0:0::/root:/bin/bash\namy:x:1000:1000::/home/amy:/bin/bash\n"
+    bad = server("bad", base + "extra:x:0:0::/root:/bin/sh\nopen::1002:1002::/home/open:/bin/sh\n", "root:!:1::\namy:$6$x:1::\nextra:!:1::\n",
+                 "amy ALL=(ALL) NOPASSWD: ALL\n", "PasswordAuthentication yes\n")
+    good = server("good", base, "root:!:1::\namy:!:1::\n", "%sudo ALL=(ALL) ALL\n", "PasswordAuthentication no\nUsePAM yes\nAuthenticationMethods publickey,keyboard-interactive\n")
+    for want in ("extra has root rights", "open has an empty password", "without a password", "without a second step"):
+        need(want in bad, "a planted account problem was missed: " + want)
+    need("FIND\t" not in good and "OK\t" in good, "a well set up server was reported")
+    return "four planted problems found, none on the clean twin"
+
+
+def unusual_logins(b):
+    """the first check learns; a new network and a flood of failures are told once, with the address shortened"""
+    log, now = b.path("server/var/log/auth.log"), int(time.time()) // 3600 * 3600
+    line = lambda hour, text: time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(now - hour * 3600)) + " box sshd[1]: " + text + "\n"
+    login = "Accepted password for amy from %s port 1 ssh2"
+    b.put("server/var/log/auth.log", "".join(line(h, login % "192.0.2.7") for h in range(48, 0, -1)))
+    watch = lambda: sh([sys.executable, os.path.join(BIN, "vorwatch-logins"), "--watch"],
+                       env=dict(b.env, VORWATCH_SYS_ROOT=b.path("server")), ok=(0,))[1].strip()
+    need(watch() == "" and watch() == "", "ordinary sign-ins were reported")
+    with open(log, "a", encoding="utf-8") as f:
+        f.write(line(0, "Failed password for invalid user x from 198.51.100.9 port 1 ssh2") * 500 + line(0, login % "203.0.113.77"))
+    out = watch()
+    need("amy signed in" in out and "203.0.113.x" in out and "sudden rise" in out, "a planted sign-in or rise was missed")
+    need("203.0.113.77" not in out and watch() == "", "a full address was shown, or the same thing was told twice")
+    return "a new network and a rise in failures told once, address shortened"
+
+
 def end_of_life(b):
     out = no_crash("vorwatch-eolscan", sh([sys.executable, os.path.join(BIN, "vorwatch-eolscan")], env=b.env, ok=(0,)))[1]
     errors = re.findall(r"(?m)^ERR\t(.*)$", out)
@@ -1414,6 +1449,8 @@ ROWS = [
     ("36", "Automated penetration agents", M, "not built by choice", [], None),
     ("37", "Automatic fix pull requests", M, "not built by choice (a fix plan is printed)", [], None),
     ("38", "Backup health", B, "a run with a real Tarsnap account and a real borg; both were tried with stand-in programs only. Off by default, reads only. restic is run for real on a local repository; other tools by a folder or marker file, age, size and access only", T("backup"), backup_health),
+    ("39", "Account and SSH key audit", G, "nothing; run on made-up servers. Settings are read from the files, not from the running SSH server; accounts from a directory service are not read", T("accounts"), account_audit),
+    ("40", "Unusual sign-ins and log changes", G, "nothing; run on made-up logs. SSH sign-ins only; an account that already signs in from many networks is no longer named for a known key", T("logins"), unusual_logins),
 ]
 
 

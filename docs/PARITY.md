@@ -70,3 +70,5 @@ green: shipped and tested. basic: works, but narrower. partial: not fully run fo
 | 36 | Automated penetration agents | missing | not built by choice |
 | 37 | Automatic fix pull requests | missing | not built by choice (a fix plan is printed) |
 | 38 | Backup health | basic | a run with a real Tarsnap account and a real borg; both were tried with stand-in programs only. Off by default, reads only. restic is run for real on a local repository; other tools by a folder or marker file, age, size and access only |
+| 39 | Account and SSH key audit | green | nothing; run on made-up servers. Settings are read from the files, not from the running SSH server; accounts from a directory service are not read |
+| 40 | Unusual sign-ins and log changes | green | nothing; run on made-up logs. SSH sign-ins only; an account that already signs in from many networks is no longer named for a known key |

@@ -1,0 +1,414 @@
+#!/usr/bin/env python3
+"""vorwatch-logins: who signed in over SSH and from where, and sudden changes in the sign-in log. Read only.
+
+  vorwatch logins            list accounts and addresses from the log that is there, and what looks unusual in it
+  vorwatch logins --mask     the same with addresses shortened, for a copy you want to share
+
+Alerts (vorwatch check) name a network, never the full address: 203.0.113.x. Nothing is sent and nothing is blocked.
+Reads auth.log or secure and its newest uncompressed rotation, or two days of the journal when there is no text log.
+"""
+import calendar
+import collections
+import importlib.machinery
+import importlib.util
+import ipaddress
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.dont_write_bytecode = True
+_l = importlib.machinery.SourceFileLoader("vwh", os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-hostaudit"))
+vwh = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwh", _l))
+_l.exec_module(vwh)
+
+MAX_BYTES = 128 * 1024 * 1024   # per file, the newest part
+MAX_LINE = 8192                 # the rest of a longer line is skipped
+SECONDS = 45                    # per file
+KEEP_HOURS = 14 * 24
+KEEP_DAYS = 180                 # a network not used for this long is new again
+MAX_USERS, MAX_NETS, MAX_FAILS = 2000, 500, 5000
+NAMED = 10                      # alerts per check for sign-ins; the rest are counted
+ROAMING = 15                    # known networks after which a known key from another one is ordinary
+SPREAD_FAILS, SPREAD_NETS = 20, 5
+SPIKE_LINES, SPIKE_FAILED, SPIKE_TIMES = 200, 100, 10
+MONTHS = {m: i + 1 for i, m in enumerate("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split())}
+
+# anchored at both ends: a user name is chosen by whoever connects, and must not pass for an address or a result
+FROM = r" from ([0-9a-fA-F.:]{2,45})(?:%[\w.-]{1,20})? port \d{1,5} ssh2"
+ACCEPTED = re.compile(r"^Accepted (\S{1,40}) for ([^\t]{1,64}?)" + FROM + r"(?:: \S{1,40} (SHA256:[\w+/=]{20,60})(?: .*)?)?$")
+FAILED = re.compile(r"^Failed (?:password|keyboard-interactive/pam) for (invalid user )?(.{0,200}?)" + FROM + "$")
+REPEATED = re.compile(r"^message repeated (\d{1,4}) times: \[ (.*)\]$")   # rsyslog joins equal lines
+ISO = re.compile(r"^(\d{4})-(\d\d)-(\d\d)T(\d\d):\d\d:\d\d(?:[.,]\d+)?(?:Z|([+-])(\d\d):?(\d\d))?$")
+
+
+def network(text):
+    """(network, short form that does not name the machine) or None"""
+    try:
+        ip = ipaddress.ip_address(text)
+    except ValueError:
+        return None
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    net = ipaddress.ip_network("%s/%d" % (ip, 24 if ip.version == 4 else 48), strict=False)
+    base = str(net.network_address)
+    return str(net), (base.rsplit(".", 1)[0] + ".x") if ip.version == 4 else base.rstrip(":") + "::x"
+
+
+def hour_of(when, now):
+    """the hour (seconds since 1970, rounded down) of a log time; None when it cannot be right"""
+    m = ISO.match(when)
+    try:
+        if m:
+            t = calendar.timegm((int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4)), 0, 0))
+            if m.group(5):
+                t -= (1 if m.group(5) == "+" else -1) * (int(m.group(6)) * 3600 + int(m.group(7)) * 60)
+        else:
+            day, year = (MONTHS[when[:3]], int(when[4:6]), int(when[7:9])), time.localtime(now).tm_year
+            t = time.mktime((year,) + day + (0, 0, 0, 0, -1))
+            if t > now + 86400:   # no year in the log: last December read in January
+                t = time.mktime((year - 1,) + day + (0, 0, 0, 0, -1))
+    except (KeyError, ValueError, OverflowError):
+        return None
+    t = int(t) // 3600 * 3600
+    return t if now - 400 * 86400 < t <= now + 3600 else None
+
+
+def read_lines(f, size, seconds, notes, name):
+    """lines of at most MAX_LINE bytes; stops at the size and at the time limit, and says so"""
+    end, left, whole = time.monotonic() + seconds, size, True
+    count = 0
+    while left > 0:
+        raw = f.readline(min(MAX_LINE, left))
+        if not raw:
+            return
+        left -= len(raw)
+        start, whole = whole, raw.endswith(b"\n")
+        count += 1
+        if count % 2048 == 0 and time.monotonic() > end:
+            notes.append("%s was not read to its end in %d seconds" % (name, seconds))
+            return
+        if start:
+            yield raw
+
+
+def sources(root, notes):
+    """(is a text log, lines) for each log, oldest first; None when there is none to read"""
+    out = []
+    for name in ("auth.log", "secure"):
+        path = vwh.at(root, "var/log/" + name)
+        old = vwh.rotated(path)
+        for p in ([old] if old else []) + [path]:
+            try:
+                fd = os.open(p, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+            except OSError:
+                continue
+            f = os.fdopen(fd, "rb")
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                f.close()
+                continue
+            label = vwh.clean(os.path.basename(p), 60)
+            if st.st_size > MAX_BYTES:
+                notes.append("%s is larger than %d MB, so only its newest part was read" % (label, MAX_BYTES >> 20))
+                f.seek(st.st_size - MAX_BYTES)
+                f.readline(MAX_LINE)
+            out.append((True, f, read_lines(f, MAX_BYTES, SECONDS if p == path else SECONDS // 3, notes, label)))
+    if not out and root in ("", "/") and shutil.which("journalctl"):
+        cmd = ["journalctl", "-q", "--no-pager", "-o", "short-iso", "--since", "-2days", "_UID=0"]
+        for tag in vwh.SSHD + ("sudo", "su"):
+            cmd += ["-t", tag]
+        try:
+            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except OSError:
+            return None
+        out.append((False, p, read_lines(p.stdout, MAX_BYTES, SECONDS, notes, "the journal")))
+    return out or None
+
+
+class Seen:
+    """what one pass over the logs found"""
+
+    def __init__(self):
+        self.hours = {}      # hour: [lines, failed SSH passwords, lines of other programs than sshd]
+        self.logins = []     # hour, log time, account, method, address, key print, failures by others in the day before
+        self.lost = 0
+        self.text = False
+
+
+def collect(root, now, notes):
+    got = sources(root, notes)
+    if got is None:
+        return None
+    seen, cache, fails = Seen(), {}, collections.OrderedDict()
+    for text_log, handle, lines in got:
+        seen.text = seen.text or text_log
+        try:
+            for raw in lines:
+                head = raw[:48].decode("ascii", "replace")
+                if vwh.PRI.match(head):
+                    head = vwh.PRI.sub("", head)
+                if head[:2] == "1 " and head[2:6].isdigit():   # RFC 5424
+                    head = head[2:]
+                when = head[:15] if head[:3] in MONTHS else head.split(" ", 1)[0]
+                zone = when[19:]
+                if zone[:1] in (".", ","):   # parts of a second
+                    zone = zone[1:].lstrip("0123456789")
+                key = when[:9] if head[:3] in MONTHS else when[:13] + zone
+                if key not in cache:
+                    if len(cache) > 20000:   # a log with made-up times
+                        cache.clear()
+                    cache[key] = hour_of(when, now)
+                hour = cache[key]
+                if hour is None:
+                    continue
+                bucket = seen.hours.setdefault(hour, [0, 0, 0])
+                bucket[0] += 1
+                if b"sshd" not in raw[:400]:
+                    bucket[2] += 1
+                    continue
+                if b"Accepted " not in raw and b"Failed " not in raw:
+                    continue
+                parsed = vwh.parse(raw.decode("utf-8", "replace"))
+                if not parsed or parsed[1] not in vwh.SSHD:
+                    continue
+                text, times = parsed[2], 1
+                m = REPEATED.match(text)
+                if m:
+                    times, text = int(m.group(1)), m.group(2)
+                m = FAILED.match(text)
+                if m:
+                    bucket[1] += times
+                    net = not m.group(1) and network(m.group(3))
+                    if net:
+                        mine = fails.setdefault(m.group(2), collections.deque(maxlen=MAX_FAILS))
+                        mine.extend([(hour, net[0])] * min(times, 100))
+                        if len(fails) > MAX_USERS:
+                            fails.popitem(last=False)
+                    continue
+                m = ACCEPTED.match(text)
+                net = m and network(m.group(3))
+                if not net:
+                    continue
+                others = [n for h, n in fails.get(m.group(2), ()) if n != net[0] and hour - 86400 <= h <= hour] \
+                    if m.group(1) in vwh.PASSWORD else []
+                spread = len(others) if len(set(others)) >= SPREAD_NETS else 0
+                if len(seen.logins) >= 200000:
+                    seen.lost += 1
+                    continue
+                seen.logins.append((hour, vwh.clean(parsed[0], 40), vwh.clean(m.group(2), 64), vwh.clean(m.group(1), 40),
+                                    m.group(3), m.group(4) or "", spread))
+        except OSError:
+            notes.append("a sign-in log could not be read to its end")
+        finally:
+            if text_log:
+                handle.close()
+            else:
+                handle.kill()
+                handle.stdout.close()
+                handle.wait()
+    if seen.lost:
+        notes.append("%d sign-ins past the first 200000 were not looked at" % seen.lost)
+    return seen
+
+
+# --- what is unusual --------------------------------------------------------
+def judge_logins(seen, state, first):
+    """one line per account with something new; learns quietly on the first run. Changes state["users"]."""
+    users, news, spreads = state["users"], collections.OrderedDict(), []
+    for hour, when, name, method, address, key, spread in seen.logins:
+        net, short = network(address)
+        known = name in users
+        u = users.setdefault(name, {"nets": {}, "keys": {}})
+        new_net, new_key = net not in u["nets"], bool(key) and key not in u["keys"]
+        if spread >= SPREAD_FAILS and new_net and (u["nets"] or not first):
+            spreads.append("account %s signed in with a password from %s at %s, a network not seen for it before, after %d failed "
+                           "passwords for it from other networks in the day before" % (name, short, when, spread))
+        quiet = first or name == "root"   # root has its own alerts (NEW-ROOT-SIGNIN)
+        if not quiet and (new_net or (new_key and u["keys"])):
+            roaming = known and key and not new_key and len(u["nets"]) >= ROAMING
+            if roaming and not u.get("roams"):
+                u["roams"] = True
+                spreads.append("account %s signs in from many networks (%d known): another one with a key already known is "
+                               "no longer named" % (name, len(u["nets"])))
+            elif not roaming:
+                item = news.setdefault(name, {"new": not known, "at": when, "from": collections.OrderedDict()})
+                item["from"][short + " by " + method + (", a key not seen before" if new_key and u["keys"] and known else "")] = 1
+        u["nets"][net] = max(hour, u["nets"].get(net, 0))
+        if key:
+            u["keys"][key] = max(hour, u["keys"].get(key, 0))
+        for part in ("nets", "keys"):
+            if len(u[part]) > MAX_NETS:
+                del u[part][min(u[part], key=u[part].get)]
+    out = list(spreads)
+    for name, item in news.items():
+        places = list(item["from"])
+        more = " and %d more" % (len(places) - 5) if len(places) > 5 else ""
+        what = "signed in over SSH for the first time seen, from" if item["new"] else "signed in over SSH in a way not seen before, from"
+        out.append("account %s %s %s%s at %s" % (name, what, "; ".join(places[:5]), more, item["at"]))
+    if len(out) > NAMED:
+        out = out[:NAMED] + ["%d more accounts with new sign-ins: run 'vorwatch logins' on the server" % (len(out) - NAMED)]
+    return out
+
+
+def median(values):
+    return sorted(values)[len(values) // 2] if values else 0
+
+
+def judge_volume(hours, now, since, told, text):
+    """a sudden rise in one hour, or a log that went quiet. hours: {hour: [lines, failed, other]}. Changes told."""
+    out, this = [], int(now) // 3600 * 3600
+    if not hours:
+        return out
+    first = min(hours)
+    for hour in range(max(int(since) // 3600 * 3600, this - 23 * 3600), this + 3600, 3600):
+        span = range(max(first, hour - 7 * 86400), hour, 3600)
+        if len(span) < 24:   # not enough to know what is ordinary
+            continue
+        for part, least, word in ((1, SPIKE_FAILED, "failed SSH passwords"), (0, SPIKE_LINES, "lines in the sign-in log")):
+            n = hours.get(hour, [0, 0, 0])[part]
+            if n < least:
+                continue
+            usual = median([hours.get(h, [0, 0, 0])[part] for h in span])
+            # a nightly job makes the same rise at the same time each day
+            daily = max([hours.get(hour - d * 86400 + s, [0, 0, 0])[part] for d in range(1, 8) for s in (-3600, 0, 3600)
+                         if hour - d * 86400 + s < hour - 7200] or [0])
+            if n < SPIKE_TIMES * max(usual, 1) or n < 3 * daily:
+                continue
+            if hour - told.get("spike", 0) >= 86400:
+                told["spike"] = hour
+                out.append("sudden rise: %s%d %s in the hour from %s, usually about %d"
+                           % ("already " if hour == this else "", n, word, vwh.utc(hour), usual))
+            break
+    if text:
+        before = [hours.get(h, [0, 0, 0])[2] for h in range(this - 27 * 3600, this - 3 * 3600, 3600)]
+        silent = not any(hours.get(h, [0])[0] for h in range(this - 3 * 3600, this + 3601, 3600))
+        if silent and min(before) >= 2 and not told.get("quiet"):
+            told["quiet"] = True
+            out.append("the sign-in log went quiet: no line for 3 hours or more, after at least %d every hour the day before. "
+                       "Check that logging still runs and that nobody emptied the log" % min(before))
+        elif not silent:
+            told.pop("quiet", None)
+    return out
+
+
+# --- record kept between checks: networks and key prints, no full address ----
+def load_state(path):
+    """(state, first run, problem)"""
+    empty = {"users": {}, "hours": {}, "told": {}, "last": 0}
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.loads(f.read(32 * 1024 * 1024))
+        users = {str(n): {"nets": {str(k): int(v) for k, v in u["nets"].items()}, "keys": {str(k): int(v) for k, v in u["keys"].items()},
+                          "roams": bool(u.get("roams"))} for n, u in data["users"].items()}
+        hours = {int(h): [int(x) for x in v][:3] for h, v in data["hours"].items() if len(v) == 3}
+        return {"users": users, "hours": hours, "told": dict(data["told"]), "last": int(data["last"])}, False, ""
+    except FileNotFoundError:
+        return empty, True, ""
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return empty, True, "the record of known sign-ins could not be read and was started again"
+
+
+def save_state(path, state):
+    fd, tmp = tempfile.mkstemp(prefix=".logins-", dir=os.path.dirname(path))   # mode 600
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
+def look(root, state, first, now):
+    """(what the logs hold, findings, notes); state is brought up to date in memory"""
+    notes = []
+    seen = collect(root, now, notes)
+    if seen is None:
+        return None, [], notes
+    for h, v in seen.hours.items():   # the larger count: a rotated or cut log shows less of an hour than before
+        state["hours"][h] = [max(a, b) for a, b in zip(v, state["hours"].get(h, v))]
+    state["hours"] = {h: v for h, v in state["hours"].items() if h > now - KEEP_HOURS * 3600}
+    found = judge_logins(seen, state, first) + judge_volume(state["hours"], now, state["last"], state["told"], seen.text)
+    for u in state["users"].values():
+        for part in ("nets", "keys"):
+            u[part] = {k: v for k, v in u[part].items() if v > now - KEEP_DAYS * 86400}
+    users = {n: u for n, u in state["users"].items() if u["nets"]}
+    if len(users) > MAX_USERS:
+        users = dict(sorted(users.items(), key=lambda x: -max(x[1]["nets"].values()))[:MAX_USERS])
+    state["users"], state["last"] = users, int(now)
+    return seen, found, notes
+
+
+def watch(root, path):
+    """for vorwatch check: only what is new, one line each"""
+    now = time.time()
+    state, first, problem = load_state(path)
+    seen, found, notes = look(root, state, first, now)
+    if seen is None:
+        return 3
+    if notes and now - state["told"].get("notes", 0) >= 86400:
+        state["told"]["notes"] = int(now)
+        found += ["not everything was read: " + "; ".join(dict.fromkeys(notes))]
+    for line in ([problem] if problem else []) + found:
+        print(vwh.clean(line, 600))
+    try:
+        save_state(path, state)
+    except OSError:
+        return 4
+    return 0
+
+
+def show(root, path, mask):
+    state, first, problem = load_state(path)
+    seen, found, notes = look(root, state, first, time.time())   # nothing is saved
+    if seen is None:
+        print("ERR\tlogins\tno sign-in log could be read (/var/log/auth.log, /var/log/secure or the journal); run as root")
+        return 2
+    table = collections.OrderedDict()
+    for hour, when, name, method, address, key, spread in seen.logins:
+        row = table.setdefault((name, network(address)[1] if mask else address, method), [0, when, when])
+        row[0], row[2] = row[0] + 1, when
+    print("SSH sign-ins in the log (account, address, method, times, first, last):")
+    for (name, address, method), (n, a, b) in list(table.items())[-500:]:
+        print("  %s\t%s\t%s\t%d\t%s\t%s" % (name, address, method, n, a, b))
+    if not table:
+        print("  none")
+    elif len(table) > 500:
+        print("  and %d older ones" % (len(table) - 500))
+    full = [v for h, v in seen.hours.items()]
+    print("Log lines per hour: usually %d, most %d. Failed SSH passwords per hour: usually %d, most %d."
+          % (median([v[0] for v in full]), max([v[0] for v in full] or [0]), median([v[1] for v in full]), max([v[1] for v in full] or [0])))
+    if first:
+        print("No check has run yet, so no account or network is known: new ones cannot be told apart.")
+    print("Unusual since the last check:" if found else "Nothing unusual since the last check.")
+    for line in found:
+        print("  " + vwh.clean(line, 600))
+    for line in dict.fromkeys(([problem] if problem else []) + notes):
+        print("ERR\tlogins\t" + vwh.clean(line, 300))
+    return 2 if notes or problem else 0
+
+
+def main(argv):
+    root = os.environ.get("VORWATCH_SYS_ROOT") or "/"
+    path = os.path.join(os.environ.get("VORWATCH_DIR") or os.path.expanduser("~/.vorwatch"), "logins.json")
+    if argv == ["--watch"]:
+        return watch(root, path)
+    if set(argv) & {"--help", "-h"}:
+        print(__doc__)
+        return 0
+    if argv not in ([], ["--mask"]):
+        sys.stderr.write("usage: vorwatch logins [--mask]\n")
+        return 2
+    return show(root, path, bool(argv))
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # log text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

@@ -60,7 +60,8 @@ Entries that are gone are left out.
 
 | Command | What it does |
 |---|---|
-| `vorwatch iam` | Users, sudo rules, SSH keys, powerful groups |
+| `vorwatch iam` | Users, sudo rules, SSH keys, powerful groups. Also accounts nobody has used for 90 days, accounts without a password, authorised keys that are weak, old, without a name or without an account, and SSH sign-in without a second step. Reads files only. Settings come from `sshd_config` and its Include files, not from the running server |
+| `vorwatch logins [--mask]` | SSH sign-ins in the log by account and address, and what is unusual: a new account or network, a password sign-in after failures spread over many addresses, a sudden rise in log lines or a log that went quiet. `--mask` shortens the addresses, for a copy you want to share |
 | `vorwatch iam cloud FILE.json...` | Read exported cloud IAM files. Nothing is called |
 | `vorwatch k8s files [FOLDER...]` / `vorwatch k8s live` | Check manifests, Terraform and Dockerfiles (in FOLDER, else the configured folders), or a cluster through your `kubectl` |
 | `vorwatch rules test FILE.json` / `vorwatch rules run FILE.json FOLDER` | [Your own code rules](RULES.md): test them, then run them |

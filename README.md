@@ -32,6 +32,7 @@ Each check writes what it finds to a local log. With email or a chat channel set
 - a connection to, or SSH attempt from, a blocklisted address
 - a changed critical file: `sshd_config`, `/etc/crontab`, `nginx.conf` and root's `authorized_keys` by default (`VORWATCH_CRITICAL_FILES`). Root's own crontab, `/etc/cron.d`, services and other SSH keys are watched too, but those changes are in the report and digest, not sent as urgent
 - a new way in as root (`NEW-ROOT-SIGNIN`): root signing in over SSH, by `su` or on the console from a key, address, account or console not seen before (first sudo use by an account is in the report)
+- an SSH sign-in by any other account from a new network, or a sudden change in the sign-in log (`LOGIN-WATCH`). The first check learns quietly, and these alerts name the network, not the full address
 - request floods and path scanning in nginx logs
 - a rootkit scan finding
 - software on the CISA known-exploited list

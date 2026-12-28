@@ -10,6 +10,7 @@
 
 Password hashes, keys and key comments are never printed. Passphrases on private keys are not judged.
 SSH keys carry no creation date: the age shown is how long the file has been unchanged.
+Last sign-ins come from lastlog, lastlog2, wtmp and the sign-in log. SSH settings are read from the files, sshd is not run.
 """
 import base64
 import glob
@@ -19,8 +20,10 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import platform
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -34,6 +37,7 @@ _l.exec_module(vwg)
 vwp = vwg.vwp
 
 OLD_DAYS = int(os.environ.get("VORWATCH_IAM_OLD_DAYS") or 365)
+STALE_DAYS = int(os.environ.get("VORWATCH_IAM_STALE_DAYS") or 90)
 POWER_GROUPS = {"docker": "HIGH", "lxd": "HIGH", "disk": "HIGH", "shadow": "MEDIUM"}
 ESCAPE = (r"(?:ba|da|z)?sh|su|vim?|nano|less|more|find|awk|perl|python[\d.]*|ruby|node|tar|zip|rsync|env|tee|cp|mv|chmod|chown|"
           r"dd|docker|apt(?:-get)?|pip[\d]?|npm|systemctl|journalctl|git|editor|visudo")
@@ -56,7 +60,7 @@ def users(run):
     for line in lines_of(run, run.sys_root + "/etc/passwd", "users") or []:
         f = line.split(":")
         if len(f) == 7 and f[2].isdigit():
-            out.append({"name": f[0], "uid": int(f[2]), "gid": f[3], "home": f[5], "shell": f[6]})
+            out.append({"name": f[0], "pw": f[1], "uid": int(f[2]), "gid": f[3], "home": f[5], "shell": f[6]})
     if not out:
         run.err("users", "no user list was read, so accounts were not checked")
     return out
@@ -76,7 +80,7 @@ def rsa_bits(blob):
 
 
 def public_keys(text):
-    """(type, blob, has from= or command= limit) per authorised key"""
+    """(type, blob, has from= or command= limit, has a name) per authorised key"""
     for line in text.split("\n"):
         line = line.strip()
         if not line or line.startswith("#"):
@@ -85,62 +89,123 @@ def public_keys(text):
         if not m:
             continue
         try:
-            yield m.group(1), base64.b64decode(m.group(2)), bool(re.search(r"(?:^|,)(?:from|command)=", line[:m.start()]))
+            yield m.group(1), base64.b64decode(m.group(2)), bool(re.search(r"(?:^|,)(?:from|command)=", line[:m.start()])), \
+                bool(line[m.end():].strip())
         except ValueError:
             continue
 
 
+def log_time(line, mtime):
+    """seconds since 1970 of the day a log line was written, or None"""
+    m = re.match(r"(\d{4}-\d\d-\d\d)|([A-Z][a-z]{2} [ \d]\d) \d\d:", line)
+    try:
+        if not m:
+            return None
+        if m.group(1):
+            return time.mktime(time.strptime(m.group(1), "%Y-%m-%d"))
+        when = time.mktime(time.strptime("%d %s" % (time.localtime(mtime).tm_year, m.group(2)), "%Y %b %d"))
+        return when - 365 * 86400 if when > mtime else when
+    except (ValueError, OverflowError):
+        return None
+
+
 def login_records(run):
-    """(fingerprints seen logging in, days the records go back) - days 0 when there are none"""
-    seen, oldest = set(), None
+    """(key fingerprints seen logging in, days the records go back, {account: last sign-in}); days 0 when there are none"""
+    seen, oldest, last = set(), None, {}
+
+    def take(lines, mtime):
+        # line by line, so a busy server's large record is read without holding it in memory
+        first = None
+        for line in lines:
+            if first is None:
+                first = log_time(line, mtime)
+            if "Accepted " not in line:
+                continue
+            m = re.search(r"\]: Accepted (\S+) for (\S+) from \S+ port \d+ ssh2(?:: \S+ (SHA256:[A-Za-z0-9+/]+))?", line[:2000])
+            if not m:
+                continue
+            if m.group(3):
+                seen.add(m.group(3))
+            last[m.group(2)] = max(last.get(m.group(2), 0), log_time(line, mtime) or 0)
+        return first
+
     files = glob.glob(run.sys_root + "/var/log/auth.log*") + glob.glob(run.sys_root + "/var/log/secure*")
-    texts = []
     for path in files:
         try:
-            # line by line, so a busy server's large record is read without holding it in memory
-            kept, dated = [], False
             with (gzip.open if path.endswith(".gz") else open)(path, "rt", encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    if not dated and re.match(r"\d{4}-\d\d-\d\d|[A-Z][a-z]{2} [ \d]\d \d\d:", line):
-                        kept.append(line)
-                        dated = True
-                    elif "Accepted publickey" in line:
-                        kept.append(line)
-            texts.append(("".join(kept), os.path.getmtime(path)))
+                first = take(f, os.path.getmtime(path))
         except (OSError, EOFError):
             run.err("ssh", "some login records could not be read, so unused keys were not judged")
-            return set(), 0
+            return set(), 0, last
+        if first is not None:
+            oldest = first if oldest is None else min(oldest, first)
     if not files and not run.sys_root and shutil.which("journalctl"):
         try:
             r = subprocess.run(["journalctl", "-t", "sshd", "-t", "sshd-session", "-o", "short-iso", "--no-pager"],
                                capture_output=True, text=True, errors="replace", timeout=20)
-            texts.append((r.stdout, time.time()))
+            oldest = take(r.stdout.split("\n"), time.time())
         except (OSError, subprocess.TimeoutExpired):
             pass
-    for text, mtime in texts:
-        seen.update(re.findall(r"Accepted publickey for .* (SHA256:[A-Za-z0-9+/]+)", text))
-        first = re.search(r"(?m)^(\d{4}-\d\d-\d\d)|^([A-Z][a-z]{2} [ \d]\d) \d\d:", text)
-        if not first:
-            continue
-        try:
-            if first.group(1):
-                when = time.mktime(time.strptime(first.group(1), "%Y-%m-%d"))
-            else:
-                year = time.localtime(mtime).tm_year
-                when = time.mktime(time.strptime("%d %s" % (year, first.group(2)), "%Y %b %d"))
-                if when > mtime:
-                    when -= 365 * 86400
-        except ValueError:
-            continue
-        oldest = when if oldest is None else min(oldest, when)
-    return seen, int((time.time() - oldest) / 86400) if oldest else 0
+    return seen, int((time.time() - oldest) / 86400) if oldest else 0, last
 
 
-def ssh_keys(run, accounts):
-    seen, days = login_records(run)
+def wrong_owner(run, owner, uid):
+    """a file of an account belongs to it or to root (under a test root: to whoever owns that folder)"""
+    return owner not in (uid, os.stat(run.sys_root).st_uid if run.sys_root else 0)
+
+
+def key_files(settings, matches):
+    """the AuthorizedKeysFile patterns of the SSH server"""
+    out = []
+    for s in [settings] + [m for _, m in matches]:
+        out += (s.get("authorizedkeysfile") or "").split()
+    return list(dict.fromkeys(p for p in out if p.lower() != "none")) or [".ssh/authorized_keys", ".ssh/authorized_keys2"]
+
+
+def key_paths(run, accounts, patterns):
+    """(account, authorised keys file) for every pattern; one entry for a file that serves every account"""
+    for p in patterns:
+        if p.startswith("/") and not re.search(r"%[uhU]", p):
+            yield {"name": "every account", "uid": 0}, run.sys_root + p
+            continue
+        for u in accounts:
+            q = re.sub("%([uhU%])", lambda m: {"u": u["name"], "h": u["home"], "U": str(u["uid"]), "%": "%"}[m.group(1)], p)
+            yield u, run.sys_root + (q if q.startswith("/") else u["home"].rstrip("/") + "/" + q)
+
+
+def ownerless_keys(run, accounts, patterns):
+    """authorised keys files left behind by an account that is gone"""
+    names = "".join(l for l in lines_of(run, run.sys_root + "/etc/nsswitch.conf", "users") or [] if l.startswith("passwd:"))
+    if re.search(r"\b(?:sss|ldap|winbind|nis|nisplus)\b", names):
+        run.stats.append("accounts also come from a directory service, so keys without an account were not judged")
+        return
+    homes = {os.path.realpath(run.sys_root + u["home"]) for u in accounts if u["home"].strip("/")}
+    left = [f for name in ("authorized_keys", "authorized_keys2")
+            for f in glob.glob(glob.escape(run.sys_root) + "/home/*/.ssh/" + name)
+            if os.path.realpath(os.path.dirname(os.path.dirname(f))) not in homes]
+    known = {u["name"] for u in accounts}
+    for p in patterns:   # one file per account in a shared folder, such as /etc/ssh/keys/%u
+        folder, base = os.path.split(p)
+        if p.startswith("/") and "%" not in folder and base.count("%u") == 1:
+            a, b = base.split("%u")
+            for f in sorted(glob.glob(glob.escape(run.sys_root + folder) + "/*")):
+                name = os.path.basename(f)
+                if os.path.isfile(f) and name.startswith(a) and name.endswith(b) and len(name) > len(a + b) and \
+                        name[len(a):len(name) - len(b)] not in known:
+                    left.append(f)
+    for f in left:
+        text = run.read(f, "ssh")
+        if text and next(public_keys(text), None):
+            run.find("iam", "MEDIUM", f, "authorised keys without an account: no user has this file",
+                     "an account made later with the same name or home folder lets these keys in", "delete the file if nobody needs it")
+
+
+def ssh_keys(run, accounts, records, patterns):
+    """gives {account: the key types that let it in}"""
+    seen, days = records[:2]
     if days < 30:
         run.stats.append("login records go back less than 30 days, so unused keys were not judged")
-    owners = {}
+    owners, key_kinds, todo, told = {}, {}, [], set()
     for u in accounts:
         folder = run.sys_root + u["home"].rstrip("/") + "/.ssh"
         try:
@@ -161,44 +226,69 @@ def ssh_keys(run, accounts):
                 run.find("iam", "MEDIUM", path, "a private SSH key of account %s is stored on this server" % u["name"],
                          "whoever controls the account or a backup can copy it and use it elsewhere",
                          "remove it if the server does not need to log in elsewhere; otherwise limit what it may do")
-            if name not in ("authorized_keys", "authorized_keys2"):
-                continue
-            age = int((time.time() - os.path.getmtime(path)) / 86400)
-            if os.name == "posix" and os.stat(path).st_mode & 0o022:
-                run.find("iam", "HIGH", path, "the authorised keys of %s can be changed by other users" % u["name"],
-                         "they could add their own key", "chmod 600 the file")
-            keys = list(public_keys(text))
-            if keys and age > OLD_DAYS:
-                run.find("iam", "LOW", path, "the authorised keys of %s have not changed for %d days" % (u["name"], age),
-                         "old keys often belong to people or machines that are gone", "check each key still has an owner")
-            for kind, blob, limited in keys:
-                fp = fingerprint(blob)
-                short = fp[:19]
-                owners.setdefault(fp, {})[u["name"]] = path
-                if kind == "ssh-dss" or (kind == "ssh-rsa" and 0 < rsa_bits(blob) < 2048):
-                    run.find("iam", "HIGH", path, "account %s accepts a weak key (%s %s)" % (u["name"], kind, short),
-                             "it can be broken or is no longer considered safe", "replace it with an ed25519 key")
-                if u["uid"] == 0 and not limited:
-                    run.find("iam", "MEDIUM", path, "a key logs in directly as root (%s)" % short,
-                             "there is no record of which person it was", "log in as a named user and use sudo")
-                if days >= 30 and fp not in seen:
-                    run.find("iam", "LOW", path, "key %s of %s was not used to log in during the last %d days of records"
-                             % (short, u["name"], days), "an unused key is an open door nobody watches", "remove it if nobody needs it")
+            if name in ("authorized_keys", "authorized_keys2"):
+                todo.append((u, path, text))
+    done = {(u["name"], os.path.normpath(p)) for u, p, _ in todo}
+    for u, path in key_paths(run, accounts, patterns):   # files the server settings name elsewhere
+        if (u["name"], os.path.normpath(path)) not in done and os.path.isfile(path):
+            done.add((u["name"], os.path.normpath(path)))
+            text = run.read(path, "ssh")
+            if text is not None:
+                todo.append((u, path, text))
+    for u, path, text in todo:
+        st = os.stat(path)
+        age = int((time.time() - st.st_mtime) / 86400)
+        if os.name == "posix" and st.st_mode & 0o022:
+            run.find("iam", "HIGH", path, "the authorised keys of %s can be changed by other users" % u["name"],
+                     "they could add their own key", "chmod 600 the file")
+        if os.name == "posix" and wrong_owner(run, st.st_uid, u["uid"]) and path not in told:
+            told.add(path)
+            run.find("iam", "MEDIUM", path, "the authorised keys of %s belong to another account (uid %d)" % (u["name"], st.st_uid),
+                     "that account can decide who gets in", "chown the file to %s" % ("root" if u["uid"] == 0 else u["name"]))
+        keys = list(public_keys(text))
+        if keys and age > OLD_DAYS:
+            run.find("iam", "LOW", path, "the authorised keys of %s have not changed for %d days" % (u["name"], age),
+                     "old keys often belong to people or machines that are gone", "check each key still has an owner")
+        unnamed = sum(1 for k in keys if not k[3])
+        if unnamed:
+            run.find("iam", "LOW", path, "%d of %d authorised keys of %s carry no name" % (unnamed, len(keys), u["name"]),
+                     "nobody can tell whose key it is, so it is never removed", "add the owner after the key, or remove the key")
+        for kind, blob, limited, _ in keys:
+            fp = fingerprint(blob)
+            short = fp[:19]
+            owners.setdefault(fp, {})[u["name"]] = path
+            key_kinds.setdefault(u["name"], set()).add(kind)
+            if kind == "ssh-dss" or (kind == "ssh-rsa" and 0 < rsa_bits(blob) < 2048):
+                run.find("iam", "HIGH", path, "account %s accepts a weak key (%s %s)" % (u["name"], kind, short),
+                         "it can be broken or is no longer considered safe", "replace it with an ed25519 key")
+            if u["uid"] == 0 and not limited:
+                run.find("iam", "MEDIUM", path, "a key logs in directly as root (%s)" % short,
+                         "there is no record of which person it was", "log in as a named user and use sudo")
+            if days >= 30 and fp not in seen:
+                run.find("iam", "LOW", path, "key %s of %s was not used to log in during the last %d days of records"
+                         % (short, u["name"], days), "an unused key is an open door nobody watches", "remove it if nobody needs it")
+    ownerless_keys(run, accounts, patterns)
     for fp, who in owners.items():
         if len(who) > 1:
             run.find("iam", "MEDIUM", sorted(who.values())[0],
                      "one SSH key %s opens several accounts: %s" % (fp[:19], ", ".join(sorted(who))),
                      "one stolen key gives all of them and hides who logged in", "give each person and account its own key")
+    return key_kinds
 
 
 def accounts_and_groups(run, accounts):
-    shadow = {}
+    """also gives the accounts with a working password, and when each password was set"""
+    shadow, changed = {}, {}
     for line in lines_of(run, run.sys_root + "/etc/shadow", "users") or []:
         f = line.split(":")
         if len(f) > 1:
             shadow[f[0]] = f[1]
+            if len(f) > 2 and f[2].isdigit():
+                changed[f[0]] = int(f[2]) * 86400
+    with_password = set()
     for u in accounts:
-        name, pw = u["name"], shadow.get(u["name"])
+        # "x" (or "*") in passwd means: see shadow. Anything else there is the password itself, and empty means none
+        name, pw = u["name"], shadow.get(u["name"]) if u["pw"] in ("x", "*") else u["pw"]
         where = run.sys_root + "/etc/passwd"
         login = not re.search(r"(?:nologin|false|sync|shutdown|halt)$", u["shell"]) and u["shell"] != ""
         if u["uid"] == 0 and name != "root":
@@ -206,6 +296,8 @@ def accounts_and_groups(run, accounts):
                      "remove it or give it its own UID")
         if pw == "" and login:
             run.find("iam", "HIGH", where, "account %s has an empty password" % name, "anyone can use it", "lock it: passwd -l " + name)
+        if login and pw is not None and not pw.startswith(("!", "*")):
+            with_password.add(name)
         if 0 < u["uid"] < 1000 and login:
             has_pw = bool(pw) and not pw.startswith(("!", "*"))
             run.find("iam", "MEDIUM" if has_pw else "LOW", where,
@@ -223,6 +315,7 @@ def accounts_and_groups(run, accounts):
             run.find("iam", POWER_GROUPS[f[0]], run.sys_root + "/etc/group", "account %s is in the %s group" % (m, f[0]),
                      "that is as good as root on this server" if f[0] in ("docker", "lxd", "disk") else "it can read password hashes",
                      "remove it unless it must manage the server: gpasswd -d %s %s" % (m, f[0]))
+    return with_password, changed
 
 
 def sudo_rules(run):
@@ -273,6 +366,191 @@ def sudo_rules(run):
                              "many tools and wildcards allow more than the rule suggests", "allow a fixed script with fixed arguments instead")
 
 
+# --- accounts nobody uses ---------------------------------------------------
+WIDE = platform.machine().lower() in ("aarch64", "arm64", "riscv64", "loongarch64", "s390x")   # 64-bit times in these files
+
+
+def last_logins(run, accounts, seen):
+    """({account: last sign-in}, whether a file that lists every account's last sign-in was read)"""
+    last, full, now = {n: t for n, t in seen.items() if t}, False, time.time()
+
+    def note(name, when):
+        if 10 ** 9 < when < now + 86400:
+            last[name] = max(last.get(name, 0), when)
+            return True
+        return False
+
+    db = run.sys_root + "/var/lib/lastlog/lastlog2.db"
+    if os.path.isfile(db):
+        try:
+            import sqlite3   # some small Python builds leave it out
+        except ImportError:
+            sqlite3 = None
+            run.err("users", "the record of last sign-ins (lastlog2) needs Python's sqlite3 module")
+    if os.path.isfile(db) and sqlite3:
+        try:
+            c = sqlite3.connect("file:%s?mode=ro&immutable=1" % urllib.parse.quote(db), uri=True)
+            try:
+                for name, when in c.execute("SELECT Name, Time FROM Lastlog2 LIMIT 100000"):
+                    full = note(str(name), int(when or 0)) or full
+            finally:
+                c.close()
+        except (sqlite3.Error, ValueError, TypeError):
+            run.err("users", "the record of last sign-ins (lastlog2) could not be read")
+    size = 296 if WIDE else 292
+    path = run.sys_root + "/var/log/lastlog"
+    try:
+        if os.path.isfile(path):
+            with open(path, "rb") as f:
+                for u in accounts:   # one record per user number
+                    f.seek(u["uid"] * size)
+                    raw = f.read(8 if WIDE else 4)
+                    if len(raw) == (8 if WIDE else 4):
+                        full = note(u["name"], struct.unpack("=q" if WIDE else "=i", raw)[0]) or full
+    except (OSError, OverflowError):
+        run.err("users", "the record of last sign-ins (lastlog) could not be read")
+    size, at = (400, 344) if WIDE else (384, 340)
+    for path in (run.sys_root + "/var/log/wtmp.1", run.sys_root + "/var/log/wtmp"):
+        try:
+            if not os.path.isfile(path):
+                continue
+            with open(path, "rb") as f:
+                records = os.fstat(f.fileno()).st_size // size
+                f.seek(max(0, records - 50000) * size)
+                for _ in range(min(records, 50000)):
+                    raw = f.read(size)
+                    if len(raw) == size and struct.unpack_from("=h", raw)[0] == 7:   # a user signed in
+                        note(raw[44:76].split(b"\0")[0].decode("utf-8", "replace"),
+                             struct.unpack_from("=q" if WIDE else "=i", raw, at)[0])
+        except OSError:
+            run.err("users", "the record of sign-ins (wtmp) could not be read")
+    return last, full
+
+
+def stale_accounts(run, accounts, with_password, changed, key_kinds, seen):
+    last, full = last_logins(run, accounts, seen)
+    if not last:
+        run.stats.append("no record of last sign-ins, so unused accounts were not judged")
+        return
+    groups = [l.split(":") for l in lines_of(run, run.sys_root + "/etc/group", "users") or []]
+    admins = {m for g in groups if len(g) > 3 and g[0] in ("sudo", "wheel", "admin") for m in g[3].split(",")}
+    limit = time.time() - STALE_DAYS * 86400
+    for u in accounts:
+        name = u["name"]
+        # root is often kept for the console; an account that cannot sign in is not an open door
+        if u["uid"] == 0 or re.search(r"(?:nologin|false|sync|shutdown|halt)$", u["shell"]) or not u["shell"] or \
+                (name not in with_password and name not in key_kinds):
+            continue
+        if name in last:
+            if last[name] >= limit:
+                continue
+            what = "account %s has not signed in for more than %d days (last: %s)" % (
+                name, STALE_DAYS, time.strftime("%Y-%m-%d", time.gmtime(last[name])))
+        elif full and 0 < changed.get(name, 0) < limit:   # an account made last week is not a forgotten one
+            what = "account %s can sign in, but no sign-in is recorded" % name
+        else:
+            continue
+        run.find("iam", "MEDIUM" if name in admins else "LOW", run.sys_root + "/etc/passwd", what,
+                 "nobody notices when a forgotten account is taken over", "lock it if nobody needs it: usermod -L -e 1 " + name)
+
+
+# --- SSH without a second step ----------------------------------------------
+def sshd_settings(run):
+    """(settings, [(condition, settings of that Match block)]) from sshd_config and its Include files; the first value counts"""
+    settings, matches, budget = {}, [], [100]
+
+    def read(path, block, depth):
+        budget[0] -= 1
+        if budget[0] < 0 or depth > 8:
+            run.err("ssh", "the SSH server settings include too many files, so not all were read")
+            return
+        for line in lines_of(run, path, "ssh") or []:
+            m = re.match(r"\s*([A-Za-z]+)(?:\s*=\s*|\s+)(.*)$", line)
+            if not m:
+                continue
+            word, value = m.group(1).lower(), re.sub(r"\s+#.*$", "", m.group(2)).replace('"', "").strip()
+            if word == "include":
+                for p in value.split():
+                    p = p if p.startswith("/") else "/etc/ssh/" + p
+                    for f in sorted(glob.glob(glob.escape(run.sys_root) + p)):
+                        read(f, block, depth + 1)
+            elif word == "match":
+                block = {}
+                matches.append((value, block))
+            else:
+                block.setdefault({"challengeresponseauthentication": "kbdinteractiveauthentication"}.get(word, word), value)
+
+    read(run.sys_root + "/etc/ssh/sshd_config", settings, 0)
+    return settings, matches
+
+
+SECOND = r"pam_(?:google_authenticator|duo|oath|u2f|yubico|yubikey|totp|privacyidea|okta\w*)\.so"
+
+
+def pam_step(run, name="sshd", depth=0):
+    """'yes' when PAM insists on a second step for this service, 'some' when accounts without one are let in, else ''"""
+    found = ""
+    for line in (lines_of(run, run.sys_root + "/etc/pam.d/" + name, "ssh") or []) if depth < 5 else []:
+        line = line.split("#")[0].strip()
+        m = re.match(r"@include\s+([\w.-]+)$", line) or re.match(r"-?auth\s+(?:include|substack)\s+([\w.-]+)", line)
+        got = pam_step(run, m.group(1), depth + 1) if m else ""
+        m = re.match(r"-?auth\s+(\[[^\]]*\]|\S+)\s+\S*?" + SECOND + r"(.*)$", line)
+        if m:
+            skips = m.group(1) in ("sufficient", "optional") or re.search(r"\bnullok\b", m.group(2))
+            got = "some" if skips else "yes"
+        if got == "yes" or not found:
+            found = got or found
+    return found
+
+
+def one_step(s, pam, password, hardware):
+    """how one step is enough to get in with these settings: 'password', 'key' or ''"""
+    on = lambda word: s.get(word, "yes").split(" ")[0].lower() != "no"
+    asks = pam == "yes" and s.get("usepam", "no").lower() == "yes"   # then PAM adds the second step to a password
+    ways = {"publickey": on("pubkeyauthentication"), "password": password and on("passwordauthentication"),
+            "keyboard-interactive": password and on("kbdinteractiveauthentication") and s.get("usepam", "no").lower() == "yes"}
+    lists = [l.split(",") for l in s.get("authenticationmethods", "any").lower().split()]
+    if lists == [["any"]]:
+        lists = [[w] for w in ways]
+    worst = ""
+    for steps in lists:
+        kinds = [x.split(":")[0] for x in steps]
+        if not all(ways.get(k, True) for k in kinds):
+            continue
+        typed = any(k in ("password", "keyboard-interactive") for k in kinds)
+        if "publickey" in kinds:
+            if len(kinds) == 1 and not hardware:
+                worst = worst or "key"
+        elif typed and not asks:   # a password asked twice is still one secret
+            worst = "password"
+    return worst
+
+
+def second_step(run, accounts, settings, matches, with_password, key_kinds):
+    where = run.sys_root + "/etc/ssh/sshd_config"
+    if not settings and not matches:
+        run.stats.append("no SSH server settings, so a second step at sign-in was not judged")
+        return
+    pam = pam_step(run)
+    kinds = set().union(*key_kinds.values()) if key_kinds else set()
+    hardware = bool(kinds) and all(k.startswith("sk-") for k in kinds)   # the key is in a device that wants a touch
+    rank = {"": 0, "key": 1, "password": 2}
+
+    def judge(s):
+        root = s.get("permitrootlogin", "prohibit-password").lower() == "yes"
+        return one_step(s, pam, bool(with_password - (set() if root else {"root"})), hardware)
+
+    base = judge(settings)
+    for label, way in [("", base)] + [(" (for %s)" % c, judge(dict(settings, **m))) for c, m in matches]:
+        if not way or (label and rank[way] <= rank[base]):
+            continue
+        note = "; the second step in PAM lets accounts without one through" if pam == "some" and way == "password" else ""
+        run.find("iam", "MEDIUM" if way == "password" else "LOW", where,
+                 "SSH lets people in with a %s alone, without a second step (MFA)%s%s" % (way, note, label),
+                 "one stolen %s is enough" % way,
+                 "ask for two: AuthenticationMethods publickey,keyboard-interactive with a one-time code in PAM, or use hardware (sk) keys")
+
+
 def capabilities(run):
     cmd = os.environ.get("VORWATCH_GETCAP", "").split()
     if not cmd:
@@ -300,9 +578,13 @@ def capabilities(run):
 
 def local(run):
     accounts = users(run)
-    accounts_and_groups(run, accounts)
+    with_password, changed = accounts_and_groups(run, accounts)
     sudo_rules(run)
-    ssh_keys(run, accounts)
+    settings, matches = sshd_settings(run)
+    records = login_records(run)
+    key_kinds = ssh_keys(run, accounts, records, key_files(settings, matches))
+    stale_accounts(run, accounts, with_password, changed, key_kinds, records[2])
+    second_step(run, accounts, settings, matches, with_password, key_kinds)
     capabilities(run)
     run.stats.append("%d account(s)" % len(accounts))
 
