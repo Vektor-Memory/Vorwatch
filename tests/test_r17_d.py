@@ -49,7 +49,14 @@ class Records(unittest.TestCase):
         if diff:
             subprocess.run(["git", "-C", cls.repo, "apply"], input=diff, text=True, check=True, timeout=120)
             git(cls.repo, "commit", "-qam", "work tree")
+        else:
+            # a commit dated like the saved runs, so the record date check does not depend on when HEAD was made
+            git(cls.repo, "commit", "-q", "--allow-empty", "-m", "dated like the records")
         cls.head = git(cls.repo, "rev-parse", "--short", "HEAD").stdout.strip()
+        if git(ROOT, "rev-parse", "--is-shallow-repository").stdout.strip() == "true":
+            # a CI checkout of depth 1 holds none of the commits the saved records name
+            shutil.rmtree(cls.tmp, ignore_errors=True)
+            raise unittest.SkipTest("shallow clone: the saved records' commits are not here (fetch-depth: 0 runs these)")
 
     @classmethod
     def tearDownClass(cls):

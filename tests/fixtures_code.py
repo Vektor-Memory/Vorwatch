@@ -154,6 +154,8 @@ VULN["csharp"] = r'''class A {
   async Task G() { var u = Request.Query["u"]; await client.GetStringAsync(u); } // EXPECT ssrf
   void h(HttpClientHandler x) { x.ServerCertificateCustomValidationCallback = (m, c, ch, e) => true; } // EXPECT tls
   void i(JsonSerializerSettings s) { s.TypeNameHandling = TypeNameHandling.All; } // EXPECT unsafe-config
+  void j(XmlDocument d) { d.XmlResolver = new XmlUrlResolver(); } // EXPECT xxe
+  void k() { var bf = new BinaryFormatter(); bf.Deserialize(Request.Body); } // EXPECT unsafe-load
 }
 '''
 CLEAN["csharp"] = r'''class A {
@@ -164,6 +166,8 @@ CLEAN["csharp"] = r'''class A {
   public IActionResult D([FromRoute] Guid id) { File.ReadAllText("data/" + id); return Ok(); }
   void e() { var f = Path.GetFileName(Request.Query["f"]); File.ReadAllText("data/" + f); }
   void f() { Log("TypeNameHandling = TypeNameHandling.All // no"); }
+  void g(XmlDocument d) { d.XmlResolver = null; var s = new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit }; }
+  void h() { var ser = new XmlSerializer(typeof(Item)); ser.Deserialize(Request.Body); JsonSerializer.Deserialize<Item>(Request.Body); }
 }
 '''
 
