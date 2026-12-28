@@ -139,10 +139,19 @@ def test_not_followed_line_hides_token_shaped_names():
             lines.append("def %s(x):\n    return %s(x)\n" % (a, b))
         lines.append("def %s(x):\n    os.system('ls ' + x)\n" % names[-1])
         lines.append("@app.route('/r')\ndef r():\n    return step1(request.args.get('q'))\n")
+        lines.append("@app.route('/s')\ndef s():\n    os.system('ls ' + request.args.get('q'))  # vorwatch:ignore made up\n")
         with open(os.path.join(proj, folder, "app.py"), "w") as f:
             f.write("\n".join(lines))
         text = run([sys.executable, "-I", os.path.join(BIN, "vorwatch-ci"), proj, "--out", out, "--fail-on", "NONE"],
-                   env={"HOME": t, "VORWATCH_DIR": os.path.join(t, "state")}, cwd=proj)
+                   env={"HOME": t, "VORWATCH_DIR": os.path.join(t, "state"), "VORWATCH_IGNORE_COMMENTS": "true"}, cwd=proj)
+        saved = {}
+        for name in os.listdir(out):
+            with open(os.path.join(out, name), encoding="utf-8", errors="replace") as f:
+                saved[name] = f.read()
+        text += "".join(saved.values())
+    for name in ("vorwatch-triage.json", "vorwatch.sarif"):
+        assert "calls not followed" in saved[name], "the line this test is about is not in " + name
+        assert ("ignored: " if name.endswith("json") else "suppressions") in saved[name], "no ignored finding in " + name
     assert "calls not followed" in text, "the line this test is about was not printed"
     assert not shows(fn[8:], text), "a token-shaped function name shows"
     assert not shows(folder[4:], text), "a token-shaped folder name shows"
