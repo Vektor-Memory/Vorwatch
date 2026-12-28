@@ -132,6 +132,8 @@ pub struct Snapshot {
     pub cve: crate::cve::Data,
     /// newest first, at most 50
     pub calls: Vec<Call>,
+    /// backup-status.json, written by vorwatch-backup; None when backup checks were never run
+    pub backups: Option<Backups>,
     /// (group, ran|off|error, text) from the posture checks
     pub posture: Vec<(String, String, String)>,
     pub findings: Vec<Finding>,
@@ -152,6 +154,53 @@ pub struct Snapshot {
     pub sources: Vec<&'static str>,
     /// how many admin URLs the last scan tested, when the scan says
     pub admin_tested: Option<u32>,
+}
+
+/// the same record for every backup tool
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct Backups {
+    /// time of the last check, seconds since 1970; 0 if there was none
+    pub checked: i64,
+    /// why the checks do not run any more, when they do not
+    pub error: String,
+    pub backups: Vec<Backup>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct Backup {
+    pub name: String,
+    pub tool: String,
+    /// ok, warning, problem; anything else counts as unknown
+    pub state: String,
+    pub last_success: Option<i64>,
+    pub checks: Vec<BackupCheck>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct BackupCheck {
+    /// ok, problem, note or unknown
+    pub state: String,
+    pub text: String,
+    pub severity: String,
+    pub fix: String,
+}
+
+fn backups(text: &str) -> Option<Backups> {
+    let mut b: Backups = serde_json::from_str(text).ok()?;
+    b.error = clean(&b.error);
+    b.backups.truncate(51);
+    for x in &mut b.backups {
+        x.name = clean(&x.name);
+        x.tool = clean(&x.tool);
+        for c in &mut x.checks {
+            c.text = clean(&c.text);
+            c.fix = clean(&c.fix);
+        }
+    }
+    Some(b)
 }
 
 #[derive(Deserialize, Default)]
@@ -407,6 +456,7 @@ pub fn demo() -> Snapshot {
             "software-findings.txt" => Some(include_str!("../demo/software-findings.txt")),
             "software-error-state.txt" => Some(include_str!("../demo/software-error-state.txt")),
             "alerts.log" => Some(include_str!("../demo/alerts.log")),
+            "backup-status.json" => Some(include_str!("../demo/backup-status.json")),
             _ => None,
         }
         .map(str::to_string))
@@ -506,6 +556,12 @@ fn from_reader(read: impl Fn(&str) -> Result<Option<String>, String>) -> Snapsho
     }
     if let Some(t) = get("extra-findings.txt", &mut s.sources) {
         posture(&mut s, &t);
+    }
+    if let Some(t) = get("backup-status.json", &mut s.sources) {
+        s.backups = backups(&t);
+        if s.backups.is_none() {
+            s.not_checked.push("backup-status.json is damaged, so backup results are not shown".into());
+        }
     }
     if let Some(t) = get("outbound.jsonl", &mut s.sources) {
         s.calls = t.lines().rev().filter_map(|l| serde_json::from_str::<Call>(l).ok()).take(50)
@@ -786,6 +842,18 @@ mod tests {
         });
         assert_eq!((s.findings.len(), s.findings[0].check.as_str(), s.calls.len(), s.posture.len()), (1, "config", 1, 3));
         assert!(s.not_checked.iter().any(|m| m == "repo: could not read"));
+    }
+
+    #[test]
+    fn backup_results_are_read_and_masked() {
+        let load = |t: &'static str| from_reader(move |n| Ok((n == "backup-status.json").then(|| t.to_string())));
+        let s = load(r#"{"schema":1,"checked":5,"told":[],"backups":[{"name":"a","tool":"restic","state":"ok","last_success":null,"extra":1,
+            "checks":[{"id":"x","state":"note","text":"token=hunter2pass","severity":"","fix":""}]}]}"#);
+        let b = s.backups.unwrap();
+        assert_eq!((b.checked, b.backups.len(), b.backups[0].last_success), (5, 1, None));
+        assert!(!b.backups[0].checks[0].text.contains("hunter2"));
+        let s = load("{broken");
+        assert!(s.backups.is_none() && s.not_checked[0].starts_with("backup-status.json is damaged"));
     }
 
     #[test]

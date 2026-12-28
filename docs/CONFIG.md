@@ -46,6 +46,9 @@ File: `/etc/vorwatch/vorwatch.conf` (another path: `VORWATCH_CONFIG`). It is run
 
 | Setting | What it turns on |
 |---|---|
+| `VORWATCH_BACKUP_CHECKS=true` | Age, access and coverage of the backups listed in `/etc/vorwatch/backups.json` ([COMMANDS.md](COMMANDS.md)) |
+| `VORWATCH_BACKUP_HOURS`, `VORWATCH_BACKUP_TIMEOUT` | How often `check` looks (default 6 hours); seconds for one answer of your backup tool (120) |
+| `VORWATCH_BACKUP_CONFIG` | Another place for that file |
 | `VORWATCH_PROBE_ACTIVE=true` | GET-only open redirect, CORS, echo and debug-page checks on your `VORWATCH_PROBE_URLS` sites (loopback only) |
 | `VORWATCH_TOKEN_ENV_FILE`, `VORWATCH_TOKEN_NAMES`, `VORWATCH_TOKEN_MAX_AGE_DAYS` | Watch the age and validity of named tokens in a file (names default `CF_API_TOKEN`, 90 days) |
 | `VORWATCH_VERIFY_LIST` | JSON list for `verify watch`, checked with the daily posture run |

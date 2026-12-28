@@ -11,6 +11,7 @@ Meant for a throwaway CI runner: it starts containers and uses sudo. Test keys a
 Exit: 1 when a test file or a live check fails, else 0.
 """
 import base64
+import bz2
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -1062,6 +1063,80 @@ def model_steps(b):
         record["time"][:10], record["model"], record["host"])
 
 
+RESTIC = "0.20.0"
+RESTIC_SHA256 = {"x86_64": ("amd64", "0ccd9fa7885074a24603b051e01bf9bd8b5e45d6a1791e9d9887e9e9372107f7")}    # from the release's SHA256SUMS
+
+
+def real_restic(b):
+    """VORWATCH_TEST_RESTIC, or the official release, held to its checksum and kept in this run's own folder"""
+    if os.environ.get("VORWATCH_TEST_RESTIC"):
+        with open(os.environ["VORWATCH_TEST_RESTIC"], "rb") as f:
+            data = f.read()
+    else:
+        arch, want = RESTIC_SHA256.get(os.uname().machine, ("", ""))
+        if not arch:
+            raise Narrow("its own tests pass; no pinned restic for this kind of machine, so the real one was not run")
+        url = "https://github.com/restic/restic/releases/download/v%s/restic_%s_linux_%s.bz2" % (RESTIC, RESTIC, arch)
+        try:
+            with urllib.request.urlopen(url, timeout=60) as resp:
+                packed = resp.read(40000000)
+        except (OSError, HTTPException) as e:
+            raise Narrow("its own tests pass; restic could not be downloaded in this run (%s)" % type(e).__name__)
+        need(hashlib.sha256(packed).hexdigest() == want, "the restic download does not match its checksum")
+        data = bz2.decompress(packed)
+    path = b.put("bin/restic", data)
+    os.chmod(path, 0o755)
+    return path
+
+
+def backup_health(b):
+    """a real restic repository made here: a good backup is quiet, a wrong password, an exclude and a damaged repository
+    are not, a test restore compares and cleans up, and not one byte of the repository changes"""
+    restic = real_restic(b)
+    for name, text in (("live/etc/a.conf", "one"), ("live/app/x.js", "two"), ("live/app/.env", "K=made-up"), ("live/left/y", "three")):
+        b.put(name, text)
+    pw = b.put("pw", pick("abcdefghjkmnpqrstuvwxyz", 20) + "\n")
+    os.chmod(pw, 0o600)
+    own = dict(os.environ, RESTIC_REPOSITORY=b.path("repo"), RESTIC_PASSWORD_FILE=pw)
+    sh([restic, "init", "--no-cache"], env=own, ok=(0,))
+    sh([restic, "backup", "--no-cache", "--exclude", b.path("live/left"), b.path("live")], env=own, ok=(0,))
+    env = {"PATH": b.path("bin") + ":" + os.environ["PATH"], "VORWATCH_BACKUP_CONFIG": b.path("backups.json"), "TMPDIR": b.path("tmp")}
+    os.makedirs(b.path("tmp"))
+
+    def look(*paths, **more):
+        entry = dict({"name": "nightly", "tool": "restic", "repository": b.path("repo"), "password_file": pw, "paths": [b.path(p) for p in paths]}, **more)
+        os.chmod(b.put("backups.json", json.dumps({"backups": [entry]})), 0o600)
+        return b.vw("backup", ok=(0, 2), env=env)
+
+    def prints():
+        out = {}
+        for d, _, names in os.walk(b.path("repo")):
+            for n in names:
+                with open(os.path.join(d, n), "rb") as f:
+                    out[os.path.join(d, n)] = hashlib.sha256(f.read()).hexdigest()
+        return out
+    before = prints()
+    rc, out = look("live/etc", "live/app")
+    need(rc == 0 and "\tHIGH\t" not in out and "2 of 2 important path(s) found" in out and "1 file(s) with secret names" in out, "a good restic backup was not read as good")
+    need("can delete its own backups" in out, "a repository this server can delete was not reported")
+    need("left out of the backup" in look("live/left")[1], "an excluded path was not reported")
+    look("live/etc", "live/app")
+    out = b.vw("backup", "test-restore", "nightly", env=env)[1]
+    need("matches the live file" in out and "Test restore passed" in out, "the test restore did not pass")
+    need(not os.listdir(b.path("tmp")), "the test restore left files behind")
+    need(prints() == before, "the repository was changed by a check")
+    wrong = b.put("wrong", "not-it\n")
+    os.chmod(wrong, 0o600)
+    rc, out = look("live/etc", password_file=wrong)
+    need(rc == 2 and "does not open the repository" in out, "a wrong password was not reported")
+    for d, _, names in os.walk(b.path("repo", "data")):
+        for n in names:
+            os.unlink(os.path.join(d, n))
+    look("live/etc")
+    need(b.vw("backup", "test-restore", "nightly", ok=(1, 2), env=env)[0] != 0, "a restore from a damaged repository passed")
+    return "restic %s, for real: good, excluded, wrong password and damaged cases; the repository was not changed" % RESTIC
+
+
 def parity_table():
     """docs/PARITY.md, built from ROWS: written grades only, no comparison with other products"""
     lines = ["# Feature parity", "",
@@ -1338,6 +1413,7 @@ ROWS = [
     ("35", "Runtime blocking", M, "not built by choice", [], None),
     ("36", "Automated penetration agents", M, "not built by choice", [], None),
     ("37", "Automatic fix pull requests", M, "not built by choice (a fix plan is printed)", [], None),
+    ("38", "Backup health", B, "a run with a real Tarsnap account and a real borg; both were tried with stand-in programs only. Off by default, reads only. restic is run for real on a local repository; other tools by a folder or marker file, age, size and access only", T("backup"), backup_health),
 ]
 
 

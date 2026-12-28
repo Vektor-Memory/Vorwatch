@@ -6,6 +6,8 @@ A small web page for reading Vorwatch results. It changes nothing Vorwatch watch
 
 Overview, Findings, CVEs, Projects, Attack paths, Coverage, Checks, History, Reports, Alerts, Servers, Team work. The Checks page needs `vorwatch-checks` installed.
 
+The Coverage page also shows the last backup check (`vorwatch backup`), read only. It starts nothing. A result older than two days is shown as not current. The preview build does not have this part yet.
+
 `vorwatch-ui --help` lists all options and user commands. Set `VORWATCH_UI_TOKEN` (24 or more letters and digits) to keep the same token across restarts.
 
 ## Install the preview

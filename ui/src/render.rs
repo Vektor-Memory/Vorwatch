@@ -612,6 +612,50 @@ pub fn checked(s: &Snapshot, key: &str) -> (Checked, Vec<String>) {
     }
 }
 
+/// a result older than this is said to be old: the check runs every few hours
+const BACKUP_STALE: i64 = 2 * 86400;
+
+/// reads only: nothing here starts a backup, a check or a restore
+fn backups(c: &Ctx, o: &mut String) {
+    o.push_str("<section class=\"card\" id=\"backups\"><h2>Backups</h2>");
+    let Some(b) = &c.s.backups else {
+        o.push_str("<p class=\"sub\">Not checked. This is not the same as good. Set it up on the server: <code>vorwatch backup --help</code></p></section>");
+        return;
+    };
+    let old = b.checked <= 0 || !c.demo && c.now - b.checked > BACKUP_STALE || !b.error.is_empty();
+    let _ = write!(o, "<p class=\"sub\">Last checked: {}.{}</p>", when(b.checked), if old { " <strong>These results are not current.</strong>" } else { "" });
+    if !b.error.is_empty() {
+        let _ = write!(o, "<p>Not checked since then: {}</p>", esc(&b.error));
+    }
+    for x in &b.backups {
+        let (mark, word) = match x.state.as_str() {
+            _ if old => ("\u{25CB}", "UNKNOWN"),
+            "ok" => ("\u{2713}", "OK"),
+            "warning" => ("\u{25D0}", "WARNING"),
+            "problem" => ("\u{2715}", "PROBLEM"),
+            _ => ("\u{25CB}", "UNKNOWN"),
+        };
+        let last = x.last_success.map_or("not known".into(), when);
+        let _ = write!(o, "<h3>{} <span class=\"sub\">{}</span> <span class=\"state\"><span aria-hidden=\"true\">{mark}</span> {word}</span></h3>\
+<p class=\"sub\">Last backup: {}</p><ul class=\"why\">", esc(&x.name), esc(&x.tool), esc(&last));
+        for k in &x.checks {
+            let label = match k.state.as_str() {
+                "problem" => badge(Sev::parse(&k.severity)),
+                "ok" => "OK".into(),
+                "note" => "Note".into(),
+                _ => "Not known".into(),
+            };
+            let _ = write!(o, "<li>{label}: {}", esc(&k.text));
+            if !k.fix.is_empty() {
+                let _ = write!(o, "<br><span class=\"sub\">Fix: {}</span>", esc(&k.fix));
+            }
+            o.push_str("</li>");
+        }
+        o.push_str("</ul>");
+    }
+    o.push_str("</section>");
+}
+
 pub fn coverage(c: &Ctx) -> String {
     let s = c.s;
     let mut o = String::from("<div class=\"areas\">");
@@ -653,6 +697,7 @@ pub fn coverage(c: &Ctx) -> String {
         o.push_str("</section>");
     }
     o.push_str("</div>");
+    backups(c, &mut o);
     o.push_str("<section class=\"card\" id=\"calls\"><h2>Outside calls</h2>");
     if s.calls.is_empty() {
         o.push_str("<p class=\"sub\">No calls are recorded here. Run <code>vorwatch cloud list</code> on the server to see which services are on.</p>");
@@ -983,6 +1028,28 @@ mod tests {
             f.tried = text.into();
             assert_eq!(was_tried(&f), want);
         }
+    }
+
+    #[test]
+    fn backups_are_shown_escaped_and_never_good_when_old() {
+        use crate::data::{Backup, BackupCheck, Backups};
+        let page = |s: &Snapshot, now| {
+            let c = Ctx { s, now, demo: false, host: "h", channels: &[], user: None };
+            let p = coverage(&c);
+            p[p.find("id=\"backups\"").unwrap()..p.find("id=\"calls\"").unwrap()].to_string()
+        };
+        let mut s = Snapshot::default();
+        assert!(page(&s, 0).contains("Not checked"));
+        let check = BackupCheck { state: "problem".into(), text: "<b>late".into(), severity: "HIGH".into(), fix: "\"x\"".into() };
+        let one = Backup { name: "<i>n".into(), tool: "restic".into(), state: "ok".into(), last_success: Some(1000), checks: vec![check] };
+        s.backups = Some(Backups { checked: 1000, error: String::new(), backups: vec![one] });
+        let fresh = page(&s, 1500);
+        assert!(fresh.contains("</span> OK</span>") && fresh.contains("&lt;b&gt;late") && fresh.contains("&lt;i&gt;n"));
+        assert!(!fresh.contains("<form") && !fresh.contains("<button") && !fresh.contains("not current"));
+        let old = page(&s, 1000 + BACKUP_STALE + 1);
+        assert!(old.contains("not current") && old.contains("UNKNOWN") && !old.contains("</span> OK</span>"));
+        s.backups.as_mut().unwrap().error = "gone".into();
+        assert!(page(&s, 1500).contains("UNKNOWN"));
     }
 
     #[test]

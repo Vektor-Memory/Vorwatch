@@ -153,6 +153,50 @@ vorwatch verify watch LIST.json
 | `vorwatch-notify-more --test` | Test the signed webhook and Google Chat; check Jira and GitHub without creating a ticket |
 | `vorwatch-notify-chat --test` | Test Discord, Teams, ntfy, PagerDuty, Gotify, Mattermost, Matrix and Zulip, and send a success ping to Healthchecks and Uptime Kuma |
 
+## Backup health (off by default)
+
+```
+vorwatch backup                       check the backups you listed, now
+vorwatch backup show                  the saved result of the last check
+vorwatch backup test-restore NAME [--files N | --file /full/path]
+```
+
+Vorwatch makes no backups. It checks the ones your own tool makes, and it never changes, prunes or deletes one. List them in
+`/etc/vorwatch/backups.json` (owned by root, `chmod 600`). For the scheduled check also set `VORWATCH_BACKUP_CHECKS=true`.
+
+```json
+{"max_age_hours": 26, "backups": [
+  {"name": "nightly", "tool": "restic", "repository": "/mnt/usb/restic", "password_file": "/root/.restic",
+   "paths": ["/etc", "/srv"], "key_copy_elsewhere": true},
+  {"name": "offsite", "tool": "tarsnap", "key_file": "/root/tarsnap-write.key", "marker": "/var/lib/backup/tarsnap.ok"},
+  {"name": "database", "tool": "folder", "path": "/var/backups/db", "min_size_bytes": 1000},
+  {"name": "other", "tool": "marker", "path": "/var/lib/backup/other.ok"}]}
+```
+
+| Tool | What is checked |
+|---|---|
+| `restic` | Age for this host name, size drop, each path in `paths` looked up in the backup, password file, delete access, same disk, files with secret names (local repositories) |
+| `rustic` | The same, read with the `restic` program, which must be installed. Not tried on a repository rustic wrote |
+| `tarsnap` | Key file, whether the key can delete, age, paths named on the archive's command line |
+| `borg` | Age, password file, delete access, encryption off. Paths are not checked |
+| `folder` | Any other tool: age and size of the newest file, who can read it, same disk |
+| `marker` | Any other tool: age of a file your job touches after a good run |
+
+- **No commands in the file.** A setting that is not in the table's tools, such as `command`, is refused. Only the installed
+  `restic`, `borg`, `tarsnap` or `tarsnap-keymgmt` is started, with fixed read-only arguments, and only if other accounts cannot change it.
+  A restic `env_file` may hold sign-in values such as `AWS_SECRET_ACCESS_KEY`; names that would run a program are ignored.
+- **Another machine is asked only after** `vorwatch cloud on backup-read`. `rclone:` repositories are not supported: use a marker file.
+- **Append only is not proven.** Nothing is deleted to find out. A local folder this server can write counts as deletable; for a
+  remote repository, `"append_only": true` records your word.
+- **A Tarsnap key that can only write** is the safer choice, but it cannot list archives, so name a `marker` file for the age.
+- **What a check cannot tell** is listed as not known, never as good. A tool that fails leaves the backup as UNKNOWN.
+- **Alerts** start with `BACKUP-WATCH:` and are raised once per problem, for HIGH and MEDIUM. Add that text to `VORWATCH_URGENT_ALSO` for email at once.
+- **`test-restore`** runs only when you type it (restic and tarsnap). It restores up to 20 files of 5 MB or less into a new private
+  temporary folder, compares them with the live files, and deletes that folder. A live file that changed since the backup is
+  compared by size only. Tarsnap needs `--file`, a key that can read, and charges for the download.
+
+restic 0.20.0 was run for real on a local repository. Tarsnap and borg were tried with stand-in programs only, and remote repositories not at all.
+
 ## Outside calls
 
 | Command | What it does |

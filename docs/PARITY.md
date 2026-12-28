@@ -69,3 +69,4 @@ green: shipped and tested. basic: works, but narrower. partial: not fully run fo
 | 35 | Runtime blocking | missing | not built by choice |
 | 36 | Automated penetration agents | missing | not built by choice |
 | 37 | Automatic fix pull requests | missing | not built by choice (a fix plan is printed) |
+| 38 | Backup health | basic | a run with a real Tarsnap account and a real borg; both were tried with stand-in programs only. Off by default, reads only. restic is run for real on a local repository; other tools by a folder or marker file, age, size and access only |
