@@ -22,6 +22,8 @@ INFO = {
     "pathtraver": ("high", "a value from outside chooses a file path", "someone can reach files outside the intended folder", "keep only the file name, or check the full path stays inside the folder"),
     "xss": ("medium", "a value from outside is written into a web page unescaped", "someone can run script in another person's browser", "escape it for HTML before writing it"),
     "redirect": ("medium", "a value from outside chooses where the visitor is sent", "people can be sent to a fake site", "allow only known addresses"),
+    # the line rule for an address nobody was seen sending stays beside this one, with its MEDIUM
+    "ssrf": ("high", "a value from outside chooses which address the server fetches", "internal services can be reached through it", "allow only known hosts"),
     "header": ("medium", "a value from outside is put into a response header", "someone can forge headers or cookies", "remove line breaks or check against an allowed list"),
     "ldapi": ("high", "a value from outside is built into a directory (LDAP) filter", "someone can see or match entries they should not", "encode it for LDAP, or use filter arguments"),
     "xpathi": ("high", "a value from outside is built into an XPath query", "someone can read other parts of the document", "use XPath variables"),
@@ -839,8 +841,14 @@ UNK = object()
 ALL = frozenset(("sql", "cmd", "path", "xss", "ldap", "xpath", "redirect", "header", "trust", "src"))
 # what stays with a value once it is a number: may be zero, has no upper bound, came from a predictable generator
 NUMTAGS = frozenset(("num", "ovf", "rand"))
-MORE = frozenset(("num", "ovf", "lpath"))      # followed for Java only
+MORE = frozenset(("num", "ovf", "lpath", "net"))      # followed for Java only
 CLEAN = frozenset()
+NET = frozenset(("net",))
+HOSTSET = frozenset(("hostset",))     # an address whose host is complete: what is added to it picks a path, not a machine
+HOST_WRITTEN = re.compile(r"(?i)(?:https?|wss?|ftps?)://[^\s/?#%{}@\\]+[/?#]")
+REFUSED = re.compile(r"(?i)block|den(?:y|ied)|bad|forbid|invalid|banned|refus|reserved|not_?allowed|unsafe|internal|private|local")
+FETCH_NEW = {"HttpGet", "HttpPost", "HttpPut", "HttpDelete", "HttpHead", "HttpPatch"}
+FETCH_CALLS = {"getForObject", "getForEntity", "headForHeaders", "postForObject", "postForEntity", "postForLocation", "exchange"}
 FOLDER = frozenset(("folder",))       # a fixed text that ends like a folder path
 # what comes from this machine (settings, files, its own database): dangerous in a command or query, but choosing
 # a path with it is ordinary, so it does not count there
@@ -1522,6 +1530,11 @@ class Flow:
         if kind != "call":
             return {}, {}
         _, _, recv, name, args = cond
+        # ALLOWED.contains(u.getHost()), "example.com".equals(u.getHost()), u.getHost().equals("example.com")
+        for asked, other in ((args[0], recv), (recv, args[0])) if self.java and len(args) == 1 and recv is not None else ():
+            if name in ("contains", "equals", "equalsIgnoreCase") and asked[0] == "call" and asked[3] == "getHost" and asked[2] is not None \
+                    and asked[2][0] == "name" and not (other[0] == "name" and REFUSED.search(other[2])) and "net" not in self.eval(other, fr).all():
+                return {asked[2][2]: NET}, {}
         arg = args[0][2] if len(args) == 1 and args[0][0] == "name" else None
         target = recv[2] if recv is not None and recv[0] == "name" else None
         if name == "matches" and target in fr.env and len(args) == 1:
@@ -1534,6 +1547,9 @@ class Flow:
             holder = self.eval(recv, fr)
             if (holder.items is not None or holder.map is not None or re.search(r"Set|List|Map|Collection", holder.type or "")) and not holder.all():
                 return {arg: ALL}, {}
+            # static final Set<String> ALLOWED = Set.of(...); a list of what is refused says nothing about the rest
+            if self.java and recv[0] == "name" and re.fullmatch(r"[A-Z][A-Z0-9_]+", recv[2]) and not REFUSED.search(recv[2]) and not holder.all() - FOLDER - HOSTSET:
+                return {arg: ALL}, {}
         if name in ("equals", "equalsIgnoreCase") and len(args) == 1:
             if target in fr.env and args[0][0] == "lit":
                 return {target: ALL}, {}
@@ -1542,7 +1558,8 @@ class Flow:
         if name in ("contains", "indexOf") and target and args and args[0][0] == "lit" and args[0][2] in ("..", "../", "/", "\\"):
             return {}, {target: frozenset(("path",))}
         if name == "startsWith" and target and args and (args[0][0] != "lit" or str(args[0][2]).startswith(("/", "http"))):
-            return {target: frozenset(("path", "redirect"))}, {}
+            whole = self.java and args[0][0] == "lit" and HOST_WRITTEN.match(str(args[0][2]))
+            return {target: frozenset(("path", "redirect")) | (NET if whole else CLEAN)}, {}
         return {}, {}
 
     def exec_loop(self, node, fr, item=None):
@@ -1899,6 +1916,12 @@ class Flow:
                 # a file name from this machine joined onto a fixed folder is meant to stay inside that folder
                 if self.java and "folder" in a.all() and "lpath" in b.all():
                     out |= {"path"}
+                if self.java:
+                    out -= HOSTSET
+                    if "hostset" in a.all() or isinstance(x, str) and HOST_WRITTEN.match(x):
+                        out = (out - (NET - a.all())) | HOSTSET
+                    elif x is UNK and "net" not in a.all() and isinstance(y, str) and y.startswith("/"):
+                        out |= HOSTSET          # BASE + "/v1/" : the program's own address
                 return V(out - NUMTAGS - FOLDER if self.java else out, const, "String")
         if op in ("==", "!=", "<", ">", "<=", ">=", "&&", "||"):
             if not known:
@@ -1981,6 +2004,8 @@ class Flow:
             first = vals[0]
             if not (kind in ("PrintStream",) and first.type not in (None, "String")):
                 self.report("pathtraver", fr, line)
+        if self.java and kind in FETCH_NEW and vals and "net" in vals[0].all():
+            self.report("ssrf", fr, line)
         if kind == "ProcessBuilder":
             if "cmd" in carried:
                 self.report("command", fr, line)
@@ -2237,16 +2262,21 @@ class Flow:
             const = UNK
             if name == "valueOf" and len(vals) == 1 and isinstance(vals[0].const, (str, int)):
                 const = str(vals[0].const)
+            if name == "format" and isinstance(vals[0].const if vals else None, str) and HOST_WRITTEN.match(vals[0].const):
+                carried -= NET
             return V(carried, const, "String")
         if rtype == "Arrays" and name == "asList":
             return V(items=list(vals[0].items) if len(vals) == 1 and vals[0].items is not None else list(vals), type="List")
         if rtype == "URLEncoder" and name == "encode":
-            return V(carried - {"xss", "header", "redirect", "path", "xpath", "ldap"}, type="String")
+            return V(carried - {"xss", "header", "redirect", "path", "xpath", "ldap", "net"}, type="String")
         return None
 
     def text_call(self, name, target, vals, carried):
         const = target.const
         if name in ("append", "insert"):
+            if self.java and name == "append" and ("hostset" in target.taint or isinstance(const, str) and HOST_WRITTEN.match(const)):
+                target.taint |= HOSTSET
+                carried -= NET
             target.taint |= carried
             if isinstance(const, str) and vals and isinstance(vals[-1].const, str) and name == "append" and len(const) < 2000:
                 target.const = const + vals[-1].const
@@ -2414,6 +2444,10 @@ class Flow:
             self.report("cleartext", fr, line)
         if self.java and name in ("valueOf", "toString") and rtype in ("String", "Integer", "Long", "Double") and len(vals) == 1 and "rand" in vals[0].all():
             self.report("weakrand", fr, line)
+        if self.java and ("net" in target.all() and name in ("openStream", "openConnection") or "net" in first and (
+                name in FETCH_CALLS and re.search(r"(?i)rest|template", rtype + recv_name) or name == "connect" and rtype == "Jsoup"
+                or name == "newBuilder" and rtype == "HttpRequest")):
+            self.report("ssrf", fr, line)
         if name == "sendRedirect" and "redirect" in first:
             self.report("redirect", fr, line)
         if name in ("setHeader", "addHeader") and "header" in carried and re.search(r"(?i)^res|response", rtype + recv_name):

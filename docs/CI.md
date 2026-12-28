@@ -126,7 +126,9 @@ What `--fail-on HIGH` does with input that reaches a risky call by way of other 
 | The same, with only a check that cannot stop `../`: its length, type or ending, a first `/`, a NUL in it, `strip()`, `lower()`, `replace("../", "")`, or `normpath` and `resolve` with no test after them | fails |
 | The same, but the text is changed, tested or handed to another call in any other way, even if that check is not good enough | **passes**: extra tier |
 | Python: a page built from request text in a helper | passes: MEDIUM, and extra tier |
-| Go, PHP and Ruby: request input as a file path, redirect, page or fetched address | passes: MEDIUM |
+| Go, PHP, Ruby and Java: request input as a file path, or as the address the server fetches | fails |
+| Go, PHP and Ruby: request input in a redirect or a page | passes: MEDIUM |
+| Java: a fetched address that was not traced to a request | passes: MEDIUM |
 | SQL built from a function's parameter that no traced request reaches | **passes**: LOW, and extra tier |
 
 A Laravel route is known only when it is in a `routes` folder of the project. A flow the scan cannot follow is not

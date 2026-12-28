@@ -58,6 +58,47 @@ for _k, (_s, _w, _y, _f) in list(INFO.items()):
 
 
 # a record looked up in a store by a key: bookRepository.findById(id), userDao.get(id)
+FETCHED = frozenset(("ssrf",))
+ADDRESS_PARTS = frozenset(("Scheme", "Path", "RawPath", "RawQuery", "Fragment", "User"))     # u.Scheme = "https" leaves the host of u as it was
+# "https://api.example.com/..." : the host ends before anything can be added to it
+HOST_WRITTEN = re.compile(r"""\s*(?:fmt\.Sprintf\(\s*|sprintf\(\s*|format\(\s*)?["'`](?:https?|wss?|ftps?)://[^\s/?#"'`$%{}@\\]+(?:[/?]|\#(?!\{))""")
+ADDRESS = re.compile(r"\s*(?:url\.Parse|URI(?:\.parse)?)\(")
+PICKS = re.compile(r"\?|&&|\|\||[<>=]=|,|;|\b(?:or|and|if|unless)\b")
+
+
+def path_helper(unit):
+    """Go: a one-line function, or a short one that cleans a path and joins it to a folder. Followed a little past the
+    limit: without its answer a path it made safe would look as it was sent"""
+    if len(unit.body) <= 3:
+        return True
+    text = "\n".join(s[3] for s in unit.body) if len(unit.body) <= 45 else ""
+    return ".Clean(" in text and ".Join(" in text
+
+
+def fixed_host(reader, unit, code, masked):
+    """the address starts with a host the program wrote, or with a value no visitor sent, and goes on with "/"."""
+    m = ADDRESS.match(masked)
+    if m and closing(masked, m.end() - 1) == len(masked.rstrip()) - 1:
+        end = len(masked.rstrip()) - 1
+        code, masked = code[m.end():end], masked[m.end():end]
+    written = HOST_WRITTEN.match(code)
+    piece = None if written else reader.lang.first_piece and reader.lang.first_piece.match(code)
+    if not written and not piece:
+        return False
+    flat, depth = [], 0
+    for c in masked:                    # a ternary, a list or a second statement: the start is not the only start
+        depth -= c in ")]}" and depth > 0
+        if not depth:
+            flat.append(c)
+        depth += c in "([{"
+    if PICKS.search("".join(flat)):
+        return False
+    if written:
+        return True
+    a, b = piece.span(piece.lastindex)
+    return not FETCHED & reader.value(unit, code[a:b], masked[a:b]).user
+
+
 STORED = re.compile(r"\b(?:\w+\.)?\w{0,60}(?:[Rr]epository|[Rr]epo|[Dd]ao|DAO)\??\.(?:find|get|fetch|load|select|read)(?:\w{0,60}?(?:By|One|All|First|Id)\w{0,60})?\(")
 SETS = {}
 
@@ -185,9 +226,16 @@ class Lang:
         """the same text with what only decides between values (the test of a ternary) blanked"""
         return code, masked
 
+    first_piece = None       # regex over code: a value put in front of text that starts with "/"
+
+    def settled(self, reader, unit, code, masked):
+        """rules a traced value can no longer break because of what stands around it in the whole expression"""
+        return FETCHED if fixed_host(reader, unit, code, masked) else NONE
+
     asked_key = None         # regex over code: one named part of the request, params[:sort]
     paths = {}               # Go: the field an assignment sets, by the variable's name
 
+    host_set = None          # Go: the address whose host the line sets to something no visitor sent
     targets = ()             # Go: every name an assignment gives a value to, "_" included
 
     def each_value(self, value, vmask):
@@ -648,7 +696,9 @@ class Reader:
         if asked:                       # params[:sort] that was looked up in a list
             v, code, masked = self.checked_keys(unit, asked, code, masked)
             return v | self.value_of(unit, code, masked)
-        return self.value_of(unit, code, masked)
+        v = self.value_of(unit, code, masked)
+        cats = lang.settled(self, unit, code, masked) if v.user else NONE
+        return Value(v.user - cats, v.dyn, v.built, v.arg, v.own, v.parts) if cats else v
 
     def checked_keys(self, unit, asked, code, masked):
         v = FIXED_VALUE
@@ -833,6 +883,8 @@ class Reader:
                 held = {k: v for k, v in unit.env.items() if k.startswith(("@", "$this->")) and v.user} if same else {}
                 return self, (same or here)[-1], held or None
             got = project.lookup(self, name, cls=unit.cls if recv else None, bare=not recv, inside=unit.cls)
+            if got is None and lang.name == "go":
+                got = next((g for g in (project.lookup(self, name, package=p) for p in self.dots) if g), None)
             return (got[0], got[1], None) if got else None
         if lang.name == "go" and unit.owner and recv == unit.owner[0] and sep == ".":
             # a method of the same type, called on the receiver; usually in this file
@@ -1015,7 +1067,7 @@ class Reader:
         if len(project.active) < cut_at:         # answered from deeper down, where calls inside it were no longer followed
             del project.memo[key]
         if key not in project.memo:
-            if len(project.active) >= MAX_DEPTH or unit.id in project.active or project.budget <= 0:
+            if len(project.active) >= MAX_DEPTH + (3 if self.lang.name == "go" and path_helper(unit) else 0) or unit.id in project.active or project.budget <= 0:
                 project.cuts += 1
                 if unit.id not in project.active and any(v.user for v in list(positional) + list(named.values())):
                     project.short.add((self.path, unit.name, (unit.cls, unit.body[0][0] if unit.body else 0), handed(positional, named)))
@@ -1185,17 +1237,22 @@ class Reader:
                         if '"' in code or "'" in code or "`" in code or (old and old.built):
                             joined = joined | Value(built=joined.dyn)
                         unit.env[name] = joined
-                    elif old is not None and (deeper or name in branched) and not lang.fresh(masked):
+                    elif old is not None and (deeper or name in branched or path in ADDRESS_PARTS and old.user) and not lang.fresh(masked):
                         unit.env[name] = old | v      # another branch may have set it
                     else:
                         unit.env[name] = v
                         unit.depth[name] = indent
                     branched.discard(name)
+                held_host = unit.env.get(lang.host_set) if lang.host_set else None
+                if held_host:                       # u.Host = known: what was sent still picks the path, no longer the machine
+                    unit.env[lang.host_set] = Value(held_host.user - FETCHED, held_host.dyn, held_host.built, held_host.arg, held_host.own, held_host.parts)
             m = re.match(r"\s*return\b(.*)", masked, re.S)
+            if lang.name == "go" and not m and not at:       # func local(p string) string { return filepath.Join(root, p) }
+                m = re.match(r"func\b.*?\{\s*return\b(.*)\}\s*$", masked)
             if m and lang.failed and lang.failed.match(m.group(1)):
                 pass
             elif m:
-                unit.returns = unit.returns | self.value(unit, code[m.start(1):], m.group(1))
+                unit.returns = unit.returns | self.value(unit, code[m.start(1):m.end(1)], m.group(1))
             elif lang.name == "ruby" and unit.name and at and self.last_of_branch(body, at):
                 unit.returns = unit.returns | self.value(unit, code, masked)
             while held and held[-1][0] == indent - 1 and at + 1 < len(body) and body[at + 1][1] >= indent:
@@ -1252,7 +1309,7 @@ class Reader:
             then = re.search(r"\bthen\b\s*|^\s*else\s+", masked)
             if then:
                 v = v | self.value(unit, code[then.end():], masked[then.end():])
-            elif not re.match(r"\s*(?:when|in|elsif|else|if|case)\b", masked):
+            elif not re.match(r"\s*(?:when|in|elsif|else|if|case)\b|\s*@?[a-z_]\w*(?:\s*,\s*@?[a-z_]\w*)*\s*=(?![=~>])", masked):
                 v = v | self.value(unit, code, masked)
         return v
 
@@ -1285,7 +1342,7 @@ class Reader:
         """a language may drop a "-maybe" finding its own context rules out; traced input is never dropped, but for a
         page write whose reply was just given a type that is not a page (the language's quiet() judges that alone)"""
         quiet = getattr(self.lang, "quiet", None)
-        return {x for x in out if not (quiet and (x[0].endswith("-maybe") or x[0] == "xss") and quiet(x[0], self.text, x[-1]))}
+        return {x for x in out if not (quiet and (x[0].endswith("-maybe") or x[0] in ("xss", "file", "ssrf")) and quiet(x[0], self.text, x[-1]))}
 
     def results(self):
         """{(rule, path, line)} of this file and of the functions its calls lead to"""
