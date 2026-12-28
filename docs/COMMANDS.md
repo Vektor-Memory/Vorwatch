@@ -45,6 +45,7 @@ Entries that are gone are left out.
 | `vorwatch libs` | Check lockfiles and installed libraries against OSV.dev |
 | `vorwatch libs --sbom FILE` | Check the packages of a CycloneDX JSON file against OSV.dev |
 | `vorwatch fix-plan` | Print the lowest safe version and the command for each vulnerable library; runs nothing |
+| `vorwatch fix-pr FOLDER [--repo OWNER/NAME [--open ID]] [--only NAME] [--major]` | Show those version bumps as a diff. With `--repo` the diff is made against the default branch on GitHub; `--open` with the plan id shown makes it a pull request. Off until `vorwatch cloud on fix-pr` ([details](CLOUD-AND-PRIVACY.md#fix-pull-requests-off-by-default)) |
 | `vorwatch software` | Check installed tools and Docker images against end-of-life dates |
 | `vorwatch posture` | Server and container config, CI and git, risky dependencies, your sites, attack paths, a second secret pass, image and download integrity, and any cloud checks you switched on. Name-and-value secret guesses are in the extra tier (`vorwatch report --extra-tier`) |
 | `vorwatch quantum` | Post-quantum readiness of SSH and your https sites. Information only |

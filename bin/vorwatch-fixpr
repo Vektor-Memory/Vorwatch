@@ -1,0 +1,799 @@
+#!/usr/bin/env python3
+"""vorwatch-fixpr: the version bumps of the fix plan as a diff and, only when you say so, as a pull request on GitHub.
+
+  vorwatch fix-pr FOLDER                             show the diff for the files in FOLDER. Changes and sends nothing
+  vorwatch fix-pr FOLDER --repo OWNER/NAME           the same diff, made against the default branch of that repository
+  vorwatch fix-pr FOLDER --repo OWNER/NAME --open ID open the pull request that was shown with this plan id
+      --only NAME            only this package (may be given more than once)
+      --major                also versions that may break your code (first number, or the second one of 0.x)
+      --allow-public OWNER/NAME   needed for a public repository: the pull request says what is still vulnerable there
+
+FOLDER is the top of a copy of that repository on this machine. It is only read. Off until: vorwatch cloud on fix-pr
+VORWATCH_FIXPR_REPO (instead of --repo), VORWATCH_FIXPR_TOKEN (that one repository: Contents and Pull requests, write)
+
+--open makes one commit on a new branch named vorwatch/fix-ID and one pull request. It never writes to an existing
+branch, never merges, never forces and never deletes. If the repository or the plan changed since the diff was shown,
+the id no longer fits and nothing is sent. To undo: close the pull request and delete its branch.
+No project code, package manager or install script is run here. Your own CI does run when the branch arrives.
+
+Changed: requirements files with exact versions, package-lock.json (version 2 and 3) with package.json, versions written
+out in pom.xml, project files and Directory.Packages.props. All other files are listed with the command to run yourself.
+Problems found in your own code are not changed: `vorwatch cloud explain` describes a fix.
+Exit code: 0 fine, 1 failed, 2 wrong use or something was not checked.
+"""
+import base64
+import contextlib
+import copy
+import difflib
+import hashlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+import urllib.error
+import urllib.parse
+
+sys.dont_write_bytecode = True
+
+
+def _load(name, file):
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), file)
+    loader = importlib.machinery.SourceFileLoader(name, path)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    loader.exec_module(module)
+    return module
+
+
+fp = _load("vw_fixplan_pr", "vorwatch-fixplan")
+vwc = _load("vw_cloud_pr", "vorwatch-cloud")
+prc = _load("vw_prcomment_pr", "vorwatch-prcomment")
+libscan = fp.libscan
+
+SERVICE = "fix-pr"
+BRANCH = "vorwatch/fix-"
+MAX_BUMPS = 30
+MAX_FILE = 5 * 1024 * 1024
+MAX_SHOWN = 4000          # diff lines
+REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9\-]*/(?!\.+$)[\w.\-]+", re.ASCII)
+SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+NPM = "https://registry.npmjs.org"
+
+
+class Refuse(Exception):
+    """this package is not changed here; the text says why and is shown"""
+
+
+class Stop(Exception):
+    """nothing more is done; the text is ours"""
+
+
+# ---------------------------------------------------------------- npm version ranges
+
+def npm_key(version):
+    """sort key of a full npm version, or None"""
+    m = re.fullmatch(r"v?(\d{1,9})\.(\d{1,9})\.(\d{1,9})(?:-([0-9A-Za-z.\-]+))?(?:\+[0-9A-Za-z.\-]+)?", str(version).strip(), re.ASCII)
+    if not m:
+        return None
+    pre = tuple((0, int(p), "") if p.isdigit() else (1, 0, p) for p in m.group(4).split(".")) if m.group(4) else None
+    return tuple(int(x) for x in m.groups()[:3]), (1, ()) if pre is None else (0, pre)
+
+
+def _bounds(token):
+    """one part of a range as [(operator, key)], or None when it is not a version range"""
+    m = re.fullmatch(r"(\^|~>?|>=|<=|>|<|=)?v?(\d{1,9}|[xX*])(?:\.(\d{1,9}|[xX*]))?(?:\.(\d{1,9}|[xX*]))?(-[0-9A-Za-z.\-]+)?(?:\+[0-9A-Za-z.\-]+)?",
+                     token, re.ASCII)
+    if not m:
+        return None
+    op, given = m.group(1) or "=", []
+    for x in m.groups()[1:4]:
+        if x is None or x in "xX*":
+            break
+        given.append(int(x))
+    n = len(given)
+    if m.group(5) and n < 3:
+        return None
+    low = tuple(given + [0] * (3 - n))
+    key = npm_key("%d.%d.%d" % low + (m.group(5) or ""))
+
+    def after(place):
+        """the first version past everything that starts with the numbers up to this place"""
+        return tuple(low[:place]) + (low[place] + 1,) + (0,) * (2 - place), (0, ())     # sorts before its pre-releases
+
+    if n == 0:
+        return [] if op not in ("<", ">") else None
+    if op == "^":
+        place = next((i for i in range(n) if low[i]), n - 1)
+        return [(">=", key), ("<", after(place))]
+    if op.startswith("~"):
+        return [(">=", key), ("<", after(min(n - 1, 1)))]
+    if n < 3:
+        return {"=": [(">=", key), ("<", after(n - 1))], ">=": [(">=", key)], "<": [("<", (low, (0, ())))],
+                ">": [(">=", (after(n - 1)[0], (1, ())))], "<=": [("<", after(n - 1))]}[op]
+    return [(op, key)]
+
+
+def satisfies(version, wanted):
+    """True or False; None when the range (a tag, address, alias) or the version cannot be judged"""
+    have = npm_key(version)
+    if have is None or not isinstance(wanted, str) or len(wanted) > 300:
+        return None
+    result = False
+    for part in wanted.split("||"):
+        part = re.sub(r"(\^|~>?|>=|<=|>|<|=)\s+", r"\1", part.strip())
+        span = re.fullmatch(r"(\S+)\s+-\s+(\S+)", part)
+        tokens = [">=" + span.group(1), "<=" + span.group(2)] if span else part.split()
+        rules = []
+        for t in tokens:
+            b = _bounds(t)
+            if b is None:
+                return None
+            rules += b
+        ok = all({">=": have >= k, ">": have > k, "<=": have <= k, "<": have < k, "=": have == k}[op] for op, k in rules)
+        if have[1][0] == 0 and not any(k[0] == have[0] and k[1][0] == 0 and k[1][1] for _, k in rules):
+            ok = False       # a pre-release counts only when the range names one of the same version
+        result = result or ok
+    return result
+
+
+# ---------------------------------------------------------------- edits. read(path) gives text or None; each returns {path: new text}
+
+def beside(path, name):
+    return (path.rsplit("/", 1)[0] + "/" if "/" in path else "") + name
+
+
+def edit_requirements(read, path, name, old, new, registry):
+    text, hit = read(path), 0
+    lines = text.splitlines(keepends=True)
+    for i, line in enumerate(lines):
+        m = re.match(r"(\s*([A-Za-z0-9_.\-]+)\s*(?:\[[^\]]*\])?\s*===?\s*)([0-9][\w.\-+!]*)(?=\s*(?:$|;|#|\\|--))", line)
+        if not m or m.group(3) != old or not fp.same_name("PyPI", m.group(2), name):
+            continue
+        if "--hash" in line or line.rstrip("\r\n").rstrip().endswith("\\"):
+            raise Refuse("the line has hashes or goes on in the next line")
+        lines[i] = m.group(1) + new + line[m.end():]
+        hit += 1
+    if not hit:
+        raise Refuse("the file has no line with exactly this version")
+    return {path: "".join(lines)}
+
+
+def _set_json_range(text, name, old, new, group):
+    """one version range in package.json, the rest of the file untouched"""
+    want = json.loads(text)
+    if want.get(group, {}).get(name) != old:
+        raise Refuse("package.json and the lockfile do not agree")
+    want[group][name] = new
+    for m in re.finditer(r'("%s"\s*:\s*")%s(?=")' % (re.escape(name), re.escape(old)), text):
+        out = text[:m.start()] + m.group(1) + new + text[m.end():]
+        if json.loads(out) == want:
+            return out
+    raise Refuse("the range in package.json could not be changed safely")
+
+
+def _find(packages, start, name):
+    """the lockfile entry that a package at `start` gets when it asks for `name`"""
+    at = start
+    while True:
+        if not at.endswith("node_modules"):
+            key = (at + "/" if at else "") + "node_modules/" + name
+            if key in packages:
+                return key
+        if not at:
+            return None
+        at = at.rsplit("/", 1)[0] if "/" in at else ""
+
+
+FLAGS = ("dev", "optional", "devOptional", "peer")
+
+
+def _new_entry(entry, meta, new, name):
+    """the lockfile entry for the new version, from what the npm registry says about it"""
+    def table(key):
+        d = meta.get(key) or {}
+        if not isinstance(d, dict) or not all(isinstance(v, str) and len(v) < 300 for v in d.values()) \
+                or not all(fp.safe_name("npm", k) for k in d):
+            raise Refuse("the npm registry gave an entry that could not be read")
+        return d
+
+    if meta.get("name") != name or meta.get("version") != new:
+        raise Refuse("the npm registry gave another package")
+    integrity = (meta.get("dist") or {}).get("integrity")
+    if not isinstance(integrity, str) or not re.fullmatch(r"sha512-[A-Za-z0-9+/]{86}==", integrity):
+        raise Refuse("the npm registry gives no sha512 for this version")
+    if meta.get("bundleDependencies") or meta.get("bundledDependencies"):
+        raise Refuse("the new version carries packages of its own inside")
+    scripts = meta.get("scripts") if isinstance(meta.get("scripts"), dict) else {}
+    runs = bool({"preinstall", "install", "postinstall"} & set(scripts) or meta.get("gypfile"))
+    if runs and not entry.get("hasInstallScript"):
+        raise Refuse("the new version runs an install script and the old one did not: look at it first")
+    optional = table("optionalDependencies")
+    changed = {"version": new, "resolved": "%s/%s/-/%s-%s.tgz" % (NPM, name, name.split("/")[-1], new), "integrity": integrity,
+               "dependencies": {k: v for k, v in table("dependencies").items() if k not in optional},
+               "optionalDependencies": optional, "peerDependencies": table("peerDependencies"), "engines": table("engines")
+               if isinstance(meta.get("engines"), dict) else {}, "hasInstallScript": runs,
+               "peerDependenciesMeta": meta.get("peerDependenciesMeta") if isinstance(meta.get("peerDependenciesMeta"), dict) else {}}
+    if isinstance(meta.get("license"), str):
+        changed["license"] = meta["license"][:200]
+    files = meta.get("bin") or {}
+    files = {name.split("/")[-1]: files} if isinstance(files, str) else files
+    if not isinstance(files, dict) or not all(isinstance(v, str) for v in files.values()):
+        raise Refuse("the npm registry gave an entry that could not be read")
+    changed["bin"] = {k: re.sub(r"^\./", "", v) for k, v in files.items()}
+    for key in ("os", "cpu", "libc"):
+        v = meta.get(key)
+        changed[key] = v if isinstance(v, list) and all(isinstance(x, str) for x in v) else []
+    out = {k: changed.get(k, v) for k, v in entry.items() if k != "deprecated"}
+    out.update((k, v) for k, v in changed.items() if k not in out)
+    return {k: v for k, v in out.items() if k not in changed or v}
+
+
+def edit_npm(read, path, name, old, new, registry):
+    text = read(path)
+    data = json.loads(text)
+    lead = re.match(r"\{\r?\n([ \t]+)\"", text)
+    eol = "\r\n" if "\r\n" in text else "\n"
+
+    def write(d):
+        return json.dumps(d, indent=lead.group(1), ensure_ascii=False).replace("\n", eol) + text[len(text.rstrip("\r\n")):]
+
+    if not lead or write(data) != text:
+        raise Refuse("the lockfile is not laid out the way npm writes it")
+    if data.get("lockfileVersion") not in (2, 3) or not isinstance(data.get("packages"), dict):
+        raise Refuse("only lockfile versions 2 and 3 are changed")
+    manifest = beside(path, "package.json")
+    top = json.loads(read(manifest) or "null")
+    if not isinstance(top, dict):
+        raise Refuse("there is no package.json beside the lockfile")
+    if '"%s' % name in json.dumps(top.get("overrides") or {}):
+        raise Refuse("package.json has an override for it")
+    pk, out = data["packages"], {}
+    targets = [k for k, m in pk.items() if k.endswith("node_modules/" + name) and m.get("version") == old and not m.get("link")]
+    if any(m.get("name") == name and m.get("version") == old for m in pk.values()):
+        raise Refuse("it is installed under another name")
+    if not targets:
+        raise Refuse("the file no longer holds this version")
+    for k in targets:
+        if pk[k].get("inBundle") or pk[k].get("name", name) != name:
+            raise Refuse("it is part of another package or an alias")
+        if not str(pk[k].get("resolved", "")).startswith(NPM + "/"):
+            raise Refuse("it does not come from registry.npmjs.org")
+    # everything that asks for this package must take the new version; the project's own ranges may be moved up
+    for key, entry in pk.items():
+        own = "node_modules/" not in key
+        for group in ("dependencies", "optionalDependencies", "peerDependencies") + (("devDependencies",) if own else ()):
+            wanted = (entry.get(group) or {}).get(name)
+            if wanted is None or _find(pk, key, name) not in targets or satisfies(new, wanted):
+                continue
+            if not own:
+                raise Refuse("held back by %s, which wants %s" % (key.split("node_modules/")[-1], wanted))
+            m = re.fullmatch(r"([\^~]?)(\d+\.\d+\.\d+)", wanted)
+            if not m:
+                raise Refuse("package.json asks for it in a way that is not changed here")
+            file = beside(path, (key + "/" if key else "") + "package.json")
+            out[file] = _set_json_range(out.get(file) or read(file) or "{}", name, wanted, m.group(1) + new, group)
+            entry[group][name] = m.group(1) + new
+    meta = registry(name, new)
+    for k in targets:
+        entry = _new_entry(pk[k], meta, new, name)
+        for group in ("dependencies", "optionalDependencies", "peerDependencies"):
+            for dep, wanted in (entry.get(group) or {}).items():
+                if group == "peerDependencies" and ((entry.get("peerDependenciesMeta") or {}).get(dep) or {}).get("optional"):
+                    continue
+                at = _find(pk, k, dep)
+                if at is None or not satisfies(new if at in targets else pk[at].get("version"), wanted):
+                    raise Refuse("the new version needs %s %s, which the lockfile does not have" % (dep, wanted))
+                if dep not in (pk[k].get(group) or {}) and any(pk[at].get(f) and not pk[k].get(f) for f in FLAGS):
+                    raise Refuse("the new version needs %s, which is a development or optional package here" % dep)
+        if data["lockfileVersion"] == 2:       # the older half of the file says the same again
+            node, parts = data, k.split("node_modules/")
+            if parts[0]:
+                raise Refuse("it sits inside a workspace of a version 2 lockfile")
+            for p in parts[1:]:
+                node = node["dependencies"][p.rstrip("/")]
+            if node.get("version") != old:
+                raise Refuse("the two halves of the lockfile do not agree")
+            node.update(version=new, resolved=entry["resolved"], integrity=entry["integrity"])
+            needs = {**entry.get("dependencies", {}), **entry.get("optionalDependencies", {})}
+            node.pop("requires", None)
+            if needs:
+                node["requires"] = needs
+        pk[k] = entry
+    out[path] = write(data)
+    return out
+
+
+def _blank(text, pattern):
+    """the same length, with what the pattern matches replaced by spaces"""
+    return re.sub(pattern, lambda m: re.sub(r"[^\r\n]", " ", m.group()), text, flags=re.S)
+
+
+HIDDEN = r"<!--.*?-->|<!\[CDATA\[.*?\]\]>"
+
+
+def edit_pom(read, path, name, old, new, registry):
+    text = read(path)
+    seen = _blank(text, HIDDEN)
+    group, artifact = name.split(":")
+    spots, props = set(), {}
+    for block in re.finditer(r"<dependency>.*?</dependency>", seen, re.S):
+        body = _blank(block.group(), r"<exclusions>.*?</exclusions>")
+        if not all(re.search(r"<%s>\s*%s\s*</%s>" % (tag, re.escape(v), tag), body)
+                   for tag, v in (("groupId", group), ("artifactId", artifact))):
+            continue
+        v = re.search(r"<version>\s*(\S+?)\s*</version>", body)
+        if v and v.group(1) == old:
+            spots.add((block.start() + v.start(1), block.start() + v.end(1)))
+        elif v and re.fullmatch(r"\$\{[\w.\-]+\}", v.group(1)):
+            props[v.group(1)] = props.get(v.group(1), 0) + 1
+    for prop, used in props.items():
+        found = list(re.finditer(r"<%s>\s*(\S+?)\s*</%s>" % ((re.escape(prop[2:-1]),) * 2), seen))
+        if len(found) == 1 and found[0].group(1) == old:
+            if seen.count(prop) != used or "<modules>" in seen:
+                raise Refuse("its version is a property that other parts of the project use too")
+            spots.add(found[0].span(1))
+    if not spots:
+        raise Refuse("its version is not written out in this file")
+    for start, end in sorted(spots, reverse=True):
+        text = text[:start] + new + text[end:]
+    return {path: text}
+
+
+def edit_nuget(read, path, name, old, new, registry):
+    if read(beside(path, "packages.lock.json")) is not None:
+        raise Refuse("packages.lock.json has to be made again by dotnet restore")
+    text = read(path)
+    seen, spots = _blank(text, HIDDEN), []
+    for tag in re.finditer(r"<(?:PackageReference|PackageVersion)\b[^<>]*>", seen):
+        who = re.search(r"\s(?:Include|Update)\s*=\s*[\"']([^\"']*)[\"']", tag.group())
+        v = re.search(r"\s(?:Version|VersionOverride)\s*=\s*[\"']\s*([^\"']*?)\s*[\"']", tag.group())
+        if who and v and who.group(1).lower() == name.lower() and v.group(1) == old:
+            spots.append((tag.start() + v.start(1), tag.start() + v.end(1)))
+    if not spots:
+        raise Refuse("its version is not written out in this file")
+    for start, end in reversed(spots):
+        text = text[:start] + new + text[end:]
+    return {path: text}
+
+
+def editor(eco, path):
+    base = path.rsplit("/", 1)[-1]
+    if eco == "npm" and base in ("package-lock.json", "npm-shrinkwrap.json"):
+        return edit_npm
+    if eco == "PyPI" and base.endswith(".txt"):
+        return edit_requirements
+    if eco == "Maven" and base == "pom.xml":
+        return edit_pom
+    if eco == "NuGet" and (base == "Directory.Packages.props" or base.endswith(libscan.PROJECT_FILES)):
+        return edit_nuget
+    return None
+
+
+def packages_in(path, text):
+    """what the library scan reads in this one file"""
+    folder = tempfile.mkdtemp(prefix="vwfixpr-")
+    try:
+        file = os.path.join(folder, path.rsplit("/", 1)[-1])
+        with io.open(file, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+        with contextlib.redirect_stdout(io.StringIO()):
+            return set(libscan.parse_file(file))
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def proven(path, before, after, eco, name, old, new):
+    """read again after the change: the old version is gone, the new one is there and nothing else moved"""
+    a, b = packages_in(path, before), packages_in(path, after)
+    gone, came = a - b, b - a
+    return bool(gone) and all(e == eco and fp.same_name(eco, n, name) and v == old for e, n, v in gone) and \
+        all(e == eco and fp.same_name(eco, n, name) and v == new for e, n, v in came) and \
+        any(e == eco and fp.same_name(eco, n, name) and v == new for e, n, v in b)
+
+
+# ---------------------------------------------------------------- where the files come from
+
+class Folder:
+    """the copy on this machine, read only"""
+    base = "local files"
+
+    def __init__(self, top):
+        self.top = top
+
+    def read(self, path):
+        file = os.path.join(self.top, *path.split("/"))
+        if os.path.realpath(file) != file:       # a link may lead to a file that is not part of the project
+            raise Refuse("the file is a link")
+        if not os.path.lexists(file):
+            return None
+        with libscan.open(file, "rb") as f:
+            return f.read(MAX_FILE + 1)
+
+
+class GitHub:
+    """the default branch of one repository, over the API. No git command is run, so no hook or git setting of a
+    scanned folder can take effect."""
+
+    # the only requests that change anything; none can move, overwrite, merge or delete
+    WRITES = ("/git/blobs", "/git/trees", "/git/commits", "/git/refs", "/pulls")
+
+    def __init__(self, repo, public):
+        api = os.environ.get("VORWATCH_GITHUB_API_BASE", "").strip() or "https://api.github.com"
+        token = os.environ.get("VORWATCH_FIXPR_TOKEN", "").strip()
+        if not token:
+            raise Stop("VORWATCH_FIXPR_TOKEN is not set")
+        if urllib.parse.urlsplit(api).hostname not in vwc.LOOPBACK + ("api.github.com",):
+            raise Stop("the GitHub address was changed to another host, so the token was not sent")
+        self.url, self.repo = "%s/repos/%s" % (api.rstrip("/"), repo), repo
+        self.headers = {"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
+                        "Content-Type": "application/json", "X-GitHub-Api-Version": "2022-11-28"}
+        self.trees = {}
+        info = self.get("", "a request for the default branch")
+        if info.get("archived"):
+            raise Stop("the repository is archived")
+        self.private = info.get("private") is True
+        if not self.private and public.lower() != repo.lower():
+            raise Stop("the repository is not private: a pull request there tells everybody what is vulnerable until it is "
+                       "merged (to go on anyway: --allow-public %s)" % repo)
+        self.branch = str(info["default_branch"])
+        self.base = self.head(self.branch)
+        if not self.base:
+            raise Stop("the default branch could not be read")
+        self.root = self.sha(self.get("/git/commits/" + self.base, "a request for the newest commit")["tree"]["sha"])
+
+    @staticmethod
+    def sha(value):
+        if not SHA.fullmatch(str(value)):
+            raise Stop("GitHub gave an answer that could not be read")
+        return str(value)
+
+    def get(self, path, sent):
+        return vwc.call(SERVICE, self.url + path, sent, self.headers)
+
+    def post(self, path, sent, body):
+        if path not in self.WRITES or path == "/git/refs" and not str(body.get("ref")).startswith("refs/heads/" + BRANCH):
+            raise Stop("refused: not a change this tool may make")
+        return vwc.call(SERVICE, self.url + path, sent, self.headers, body)
+
+    def head(self, branch):
+        try:
+            got = self.get("/git/ref/heads/" + urllib.parse.quote(branch), "a request for a branch")
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+            raise
+        return self.sha(got["object"]["sha"])
+
+    def entry(self, path):
+        """(mode, blob id) of a plain file, None when there is none"""
+        at, parts = self.root, path.split("/")
+        for i, part in enumerate(parts):
+            if at not in self.trees:
+                got = self.get("/git/trees/" + at, "a request for a folder listing")
+                if got.get("truncated"):
+                    raise Stop("a folder of the repository is too large to list")
+                self.trees[at] = {e["path"]: e for e in got["tree"]}
+            e = self.trees[at].get(part)
+            if e is None:
+                return None
+            if i == len(parts) - 1:
+                if e["mode"] not in ("100644", "100755"):
+                    raise Refuse("it is a link or a folder in the repository")
+                return e["mode"], self.sha(e["sha"])
+            if e["type"] != "tree":
+                raise Refuse("it is inside a link or a submodule")
+            at = self.sha(e["sha"])
+
+    def read(self, path):
+        e = self.entry(path)
+        if e is None:
+            return None
+        got = self.get("/git/blobs/" + e[1], "a request for a dependency file")
+        if got.get("encoding") != "base64":
+            raise Refuse("the file is too large")
+        return base64.b64decode(got["content"])
+
+    def waiting(self):
+        """an open pull request of an earlier run"""
+        for p in self.get("/pulls?state=open&per_page=100", "a request for open pull requests"):
+            head = p.get("head") or {}
+            if str(head.get("ref")).startswith(BRANCH) and \
+                    str((head.get("repo") or {}).get("full_name")).lower() == self.repo.lower():
+                return int(p["number"]), str(head["ref"])
+        return None
+
+    def open(self, plan, files, title, body):
+        """-> (branch, pull request number). files: {path: new text}"""
+        branch, items = BRANCH + plan, []
+        for path, text in sorted(files.items()):
+            data = text.encode("utf-8")
+            entry = self.entry(path)
+            if entry is None:
+                raise Stop("a file is not in the repository")
+            made = self.post("/git/blobs", "1 changed dependency file", {"content": base64.b64encode(data).decode(), "encoding": "base64"})
+            if self.sha(made["sha"]) != hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest() and len(made["sha"]) == 40:
+                raise Stop("GitHub stored something other than what was sent; no branch was made")
+            items.append({"path": path, "mode": entry[0], "type": "blob", "sha": made["sha"]})
+        tree = self.sha(self.post("/git/trees", "a folder listing with the changed files", {"base_tree": self.root, "tree": items})["sha"])
+        there = self.head(branch)
+        if there:            # an earlier try got this far: go on only if the branch holds exactly this change
+            c = self.get("/git/commits/" + there, "a request for a commit")
+            if c["tree"]["sha"] != tree or [p["sha"] for p in c["parents"]] != [self.base]:
+                raise Stop("the branch %s exists and holds something else; it was left alone" % branch)
+        else:
+            commit = self.sha(self.post("/git/commits", "1 commit", {"message": title, "tree": tree, "parents": [self.base]})["sha"])
+            self.post("/git/refs", "1 new branch", {"ref": "refs/heads/" + branch, "sha": commit})
+        try:
+            got = self.post("/pulls", "1 pull request with package names, versions and file paths",
+                            {"title": title, "head": branch, "base": self.branch, "body": body})
+            return branch, int(got["number"])
+        except Exception as e:
+            raise Stop("the branch %s was made, but the pull request was not opened (%s). Run the same command again, or "
+                       "delete the branch" % (branch, vwc.failure(e)))
+
+
+def npm_registry(name, version):
+    """what the public npm registry says about one version"""
+    ok, _ = vwc.allowed(SERVICE)
+    if not ok:
+        raise Refuse("the npm registry has to be asked for its checksum (needs: vorwatch cloud on fix-pr)")
+    base = os.environ.get("VORWATCH_NPM_REGISTRY_BASE", "").strip()       # for the tests, on this machine only
+    base = base if urllib.parse.urlsplit(base).hostname in vwc.LOOPBACK else NPM
+    try:
+        return vwc.call(SERVICE, "%s/%s/%s" % (base, urllib.parse.quote(name, safe="@"), urllib.parse.quote(version, safe="")),
+                        "1 package name and version", {"Accept": "application/json"})
+    except Exception as e:
+        raise Refuse("the npm registry could not be asked (%s)" % vwc.failure(e))
+
+
+# ---------------------------------------------------------------- the plan
+
+def breaking(old, new):
+    """a new first number, or a new second one while the first is 0"""
+    a, b = ((fp.order(v)[1] + (0, 0))[:2] for v in (old, new))
+    return a[0] != b[0] or a[0] == 0 and a[1] != b[1]
+
+
+def build(plans, top, source, only, major, registry):
+    """-> ({path: (old text, new text)}, [bumps made], [(package, path, why, command)] left)"""
+    first, now, done, left = {}, {}, [], []
+
+    def read(path):
+        if path not in now:
+            data = source.read(path)
+            if data is not None and len(data) > MAX_FILE:
+                raise Refuse("the file is too large")
+            try:
+                first[path] = now[path] = None if data is None else data.decode("utf-8")
+            except UnicodeDecodeError:
+                raise Refuse("the file is not plain UTF-8 text")
+        return now[path]
+
+    for src in sorted(plans):
+        path = os.path.relpath(src, top).replace(os.sep, "/")
+        for eco, name, old, ids, result in plans[src]:
+            if only and not any(fp.same_name(eco, name, o) for o in only):
+                continue
+            label, hint = "%s %s [%s]" % (name, old, eco), None
+            try:
+                if isinstance(result, str):
+                    raise Refuse("not checked: " + result)
+                new, still, _ = result
+                if new is None:
+                    raise Refuse("no fixed version without advisories is known")
+                rel = fp.relation(eco, name, old, src)
+                hint = fp.command(eco, name, old, new, src, rel)[0]
+                if not (fp.safe_name(eco, name) and fp.safe_version(old) and fp.safe_version(new)):
+                    raise Refuse("its name or version has characters that are not allowed")
+                if path.startswith("../") or re.search(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", path):
+                    raise Refuse("the file name has characters that are not allowed")
+                if any(rank < 0 for rank, _ in fp.order(new)[2][:-1]):
+                    hint = None
+                    raise Refuse("the only fixed version known without advisories is a pre-release (%s)" % new)
+                if breaking(old, new) and not major:
+                    raise Refuse("%s may break your code (--major includes it)" % new)
+                edit = editor(eco, path)
+                if edit is None:
+                    raise Refuse("this kind of file has to be changed by its own package manager")
+                if len(done) >= MAX_BUMPS:
+                    raise Refuse("%d changes are enough for one pull request" % MAX_BUMPS)
+                if read(path) is None:
+                    raise Refuse("the file is not in the repository")
+                try:
+                    changed = edit(read, path, name, old, new, registry)
+                except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+                    raise Refuse("the file could not be read as expected")
+                if not proven(path, now[path], changed[path], eco, name, old, new):
+                    raise Refuse("reading the changed file again did not show just this change")
+                now.update(changed)
+                done.append({"eco": eco, "name": name, "old": old, "new": new, "path": path, "rel": rel, "ids": list(dict.fromkeys(ids)),
+                             "still": sorted(still), "major": breaking(old, new)})
+            except Refuse as e:
+                left.append((label, path, str(e), hint))
+    return {p: (first[p], now[p]) for p in now if now[p] is not None and now[p] != first[p]}, done, left
+
+
+def plan_id(where, base, files):
+    """names exactly this change on exactly this commit"""
+    rows = [[p, hashlib.sha256(new.encode()).hexdigest()] for p, (_, new) in sorted(files.items())]
+    return hashlib.sha256(json.dumps([where.lower(), base, rows]).encode()).hexdigest()[:16]
+
+
+def shown(line):
+    """a line of a project's file for the terminal: no control characters, secrets masked"""
+    line = libscan.field(line.rstrip("\r\n"))
+    if re.fullmatch(r'[+\- ]\s*"integrity": "sha\d+-[A-Za-z0-9+/=]+",?', line):
+        return line       # a public checksum, not a secret
+    return line[:1] + vwc.redact_secrets(line[1:])[:500]
+
+
+def diff_lines(files):
+    for path, (old, new) in sorted(files.items()):
+        name = prc.masked(libscan.field(path), "[path]", path=True)
+        yield "--- a/" + name
+        yield "+++ b/" + name
+        for i, line in enumerate(difflib.unified_diff(old.splitlines(), new.splitlines(), n=2, lineterm="")):
+            if i > 1:
+                yield shown(line)
+
+
+def request_text(done, left, plan):
+    """title and body. Every name, version and path is escaped: they come from scanned files"""
+    def cell(text, path=False):
+        return prc.cell(prc.masked(str(text), "[hidden]", path=path))
+
+    count = len({(d["eco"], d["name"]) for d in done})
+    title = "Update %d vulnerable package%s" % (count, "" if count == 1 else "s")
+    rows = ["| Package | From | To | File | Advisories |", "|---|---|---|---|---|"]
+    for d in done:
+        ids = ", ".join(d["ids"][:8]) + (" and %d more" % (len(d["ids"]) - 8) if len(d["ids"]) > 8 else "")
+        rows.append("| %s (%s, %s) | %s | %s%s | %s | %s%s |" % (
+            cell(d["name"]), d["eco"], d["rel"] if d["rel"] != "unknown" else "direct or not is unknown", cell(d["old"]), cell(d["new"]),
+            " **may break your code**" if d["major"] else "", cell(d["path"], True), cell(ids),
+            "; still open, no fix known: " + cell(", ".join(d["still"][:8])) if d["still"] else ""))
+    body = ["Prepared by Vorwatch from the library scan and OSV.dev. Each version is the lowest one after the installed version that "
+            "OSV.dev lists no fixable advisory for.", ""] + rows + ["",
+            "- Only version entries were changed. Nothing was installed, built or run to make this.",
+            "- Not tested: let your CI and a person decide. Read the changelog of each package.",
+            "- Vorwatch does not merge this. To drop it, close it and delete the branch."]
+    if left:
+        body.append("- %d more vulnerable package entr%s not changed here: run `vorwatch fix-plan`." % (len(left), "y is" if len(left) == 1 else "ies are"))
+    return title, "\n".join(body + ["", "Plan %s" % plan])
+
+
+# ---------------------------------------------------------------- command line
+
+def options(argv):
+    got = {"folder": None, "repo": os.environ.get("VORWATCH_FIXPR_REPO", "").strip(), "open": "", "only": [], "major": False, "public": ""}
+    it = iter(argv)
+    for a in it:
+        if a == "--major":
+            got["major"] = True
+        elif a in ("--repo", "--open", "--allow-public", "--only"):
+            value = next(it, "")
+            if not value or value.startswith("-"):
+                return None
+            if a == "--only":
+                got["only"].append(value)
+            else:
+                got[{"--allow-public": "public"}.get(a, a[2:])] = value
+        elif a.startswith("-") or got["folder"]:
+            return None
+        else:
+            got["folder"] = a
+    if not got["folder"] or got["repo"] and not REPO.fullmatch(got["repo"]) or got["open"] and not re.fullmatch(r"[0-9a-f]{16}", got["open"]):
+        return None
+    return got
+
+
+def scan(top):
+    """the library scan of this folder alone -> (plans, was something not checked, did it finish)"""
+    if not os.environ.get("VORWATCH_OSV_DB"):
+        ok, why = vwc.allowed("library-cve")
+        if not ok:
+            raise Stop("the library scan cannot run: " + why)
+    libscan.ROOTS = [top]
+    os.environ["VORWATCH_PAR_NO_PIP"] = "1"        # this machine's own packages are not part of the project
+    out, argv = io.StringIO(), sys.argv
+    sys.argv = argv[:1]
+    try:
+        with contextlib.redirect_stdout(out):
+            libscan.main()
+    finally:
+        sys.argv = argv
+    findings, problems, complete = fp.read_scan(out.getvalue().split("\n"))
+    for p in problems[:10]:
+        print("NOT CHECKED (from the scan): %s" % vwc.redact_secrets(p))
+    if len(problems) > 10:
+        print("NOT CHECKED (from the scan): and %d more" % (len(problems) - 10))
+    plans, unknown = fp.work_out(findings)
+    inside = os.path.join(top, "")
+    return {s: p for s, p in plans.items() if s.startswith(inside)}, bool(problems) or unknown or not complete, complete
+
+
+def main(argv):
+    opts = options(argv)
+    if not opts or opts["open"] and not opts["repo"]:
+        sys.stderr.write(__doc__)
+        return 2
+    top = os.path.realpath(opts["folder"])
+    if not os.path.isdir(top):
+        raise Stop("no such folder")
+    repo = opts["repo"]
+    if repo:                 # asked before the scan, so a wrong setting shows at once
+        ok, why = vwc.allowed(SERVICE)
+        if not ok:
+            raise Stop("nothing was sent: " + why)
+        source = GitHub(repo, opts["public"])
+    else:
+        source = Folder(top)
+    plans, bad, complete = scan(top)
+    if not complete:
+        print("NOT CHECKED: the library scan did not finish")
+    files, done, left = build(plans, top, source, opts["only"], opts["major"], npm_registry)
+
+    if left:
+        print("\nLeft for you:")
+        for label, path, why, hint in left:
+            print("  %s in %s\n    %s" % (libscan.field(label), prc.masked(libscan.field(path), "[path]", path=True), libscan.field(why)))
+            if hint:
+                print("    run: %s" % libscan.field(hint))
+    if not files:
+        print("\nNo version was found that can be changed here. Nothing was sent or changed.")
+        return 2 if bad else 0
+    print("\nChanges against %s:" % ("%s, branch %s, commit %s" % (repo, libscan.field(source.branch), source.base[:12]) if repo else "the files in this folder"))
+    for d in done:
+        print("  %s %s -> %s in %s%s%s" % (d["name"], d["old"], d["new"], prc.masked(d["path"], "[path]", path=True),
+                                           " (may break your code)" if d["major"] else "",
+                                           "; still open, no fix known: " + libscan.field(", ".join(d["still"])) if d["still"] else ""))
+    print()
+    lines = list(diff_lines(files))
+    print("\n".join(lines[:MAX_SHOWN]))
+    if len(lines) > MAX_SHOWN:
+        print("... %d more lines" % (len(lines) - MAX_SHOWN))
+    if not repo:
+        print("\nNothing was sent or changed. To make this against your repository: add --repo OWNER/NAME")
+        return 2 if bad else 0
+    plan = plan_id(repo, source.base, files)
+    if not opts["open"]:
+        print("\nNothing was changed. Your CI will run with the new versions when the branch arrives.")
+        if len(lines) > MAX_SHOWN:
+            print("The diff is too long to show in full. Use --only NAME to make it smaller.")
+            return 2
+        print("Plan id: %s\nTo open this as a pull request, run the same command with: --open %s" % (plan, plan))
+        return 2 if bad else 0
+    if len(lines) > MAX_SHOWN or opts["open"] != plan:
+        raise Stop("nothing was sent: the plan id does not fit. The repository or the plan changed since that diff was shown. "
+                   "Read the diff above, then run without --open for the new id")
+    if not complete:
+        raise Stop("nothing was sent: the library scan did not finish")
+    earlier = source.waiting()
+    if earlier:
+        raise Stop("nothing was sent: pull request #%d (%s) is still open. Merge or close it first" % (earlier[0], libscan.field(earlier[1])))
+    branch, number = source.open(plan, {p: new for p, (_, new) in files.items()}, *request_text(done, left, plan))
+    print("\nOpened pull request #%d in %s from the new branch %s. Nothing was merged." % (number, repo, branch))
+    print("To undo: close it and delete that branch.")
+    return 2 if bad else 0
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    if set(sys.argv[1:]) & {"--help", "-h"}:
+        print(__doc__)
+        sys.exit(0)
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Stop as e:
+        sys.stdout.flush()       # the reason comes after the diff, also in a pipe or a log file
+        print("vorwatch-fixpr: %s" % e, file=sys.stderr)
+        sys.exit(1)
+    except Exception as e:
+        sys.stdout.flush()
+        print("vorwatch-fixpr: failed (%s)" % vwc.failure(e), file=sys.stderr)
+        sys.exit(1)

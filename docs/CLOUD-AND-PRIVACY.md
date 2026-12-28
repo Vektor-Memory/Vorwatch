@@ -52,6 +52,7 @@ Several of these do nothing until you give a key or address.
 | `jira`, `github-issues` | your Jira site; api.github.com | Redacted alert text as tickets, and your token |
 | `defectdojo` | your own DefectDojo server | Redacted findings and file paths as SARIF, and your token, only with `vorwatch send defectdojo` |
 | `finding-issues` | api.github.com | Redacted findings and file paths as issues, and your token, only with `vorwatch send issues` |
+| `fix-pr` | api.github.com, registry.npmjs.org | Your token, and a new branch and pull request with raised library versions, only with `vorwatch fix-pr`; names and versions of the npm packages to raise |
 | `splunk` | your own Splunk HTTP Event Collector | Redacted findings and file paths as events, and your token, only with `vorwatch send splunk` |
 | `elasticsearch` | your own Elasticsearch server | Redacted findings and file paths as documents, and your API key, only with `vorwatch send elastic` |
 | `datadog` | your Datadog site | One event with redacted findings and file paths, and your API key, only with `vorwatch send datadog` |
@@ -128,6 +129,29 @@ Set up in `vorwatch.conf`, then `vorwatch cloud on signed-webhook|google-chat|ji
 - Tokens come from the settings only, are never printed, and redirects are not followed. The address must be https, except on this machine.
 - **Issues:** a public repository is refused unless `--allow-public OWNER/NAME` names it. Earlier issues, open or closed, are found by the label `vorwatch-finding` and a hidden mark in the text, so nothing is filed twice; a file that is renamed counts as new. Issues are not closed. Ignored and extra-tier findings are never filed.
 - `github-issues` is a separate switch, for alerts and library tickets.
+
+## Fix pull requests (off by default)
+
+```bash
+sudo vorwatch cloud on fix-pr                          # VORWATCH_FIXPR_TOKEN in vorwatch.conf
+vorwatch fix-pr /srv/app                               # diff for the local files; needs no switch
+vorwatch fix-pr /srv/app --repo me/app                 # diff against the default branch, and a plan id
+vorwatch fix-pr /srv/app --repo me/app --open PLAN-ID  # open the pull request
+```
+
+**Run for real once (2026-12-28), on a throwaway private GitHub repository: one pull request for one npm and one Python package.** Everything else was tested against a local stand-in with a local git repository behind it. GitHub only.
+
+- Nothing runs on its own: no scheduled check, dashboard or MCP call starts it. `--open` needs the plan id of a diff you were shown. If the repository or the plan changed since, the id does not fit and nothing is sent.
+- It makes one commit on a new `vorwatch/fix-ID` branch and one pull request. It has no code to merge, delete, force or move an existing branch. Use a fine-grained token for that one repository (Contents and Pull requests, write), and protect your default branch as well.
+- No git command, package manager, install script or project code runs on the server. **Your CI does run with the new versions when the branch arrives**, with whatever secrets it gives to branches of the same repository.
+- Files are taken from the repository, not from the server, so local changes and local secrets are not sent. Secrets in the lines around a change are masked in the diff on your screen, by pattern.
+- Changed: requirements files with exact versions, `package-lock.json` version 2 and 3 with `package.json`, and versions written out in `pom.xml`, .NET project files and `Directory.Packages.props`. Everything else (yarn, pnpm, Go, Rust, PHP, Ruby, Poetry, hashed requirements) is listed with the command to run yourself.
+- An npm package is raised only if every package that uses it accepts the new version, everything the new version needs is already in the lockfile, and it brings no new install script. The checksum comes from registry.npmjs.org. Packages the new version no longer needs stay in the lockfile until your next `npm install`. For Python, Maven and .NET such conflicts are not checked: your CI has to show them.
+- Each changed file is read again: the old version must be gone and nothing else may differ. That does not show that your code still works.
+- Versions that may break your code are left out unless you add `--major`.
+- A public repository is refused unless `--allow-public OWNER/NAME` names it: the pull request says what is vulnerable there until it is merged.
+- While an earlier Vorwatch pull request is open, no second one is made.
+- Code fixes drafted by a model are not built: only library versions are raised, and your own code is never changed. `vorwatch cloud explain` describes one.
 
 ## Findings to Splunk, Elasticsearch, Datadog or a SonarQube file
 

@@ -104,6 +104,7 @@ Used only when the matching service is switched on. Use read-only credentials.
 | `VORWATCH_AI_EFFORT` | Thinking level sent by `ai-scan` (default `low`; `none` sends nothing) |
 | `VORWATCH_AI_PRICE_IN`, `VORWATCH_AI_PRICE_OUT` | Your model's USD price per million tokens, for the `ai-scan` estimate and limit. Both are needed to send to another machine |
 | `VORWATCH_AI_STRINGS` | `keep` lets `ai-scan` send strings to another machine; recognised secrets are still removed |
+| `VORWATCH_FIXPR_REPO`, `VORWATCH_FIXPR_TOKEN` | Repository and token for `vorwatch fix-pr` (switch `fix-pr`). This token can write: use a fine-grained one for that repository only |
 | `VORWATCH_OFFLINE` | `true` blocks all outside calls |
 
 To silence a known item until a date, add `YYYY-MM-DD text` to `allow.txt` in the data folder. For a file change, the text must be the full path, a folder ending in `/`, or text starting `FILE-WATCH`.
