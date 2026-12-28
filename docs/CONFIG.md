@@ -73,6 +73,8 @@ Used only when the matching service is switched on. Use read-only credentials.
 | `VORWATCH_EMAIL_CRON` | cron line for the summary email, in place of the above |
 | `VORWATCH_EMAIL_URGENT_COOLDOWN_HOURS` | hours between urgent emails of one type (default 4) |
 | `VORWATCH_URGENT_ALSO` | comma separated pieces of alert text that are also sent at once |
+| `VORWATCH_HIT_LOGS` | match code findings with your web access logs: `auto` or a list of files. Unset: off ([HITS.md](HITS.md)) |
+| `VORWATCH_HIT_DAYS` | how many days of requests to count (default 7) |
 | `VORWATCH_NEW_WATCH` | set to `false` to turn off the watch for new things |
 | `VORWATCH_CROWDSEC_API_KEY`, `VORWATCH_CROWDSEC_BLOCKLIST_ID` | use a CrowdSec blocklist too |
 | `VORWATCH_WEBHOOK_URL`, `VORWATCH_WEBHOOK_LEVEL` | https webhook; `urgent` (default) or `all` |

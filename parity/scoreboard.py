@@ -1298,6 +1298,8 @@ ROWS = [
     ("G24", "Triage and ignore", G, "", T("devflow falsealarm"), ignore_applied),
     ("G25", "Many servers", G, "nothing; collected over real SSH on 2026-12-27 (parity/records) from two local WSL2 sandbox servers, one of them the collecting machine itself, not internet servers. Application, library and software findings are collected; attack paths and posture findings are not. With an SSH key locked to the export command use `fleet pull`: the live `fleet` page says such a server did not answer", T("next fleetpull"), live_saved("G25")),
     ("G26", "MCP server, read only", G, "", T("mcp"), None),
+    ("G27", "Findings probed in web logs", B, "a run on a live server. Off by default, read only. Tested on made-up apps in seven frameworks and planted nginx, Apache and Caddy logs. "
+     "Rewritten or proxied paths may not match, request bodies are not seen, and a probe is not a breach", T("hits"), None),
     ("1", "Secrets in git history", G, "", T("deepsecrets packedsecrets"), history_secrets),
     ("2", "Secrets in image layers", G, "", T("deepsecrets"), image_secrets),
     ("3", "Reachability", B, "the affected functions: most advisories list none (Ruby, Java and all GHSA records never do), "

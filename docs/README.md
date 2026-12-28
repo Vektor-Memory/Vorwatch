@@ -66,7 +66,7 @@ Releases are published at https://github.com/Vektor-Memory/Vorwatch and as the n
 
 **Opt-in.** Every other outside service is off until `sudo vorwatch cloud on NAME`: chat and paging channels, cloud accounts, Cloudflare settings, certificate and mail records, EPSS, Kubernetes, registry pull, signature checks, Fedora and Amazon Linux advisories, Maven Central, pull request comments, remote syslog, the live key check and anything that uses a model.
 
-Also opt-in, without a switch of their own: personal data search (`vorwatch data`), extra-tier results (`--extra-tier`), active site checks (`VORWATCH_PROBE_ACTIVE=true`), and dashboard team sign-in and second factor.
+Also opt-in, without a switch of their own: matching findings with your web logs (`VORWATCH_HIT_LOGS`), personal data search (`vorwatch data`), extra-tier results (`--extra-tier`), active site checks (`VORWATCH_PROBE_ACTIVE=true`), and dashboard team sign-in and second factor.
 
 Full list: [CLOUD-AND-PRIVACY.md](CLOUD-AND-PRIVACY.md).
 
@@ -103,4 +103,4 @@ sudo vorwatch uninstall --purge   # also deletes settings and data
 
 ## More
 
-[Commands](COMMANDS.md), [Configuration](CONFIG.md), [Cloud and privacy](CLOUD-AND-PRIVACY.md), [Dashboard](GUI.md), [MCP server](MCP.md), [Security](SECURITY.md), [Benchmarks](BENCHMARKS.md), [Add-on checks](CHECKS.md), [CI](CI.md), [Your own code rules](RULES.md), [Tracee](TRACEE.md), [Feature parity](PARITY.md)
+[Commands](COMMANDS.md), [Configuration](CONFIG.md), [Cloud and privacy](CLOUD-AND-PRIVACY.md), [Dashboard](GUI.md), [MCP server](MCP.md), [Security](SECURITY.md), [Benchmarks](BENCHMARKS.md), [Add-on checks](CHECKS.md), [CI](CI.md), [Your own code rules](RULES.md), [Tracee](TRACEE.md), [Is it being hit?](HITS.md), [Feature parity](PARITY.md)

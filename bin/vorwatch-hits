@@ -1,0 +1,504 @@
+#!/usr/bin/env python3
+"""vorwatch-hits: is a weak route being tried? Matches code findings with your own web access logs.
+
+  vorwatch-hits [--log FILE]... [--days N] FINDINGS.txt [more ...]
+
+Off until VORWATCH_HIT_LOGS is set (or --log is given): "auto" for the logs named in the nginx configuration and
+the usual nginx, Apache and Caddy places, or a list of files. Reads the common and combined formats and Caddy's
+JSON, with their rotated and .gz copies. Read only: nothing is blocked, changed or sent anywhere.
+
+A finding is listed when requests to its route carried text that looks like an attack on that kind of weakness.
+Such a probe is not a breach. Request bodies are not in these logs, so attacks sent in a body are not seen.
+Values from the log (queries, addresses, names) are never printed.
+
+Settings: VORWATCH_HIT_LOGS, VORWATCH_HIT_DAYS (7).
+"""
+import calendar
+import glob
+import gzip
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import re
+import signal
+import stat
+import sys
+import time
+import urllib.parse
+import zlib
+
+sys.dont_write_bytecode = True
+_p = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-gcommon")
+_l = importlib.machinery.SourceFileLoader("vwg", _p)
+vwg = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwg", _l))
+_l.exec_module(vwg)
+vwp = vwg.vwp
+
+MAX_LINE = 64 * 1024
+MAX_BYTES = 256 * 1024 * 1024        # over all logs, after unpacking; the newest are read first
+MAX_FILES = 200
+MAX_TARGET = 4096
+APP_SECONDS = 25
+PLACES = ("/var/log/nginx/access.log", "/var/log/apache2/access.log", "/var/log/apache2/other_vhosts_access.log",
+          "/var/log/httpd/access_log", "/var/log/httpd/ssl_access_log", "/var/log/caddy/access.log")
+MONTHS = {m: i + 1 for i, m in enumerate(b"Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split())}
+ENTRY = re.compile(rb"\[(\d\d)/([A-Z][a-z][a-z])/(\d{4}):(\d\d):(\d\d):(\d\d) ([+-])(\d\d)(\d\d)\] \"([A-Z]{3,10}) ([^ \"]{1,16384})(?: HTTP/[\d.]{1,4})?\" (\d{3})(?= |$)")
+
+# what an attempt looks like, by the kind of weakness it is after. Run on one decoded value of at most MAX_TARGET characters.
+SHAPES = {
+    "path traversal": re.compile(r"(?:^|[\\/])\.\.[\\/]|^(?:php|file|zip|phar|expect|data)://|^/(?:etc|proc|root|var)/|\x00|^[A-Za-z]:\\|WEB-INF"),
+    "SQL injection": re.compile(r"(?i)['\"]\)?\s{0,20}(?:(?:or|and|having)\b.{0,60}?(?:[=<>(]|\blike\b)|union\b|order\s{1,20}by\b|;|--|#|/\*|\|\|)|\bunion\b.{0,40}\bselect\b|\b(?:sleep|benchmark|pg_sleep|extractvalue|updatexml)\s{0,5}\(|"
+                                r"\bwaitfor\s{1,20}delay\b|information_schema|\b(?:or|and)\s{1,20}(\d{1,9})\s{0,5}=\s{0,5}\1\b|;\s{0,20}(?:drop|insert|update|delete|select)\s|^[^'\s]{0,40}'$"),
+    "command injection": re.compile(r"(?i)(?:[;|&`\n]|\$\()\s{0,20}(?:/(?:usr/)?bin/)?(?:(?:id|cat|ls|dir|bash|sh|nc|ncat|whoami|uname|python3?|perl|php|sleep|echo|rm|powershell|cmd|wget|curl|ping|nslookup)"
+                                    r"(?=\s{0,20}(?:$|[;|&`)<>])|\s{1,20}[-/.\d$'\"*])|(?:wget|curl|ping|nslookup)\s{1,20}[^\s]{1,200}[./:])|\$\{IFS\}"),
+    "script injection": re.compile(r"(?i)<\s{0,5}/?\s{0,5}(?:script|svg|img|iframe|body|details|video|object|embed)\b|\bon(?:error|load|click|mouseover|focus|toggle)\s{0,5}=|^\s{0,20}javascript:"),
+    "template injection": re.compile(r"\{\{.{1,200}?\}\}|\$\{.{1,200}?\}|<%.{1,200}?%>|#\{.{1,200}?\}"),
+    "code injection": re.compile(r"(?i)\b(?:eval|exec|system|passthru|shell_exec|phpinfo|require|__import__)\s{0,5}\(|\bchild_process\b|\bprocess\.mainModule\b|\bRuntime\.getRuntime\b|<\?php"),
+    "server-side request": re.compile(r"(?i)^(?:gopher|dict|file|ftp|ldap)://|^(?:https?:)?//(?:[^/@]{0,200}@)?(?:localhost|127\.|0\.0\.0\.0|0x7f|2130706433|10\.|192\.168\.|169\.254\.|172\.(?:1[6-9]|2\d|3[01])\.|\[::|metadata\.)"),
+    "redirect": re.compile(r"^(?:/\\|\\|//)[^/\\]"),
+    "NoSQL injection": re.compile(r"\$(?:where|ne|gt|lt|gte|lte|regex|exists|in|nin|or)\b"),
+    "LDAP injection": re.compile(r"\*\)\s{0,5}\(|\)\s{0,5}\([|&!]|\(\s{0,5}[|&]\s{0,5}\("),
+    "XPath injection": re.compile(r"(?i)'\s{0,20}(?:or|and)\s|\bcount\s{0,5}\(\s{0,5}/|//\*"),
+    "crafted object": re.compile(r"^rO0AB|^(?:O|a):\d{1,6}:[\"{]|!!python/|^gASV|\"\$type\"|^AAEAAAD"),
+    "XML entity": re.compile(r"(?i)<!(?:DOCTYPE|ENTITY)\b"),
+}
+# words of a finding -> the kinds of attempt that aim at it; first match wins
+AIMS = [(re.compile(rx, re.I), kinds) for rx, kinds in (
+    (r"\$where|nosql", ("NoSQL injection", "SQL injection")),
+    (r"database quer|\bSQL\b", ("SQL injection",)),
+    (r"XPath", ("XPath injection",)),
+    (r"LDAP|directory filter", ("LDAP injection",)),
+    (r"XML", ("XML entity",)),
+    (r"template", ("template injection",)),
+    (r"unpickled|unsafely loaded|deserialized|back into objects", ("crafted object",)),
+    (r"which file is included", ("path traversal", "code injection")),
+    (r"file path|chooses a file|a path", ("path traversal",)),
+    (r"redirect", ("redirect",)),
+    (r"outgoing address|address (?:this|the) server|server fetches|browser loads", ("server-side request",)),
+    (r"as HTML|page unescaped|unescaped|\bXSS\b", ("script injection",)),
+    (r"run as code|as code\b", ("code injection", "command injection")),
+    (r"command|script text|shell", ("command injection", "code injection")),
+)]
+
+
+def aims(what):
+    return next((kinds for rx, kinds in AIMS if rx.search(what)), ())
+
+
+def hide(text):
+    """a finding's text or a route from the source may hold a secret of its own"""
+    text = vwg.redact(vwp.clean(text))
+    return re.sub(r"(?<![\w\-])(?=[\w\-]{0,200}\d)(?=[\w\-]{0,200}[A-Za-z])[\w\-]{20,}", "[redacted]", text)[:300]
+
+
+# ---------------------------------------------------------------- log lines
+
+_DAYS = {}
+
+
+def when(m):
+    key = m.group(1, 2, 3)
+    if key not in _DAYS:
+        if len(_DAYS) > 5000:
+            _DAYS.clear()
+        try:
+            time.strptime("%s %d %s" % (m.group(3).decode(), MONTHS[m.group(2)], m.group(1).decode()), "%Y %m %d")
+            _DAYS[key] = calendar.timegm((int(m.group(3)), MONTHS[m.group(2)], int(m.group(1)), 0, 0, 0))
+        except (KeyError, ValueError, OverflowError):
+            _DAYS[key] = None
+    if _DAYS[key] is None:
+        return None
+    offset = int(m.group(8)) * 3600 + int(m.group(9)) * 60
+    return _DAYS[key] + int(m.group(4)) * 3600 + int(m.group(5)) * 60 + int(m.group(6)) - (offset if m.group(7) == b"+" else -offset)
+
+
+def common_line(line):
+    """(time, method, target, status, client, our own request) from a common or combined log line, or None"""
+    at = -1
+    for _ in range(4):                       # an IPv6 host name or a user name may hold a bracket
+        at = line.find(b"[", at + 1)
+        if at < 0:
+            return None
+        m = ENTRY.match(line, at)
+        if m:
+            t = when(m)
+            client = line[:200].split(b" ", 1)[0]
+            ours = b"vorwatch" in line[m.end():] and b"127.0.0.1" in line[:at]
+            target = re.sub(rb"\\x([0-9A-Fa-f]{2})", lambda x: bytes([int(x.group(1), 16)]), m.group(11))
+            return None if t is None else (t, m.group(10).decode(), target.decode("utf-8", "replace"), int(m.group(12)), client, ours)
+    return None
+
+
+def caddy_line(line):
+    try:
+        d = json.loads(line.decode("utf-8", "replace"))
+        r = d["request"]
+        target, method, status, t = r["uri"], r["method"], d["status"], d["ts"]
+        if isinstance(t, str):
+            m = re.match(r"(\d{4})[-/](\d\d)[-/](\d\d)[T ](\d\d):(\d\d):(\d\d)(?:\.\d{1,9})?(?:Z|([+-])(\d\d):?(\d\d))?$", t)
+            n = [int(x) for x in m.groups()[:6]]
+            time.strptime("%d %d %d" % tuple(n[:3]), "%Y %m %d")
+            t = calendar.timegm(tuple(n)) - (0 if not m.group(7) else int(m.group(7) + "1") * (int(m.group(8)) * 3600 + int(m.group(9)) * 60))
+        elif isinstance(t, bool) or not 0 < t < 1e14:
+            return None
+        t = int(t / 1000) if t > 1e11 else int(t)         # time_format unix_milli_float
+        if not isinstance(target, str) or not isinstance(method, str) or type(status) is not int:
+            return None
+        client = str(r.get("client_ip") or r.get("remote_ip") or "")[:200]
+        agent = r.get("headers", {}).get("User-Agent") if isinstance(r.get("headers"), dict) else ""
+        return t, method[:10], target, status, client.encode("utf-8", "replace"), client in ("127.0.0.1", "::1") and "vorwatch" in str(agent)[:300]
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
+        return None
+
+
+def parse(line):
+    return caddy_line(line) if line[:1] == b"{" else common_line(line)
+
+
+class Reader:
+    """lines of the log files, newest file first, within a limit of time and bytes. Only regular files are opened to the end."""
+
+    def __init__(self, run, since, deadline):
+        self.run, self.since, self.deadline = run, since, deadline
+        self.left, self.files, self.long, self.cut = MAX_BYTES, 0, 0, False
+
+    def open(self, path):
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOCTTY", 0))
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError(vwp.NOT_A_FILE)
+            return os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def lines(self, path):
+        with self.open(path) as f:
+            packed = f.read(2) == b"\x1f\x8b"
+            size = os.fstat(f.fileno()).st_size
+            start = max(0, size - self.left) if not packed else 0
+            f.seek(start)
+            self.files += 1
+            self.cut = self.cut or start > 0
+            source, rest, skip = gzip.GzipFile(fileobj=f) if packed else f, b"", start > 0
+            while True:
+                if self.left <= 0 or time.monotonic() > self.deadline:
+                    self.cut = True
+                    return
+                chunk = source.read(min(1024 * 1024, self.left))
+                self.left -= len(chunk)
+                if not chunk:
+                    break
+                parts = (rest + chunk).split(b"\n")
+                rest = parts.pop()
+                for p in parts:
+                    if skip or len(p) > MAX_LINE:
+                        self.long += not skip
+                        skip = False
+                        continue
+                    yield p
+                if len(rest) > MAX_LINE:             # an endless line is dropped up to its end
+                    self.long += not skip
+                    rest, skip = b"", True
+            if rest and not skip:
+                yield rest
+
+
+def log_files(run, wanted):
+    """the log files to read with their rotated copies, newest first"""
+    if wanted == ["auto"]:
+        names = {run.sys_root + p for p in PLACES}
+        try:
+            names |= vwg.load("vorwatch-context").Web(run.sys_root).logs
+        except Exception as e:   # an odd web server configuration must not stop the usual places from being read
+            run.err("hits", "the web server configuration could not be read (%s)" % type(e).__name__)
+    else:
+        names = set(wanted)
+    found = {}
+    for name in sorted(names):
+        here = [name] if os.path.lexists(name) else glob.glob(name)[:MAX_FILES]
+        for base in list(here):
+            here += glob.glob(glob.escape(base) + "[.-]*") + glob.glob(glob.escape(re.sub(r"\.log$", "", base)) + "-*.log*")
+        if not here and wanted != ["auto"]:
+            run.err("hits", "%s was not found" % hide(name))
+        for p in here:
+            try:
+                found[os.path.realpath(p)] = os.stat(p).st_mtime
+            except OSError:
+                run.err("hits", "%s could not be read" % hide(p))
+    ranked = sorted(found, key=lambda p: -found[p])
+    if len(ranked) > MAX_FILES:
+        run.err("hits", "more than %d log files were found, so the oldest were not read" % MAX_FILES)
+    return [(p, found[p]) for p in ranked[:MAX_FILES]]
+
+
+# ---------------------------------------------------------------- matching
+
+def split_target(target):
+    """(path parts split before decoding, [decoded values]) of a request target"""
+    target = re.sub(r"^https?://[^/?#]{0,300}", "", target[:MAX_TARGET])
+    path, _, query = target.split("#", 1)[0].partition("?")
+    if not path.startswith("/"):
+        path = "/" + path
+    parts = [urllib.parse.unquote(p, errors="replace") for p in path[1:].split("/")]
+    values = []
+    for pair in query.split("&", 100)[:100]:
+        name, _, value = pair.partition("=")
+        for text in (value, name) if "[" in name or "%" in name or "$" in name else (value,):
+            if text:
+                values.append(urllib.parse.unquote_plus(text, errors="replace"))
+    return parts, values
+
+
+def attempts(values):
+    """the kinds of attack these values look like"""
+    out = set()
+    for v in values:
+        twice = urllib.parse.unquote(v, errors="replace") if "%" in v else v
+        for text in {v, twice}:
+            out.update(kind for kind, rx in SHAPES.items() if rx.search(text))
+    return out
+
+
+class Count:
+    def __init__(self):
+        self.all = self.aimed = self.other = self.answered = 0
+        self.last, self.clients, self.codes, self.kinds, self.more = 0, set(), {}, {}, False
+
+    def add(self, t, status, client, kinds, wanted):
+        self.all += 1
+        mine = [k for k in wanted if k in kinds]
+        if not mine:
+            self.other += bool(kinds)
+            return
+        self.aimed += 1
+        self.answered += 200 <= status < 300
+        self.last = max(self.last, t)
+        self.codes[status] = self.codes.get(status, 0) + 1
+        for k in mine:
+            self.kinds[k] = self.kinds.get(k, 0) + 1
+        if len(self.clients) < 1000:
+            self.clients.add(client)
+        else:
+            self.more = self.more or client not in self.clients
+
+
+class TooSlow(Exception):
+    pass
+
+
+def limited(seconds, call):
+    """call(), stopped after this many seconds where the system has an alarm clock (Linux, macOS)"""
+    if not hasattr(signal, "setitimer"):
+        return call()
+
+    def ring(*_):
+        raise TooSlow()
+    old = signal.signal(signal.SIGALRM, ring)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        return call()
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+
+
+def place(run, finds):
+    """([(app table, [(finding, wanted kinds, {route id: route}, via)])], findings with no route)"""
+    routes = vwg.load("vorwatch-routes")
+    groups, roots, unplaced, read, unread = {}, {}, 0, 0, 0
+    for f in finds:
+        if f["check"] == "code" and f["path"] not in roots:
+            roots[f["path"]] = routes.project(f["path"]) if os.path.isfile(f["path"]) else None
+        root = roots.get(f["path"]) if f["check"] == "code" and f["line"] else None
+        if root:
+            groups.setdefault(root, []).append(f)
+        else:
+            unplaced += f["check"] == "code"
+    out = []
+    for root, mine in sorted(groups.items()):
+        if run.late("hits"):
+            break
+
+        def work():
+            app = routes.App(run, root)
+            return app, [(f, app.at(f["path"], f["line"])) for f in mine]
+        try:
+            app, placed = limited(max(1, min(APP_SECONDS, run.deadline - time.monotonic())), work)
+        except (TooSlow, RecursionError, MemoryError) as e:
+            run.err("hits", "the routes of %s were not read (%s)" % (root, "it took too long" if isinstance(e, TooSlow) else "too deeply nested"))
+            continue
+        read += len({r.shown for r in app.routes if r.file})
+        unread += app.unread
+        rows = []
+        for f, got in placed:
+            if got:
+                rows.append((f, aims(f["what"]), {id(r): r for r, _ in got}, next((v for _, v in got if v), "")))
+            else:
+                unplaced += 1
+        if rows:
+            out.append((app.table, rows))
+    run.stats.append("%d route(s) read from the source, %d not understood" % (read, unread))
+    return out, unplaced
+
+
+def count_requests(run, apps, files, since, now):
+    """{(app number, row number): Count}, and what was read"""
+    counts = {(i, j): Count() for i, (_, rows) in enumerate(apps) for j in range(len(rows))}
+    reader = Reader(run, since, run.deadline)
+    cache, oldest, good = {}, None, 0
+    for path, changed in files:
+        if changed < since:
+            continue                         # last written before the days asked for
+        seen = bad = 0
+        try:
+            for line in reader.lines(path):
+                if not line.strip():
+                    continue
+                got = parse(line)
+                if got is None:
+                    bad += 1
+                    continue
+                seen += 1
+                t, method, target, status, client, ours = got
+                if t > now + 86400:
+                    continue
+                oldest = t if oldest is None or t < oldest else oldest
+                if t < since or ours:
+                    continue
+                good += 1
+                if not good % 2000 and time.monotonic() > run.deadline:
+                    reader.cut = True
+                    break
+                key = (method, target.split("?", 1)[0][:MAX_TARGET])
+                hit = cache.get(key)
+                if hit is None:
+                    parts, _ = split_target(target)
+                    hit = []
+                    for i, (table, rows) in enumerate(apps):
+                        ids = {id(r) for r in table.find(method, parts)}
+                        hit += [(i, j) for j, row in enumerate(rows) if ids and not ids.isdisjoint(row[2])]
+                    if len(cache) > 20000:
+                        cache.clear()
+                    if len(key[1]) < 300:
+                        cache[key] = hit
+                if hit:
+                    parts, values = split_target(target)
+                    kinds = attempts(parts + values)
+                    for i, j in hit:
+                        counts[i, j].add(t, status, client, kinds, apps[i][1][j][1])
+        except (OSError, EOFError, ValueError, zlib.error) as e:
+            run.err("hits", "%s %s" % (hide(path), e if type(e) is ValueError and str(e) == vwp.NOT_A_FILE else "could not be read to the end (%s)" % type(e).__name__))
+        if bad > seen:
+            run.err("hits", "%s: most lines are not in a format this check reads (combined, common or Caddy JSON)" % hide(path))
+    if reader.cut:
+        run.err("hits", "the logs are larger than one run reads, so the oldest requests were not counted")
+    if reader.long:
+        run.stats.append("%d log line(s) longer than 64 KB were left out" % reader.long)
+    return counts, reader.files, good, oldest
+
+
+UP = {"LOW": "MEDIUM", "MEDIUM": "HIGH", "HIGH": "HIGH", "CRITICAL": "HIGH"}
+
+
+def scan(run):
+    args, logs, files, days = sys.argv[1:], [], [], os.environ.get("VORWATCH_HIT_DAYS") or "7"
+    while args:
+        a = args.pop(0)
+        if a in ("--log", "--days"):
+            if not args:
+                raise SystemExit("%s needs a value" % a)
+            if a == "--log":
+                logs.append(args.pop(0))
+            else:
+                days = args.pop(0)
+        elif a.startswith("-"):
+            raise SystemExit("unknown option (see --help)")
+        else:
+            files.append(a)
+    logs = logs or (os.environ.get("VORWATCH_HIT_LOGS") or "").split()
+    if not logs:
+        run.stats.append("not run: web logs are not read until you set VORWATCH_HIT_LOGS (for example to auto)")
+        return
+    if not re.fullmatch(r"[1-9]\d{0,2}", days):
+        run.err("hits", "the number of days must be 1 to 999; 7 was used")
+        days = "7"
+    days, now = int(days), int(time.time())
+    finds = []
+    for path in files:
+        text = run.read(path, "hits")
+        if text is None:
+            run.err("hits", "%s could not be read" % hide(path))
+            continue
+        finds += vwg.parse_lines(text)[0]
+    if not files:
+        run.err("hits", "no findings file was given")
+        return
+    apps, unplaced = place(run, finds)
+    if unplaced:
+        run.stats.append("%d code finding(s) could not be tied to a route, so their traffic is not known" % unplaced)
+    if not apps:
+        run.stats.append("no finding names a route that could be read, so no log was opened")
+        return
+    found = log_files(run, logs)
+    if not found:
+        run.err("hits", "no readable access log was found")
+        return
+    counts, n_files, requests, oldest = count_requests(run, apps, found, now - days * 86400, now)
+    if oldest is None:
+        run.err("hits", "no request was read from the logs of the last %d day(s)" % days)
+        return
+    span = "%d days" % days if days > 1 else "1 day"
+    run.stats.append("%d request(s) of the last %s in %d log file(s)" % (requests, span, n_files))
+    if oldest > now - (days - 1) * 86400:
+        run.stats.append("the logs go back only to %s" % time.strftime("%Y-%m-%d", time.gmtime(oldest)))
+    quiet = []
+    for (i, j), c in counts.items():
+        f, wanted, routes, via = apps[i][1][j]
+        names = sorted({r.shown for r in routes.values()})
+        shown = ", ".join(map(hide, names[:3])) + (" and %d more" % (len(names) - 3) if len(names) > 3 else "")
+        where = "%s:%d" % (f["path"], f["line"])
+        if c.aimed:
+            note = "probed %d time(s) in %s (%s), from %s%d address(es), last on %s (UTC); answers: %s; %d request(s) to the route in all. A probe is not a breach%s" % (
+                c.aimed, span, ", ".join(sorted(c.kinds)), "more than " if c.more else "", len(c.clients), time.strftime("%Y-%m-%d", time.gmtime(c.last)),
+                ", ".join("%d x%d" % kv for kv in sorted(c.codes.items(), key=lambda kv: -kv[1])[:5]), c.all,
+                ", but %d got a normal answer: look at what was sent back" % c.answered if c.answered else "")
+            extra = f["note"] if vwg.is_extra(f) else ""
+            run.find("hits", f["sev"] if extra else UP[f["sev"]], where, "being probed, %s%s: %s" % (
+                shown, " (through %s)" % hide(via) if via else "", hide(f["what"])), note, f["fix"], extra)
+        elif c.all:
+            quiet.append((-c.all, "%s: %s had %d request(s), %s" % (hide(where), shown, c.all, "none that looks like an attempt at this weakness" if wanted else "and no telling sign of an attack for this kind of finding")
+                          + ("; %d look like another kind of attack" % c.other if c.other else "")))
+    for _, text in sorted(quiet)[:20]:
+        run.stats.append(text)
+    silent = sum(1 for c in counts.values() if not c.all)
+    if len(quiet) > 20 or silent:
+        run.stats.append("%d more finding(s) on routes with ordinary requests, %d with none in the logs (a rewritten or proxied path may not match)" % (max(0, len(quiet) - 20), silent))
+
+
+def self_test():
+    line = b'198.51.100.7 - - [10/Oct/2026:13:55:36 +0200] "GET /files/a?name=..%2F..%2Fetc%2Fpasswd HTTP/1.1" 404 12 "-" "x"'
+    got = common_line(line)
+    if not got or got[0] != 1791633336 or got[3] != 404 or "path traversal" not in attempts(split_target(got[2])[1]):
+        return "a planted log line was not read"
+    routes = vwg.load("vorwatch-routes")
+    table = routes.Table([])
+    if attempts(["report-2026.pdf", "O'Brien", "a and b"]):
+        return "ordinary text was taken for an attack"
+    made = []
+    for path in ("/files/:name", "/files/new"):
+        segments, rest = routes.compile_path(routes.colon_atoms(path))
+        made.append(routes.Route(None, segments, rest, False, True, False, None, "a.js", 1, 2, path))
+    table = routes.Table(made)
+    if [r.shown for r in table.find("GET", ["files", "a"])] != ["/files/:name"] or [r.shown for r in table.find("GET", ["files", "new"])] != ["/files/new"] \
+            or table.find("GET", ["files", "a", "b"]) or table.find("GET", ["filesx", "a"]):
+        return "a look-alike route was not told apart"
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    vwp.main("hits", self_test, scan)

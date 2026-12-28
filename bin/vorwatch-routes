@@ -1,0 +1,1341 @@
+#!/usr/bin/env python3
+"""vorwatch-routes: which web address leads to which lines of code, read from the source. Nothing is run.
+
+  vorwatch-routes FOLDER       the route table of one application: method, path, file and lines
+
+Reads Express, Flask, Django, Laravel, Rails, Spring and Go (net/http, gin, echo, chi, gorilla). A route whose
+full address cannot be told (a router mounted out of sight, a pattern built at run time) is counted, not guessed.
+Used by vorwatch-hits. The scanned code is untrusted: no pattern from it is ever compiled as a regular expression.
+"""
+import ast
+import bisect
+import collections
+import importlib.machinery
+import importlib.util
+import os
+import re
+import sys
+import warnings
+
+sys.dont_write_bytecode = True
+_p = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-pcommon")
+_l = importlib.machinery.SourceFileLoader("vwp", _p)
+vwp = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwp", _l))
+_l.exec_module(vwp)
+
+JS = (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx")
+EXTS = JS + (".py", ".php", ".rb", ".java", ".kt", ".go")
+MARKERS = ("package.json", "requirements.txt", "pyproject.toml", "setup.py", "Pipfile", "manage.py", "composer.json", "artisan",
+           "Gemfile", "go.mod", "pom.xml", "build.gradle", "build.gradle.kts", ".git")
+MAX_FILES = 6000
+MAX_ROUTES = 20000
+MAX_SEGMENTS = 40
+ANY = None
+
+# an address is a list of atoms: ("s", text) or ("p", kind) with kind seg, int or rest
+SEG, INT, REST = ("p", "seg"), ("p", "int"), ("p", "rest")
+
+Route = collections.namedtuple("Route", "methods segments rest strict nocase fmt first file start end shown")
+
+
+def compile_path(atoms):
+    """(segments, rest) or None. A segment is a list of pieces; rest: None, 1 (at least one more part) or 0 (any)."""
+    segments, rest = [[]], None
+    for kind, value in atoms:
+        if rest is not None:
+            if kind == "s" and value in ("", "/"):
+                continue
+            return None                          # something after a catch-all: not supported
+        if kind == "s":
+            parts = value.split("/")
+            for i, part in enumerate(parts):
+                if i:
+                    segments.append([])
+                if part:
+                    if segments[-1] and segments[-1][-1][0] == "s":
+                        segments[-1][-1] = ("s", segments[-1][-1][1] + part)
+                    else:
+                        segments[-1].append(("s", part))
+        elif value == "rest":
+            if segments[-1]:
+                return None
+            segments.pop()
+            rest = 1
+        else:
+            if segments[-1] and segments[-1][-1][0] == "p":
+                return None                      # two values with nothing between them
+            segments[-1].append((kind, value))
+    if segments and segments[0]:
+        return None                              # must start with a slash
+    segments = segments[1:]
+    return (segments, rest) if len(segments) <= MAX_SEGMENTS else None
+
+
+def match_segment(pieces, text, nocase):
+    if not pieces:
+        return not text
+    if len(pieces) == 1 and pieces[0][0] == "p":
+        return bool(text) and (pieces[0][1] != "int" or text.isascii() and text.isdigit())
+    if nocase:
+        text = text.lower()
+    # pieces alternate; leftmost search for each fixed part, so the work stays in line with the length
+    pos, open_value = 0, None
+    for i, (kind, value) in enumerate(pieces):
+        if kind == "p":
+            open_value = value
+            continue
+        value = value.lower() if nocase else value
+        if open_value is None:
+            if not text.startswith(value):
+                return False
+            pos = len(value)
+            continue
+        at = len(text) - len(value) if i == len(pieces) - 1 else text.find(value, pos + 1)
+        if at < pos + 1 or not text.startswith(value, at) or open_value == "int" and not text[pos:at].isdigit():
+            return False
+        pos, open_value = at + len(value), None
+    if open_value is None:
+        return pos == len(text)
+    return pos < len(text) and (open_value != "int" or text[pos:].isdigit())
+
+
+def matches(route, parts):
+    """parts: the request path split on "/" before %-decoding, without the first empty part"""
+    want = route.segments
+    if not route.strict:
+        parts = parts[:-1] if len(parts) > 1 and parts[-1] == "" else parts
+        want = want[:-1] if len(want) > 1 and not want[-1] and route.rest is None else want
+    if route.rest is None:
+        if len(parts) != len(want):
+            return False
+    elif len(parts) < len(want) + route.rest or route.rest and not any(parts[len(want):]):
+        return False
+    for i, pieces in enumerate(want):
+        if not match_segment(pieces, parts[i], route.nocase):
+            if route.fmt and i == len(want) - 1 and re.fullmatch(r"[^/]+\.[A-Za-z0-9]{1,8}", parts[i]) and \
+                    match_segment(pieces, parts[i].rsplit(".", 1)[0], route.nocase):
+                continue                         # Rails: /users/1.json is /users/1
+            return False
+    return True
+
+
+def exactness(route):
+    """higher is more specific: a fixed word beats a number, a number any value, any value a catch-all"""
+    return tuple(3 if not p or p == [("s", p[0][1])] else 2 if p == [INT] else 1 for p in route.segments) + ((0,) if route.rest is not None else (4,))
+
+
+class Table:
+    """the routes of one application, looked up by request"""
+
+    def __init__(self, routes):
+        self.routes = routes[:MAX_ROUTES]
+        self.by_word, self.open = {}, []
+        for r in self.routes:
+            head = r.segments[0] if r.segments else []
+            if len(head) == 1 and head[0][0] == "s" and (not r.fmt or len(r.segments) > 1):
+                self.by_word.setdefault(head[0][1].lower(), []).append(r)
+            else:
+                self.open.append(r)
+
+    def find(self, method, parts):
+        """the routes this request reaches. An address two routes could take goes to the one the framework would pick."""
+        head = parts[0].lower() if parts else ""
+        found = [r for r in self.by_word.get(head, []) + self.open
+                 if (r.methods is ANY or method in r.methods or method == "HEAD" and "GET" in r.methods) and matches(r, parts)]
+        if len(found) < 2:
+            return found
+        out = []
+        for r in found:
+            beaten = False
+            for o in found:
+                if o is r or o.segments == r.segments and o.rest == r.rest:
+                    continue
+                if r.first and o.first and r.first[0] == o.first[0] and r.first[1] != o.first[1]:
+                    beaten = beaten or o.first[1] < r.first[1]      # same file: the first one written wins
+                elif exactness(o) > exactness(r):
+                    beaten = True
+            if not beaten:
+                out.append(r)
+        return out
+
+
+# ---------------------------------------------------------------- reading source
+
+def blank(s):
+    return re.sub(r"[^\n]", " ", s)
+
+
+_STRINGS = {"\"": re.compile(r"\"(?:\\.|[^\"\\\n])*\"?"), "'": re.compile(r"'(?:\\.|[^'\\\n])*'?")}
+
+
+def mask(text, lang):
+    """(comments blanked, comments and strings blanked), same length as the text; one pass, forward only"""
+    code, bare, pos, n = [], [], 0, len(text)
+    marks = re.compile({"js": r"//|/\*|[\"'`]", "go": r"//|/\*|[\"'`]", "java": r"//|/\*|\"\"\"|[\"']", "php": r"//|/\*|#(?!\[)|[\"']", "ruby": r"#|[\"']"}[lang])
+    for m in iter(lambda: marks.search(text, pos), None):
+        at, mark = m.start(), m.group()
+        code.append(text[pos:at])
+        bare.append(text[pos:at])
+        if mark in ("//", "#"):
+            end = text.find("\n", at)
+        elif mark == "/*":
+            end = text.find("*/", at + 2)
+            end = end + 2 if end >= 0 else -1
+        elif mark in ("`", '"""'):
+            end = at + len(mark)
+            while True:
+                end = text.find(mark, end)
+                if end < 0 or lang != "js" or text[end - 1] != "\\":
+                    break
+                end += 1
+            end = end + len(mark) if end >= 0 else -1
+        else:
+            end = _STRINGS[mark].match(text, at).end()
+        end = n if end < 0 else end
+        piece = text[at:end]
+        code.append(blank(piece) if mark in ("//", "#", "/*") else piece)
+        bare.append(blank(piece) if mark in ("//", "#", "/*") else mark + blank(piece[len(mark):-1]) + piece[-1:] if len(piece) > len(mark) else piece)
+        pos = end
+    code.append(text[pos:])
+    bare.append(text[pos:])
+    return "".join(code), "".join(bare)
+
+
+class Source:
+    def __init__(self, path, text, lang):
+        self.path, self.text, self.lang = path, text, lang
+        self.code, self.bare = mask(text, lang)
+        self.lines = [i for i, c in enumerate(text) if c == "\n"]
+        self.pairs, stack = {}, []
+        for m in re.finditer(r"[(){}\[\]]", self.bare):
+            if m.group() in "({[":
+                stack.append((m.group(), m.start()))
+            elif stack and "({[".index(stack[-1][0]) == ")}]".index(m.group()):
+                self.pairs[stack.pop()[1]] = m.start()
+
+    def line(self, pos):
+        return bisect.bisect_left(self.lines, pos) + 1
+
+    def close(self, pos):
+        """where the bracket opened at pos ends (the end of the text when it never does)"""
+        return self.pairs.get(pos, len(self.text) - 1)
+
+    def args(self, pos):
+        """[(start, end)] of the arguments inside the bracket at pos"""
+        end, out, at, i = self.close(pos), [], pos + 1, pos + 1
+        while i < end:
+            c = self.bare[i]
+            if c in "({[":
+                i = max(self.close(i), i)
+            elif c == ",":
+                out.append((at, i))
+                at = i + 1
+            i += 1
+        if self.code[at:end].strip():
+            out.append((at, end))
+        return out
+
+    def string(self, span):
+        """the text of an argument that is one plain string, else None"""
+        s = self.code[span[0]:span[1]].strip()
+        m = re.fullmatch(r"([\"'`])((?:\\.|(?!\1)[^\\])*)\1", s) if len(s) < 600 else None
+        if not m or m.group(1) == "`" and "${" in s or m.group(1) == '"' and self.lang == "php" and "$" in s:
+            return None
+        return re.sub(r"\\(.)", r"\1", m.group(2))
+
+
+KEYWORDS = {"if", "for", "while", "switch", "catch", "function", "return", "new", "else", "do", "with", "await", "typeof", "super", "elseif", "foreach"}
+FUNCS = {
+    "js": [r"\bfunction\s*\*?\s*([\w$]+)\s*\(", r"(?<![\w$])([\w$]+)\s*[:=]\s*(?:async\s+)?function\b[^(\n]{0,80}\(",
+           r"(?<![\w$])([\w$]+)\s*(?::[^=\n]{0,100})?[:=]\s*(?:async\s*)?(\()(?=[^\n])", r"(?<![\w$])([\w$]+)\s*[:=]\s*(?:async\s+)?[\w$]+\s*=>",
+           r"(?m)^[ \t]*(?:(?:async|static|public|private|protected)\s+){0,3}([\w$]+)\s*\("],
+    "php": [r"\bfunction\s+&?\s*(\w+)\s*\("],
+    "java": [r"\b(?:public|private|protected|static|fun)\b[^;{}=()\"]{0,200}?\b(\w+)\s*\("],
+    "go": [r"(?m)^func\s*(?:\([^)\n]{0,200}\)\s*)?(\w+)\s*(?:\[[^\]\n]{0,100}\])?\("],
+}
+CLASS = re.compile(r"\b(?:class|interface|trait|object|record)\s+(\w+)")
+
+Func = collections.namedtuple("Func", "name cls start end")
+
+
+def functions(src):
+    """[Func] of a file with braces; lines counted from 1"""
+    classes = []
+    if src.lang != "go":
+        for m in CLASS.finditer(src.bare):
+            at = src.bare.find("{", m.end(), m.end() + 600)
+            if at >= 0:
+                classes.append((m.group(1), m.start(), src.close(at)))
+    out, seen = [], set()
+    for rx in FUNCS[src.lang]:
+        for m in re.finditer(rx, src.bare):
+            if m.group(1) in KEYWORDS or m.start(1) in seen:
+                continue
+            if m.group().endswith("=>"):
+                after = m.end()
+            else:
+                after = src.close(m.end() - 1) + 1
+                gap = src.bare[after:after + 300]
+                if src.lang == "js" and (m.lastindex or 0) >= 2:
+                    arrow = re.match(r"\s*(?::[^={}\n]{0,120})?=>", gap)
+                    if not arrow:
+                        continue
+                    after += arrow.end()
+                elif src.lang == "js" and not re.match(r"\s*(?::[^={};\n]{0,120})?\{", gap):
+                    continue
+                elif src.lang in ("java", "php") and not re.match(r"[^;{}=]{0,250}[{=]", gap):
+                    continue
+            brace = re.match(r"[^;{\n]{0,250}\n?\s*\{" if src.lang != "js" else r"\s*(?::[^={};\n]{0,120})?\{", src.bare[after:after + 300])
+            end = src.close(after + brace.end() - 1) if brace else src.bare.find("\n", after)
+            seen.add(m.start(1))
+            inside = [c for c in classes if c[1] <= m.start() <= c[2]]
+            out.append(Func(m.group(1), inside[-1][0] if inside else "", src.line(m.start(1)), src.line(end if end >= 0 else len(src.text))))
+    return out
+
+
+def ruby_functions(text):
+    out, lines, cls = [], text.split("\n"), ""
+    ends = {}                                    # indentation -> lines that hold only "end", for a forward-only search
+    for i, line in enumerate(lines):
+        if line.strip() == "end":
+            ends.setdefault(len(line) - len(line.lstrip()), []).append(i)
+    for i, line in enumerate(lines):
+        m = re.match(r"\s*class\s+([\w:]+)", line)
+        if m:
+            cls = m.group(1).split("::")[-1]
+        m = re.match(r"(\s*)(?:private\s+)?def\s+(?:self\.)?(\w+[?!]?)", line)
+        if m:
+            same = ends.get(len(m.group(1)), [])
+            k = bisect.bisect_right(same, i)
+            out.append(Func(m.group(2), cls, i + 1, same[k] + 1 if k < len(same) else i + 1))
+    return out
+
+
+def py_functions(tree):
+    out = []
+
+    def walk(node, cls):
+        for n in ast.iter_child_nodes(node):
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                out.append(Func(n.name, cls, min([n.lineno] + [d.lineno for d in n.decorator_list]), n.end_lineno))
+                walk(n, cls)
+            elif isinstance(n, ast.ClassDef):
+                out.append(Func("", n.name, n.lineno, n.end_lineno))
+                walk(n, n.name)
+            elif not isinstance(n, ast.expr):
+                walk(n, cls)
+    walk(tree, "")
+    return out
+
+
+# ---------------------------------------------------------------- one application
+
+class App:
+    def __init__(self, run, root):
+        self.run, self.root = run, root
+        self.src, self.trees, self.texts, self.funcs = {}, {}, {}, {}
+        self.routes, self.unread, self.kinds = [], 0, set()
+        self.index, self.mods, self.seen_at = {}, {}, {}
+        self.load()
+        for p, fs in self.funcs.items():
+            for f in fs:
+                self.index.setdefault(f.name, []).append((p, f))
+        for p in self.trees:                     # a.b.c is looked up by its last word
+            stem = os.path.splitext(os.path.basename(p))[0]
+            self.mods.setdefault(os.path.basename(os.path.dirname(p)) if stem == "__init__" else stem, []).append(p)
+        for reader in (express, flask, django, laravel, rails, spring, golang):
+            if not run.late("hits"):
+                reader(self)
+        self.table = Table(self.routes)
+
+    def load(self):
+        n = 0
+        for d, _, files in self.run.walk(self.root, "hits", depth=12):
+            for name in files:
+                ext = os.path.splitext(name)[1].lower()
+                if ext not in EXTS or name.endswith((".min.js", ".d.ts")):
+                    continue
+                path = os.path.join(d, name)
+                rel = "/" + os.path.relpath(path, self.root).replace(os.sep, "/")
+                if vwp.NONPROD_PATH.search(rel) and "/src/main/" not in rel:      # org/example/samples is a package name there
+                    continue
+                n += 1
+                if n > MAX_FILES:
+                    self.run.err("hits", "%s has more than %d source files, so not every route was read" % (self.root, MAX_FILES))
+                    return
+                text = self.run.read(path, "hits")
+                if text is None:
+                    continue
+                self.texts[path] = text
+                if ext == ".py":
+                    try:
+                        with warnings.catch_warnings():
+                            warnings.simplefilter("ignore")
+                            self.trees[path] = ast.parse(text)
+                        self.funcs[path] = py_functions(self.trees[path])
+                    except (SyntaxError, ValueError, RecursionError, MemoryError):
+                        self.trees.pop(path, None)
+                        self.run.err("hits", "%s could not be read as Python, so its routes are not known" % path)
+                elif ext == ".rb":
+                    self.funcs[path] = ruby_functions(text)
+                else:
+                    lang = "js" if ext in JS else "java" if ext in (".java", ".kt") else ext[1:]
+                    self.src[path] = Source(path, text, lang)
+                    self.funcs[path] = functions(self.src[path])
+
+    def files(self, lang):
+        return [s for s in self.src.values() if s.lang == lang]
+
+    def add(self, kind, methods, atoms, shown, file, start, end, first=None, strict=False, nocase=False, fmt=False, subtree=False):
+        self.kinds.add(kind)
+        got = compile_path(atoms) if atoms is not None else None
+        if got is None:
+            self.unread += 1
+            return
+        segments, rest = got
+        if subtree:                              # Go: a pattern that ends in "/" takes everything below it
+            segments, rest = segments[:-1], 0
+        methods = frozenset(m.upper() for m in methods) if methods else ANY
+        self.routes.append(Route(methods, segments, rest, strict, nocase, fmt, first, file, start, end, shown))
+
+    def named(self, name, cls="", near=None, suffix=""):
+        """the one function with this name: in the named file or class if given, else only when it is the only one"""
+        found = [(p, f) for p, f in self.index.get(name, ()) if (not near or p == near) and (not cls or f.cls == cls)]
+        if suffix and len(found) > 1:
+            found = [x for x in found if os.path.splitext(x[0].replace(os.sep, "/"))[0].endswith("/" + suffix)] or found
+        return found[0] if len(found) == 1 else None
+
+    def target(self, kind, methods, atoms, shown, found, **more):
+        if found:
+            self.add(kind, methods, atoms, shown, found[0], found[1].start, found[1].end, **more)
+        elif atoms is None or compile_path(atoms) is None:
+            self.add(kind, methods, None, shown, "", 0, 0)
+        else:                                    # its code was not found, but it still takes requests from look-alikes
+            self.unread += 1
+            self.add(kind, methods, atoms, shown, "", 0, 0, **more)
+
+    def at(self, path, line):
+        """[(route, the function it was reached through or "")] for a finding's place"""
+        here = [r for r in self.routes if r.file == path and r.start <= line <= r.end]
+        if here:
+            small = min(r.end - r.start for r in here)
+            return [(r, "") for r in here if r.end - r.start == small]
+        inside = [f for f in self.funcs.get(path, ()) if f.name and f.start <= line <= f.end]
+        key = (path, max(inside, key=lambda f: f.start)) if inside else None
+        if key and key not in self.seen_at:
+            self.seen_at[key] = self.callers(path, line)
+        return self.seen_at[key] if key else []
+
+    def callers(self, path, line):
+        # a helper: only a name defined once in the application, called from inside a handler, two calls at most
+        names, out, via = [(path, line)], [], ""
+        for _ in range(2):
+            step = []
+            for p, l in names:
+                inside = [f for f in self.funcs.get(p, ()) if f.name and f.start <= l <= f.end]
+                f = max(inside, key=lambda f: f.start) if inside else None
+                if not f or len(f.name) < 4 or f.name.lower() in COMMON or not self.named(f.name):
+                    continue
+                via = via or f.name
+                call = re.compile(r"(?<![\w$])%s(?![\w$])" % re.escape(f.name))
+                for q, text in self.texts.items():
+                    if os.path.splitext(q)[1] != os.path.splitext(p)[1] and not (q.endswith(JS) and p.endswith(JS)) or f.name not in text:
+                        continue
+                    code = self.src[q].bare if q in self.src else text
+                    for m in list(call.finditer(code))[:50]:
+                        at = code.count("\n", 0, m.start()) + 1
+                        row = code[code.rfind("\n", 0, m.start()) + 1:m.start()]
+                        if q == p and f.start <= at <= f.end or re.search(r"\b(?:import|require|from|def|func|function)\b|#|//", row):
+                            continue
+                        hit = [r for r in self.routes if r.file == q and r.start <= at <= r.end]
+                        out += [(r, via) for r in hit if (r, via) not in out]
+                        if not hit:
+                            step.append((q, at))
+            if out:
+                return out[:20]
+            names = step[:20]
+        return out
+
+
+COMMON = {"index", "show", "find", "save", "query", "execute", "exec", "send", "read", "write", "load", "open", "create", "update",
+          "delete", "render", "handle", "handler", "process", "fetch", "store", "list", "main", "init", "call", "parse", "build", "close",
+          "findone", "findall", "getall", "search", "filter", "remove", "insert", "start", "next", "error", "json", "path", "invoke"}
+
+
+def colon_atoms(path):
+    """Express, gin, echo: /users/:id, /files/*, :id(\\d+); None when it uses more than that"""
+    atoms, pos = [], 0
+    for m in re.finditer(r":(\w+)(\((?:\\\\?d|\[0-9\])\+\))?|/\*\w*$|\*\w*$", path):
+        atoms.append(("s", path[pos:m.start()]))
+        if m.group(1):
+            atoms.append(INT if m.group(2) else SEG)
+        else:
+            atoms += [("s", "/"), REST] if m.group().startswith("/") else [REST]
+        pos = m.end()
+    atoms.append(("s", path[pos:]))
+    return None if any(k == "s" and re.search(r"[()*?+{}\[\]|^$\\]", v) for k, v in atoms) else atoms
+
+
+def brace_atoms(path):
+    """Laravel, Spring, chi, gorilla, Go: /users/{id}, {id:[0-9]+}, {path...}, {*path}, /**"""
+    atoms, pos = [], 0
+    for m in re.finditer(r"\{(\*?)([\w.\-]+?)(\.\.\.)?(?::([^{}]{0,100}))?\}|/\*\*?$", path):
+        atoms.append(("s", path[pos:m.start()]))
+        if not m.group(2):
+            atoms += [("s", "/"), REST if m.group().endswith("**") else SEG]
+        elif m.group(1) or m.group(3) or m.group(4) in (".*", ".+"):
+            atoms.append(REST)
+        else:
+            atoms.append(INT if m.group(4) in ("[0-9]+", "\\d+", "\\\\d+") else SEG)
+        pos = m.end()
+    atoms.append(("s", path[pos:]))
+    return None if any(k == "s" and re.search(r"[*{}]", v) for k, v in atoms) else atoms
+
+
+def joined(*parts):
+    """one address from its pieces, with single slashes"""
+    return "/" + "/".join(p.strip("/") for p in parts if p and p.strip("/"))
+
+
+# ---------------------------------------------------------------- Express
+
+VERBS = "get|post|put|patch|delete|options|head|all"
+JS_ROUTE = re.compile(r"(?<![\w$.])([\w$]+)\s*\.\s*(%s|route|use)\s*\(" % VERBS)
+JS_NEW = re.compile(r"(?<![\w$.])([\w$]+)\s*(?::[^=\n]{0,60})?=\s*(?:await\s+)?(?:new\s+)?(express\s*\(|(?:(?:[\w$]+|require\s*\([^()\n]{0,40}\))\s*\.\s*)?Router\s*\()")
+JS_IMPORT = re.compile(r"\b(?:import\s+(?:type\s+)?([\w$*{},\s]{1,400}?)\s+from\s*|(?:const|let|var)\s+([\w$]+|\{[^{}]{1,400}\})\s*=\s*require\s*\(\s*)([\"'])(\.[^\"'\n]{0,300})\3")
+
+
+def js_resolve(app, path, spec):
+    base = os.path.normpath(os.path.join(os.path.dirname(path), spec))
+    stem = re.sub(r"\.(?:js|mjs|cjs)$", "", base)
+    for cand in [base] + [s + e for s in (base, stem) for e in JS] + [os.path.join(base, "index" + e) for e in JS]:
+        if cand in app.src:
+            return cand
+    return None
+
+
+def express(app):
+    files = [s for s in app.files("js") if JS_ROUTE.search(s.bare)]
+    if not any(re.search(r"[\"'](?:express|express-promise-router)[\"']", s.code) for s in app.files("js")):
+        return
+    imports, routers, exported, handed = {}, {}, {}, {}
+    for s in app.files("js"):
+        names = imports[s.path] = {}
+        for m in JS_IMPORT.finditer(s.code):
+            target = js_resolve(app, s.path, m.group(4))
+            if not target:
+                continue
+            what = (m.group(1) or m.group(2)).strip()
+            braces = re.search(r"\{([^{}]*)\}", what)
+            for part in (braces.group(1).split(",") if braces else []):
+                a = re.split(r"\s+as\s+|\s*:\s*", part.strip())
+                if a[0]:
+                    names[a[-1]] = (target, a[0])
+            for word in re.findall(r"[\w$]+", re.sub(r"\{[^{}]*\}", "", what)):
+                if word != "as":
+                    names[word] = (target, "")
+        kinds = routers[s.path] = {m.group(1): "app" if m.group(2).startswith("express") else "router" for m in JS_NEW.finditer(s.bare)}
+        out = exported[s.path] = {}
+        m = re.search(r"\b(?:module\.exports\s*=|export\s+default)\s*([\w$]+)", s.bare)
+        if m and m.group(1) in kinds:
+            out[""] = m.group(1)
+        elif len(kinds) == 1:
+            out[""] = next(iter(kinds))
+        for name in kinds:
+            out[name] = name
+        for m in re.finditer(r"\bexports\.([\w$]+)\s*=\s*([\w$]+)", s.bare):
+            if m.group(2) in kinds:
+                out[m.group(1)] = m.group(2)
+
+    for path, out in exported.items():
+        s = app.src[path]
+        m = re.search(r"\bmodule\.exports\s*=\s*(?:(\{)|require\s*\()", s.bare)
+        if m and m.group(1):                     # module.exports = { api: apiRouter, web }
+            for a in s.args(m.end() - 1)[:200]:
+                pair = re.fullmatch(r"\s*([\w$]+)\s*(?::\s*([\w$]+)\s*)?", s.bare[a[0]:a[1]])
+                if pair and (pair.group(2) or pair.group(1)) in routers[path]:
+                    out[pair.group(1)] = pair.group(2) or pair.group(1)
+        elif m:                                  # an index file that hands on another one
+            args = s.args(m.end() - 1)
+            target = js_resolve(app, path, s.string(args[0]) or "") if args and (s.string(args[0]) or "").startswith(".") else None
+            if target:
+                handed[path] = target
+
+    def router(path, name, member=""):
+        """(file, variable) of a router named in this file"""
+        if name in routers[path]:
+            return path, name
+        if name in imports[path]:
+            target, what = imports[path][name]
+            target = handed.get(target, target)
+            var = exported[target].get(what or member)
+            return (target, var) if var else None
+        return None
+
+    mounts, found = {}, []
+    for s in files:
+        for m in JS_ROUTE.finditer(s.bare):
+            args = s.args(m.end() - 1)
+            who, verb = m.group(1), m.group(2)
+            known = router(s.path, who) or ((s.path, who) if who in ("app", "server", "router", "api") else None)
+            if not args or not known:
+                continue
+            first = s.string(args[0])
+            if verb == "use":
+                rest = args[1:] if first is not None else args
+                for a, b in rest:
+                    word = s.code[a:b].strip()
+                    req = re.fullmatch(r"require\s*\(\s*[\"'](\.[^\"'\n]{0,300})[\"']\s*\)", word)
+                    child = None
+                    if req:
+                        target = js_resolve(app, s.path, req.group(1))
+                        child = (target, exported[target].get("")) if target and exported[target].get("") else None
+                    elif re.fullmatch(r"[\w$]+(?:\.[\w$]+)?", word):
+                        child = router(s.path, *word.split("."))
+                    if child and child != known:
+                        mounts.setdefault(child, set()).add((known, first or "" if first is not None or len(rest) == len(args) else None))
+                continue
+            paths = [first]
+            if first is None and s.bare[args[0][0]:args[0][1]].strip().startswith("["):
+                paths = [s.string(a) for a in s.args(s.bare.index("[", args[0][0]))]
+            if verb == "route":
+                pos = s.close(m.end() - 1) + 1
+                while True:
+                    c = re.compile(r"\s*\.\s*(%s)\s*\(" % VERBS).match(s.bare, pos)
+                    if not c:
+                        break
+                    found += [(s, known, c.group(1), p, s.args(c.end() - 1), m.start(), c.start(), s.close(c.end() - 1)) for p in paths]
+                    pos = s.close(c.end() - 1) + 1
+            elif len(args) > 1:
+                found += [(s, known, verb, p, args[1:], m.start(), m.start(), s.close(m.end() - 1)) for p in paths]
+
+    def prefixes(key, seen=()):
+        """the addresses a router answers under; [None] when that is not visible"""
+        if key in seen or len(seen) > 6:
+            return []
+        if key not in mounts:
+            declared = routers.get(key[0], {}).get(key[1])
+            return [""] if declared == "app" or declared is None and key[1] in ("app", "server") else [None]
+        out = []
+        for parent, prefix in sorted(mounts[key], key=str)[:20]:
+            out += [None if up is None or prefix is None else up + "/" + prefix.strip("/") for up in prefixes(parent, seen + (key,))]
+        return out[:50]
+
+    for s, known, verb, path, args, pos, start, end in found:
+        if path is not None and not path.startswith(("/", "*")):
+            continue                             # app.get("setting")
+        for prefix in prefixes(known):
+            full = None if path is None or prefix is None else joined(prefix, path)
+            optional = re.search(r"/:\w+\?$", full or "")
+            for text in ([full[:optional.start()] or "/", full[:-1]] if optional else [full]):
+                atoms = colon_atoms(text) if text else None
+                shown, methods = "%s %s" % (verb.upper() if verb != "all" else "ANY", full), None if verb == "all" else [verb]
+                more = {"first": (s.path + "\0" + known[1], pos), "nocase": True}
+                app.add("Express", methods, atoms, shown, s.path, s.line(start), s.line(end), **more)
+                for a, b in args:
+                    if atoms is None or re.search(r"=>|\bfunction\b", s.bare[a:b]):
+                        continue
+                    for w in list(re.finditer(r"(?<![\w$.])([\w$]+)((?:\.[\w$]+)*)", s.bare[a:b]))[:12]:
+                        name, chain = w.group(1), w.group(2).split(".")[1:]
+                        if name in imports[s.path]:
+                            file, what = imports[s.path][name]
+                            hit = app.named(chain[-1] if chain else what or name, near=file) or app.named(*(chain[-1:] or ["exports"]), near=None if chain else file)
+                        else:
+                            hit = app.named(chain[-1]) if chain else app.named(name, near=s.path)
+                        if hit:
+                            app.target("Express", methods, atoms, shown, hit, **more)
+
+
+# ---------------------------------------------------------------- Python
+
+def text_of(node):
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
+
+
+def keyword(call, name):
+    return next((k.value for k in call.keywords if k.arg == name), None)
+
+
+def dotted(node):
+    out = []
+    while isinstance(node, ast.Attribute):
+        out.append(node.attr)
+        node = node.value
+    return ".".join(reversed(out + [node.id])) if isinstance(node, ast.Name) else ""
+
+
+def py_module(app, path, dots, level=0):
+    """the file of a Python module named in this file, or None when it is not clear which"""
+    want, word = dots.replace(".", "/"), dots.split(".")[-1]
+    if level:
+        base = path
+        for _ in range(level):
+            base = os.path.dirname(base)
+        stems = [os.path.join(base, *want.split("/")) if want else base]
+        found = [c for s in stems for c in (s + ".py", os.path.join(s, "__init__.py")) if c in app.trees]
+        return found[0] if found else None
+    found = [p for p in app.mods.get(word, ()) if p.replace(os.sep, "/").endswith(("/" + want + ".py", "/" + want + "/__init__.py"))]
+    return min(found, key=len) if found and sum(len(p) == len(min(found, key=len)) for p in found) == 1 else None
+
+
+def py_imports(app, path, tree):
+    """name -> (file, name in that file or "" for the module itself)"""
+    out = {}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            for a in n.names:
+                f = py_module(app, path, a.name)
+                if f:
+                    out[a.asname or a.name] = (f, "")
+        elif isinstance(n, ast.ImportFrom):
+            base = py_module(app, path, n.module or "", n.level) if n.module or n.level else None
+            for a in n.names:
+                sub = py_module(app, path, ((n.module + ".") if n.module else "") + a.name, n.level)
+                if sub:
+                    out[a.asname or a.name] = (sub, "")
+                elif base:
+                    out[a.asname or a.name] = (base, a.name)
+    return out
+
+
+def flask_atoms(path):
+    atoms, pos = [], 0
+    for m in re.finditer(r"<(?:(\w+)(?:\([^()<>]{0,100}\))?:)?\w+>", path):
+        atoms.append(("s", path[pos:m.start()]))
+        atoms.append(INT if m.group(1) == "int" else REST if m.group(1) == "path" else SEG)
+        pos = m.end()
+    atoms.append(("s", path[pos:]))
+    return None if any(k == "s" and re.search(r"[<>]", v) for k, v in atoms) else atoms
+
+
+def flask(app):
+    if not any(re.search(r"(?m)^[ \t]*(?:from|import)\s+flask\b", app.texts[p]) for p in app.trees):
+        return
+    prints, imports, mounts, found = {}, {}, {}, []
+    for path, tree in app.trees.items():
+        imports[path] = py_imports(app, path, tree)
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Assign) and isinstance(n.value, ast.Call) and len(n.targets) == 1:
+                name, kind = dotted(n.targets[0]), dotted(n.value.func).split(".")[-1]
+                if name and kind in ("Flask", "Blueprint"):
+                    own = keyword(n.value, "url_prefix")
+                    prints[path, name] = (kind, "" if own is None else text_of(own))
+
+    def owner(path, name):
+        if (path, name) in prints:
+            return path, name
+        head, _, tail = name.partition(".")
+        if head in imports[path]:
+            file, what = imports[path][head]
+            key = (file, what or tail)
+            if key in prints:
+                return key
+        return (path, name) if name.split(".")[-1] in ("app", "application") else None
+
+    for path, tree in app.trees.items():
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute):
+                who = owner(path, dotted(n.func.value))
+                if n.func.attr == "register_blueprint" and n.args:
+                    child = owner(path, dotted(n.args[0]))
+                    own = keyword(n, "url_prefix")
+                    if child and who:
+                        mounts.setdefault(child, []).append((who, False if own is None else text_of(own)))
+                elif n.func.attr == "add_url_rule" and who and n.args:
+                    view = keyword(n, "view_func") or (n.args[2] if len(n.args) > 2 else None)
+                    name = ""
+                    if isinstance(view, ast.Call) and isinstance(view.func, ast.Attribute) and view.func.attr == "as_view":
+                        hit = py_target(app, imports, path, dotted(view.func.value), True)
+                    else:
+                        name = dotted(view) if view is not None else ""
+                        hit = py_target(app, imports, path, name, False) if name else None
+                    found.append((path, who, text_of(n.args[0]), flask_methods(n, hit), hit))
+            elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for d in n.decorator_list:
+                    if isinstance(d, ast.Call) and isinstance(d.func, ast.Attribute) and d.func.attr in ("route", "get", "post", "put", "patch", "delete"):
+                        who = owner(path, dotted(d.func.value))
+                        rule = d.args[0] if d.args else keyword(d, "rule")
+                        if who and rule is not None:
+                            verbs = flask_methods(d, None) if d.func.attr == "route" else [d.func.attr]
+                            found.append((path, who, text_of(rule), verbs, (path, Func(n.name, "", min(x.lineno for x in n.decorator_list), n.end_lineno))))
+
+    def prefixes(key, seen=()):
+        if key in seen or len(seen) > 6:
+            return []
+        kind, own = prints.get(key, ("Flask", ""))
+        if kind == "Flask":
+            return [""]
+        out = []
+        for parent, given in mounts.get(key, [])[:20]:
+            mine = own if given is False else given
+            out += [None if up is None or mine is None else up + mine for up in prefixes(parent, seen + (key,))]
+        return out[:50] or [None]
+
+    for path, who, rule, methods, hit in found:
+        for prefix in prefixes(who):
+            full = None if rule is None or prefix is None else prefix + rule
+            app.target("Flask", methods, flask_atoms(full) if full is not None else None, "%s %s" % ("/".join(methods or ["ANY"]).upper(), full), hit, strict=True)
+
+
+def flask_methods(call, hit):
+    m = keyword(call, "methods")
+    if isinstance(m, (ast.List, ast.Tuple, ast.Set)):
+        return [x for x in map(text_of, m.elts) if x] or None
+    return ["GET"] if m is None and not (hit and not hit[1].name) else None      # a class view: any method
+
+
+def py_target(app, imports, path, name, is_class):
+    """(file, Func) of a view named in this file"""
+    head, _, tail = name.rpartition(".")
+    if head:
+        near, inner = imports[path].get(head, (None, ""))
+        near = near if not inner else None
+    elif name in imports[path] and imports[path][name][1]:
+        near, tail = imports[path][name]
+    else:
+        near = path
+    if not near:
+        return None
+    found = [(p, f) for p, f in (app.index.get("" if is_class else tail, ())) if (f.cls == tail if is_class else not f.cls)]
+    here = [x for x in found if x[0] == near]
+    # a package that hands on what one of its files defines
+    return here[0] if here else found[0] if len(found) == 1 and os.path.basename(near) == "__init__.py" else None
+
+
+def django_atoms(route, regex):
+    if not regex:
+        return flask_atoms(route)
+    start, end = route.startswith("^"), route.endswith("$")
+    text, atoms, pos = route[1:] if start else route, [], 0
+    text = text[:-1] if end else text
+    if not start and text:
+        return None                              # it may match in the middle of an address
+    for m in re.finditer(r"\((?:\?P<\w+>)?(\\d|\[0-9\]|\\w|\[\\w-\]|\[-\\w\]|\[\^/\]|\[-a-zA-Z0-9_\]|\[\w\-\\]{1,30}\]|\.)(\+|\{\d{1,3}\})\)", text):
+        atoms.append(("s", text[pos:m.start()]))
+        atoms.append(INT if m.group(1) in ("\\d", "[0-9]") else REST if m.group(1) == "." else SEG)
+        pos = m.end()
+    atoms.append(("s", text[pos:]))
+    if any(k == "s" and re.search(r"[()*?+{}\[\]|^$]|\\(?![.\-/])", v) for k, v in atoms):
+        return None
+    atoms = [(k, v.replace("\\", "") if k == "s" else v) for k, v in atoms]
+    return atoms + ([] if end else [("open", "")])
+
+
+def django(app):
+    urls = {}
+    for path, tree in app.trees.items():
+        if "urlpatterns" in app.texts[path] and re.search(r"(?m)^[ \t]*from\s+django", app.texts[path]):
+            urls[path] = tree
+    if not urls:
+        return
+    imports = {p: py_imports(app, p, app.trees[p]) for p in urls}
+    entries, included = {}, set()
+
+    def view_of(path, node):
+        """(file, Func) behind views.show, Show.as_view() or a wrapper around one of them"""
+        for _ in range(5):
+            if isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Attribute) and node.func.attr == "as_view":
+                    return py_target(app, imports, path, dotted(node.func.value), True)
+                if not node.args:
+                    return None
+                node = node.args[0]
+            else:
+                break
+        name = dotted(node)
+        return py_target(app, imports, path, name, False) if name else None
+
+    def collect(path, node, names, before, shown, depth=0):
+        """add the entries below this node; before: the address in front of an include() with its list written out"""
+        for n in [node] if isinstance(node, ast.Call) else ast.iter_child_nodes(node):
+            word = dotted(n.func).split(".")[-1] if isinstance(n, ast.Call) else ""
+            if word not in ("path", "re_path", "url") or len(n.args) < 2:
+                if depth < 40 and not isinstance(n, ast.Lambda):
+                    collect(path, n, names, None if word == "i18n_patterns" else before, shown, depth + 1)
+                continue
+            route, view = text_of(n.args[0]), n.args[1]
+            atoms = django_atoms(route, word != "path") if route is not None else None
+            atoms = None if atoms is None or before is None else [x for x in before if x[0] != "open"] + atoms
+            text = shown + (route or "")
+            if not (isinstance(view, ast.Call) and dotted(view.func).split(".")[-1] == "include"):
+                entries[path].append(("view", text, atoms, view_of(path, view), n.lineno))
+                continue
+            arg = view.args[0] if view.args else None
+            arg = arg.elts[0] if isinstance(arg, ast.Tuple) and arg.elts else arg
+            name = text_of(arg) if arg is not None else None
+            target = py_module(app, path, name) if name else imports[path].get(dotted(arg), (None,))[0] if arg is not None else None
+            arg = names.get(arg.id, arg) if isinstance(arg, ast.Name) else arg
+            if target in urls:
+                included.add(target)
+                entries[path].append(("in", text, atoms, target, n.lineno))
+            elif isinstance(arg, (ast.List, ast.BinOp)) and depth < 40:
+                collect(path, arg, names, atoms, text, depth + 10)
+            else:
+                app.unread += 1
+
+    for path, tree in urls.items():
+        entries[path], names = [], {}
+        lists = [n for n in ast.walk(tree) if isinstance(n, (ast.Assign, ast.AugAssign, ast.AnnAssign)) and n.value is not None]
+        for n in lists:
+            for t in n.targets if isinstance(n, ast.Assign) else [n.target]:
+                if isinstance(t, ast.Name):
+                    names[t.id] = n.value
+        for n in lists:
+            if "urlpatterns" in [t.id for t in (n.targets if isinstance(n, ast.Assign) else [n.target]) if isinstance(t, ast.Name)]:
+                collect(path, n.value, names, [], "")
+    roots = []
+    for path in app.trees:
+        m = re.search(r"(?m)^ROOT_URLCONF\s*=\s*[\"']([\w.]{1,200})[\"']", app.texts[path])
+        target = py_module(app, path, m.group(1)) if m else None
+        if target in urls and target not in roots:
+            roots.append(target)
+    roots = roots or [p for p in urls if p not in included]
+    budget = [5000]
+
+    def follow(path, atoms, shown, seen):
+        for kind, route, own, target, line in entries[path]:
+            budget[0] -= 1
+            if budget[0] < 0:
+                return
+            full = None if atoms is None or own is None else [a for a in atoms if a[0] != "open"] + own
+            text = shown + (route or "")
+            if kind == "in":
+                if target not in seen:
+                    follow(target, full, text, seen + (target,))
+            else:
+                if full and full[-1][0] == "open":
+                    full = None                  # a pattern with no end matches more than it says
+                app.target("Django", None, full, "ANY %s" % text, target, first=(path, line), strict=True)
+    for r in roots:
+        follow(r, [("s", "/")], "/", (r,))
+
+
+# ---------------------------------------------------------------- Laravel
+
+def php_classes(app, src):
+    """short class name -> path ending, from the use lines"""
+    out = {}
+    for m in re.finditer(r"(?m)^[ \t]*use\s+([\w\\]{1,300})(?:\s+as\s+(\w+))?\s*;", src.code):
+        full = m.group(1).strip("\\")
+        out[m.group(2) or full.split("\\")[-1]] = full
+    return out
+
+
+def laravel(app):
+    files = [s for s in app.files("php") if re.search(r"(?<![\w\\])Route\s*::", s.bare)]
+    if not files:
+        return
+    api = "api"
+    for s in app.files("php"):
+        m = re.search(r"\bapiPrefix\s*:\s*(['\"])([^'\"\n]{0,100})\1", s.code) if s.path.replace(os.sep, "/").endswith("bootstrap/app.php") else None
+        api = m.group(2) if m else api
+    for s in files:
+        uses, name = php_classes(app, s), os.path.basename(s.path)
+        base = api if name == "api.php" else "" if name == "web.php" else None    # others are loaded under a prefix set elsewhere
+        groups = []                               # (start, end, prefix or None, controller)
+
+        def words(span):
+            """strings, class names and method names of one argument"""
+            text = s.code[span[0]:span[1]].strip()
+            c = re.match(r"\[?\s*([\w\\]+)::class\s*(?:,\s*['\"](\w+)['\"])?\s*\]?$", text)
+            return (c.group(1), c.group(2)) if c else None
+
+        def action(cls, method):
+            short = cls.strip("\\").split("\\")[-1]
+            return app.named(method, cls=short, suffix=uses.get(cls, cls).strip("\\").replace("\\", "/").split("/", 1)[-1])
+
+        for m in re.finditer(r"(?<![\w\\])Route\s*::\s*(?=\w)", s.bare):
+            chain, pos = [], m.end()
+            while len(chain) < 20:
+                c = re.compile(r"\s*(?:->\s*|::\s*)?(\w+)\s*\(").match(s.bare, pos)
+                if not c:
+                    break
+                chain.append((c.group(1), s.args(c.end() - 1), c.end() - 1))
+                pos = s.close(c.end() - 1) + 1
+            outer = [g for g in groups if g[0] <= m.start() <= g[1]]
+            prefix = [base] + [g[2] for g in outer]
+            controller = next((g[3] for g in reversed(outer) if g[3]), None)
+            numbers = set()
+            for word, args, at in chain:
+                if word == "prefix" and args:
+                    prefix.append(s.string(args[0]))
+                elif word == "controller" and args and words(args[0]):
+                    controller = words(args[0])[0]
+                elif word == "whereNumber" and args:
+                    numbers |= set(re.findall(r"\w+", s.code[args[0][0]:args[0][1]]))
+                elif word == "where" and len(args) == 2 and s.string(args[1]) in ("[0-9]+", "\\d+"):
+                    numbers.add(s.string(args[0]))
+            for word, args, at in chain:
+                if word == "group" and args:
+                    p = list(prefix)
+                    if len(args) > 1:
+                        a = re.search(r"['\"]prefix['\"]\s*=>\s*(?:(['\"])([^'\"\n]{0,200})\1)?", s.code[args[0][0]:args[0][1]])
+                        p += [a.group(2)] if a else []
+                    own = p[1 + len(outer):]
+                    groups.append((args[-1][0], args[-1][1], None if None in own else "/".join(own), controller))
+                    continue
+                if word in ("resource", "apiResource") and len(args) > 1 and words(args[1]):
+                    res = s.string(args[0])
+                    if res is None or "." in res or None in prefix:
+                        app.unread += 1
+                        continue
+                    limit = {w: next((set(re.findall(r"\w+", s.code[a[0][0]:a[0][1]])) for x, a, _ in chain if x == w and a), None) for w in ("only", "except")}
+                    for method, verbs, tail in (("index", ["GET"], ""), ("create", ["GET"], "/create"), ("store", ["POST"], ""), ("show", ["GET"], "/{id}"),
+                                                ("edit", ["GET"], "/{id}/edit"), ("update", ["PUT", "PATCH"], "/{id}"), ("destroy", ["DELETE"], "/{id}")):
+                        if word == "apiResource" and method in ("create", "edit") or limit["only"] is not None and method not in limit["only"] or limit["except"] and method in limit["except"]:
+                            continue
+                        hit = action(words(args[1])[0], method)
+                        full = joined(*prefix, res + tail)
+                        app.target("Laravel", verbs, brace_atoms(full), "%s %s" % ("/".join(verbs), full), hit, first=(s.path, m.start()))
+                    continue
+                if word not in ("get", "post", "put", "patch", "delete", "options", "any", "match") or len(args) < 2:
+                    continue
+                methods = None if word == "any" else [word]
+                if word == "match":
+                    methods, args = re.findall(r"\w+", s.code[args[0][0]:args[0][1]]), args[1:]
+                    if len(args) < 2:
+                        continue
+                path = s.string(args[0])
+                full = None if path is None or None in prefix else joined(*prefix, path)
+                shown = "%s %s" % ("/".join(methods or ["any"]).upper(), full)
+                end = args[1]
+                text = s.string(end)
+                got = words(end)
+                more = {"first": (s.path, m.start())}
+                variants = [full]
+                if full and re.search(r"/\{\w+\?\}$", full):
+                    variants = [full[:full.rindex("/")] or "/", full.replace("?}", "}")]
+                for v in variants:
+                    if v:
+                        for n in numbers:
+                            v = v.replace("{%s}" % n, "{%s:[0-9]+}" % n)
+                    atoms = brace_atoms(v) if v else None
+                    if re.search(r"\bfunction\b|\bfn\b", s.bare[end[0]:end[1]]):
+                        app.add("Laravel", methods, atoms, shown, s.path, s.line(end[0]), s.line(end[1]), **more)
+                    elif got:
+                        app.target("Laravel", methods, atoms, shown, action(got[0], got[1] or "__invoke"), **more)
+                    elif text and "@" in text:
+                        app.target("Laravel", methods, atoms, shown, action(*text.split("@", 1)), **more)
+                    elif text and controller:
+                        app.target("Laravel", methods, atoms, shown, action(controller, text), **more)
+                    else:
+                        app.unread += 1
+
+
+# ---------------------------------------------------------------- Rails
+
+RAILS_ACTIONS = (("index", ["GET"], "", 0), ("new", ["GET"], "/new", 0), ("create", ["POST"], "", 0), ("show", ["GET"], "", 1),
+                 ("edit", ["GET"], "/edit", 1), ("update", ["PUT", "PATCH"], "", 1), ("destroy", ["DELETE"], "", 1))
+
+
+def rails(app):
+    for path, text in app.texts.items():
+        if re.search(r"/config/routes(?:/[\w/]+)?\.rb$", path.replace(os.sep, "/")) and ".rb" == path[-3:]:
+            rails_file(app, path, text)
+
+
+def rails_file(app, path, text):
+    code, _ = mask(text, "ruby")
+    # one entry for each open block: address, module, resource (controller, address with its id), kind
+    stack, line = [("", "", None, "")], ""
+
+    def add(methods, address, controller, action, number=None):
+        module = stack[-1][1]
+        name = (module + "/" if module and not controller.startswith("/") else "") + controller.strip("/")
+        near = next((p for p in app.funcs if p.replace(os.sep, "/").endswith("/controllers/%s_controller.rb" % name)), None)
+        hit = app.named(action, near=near) if near else None
+        full = joined(address)
+        if re.search(r"\bid:\s*/(?:\\d|\[0-9\])\+/", line):
+            full = re.sub(r":id\b", r":id(\\d+)", full)
+        variants = [full]
+        m = re.search(r"\((/:\w+)\)$", full)
+        if m:
+            variants = [full[:m.start()] or "/", full[:m.start()] + m.group(1)]
+        for v in variants:
+            app.target("Rails", methods, colon_atoms(re.sub(r"\(\.:format\)$", "", v)), "%s %s" % ("/".join(methods or ["any"]).upper(), full), hit,
+                       first=(path, number) if number else None, fmt=True)
+
+    def option(line, name):
+        m = re.search(r"(?:\b%s:|:%s\s*=>)\s*(?:['\"]([^'\"]{0,200})['\"]|:(\w+)|(\[[^\]]{0,300}\]|%%[iw]\[[^\]]{0,300}\]))" % (name, name), line)
+        return None if not m else m.group(1) if m.group(1) is not None else m.group(2) if m.group(2) else re.findall(r"\w+", re.sub(r"^%[iw]", "", m.group(3)))
+
+    for number, raw in enumerate(code.split("\n"), 1):
+        line = raw.strip()[:2000]
+        opens = bool(re.search(r"\bdo\b(?:\s*\|[^|]{0,100}\|)?$", line))
+        if re.match(r"end\b", line):
+            if len(stack) > 1:
+                stack.pop()
+            continue
+        address, module, resource, kind = stack[-1]
+        m = re.match(r"(\w+)\b\s*\(?\s*(?:['\"]([^'\"]{0,300})['\"]|:(\w+))?", line)
+        word = m.group(1) if m else ""
+        name = (m.group(2) if m.group(2) is not None else m.group(3)) if m else None
+        block = word in ("if", "unless", "case", "begin")
+        if block or kind == "skip":
+            if (opens or block) and len(stack) < 60:
+                stack.append(stack[-1])
+            continue
+        push = (address, module, resource, kind)
+        if word == "namespace" and name:
+            own = option(line, "path")
+            push = (address + "/" + (own if isinstance(own, str) else name), (module + "/" if module else "") + name, None, "")
+        elif word == "scope":
+            own = option(line, "path") if name is None or m.group(3) else name
+            mod = option(line, "module")
+            push = (address + ("/" + own if isinstance(own, str) else ""), (module + "/" if module else "") + mod if isinstance(mod, str) else module, resource, kind)
+        elif word in ("resources", "resource") and name:
+            names = [name] + (re.findall(r",\s*:(\w+)(?!\s*=>)", re.sub(r"\[[^\]]*\]", "", line)))
+            here = address + ("/:%s_id" % re.sub(r"s$", "", resource[0].split("/")[-1]) if resource and resource[1] and kind == "resource" else "")
+            for one in names:
+                own, ctl = option(line, "path"), option(line, "controller")
+                base = here + "/" + (own if isinstance(own, str) else one)
+                ctl = ctl if isinstance(ctl, str) else one if word == "resources" else one + ("" if one.endswith("s") else "s")
+                only, without = option(line, "only"), option(line, "except")
+                only, without = [only] if isinstance(only, str) else only, [without] if isinstance(without, str) else without or []
+                for action, verbs, tail, member in RAILS_ACTIONS:
+                    if only is not None and action not in only or action in without or word == "resource" and action == "index":
+                        continue
+                    add(verbs, base + ("/:id" if member and word == "resources" else "") + tail, ctl, action)      # after the block below it: no order known
+                push = (base, module, (ctl, word == "resources"), "resource")
+        elif word == "member" and resource:
+            push = (address + ("/:id" if resource[1] else ""), module, resource, "member")
+        elif word == "collection" and resource:
+            push = (address, module, resource, "collection")
+        elif word == "concern":
+            push = (address, module, resource, "skip")
+        elif word in ("get", "post", "put", "patch", "delete", "match", "root"):
+            arrow = re.search(r"['\"]\s*=>\s*['\"]([\w/]+#\w+)['\"]", line)
+            to = option(line, "to") or (arrow.group(1) if arrow else None)
+            if word == "root":
+                to, name = to or name, ""
+            via = option(line, "via")
+            verbs = ["GET"] if word == "root" else [word] if word != "match" else None if via in (None, "all") else [via] if isinstance(via, str) else via
+            here = address
+            on = option(line, "on")
+            if resource and kind == "resource" and resource[1] and on != "collection":
+                here += "/:id" if on == "member" else "/:%s_id" % re.sub(r"s$", "", resource[0].split("/")[-1])
+            if name is None:
+                app.unread += 1
+            elif isinstance(to, str) and "#" in to:
+                add(verbs, here + "/" + name, *to.split("#", 1), number)
+            elif resource and re.fullmatch(r"\w+", name) and to is None:
+                add(verbs, here + "/" + name, resource[0], option(line, "action") or name, number)
+            elif to is None and re.fullmatch(r"/?\w+(?:/\w+)+", name):
+                add(verbs, here + "/" + name, *name.strip("/").rsplit("/", 1), number)
+            else:
+                app.unread += 1
+        if opens and len(stack) < 60:
+            stack.append(push)
+
+
+# ---------------------------------------------------------------- Spring
+
+SPRING = re.compile(r"@(Get|Post|Put|Patch|Delete|Request)Mapping\b[ \t]*(\()?")
+
+
+def spring(app):
+    files = [s for s in app.files("java") if re.search(r"@(?:Rest)?Controller\b", s.bare)]
+    if not files:
+        return
+    bases = set()
+    for d, _, names in app.run.walk(app.root, "hits", depth=8):
+        for n in names:
+            if n in ("application.properties", "application.yml", "application.yaml") and "test" not in d.split(os.sep):
+                m = re.search(r"(?m)^[ \t]*(?:server\.servlet\.)?context-path\s*[:=]\s*[\"']?(/[\w/\-.]{0,200})", app.run.read(os.path.join(d, n), "hits") or "")
+                bases |= {m.group(1)} if m else set()
+    base = None if len(bases) > 1 else "".join(bases)
+
+    def paths(s, at):
+        """the addresses in the annotation's brackets; [None] when they are not plain strings"""
+        if at is None:
+            return [""]
+        out = []
+        for a, b in s.args(at):
+            text = s.code[a:b]
+            key = re.match(r"\s*(\w+)\s*=(?!=)", text)
+            if key and key.group(1) not in ("value", "path"):
+                continue
+            a += key.end() if key else 0
+            inner = re.match(r"\s*[{\[]", s.bare[a:b])
+            spans = s.args(a + inner.end() - 1) if inner else [(a, b)]
+            out += [s.string(x) for x in spans]
+        return out or [""]
+
+    for s in files:
+        classes = [(m.start(), s.bare.find("{", m.end())) for m in CLASS.finditer(s.bare)]
+        classes = [(a, b, s.close(b)) for a, b in classes if b >= 0]
+        notes = []
+        for m in SPRING.finditer(s.bare):
+            at = m.end() - 1 if m.group(2) else None
+            pos = s.close(at) + 1 if m.group(2) else m.end()
+            while True:                           # other annotations and modifiers up to the declaration
+                n = re.compile(r"\s*@[\w.]+[ \t]*(\()?").match(s.bare, pos)
+                if not n:
+                    break
+                pos = s.close(n.end() - 1) + 1 if n.group(1) else n.end()
+            head = re.compile(r"\s*(?:(?:public|private|protected|final|abstract|open|static|data|sealed)\s+)*(?:class|interface|object|record)\b").match(s.bare, pos)
+            notes.append((m, at, pos, bool(head)))
+        over = {}
+        for m, at, pos, is_class in notes:
+            if is_class:
+                span = next((c for c in classes if c[0] >= pos - 1), None)
+                if span:
+                    over[span] = paths(s, at)
+        for m, at, pos, is_class in notes:
+            if is_class:
+                continue
+            opened = s.bare.find("(", pos)
+            if opened < 0:
+                continue
+            after = s.close(opened) + 1
+            body = re.compile(r"[^;{}=]{0,300}([{=;])").match(s.bare, after)
+            if not body or body.group(1) == ";":
+                continue                          # an interface: the code is elsewhere
+            end = s.close(body.end() - 1) if body.group(1) == "{" else s.bare.find("\n", after)
+            around = [c for c in classes if c[1] <= m.start() <= c[2]]
+            above = over.get(around[-1], [""]) if around else [""]
+            verbs = None if m.group(1) == "Request" else [m.group(1)]
+            if verbs is None and at is not None:
+                verbs = re.findall(r"\b(GET|POST|PUT|PATCH|DELETE)\b", s.bare[at:s.close(at)]) or None
+            for up in above:
+                for p in paths(s, at):
+                    full = None if base is None or up is None or p is None or "${" in up + p else joined(base, up, p)
+                    app.add("Spring", verbs, brace_atoms(full) if full else None, "%s %s" % ("/".join(verbs or ["any"]).upper(), full), s.path, s.line(m.start()), s.line(end))
+
+
+# ---------------------------------------------------------------- Go
+
+GO_ROUTE = re.compile(r"(?<![\w.])((?:\w+\.){0,4}\w+)\s*\.\s*(HandleFunc|Handle|GET|POST|PUT|PATCH|DELETE|Any|Get|Post|Put|Patch|Delete)\s*\(")
+GO_NEW = re.compile(r"\b(\w+)\s*(?::?=|:)\s*(?:mux\.NewRouter|gin\.(?:Default|New)|chi\.NewRouter|echo\.New|http\.NewServeMux)\s*\(\s*\)")
+GO_GROUP = re.compile(r"\b(\w+)\s*:?=\s*((?:\w+\.){0,4}\w+)\s*\.\s*(Group|PathPrefix)\s*\(")
+GO_IMPORT = re.compile(r"(?m)^[ \t]*(?:import\s+)?(?:(\w+)\s+)?\"([\w./\-~]{1,300})\"\s*$")
+
+
+def golang(app):
+    files = [s for s in app.files("go") if GO_ROUTE.search(s.bare)]
+    if not files:
+        return
+    fresh, mounted = {}, {}
+    for s in app.files("go"):
+        for m in GO_NEW.finditer(s.bare):
+            fresh.setdefault((os.path.dirname(s.path), m.group(1)), set()).add(next((f.name for f in reversed(app.funcs[s.path]) if f.start <= s.line(m.start()) <= f.end), ""))
+        for m in re.finditer(r"\.Mount\s*\(", s.bare):
+            args = s.args(m.end() - 1)
+            w = re.match(r"\s*(?:\w+\.)*(\w+)", s.bare[args[1][0]:args[1][1]]) if len(args) > 1 else None
+            if w:
+                mounted[w.group(1)] = s.string(args[0])
+    for s in files:
+        funcs = app.funcs[s.path]
+        aliases = {m.group(1) or m.group(2).split("/")[-1]: m.group(2).split("/")[-1] for m in GO_IMPORT.finditer(s.code)}
+        spans = []                                # chi: r.Route("/api", func(r chi.Router) {...})
+        for m in re.finditer(r"(?<![\w.])((?:\w+\.){0,4}\w+)\s*\.\s*(Route|Group)\s*\(", s.bare):
+            args = s.args(m.end() - 1)
+            if args and re.match(r"\s*func\b", s.bare[args[-1][0]:args[-1][1]]):
+                spans.append((args[-1][0], args[-1][1], s.string(args[0]) if m.group(2) == "Route" else "", m.group(1), m.start()))
+        groups = {}
+        for m in GO_GROUP.finditer(s.bare):
+            args = s.args(m.end() - 1)
+            groups.setdefault(m.group(1), []).append((m.start(), m.group(2), s.string(args[0]) if args else None))
+
+        def around(pos):
+            line = s.line(pos)
+            return next((f for f in reversed(funcs) if f.start <= line <= f.end), None)
+
+        def prefix(name, pos, depth=0):
+            """the address a router variable answers under, or None"""
+            if depth > 8:
+                return None
+            inside = [x for x in spans if x[0] <= pos <= x[1]]
+            if inside:
+                x = inside[-1]
+                up = prefix(x[3], x[4], depth + 1)
+                return None if up is None or x[2] is None else up + "/" + x[2].strip("/")
+            here = around(pos)
+            short = name.split(".")[-1]
+            for at, parent, own in reversed(groups.get(short, [])):
+                if at < pos and around(at) == here:
+                    up = prefix(parent, at, depth + 1)
+                    return None if up is None or own is None else up + "/" + own.strip("/")
+            if name == "http":
+                return ""
+            makers = fresh.get((os.path.dirname(s.path), short))
+            if makers:
+                if "." not in name and here and here.name not in makers and "" not in makers:
+                    makers = None                 # another function's variable of the same name
+                else:
+                    known = [mounted[n] for n in [here.name if here else "", short] if n in mounted]
+                    return known[0] if known else ""
+            if here:
+                sig = s.bare[s.lines[here.start - 2] + 1 if here.start > 1 else 0:][:1000].split("{")[0]
+                if re.search(r"\b%s\s+(?:\*gin\.Engine|\*http\.ServeMux|\*echo\.Echo)\b" % re.escape(short), sig):
+                    return ""
+            return None
+
+        for m in GO_ROUTE.finditer(s.bare):
+            args = s.args(m.end() - 1)
+            if len(args) < 2:
+                continue
+            path, verb = s.string(args[0]), m.group(2)
+            up = prefix(m.group(1), m.start())
+            if up is None and (path is None or not path.startswith(("/", "GET ", "POST ", "PUT ", "PATCH ", "DELETE "))):
+                continue                          # not a router: client.Get(url, ...)
+            methods = None if verb in ("HandleFunc", "Handle", "Any") else [verb]
+            if path and " " in path:
+                methods, path = [path.split(" ", 1)[0]], path.split(" ", 1)[1].strip()
+            after = re.compile(r"\s*\.\s*Methods\s*\(").match(s.bare, s.close(m.end() - 1) + 1)
+            if after:
+                methods = re.findall(r"\b(GET|POST|PUT|PATCH|DELETE)\b", s.code[after.end():s.close(after.end() - 1)].upper().replace("HTTP.METHOD", " ")) or methods
+            std = verb in ("HandleFunc", "Handle") and not re.search(r"\"github\.com/(?:gorilla/mux|go-chi/chi)", s.code)
+            host = std and path and not path.startswith("/")
+            full = None if path is None or up is None or host else joined(up, path) + ("/" if path.endswith("/") and len(joined(up, path)) > 1 else "")
+            exact = full and full.endswith("{$}")
+            full = full[:-3] if exact else full
+            atoms = (colon_atoms(full) if re.search(r"/[:*]\w", full) else brace_atoms(full)) if full else None
+            shown = "%s %s" % ("/".join(methods or ["any"]).upper(), full)
+            more = {"strict": True, "subtree": bool(std and full and full.endswith("/") and not exact)}
+            app.add("Go", methods, atoms, shown, s.path, s.line(m.start()), s.line(s.close(m.end() - 1)), **more)
+            for a, b in args[1:]:
+                if atoms is None or re.search(r"\bfunc\b", s.bare[a:b]):
+                    continue
+                for w in list(re.finditer(r"(?<![\w.])((?:\w+\.)*)(\w+)", s.bare[a:b]))[:8]:
+                    owner = w.group(1).rstrip(".")
+                    found = [x for x in app.index.get(w.group(2), ()) if x[0].endswith(".go")]
+                    if owner in aliases:
+                        found = [x for x in found if os.path.basename(os.path.dirname(x[0])) == aliases[owner]]
+                    elif not owner or len(found) > 1:
+                        found = [x for x in found if os.path.dirname(x[0]) == os.path.dirname(s.path)]
+                    if len(found) == 1:
+                        app.target("Go", methods, atoms, shown, found[0], **more)
+
+
+# ---------------------------------------------------------------- command
+
+def project(path):
+    """the nearest folder above a file that looks like an application, or None"""
+    d = os.path.dirname(path)
+    while d and d != os.path.dirname(d):
+        if any(os.path.exists(os.path.join(d, m)) for m in MARKERS):
+            return d
+        d = os.path.dirname(d)
+    return None
+
+
+def main(args):
+    if len(args) != 1 or args[0].startswith("-") or not os.path.isdir(args[0]):
+        print(__doc__)
+        return 0 if set(args) & {"--help", "-h"} else 2
+    run = vwp.Run()
+    app = App(run, os.path.realpath(args[0]))
+    for r in sorted((r for r in app.routes if r.file), key=lambda r: (r.file, r.start, r.shown)):
+        print("ROUTE\t%s\t%s:%d-%d" % (vwp.clean(r.shown), vwp.clean(r.file), r.start, r.end))
+    print("STAT\t%d route(s) read (%s), %d not understood" % (len({r.shown for r in app.routes if r.file}), ", ".join(sorted(app.kinds)) or "no known framework", app.unread))
+    for c, m in run.errors:
+        print("ERR\t%s\t%s" % (c, m))
+    return 0
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))
