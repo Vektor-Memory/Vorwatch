@@ -88,7 +88,7 @@ class T(unittest.TestCase):
                 f.write(allow)
         script = ('DIR="%s"; DATE=now; LOG="$DIR/alerts.log"; RUN_ALERTS=""; STATE_WRITE_FAILED=""; ACCT_GROUP=""; ATTACK_TAGS=false\n'
                   '_hostaudit() { cat "$DIR/helper.txt"; return %d; }\n' % (self.d + "/data", rc)
-                  + "".join(func(f) for f in ("_save_state", "_text_hits", "_allowed", "_account_alert", "alert", "check_host_logs"))
+                  + "".join(func(f) for f in ("_save_state", "_text_hits", "_allowed", "_account_alert", "_short_addresses", "alert", "check_host_logs"))
                   + 'for i in $(seq %d); do check_host_logs; done; printf "%%s" "$RUN_ALERTS"' % runs)
         with open(self.d + "/data/helper.txt", "w") as f:
             f.write(helper_out)

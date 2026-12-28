@@ -6,8 +6,10 @@ this machine's root folder and whose upper layer is a new temporary folder, ente
 in that temporary folder, which is deleted afterwards. Not run unless root, with unshare, overlayfs and chroot.
 VORWATCH_NEED_BOX=1 (the CI job that runs this as root) makes "could not run" a failure, never a quiet skip.
 """
+import fnmatch
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -24,8 +26,9 @@ mount -t proc proc $B/m/proc && mount --rbind /dev $B/m/dev || exit 97
 chroot $B/m %s bash -c "$S"
 ''' % ENV
 # what a fresh box must not hold, so the tests start from nothing
-CLEAN = "rm -rf /etc/vorwatch /usr/local/share/vorwatch /etc/logrotate.d/vorwatch /root/.vorwatch /var/lib/vorwatch " \
-        "/usr/local/bin/vorwatch /usr/local/bin/vorwatch-* /usr/local/bin/vorwatch_state.py\n"
+CLEANED = ("/etc/vorwatch /usr/local/share/vorwatch /etc/logrotate.d/vorwatch /root/.vorwatch /var/lib/vorwatch "
+           "/usr/local/bin/vorwatch /usr/local/bin/vorwatch-* /usr/local/bin/vorwatch_state.py").split()
+CLEAN = "rm -rf %s\n" % " ".join(CLEANED)
 
 
 def _usable():
@@ -48,7 +51,7 @@ if WHY and NEEDED:
 @unittest.skipIf(bool(WHY), WHY or "runs")
 class InstallBox(unittest.TestCase):
     def box(self, script):
-        base = tempfile.mkdtemp(prefix="vw-box-")
+        base = self.base = tempfile.mkdtemp(prefix="vw-box-")
         self.addCleanup(shutil.rmtree, base, True)
         for d in "uwm":
             os.mkdir(os.path.join(base, d))
@@ -59,6 +62,20 @@ class InstallBox(unittest.TestCase):
             self.assertFalse(NEEDED, "the overlay could not be mounted here: " + r.stderr)
             self.skipTest("the overlay could not be mounted here")
         return r.stderr + r.stdout
+
+    def left_behind(self, *tops):
+        """what the box added to or took from these folders, read from the overlay's own layer: a file that the machine
+        itself writes there meanwhile (an update, a log) is not ours and does not count"""
+        out, upper = [], os.path.join(self.base, "u")
+        for top in tops:
+            for d, dirs, names in os.walk(os.path.join(upper, top)):
+                for n in dirs + names:
+                    real = os.path.relpath(os.path.join(d, n), upper)
+                    gone = stat.S_ISCHR(os.lstat(os.path.join(d, n)).st_mode)     # how overlayfs marks a removed file
+                    cleaned = any(fnmatch.fnmatch("/" + real, c) for c in CLEANED)     # gone before the test began
+                    if gone == (os.path.lexists("/" + real) and not cleaned):
+                        out.append(("removed " if gone else "added ") + real)
+        return sorted(out)
 
     def test_etc_owned_by_another_user_is_refused(self):
         out = self.box(r'''
@@ -75,7 +92,6 @@ echo "target: $(stat -c %a /etc/vw-target) $(cat /etc/vw-target)"; ls /usr/local
 
     def test_install_uninstall_purge_leaves_nothing_and_keeps_others(self):
         out = self.box(r'''
-before=$(find /etc /usr/local /root /var/lib -xdev 2>/dev/null | sort | md5sum)
 SUDO_USER=nobody SUDO_UID=65534 bash REPO/install.sh --defaults >/dev/null; echo "rc=$?"
 grep -c '^/root/.vorwatch/alerts.log$' /etc/logrotate.d/vorwatch | sed 's/^/rotates-root-home=/'
 SUDO_USER=nobody SUDO_UID=65534 bash REPO/install.sh --defaults | grep -c FAIL | sed 's/^/second-install-fails=/'
@@ -84,8 +100,6 @@ vorwatch uninstall
 echo "mine: $(cat /usr/local/share/vorwatch/rules/mine.json)"; rm /usr/local/share/vorwatch/rules/mine.json
 rmdir /usr/local/share/vorwatch/rules /usr/local/share/vorwatch
 bash REPO/bin/vorwatch uninstall --purge
-after=$(find /etc /usr/local /root /var/lib -xdev 2>/dev/null | sort | md5sum)
-[ "$before" = "$after" ] && echo "same as before install" || diff <(echo) <(echo)
 ''')
         self.assertIn("rc=0", out)
         self.assertIn("rotates-root-home=1", out)
@@ -93,7 +107,11 @@ after=$(find /etc /usr/local /root /var/lib -xdev 2>/dev/null | sort | md5sum)
         self.assertIn("mine: {}", out)
         self.assertIn("Kept /usr/local/share/vorwatch", out)
         self.assertIn("Deleted /etc/vorwatch", out)
-        self.assertIn("same as before install", out)
+        self.assertEqual(self.left_behind("etc", "usr/local", "root", "var/lib"), [], out)
+
+    def test_left_behind_sees_both_kinds(self):
+        self.box("echo x > /etc/vw-new; rm -f /etc/hostname; mkdir -p /etc/vw-dir; rmdir /etc/vw-dir")
+        self.assertEqual(self.left_behind("etc"), ["added etc/vw-new"] + ["removed etc/hostname"] * os.path.exists("/etc/hostname"))
 
     def test_uninstall_with_nothing_installed_makes_nothing(self):
         out = self.box(r'''

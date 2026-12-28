@@ -44,5 +44,10 @@ with tempfile.TemporaryDirectory() as d:
                     ok = ok and "with a password from [0-9a-fA-F.:%x]+" in f.read()
         bad += not ok
         print("%s  %s%s" % ("ok  " if ok else "FAIL", given[:70], "" if ok else "\n      sent %r\n      kept %r" % (out, kept)))
+    broken = script.replace("DIR=", "sed() { return 1; }; DIR=", 1)
+    out = subprocess.run(["bash", "-c", broken, "x", d, CASES[0][0]], capture_output=True, text=True).stdout.strip()
+    ok = out.startswith("NEW-ROOT-SIGNIN: ") and "198.51" not in out
+    bad += not ok
+    print("%s  an alert is still sent when the shortening fails" % ("ok  " if ok else "FAIL"))
 print("%d failed" % bad)
 sys.exit(bool(bad))
