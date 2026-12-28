@@ -1270,14 +1270,47 @@ def key_record(b):
     return "saved live run of %s with %s still matches the provider's address (no key sent in this run)" % (record.get("date"), LIVE_KEY[0])
 
 
-# the files whose behaviour a saved live run (parity/records/live-runs.json) speaks for; a change to them since the
-# recorded commit means the run no longer shows what the code does today
-LIVE_FILES = {"G19": ["bin/vorwatch-attackpath"], "G25": ["bin/vorwatch-web"], "G21": ["bin/vorwatch-webprobe"],
+# the files whose behaviour a saved live run (parity/records/live-runs.json) speaks for; a change to them, or to a helper
+# they load (found by live_files), since the recorded commit means the run no longer shows what the code does today
+LIVE_FILES = {"G19": ["bin/vorwatch-attackpath"], "G25": ["bin/vorwatch-web", "bin/vorwatch"], "G21": ["bin/vorwatch-webprobe"],
               "10": ["bin/vorwatch-notify", "bin/vorwatch-notify-chat", "bin/vorwatch-review"],
               "18": ["bin/vorwatch-cloudapi", "bin/vorwatch-cloud"], "23": ["bin/vorwatch-notify-more"],
               "24": ["bin/vorwatch-ticketclose"]}
 # words in a row that claim something arrived or was seen by a person: the record must then name what can be looked up
 ARRIVAL = re.compile(r"(?i)\b(?:arrived|received|delivered)\b")
+# what a live row says until it is run again; dropped from the reason once the saved run matches the code
+STALE = "a new live run: the code it speaks for changed after the last one. "
+# a helper another bin file loads: load("x"), _load("x"), helper("x"), a SourceFileLoader path, or _p = ...("x")
+LOADED = re.compile(r'(?:load|Loader|helper)\w*\(.*?"(vorwatch-[a-z0-9-]+)"|"(vorwatch-[a-z0-9-]+)"\)\s*$|_p\s*=.*"(vorwatch-[a-z0-9-]+)"')
+# kinds of evidence a program can look up again; anything else is someone's word
+EVIDENCE = ("message-id", "delivery-log", "ticket-url", "call-log")
+
+
+class Unsupported(Exception):
+    """the saved record does not hold up (missing, forged, unknown commit): the row's live claim has nothing under it"""
+
+
+def live_files(rid):
+    """the row's files and every bin helper they load, followed through the helpers"""
+    seen, todo = set(), list(LIVE_FILES.get(rid, []))
+    while todo:
+        rel = todo.pop()
+        if rel in seen:
+            continue
+        seen.add(rel)
+        if os.path.basename(rel) == "vorwatch":   # the shell CLI calls every helper; only its own text counts
+            continue
+        try:
+            with open(os.path.join(ROOT, rel), encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError:
+            continue
+        for line in text.splitlines():
+            for m in LOADED.finditer(line):
+                name = [g for g in m.groups() if g][0]
+                if os.path.isfile(os.path.join(BIN, name)):
+                    todo.append("bin/" + name)
+    return sorted(seen)
 
 
 def git_out(*args):
@@ -1285,42 +1318,63 @@ def git_out(*args):
     return r.returncode, r.stdout.decode(errors="replace")
 
 
+def evidence_ok(ev):
+    """a list of {"kind": one of EVIDENCE, "value": what to look up}; free text is not evidence"""
+    return isinstance(ev, list) and bool(ev) and all(
+        isinstance(e, dict) and e.get("kind") in EVIDENCE and isinstance(e.get("value"), str) and len(e["value"].strip()) >= 6
+        for e in ev)
+
+
 def live_saved(rid, then=None):
-    """a live check for a row that rests on a run written down in parity/records/live-runs.json: the record must be
-    there, give the date the row names, list what was seen and what was not, name commits that exist, and the files that
-    run spoke for must not have changed since. A claim that something arrived needs evidence that can be looked up,
-    not only someone's word. Anything else lowers the row until the run is repeated and saved again."""
+    """a live check for a row that rests on a run written down in parity/records/live-runs.json. The stand-in check (then)
+    runs first, every time: what it proves does not depend on the record. The record must be there, give the date the row
+    names (not in the future, not before the commit it names), list what was seen and what was not, and name commits
+    that are in this branch's history; a record that does not hold up makes the row partial. The files that run spoke
+    for, and the helpers they load, must not differ from that commit, committed or not: otherwise the row stays basic
+    until the run is repeated and saved again. A claim that something arrived needs evidence that can be looked up."""
     def check(b):
+        tried = then(b) if then else ""
         path = os.path.join(ROOT, "parity", "records", "live-runs.json")
         try:
             with open(path, encoding="utf-8") as f:
                 rec = json.load(f)["rows"][rid]
+            if not isinstance(rec, dict):
+                raise TypeError
         except (OSError, ValueError, KeyError, TypeError):
-            raise Narrow("no saved record of the live run in parity/records/live-runs.json")
+            raise Unsupported("no saved record of the live run in parity/records/live-runs.json")
         note = [r[3] for r in ROWS if r[0] == rid][0]
         date = str(rec.get("date", ""))
         if not re.fullmatch(r"\d{4}-\d\d-\d\d", date) or date + " (parity/records)" not in note:
-            raise Narrow("the saved record's date (%s) is not the one the row names" % date[:20])
+            raise Unsupported("the saved record's date (%s) is not the one the row names" % date[:20])
+        if date > time.strftime("%Y-%m-%d", time.gmtime(time.time() + 86400)):
+            raise Unsupported("the saved record's date (%s) is in the future" % date)
         if not (isinstance(rec.get("seen"), list) and rec["seen"] and isinstance(rec.get("limits"), list) and rec["limits"]):
-            raise Narrow("the saved record does not list what was seen and what was not")
-        if ARRIVAL.search(note) and not rec.get("evidence"):
-            raise Narrow("the row says a message arrived, but the record names no evidence that can be looked up "
-                         "(a message id, a delivery log line); someone's word is not a check")
+            raise Unsupported("the saved record does not list what was seen and what was not")
+        if ARRIVAL.search(note) and not evidence_ok(rec.get("evidence")):
+            raise Unsupported("the row says a message arrived, but the record names no evidence that can be looked up "
+                              "(a message id, a delivery log line); someone's word is not a check")
         commits = re.findall(r"\b[0-9a-f]{7,40}\b", str(rec.get("code", "")))
         if not commits:
-            raise Narrow("the saved record names no commit")
+            raise Unsupported("the saved record names no commit")
         if git_out("rev-parse", "--git-dir")[0]:
             raise Narrow("no git history here, so the recorded commit cannot be compared")
-        files = LIVE_FILES.get(rid, [])
+        files = live_files(rid)
         for c in commits:
             if git_out("cat-file", "-e", c + "^{commit}")[0]:
-                raise Narrow("the recorded commit %s is not in this repository's history" % c)
-            rc, out = git_out("diff", "--numstat", c, "HEAD", "--", *files)
+                raise Unsupported("the recorded commit %s is not in this repository's history" % c)
+            if git_out("merge-base", "--is-ancestor", c, "HEAD")[0]:
+                raise Unsupported("the recorded commit %s is not part of this branch's history" % c)
+            made = git_out("show", "-s", "--format=%cs", c)[1].strip()
+            if re.fullmatch(r"\d{4}-\d\d-\d\d", made) and date < time.strftime(
+                    "%Y-%m-%d", time.gmtime(time.mktime(time.strptime(made, "%Y-%m-%d")) - 86400)):
+                raise Unsupported("the saved record's date (%s) is before its commit %s was made (%s)" % (date, c, made))
+            # against the working tree: an edit not yet committed is code the run did not see either
+            rc, out = git_out("diff", "--numstat", c, "--", *files)
             changed = [l.split("\t")[2] for l in out.splitlines() if l.count("\t") >= 2 and l.split("\t")[:2] != ["0", "0"]]
             if rc or changed:
                 raise Narrow("%s changed since the live run on %s (%s); run it again" % (", ".join(changed) or "the files", c, date))
-        out = "saved live run of %s on %s still matches the code" % (date, ", ".join(commits))
-        return out + "; " + then(b) if then else out
+        out = "saved live run of %s on %s still matches the code (%d file(s) compared)" % (date, ", ".join(commits), len(files))
+        return out + ("; " + tried if tried else "")
     return check
 
 
@@ -1476,7 +1530,7 @@ ROWS = [
     ("7", "Registry pull", G, "", T("pull_sig"), registry_pull),
     ("8", "Docker runtime audit", G, "", T("opsfix"), docker_audit),
     ("9", "Server checks", G, "", T("hostchecks"), server_checks),
-    ("10", "Alert delivery", B, "a new live run: the code it speaks for changed after the last one. It should save a message id or a delivery log line. One real test email and one real Slack message sent on 2026-12-27 (parity/records); the owner confirmed the same day that both arrived. Sent with the helpers: alerts raised by vorwatch check itself, and the other chat services, not run for real", T("notify_more notify_push"), live_saved("10")),
+    ("10", "Alert delivery", B, "a new live run: the code it speaks for changed after the last one. Each send now keeps a delivery log line with the receiver's message id (deliveries.jsonl, beside the call ledger); the last live run had none. One real test email and one real Slack message sent on 2026-12-27 (parity/records); the owner confirmed the same day that both arrived. Sent with the helpers: alerts raised by vorwatch check itself, and the other chat services, not run for real", T("notify_more notify_push"), live_saved("10")),
     ("11", "End of life", G, "", T("watchmore"), end_of_life),
     ("12", "Dashboard and roles", G, "", [], dashboard),
     ("13", "DNS mail records", G, "", T("cloudrules domain"), mail_dns),
@@ -1589,9 +1643,13 @@ def main():
         elif live:
             try:
                 note = live(Box())
+                if note.startswith("saved live run of ") and wanted.startswith(STALE):
+                    wanted = wanted[len(STALE):]
                 why = wanted + ("; " if wanted else "") + note
+            except Unsupported as e:
+                grade, why = (P if best != M else M), "the live claim has no record under it: " + str(e)
             except Narrow as e:
-                grade, why = B, str(e)
+                grade, why = (B if best in (G, B) else best), str(e)
             except Exception as e:   # anything unexpected is a row that did not pass, never a pass
                 broken = True
                 grade = P if best != M else M

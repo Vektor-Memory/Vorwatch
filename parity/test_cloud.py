@@ -133,7 +133,7 @@ class Cloud(unittest.TestCase):
         Fake.mode = "clean"
         self.assertEqual(self.finds(self.cli("cloudflare")), ([], []))
         text = self.cli("ledger", "--json")
-        self.assertEqual(len(json.loads(text)), 10)
+        self.assertEqual(len(json.loads(text)), 12)   # 5 reads a run, and the token's own id; the fake gives none, so no 3rd read
         self.assertNotIn("SECRETTOKENVALUE", text)
 
     def test_redirect_and_foreign_host_do_not_get_the_token(self):

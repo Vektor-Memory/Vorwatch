@@ -629,7 +629,7 @@ def look(rules, logs):
     quiet = 0             # readable logs with nothing written since the rule: not the same as no log
     for path, changed in vwh.log_files(run, logs):
         if changed < since:
-            quiet += os.access(path, os.R_OK)
+            quiet += still_log(run, reader, path)
             continue
         try:
             for line in reader.lines(path):
@@ -671,7 +671,31 @@ def look(rules, logs):
         run.err("block", "the logs are larger than one run reads, so the oldest requests were not counted")
     if unread > read:
         run.err("block", "most log lines are not in a format this check reads (combined, common or Caddy JSON)")
-    return seen, [m for _, m in run.errors], read, reader.files + quiet
+    return seen, [m for _, m in run.errors], read, (reader.files, quiet)
+
+
+def still_log(run, reader, path):
+    """1 for a web log that nothing was written to since the rule: a plain file, empty or ending in a line this check reads.
+    A folder, a pipe, a device or a file that is no web log is not one, also when it can be opened"""
+    try:
+        with reader.open(path) as f:
+            if f.read(2) == b"\x1f\x8b":
+                f.seek(0)
+                tail = vwh.gzip.GzipFile(fileobj=f).read(64 * 1024)
+                lines = tail.split(b"\n")[:-1] or [tail]
+            else:
+                size = os.fstat(f.fileno()).st_size
+                f.seek(max(0, size - 64 * 1024))
+                lines = f.read(64 * 1024).split(b"\n")
+                lines = lines[1:] if size > 64 * 1024 else lines
+    except (OSError, EOFError, ValueError, vwh.zlib.error):
+        run.err("block", "%s is not a web log that could be read" % vwh.hide(path))
+        return 0
+    lines = [x for x in lines if x.strip()]
+    if lines and vwh.parse(lines[-1]) is None:
+        run.err("block", "%s does not hold web requests in a format this check reads (combined, common or Caddy JSON)" % vwh.hide(path))
+        return 0
+    return 1
 
 
 def said(rule, s, read):
@@ -703,7 +727,7 @@ def cmd_list(args):
         print("no rules")
         return 0
     live = [r for r in rules.values() if r.mode != "undone"]
-    seen, problems, read, _ = look(live, logs) if live else ({}, [], 0, 0)
+    seen, problems, read, _ = look(live, logs) if live else ({}, [], 0, (0, 0))
     for r in rules.values():
         state = {"log": "log-only", "deny": "BLOCKING", "undone": "taken out, but nginx was not reloaded yet: run undo again"}[r.mode]
         if r.mode == "log" and any(os.path.lexists(p) for p in place.files(r.id)):
@@ -738,15 +762,25 @@ def cmd_enforce(args):
     if left > 0:
         raise Stop("%s has not been in log-only mode for %d hours yet (%.1f to go). Nothing was done" % (rule.id, hours, left / 3600))
     allow, admin = trusted(o["allow"])
-    if not admin and not o["allow"] and not (os.environ.get("VORWATCH_BLOCK_ALLOW") or "").strip():
+    given = [x for x in re.split(r"[\s,]+", os.environ.get("VORWATCH_BLOCK_ALLOW") or "") if x]
+    if given and networks(given)[1]:
+        # a typo, or a range too wide to use, would otherwise count as "your address is known"
+        raise Stop("VORWATCH_BLOCK_ALLOW holds a value that is not an address or a range of /8 or narrower (IPv6: /16). Put it "
+                   "right first. Nothing was done")
+    if not admin and not o["allow"] and not given:
         raise Stop("your own address could not be told. Add --allow YOUR.ADDRESS so that you are never blocked, or --allow none. Nothing was done")
     today = datetime.date.today()
     new = Rule(rule.route, rule.shapes, rule.methods, list(rule.allow) + allow, (today + datetime.timedelta(rule.days)).isoformat(), "deny", rule.since, rule.days)
-    seen, problems, read, opened = look([rule], [o["log"]] if o.get("log") else [])
+    seen, problems, read, (fresh, quiet) = look([rule], [o["log"]] if o.get("log") else [])
     print("%s: %s\n    %s" % (rule.id, rule.about(), said(rule, seen[rule.id], read)))
     for m in problems:
         print("not checked: %s" % vwh.hide(m))
-    if o["yes"] and (problems or not opened):      # an empty log was read; no log at all was not
+    found = not o.get("log") and (os.environ.get("VORWATCH_HIT_LOGS") or "auto").split() == ["auto"]
+    if o["yes"] and found and not fresh and not read:
+        # the usual places held only logs nobody writes to any more: the live log is somewhere else
+        raise Stop("no web log was written to since %s was applied, so it was not enforced and nothing was changed. Name the "
+                   "live log with --log FILE" % rule.id)
+    if o["yes"] and (problems or not fresh + quiet):      # an empty log was read; no log at all was not
         # without the logs it cannot be told what the rule would turn away
         raise Stop("the web logs could not be read%s, so %s was not enforced and nothing was changed. Run it with sudo, or name a "
                    "readable log with --log FILE" % (" in full" if read else "", rule.id))

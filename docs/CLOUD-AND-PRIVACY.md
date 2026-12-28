@@ -72,7 +72,7 @@ Several of these do nothing until you give a key or address.
 | `aws-posture`, `azure-posture`, `gcp-posture` | your cloud provider, through its CLI | Your CLI sign-in; resources are listed and read |
 | `epss` | api.first.org | CVE ids found on this server |
 | `k8s-live` | your cluster, through `kubectl` | Read requests with your sign-in |
-| `cf-posture` | api.cloudflare.com | Your token and zone id |
+| `cf-posture` | api.cloudflare.com | Your token and zone id; reads only, including the token's own permissions, so a token that can also write is named |
 | `ct` | crt.sh, api.certspotter.com | Your domain names |
 | `licences` | api.deps.dev | Names and versions of packages with no known licence (`sbom --online`) |
 | `dns-mail` | your DNS resolver | Your mail domain names, and the names in their SPF and MX records |

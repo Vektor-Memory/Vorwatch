@@ -219,7 +219,9 @@ class Records(unittest.TestCase):
 
     def git(self, *args):
         subprocess.run(["git", "-C", self.dir] + list(args), check=True, capture_output=True,
-                       env=dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1"))
+                       env=dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+                                # dated like the record: a record dated before its commit does not hold up (round 17)
+                                GIT_COMMITTER_DATE="2026-01-02T12:00:00+0000", GIT_AUTHOR_DATE="2026-01-02T12:00:00+0000"))
 
     def record(self, rows):
         write(self.dir, {"parity/records/live-runs.json": json.dumps({"rows": rows})})
@@ -232,27 +234,29 @@ class Records(unittest.TestCase):
             return "green", self.sb.live_saved(rid)(None)
         except self.sb.Narrow as e:
             return "basic", str(e)
+        except self.sb.Unsupported as e:   # a record that does not hold up: partial (round 17)
+            return "partial", str(e)
 
     def test_record_that_holds(self):
         self.record({"Z1": self.good()})
         self.assertEqual(self.grade("Z1")[0], "green")
 
     def test_missing_record_drops_the_row(self):
-        self.assertEqual(self.grade("Z1")[0], "basic")
+        self.assertEqual(self.grade("Z1")[0], "partial")
         self.record({})
-        self.assertEqual(self.grade("Z1")[0], "basic")
+        self.assertEqual(self.grade("Z1")[0], "partial")
 
     def test_other_date_drops_the_row(self):
         self.record({"Z1": self.good(date="2026-01-03")})
-        self.assertEqual(self.grade("Z1")[0], "basic")
+        self.assertEqual(self.grade("Z1")[0], "partial")
 
     def test_empty_seen_drops_the_row(self):
         self.record({"Z1": self.good(seen=[])})
-        self.assertEqual(self.grade("Z1")[0], "basic")
+        self.assertEqual(self.grade("Z1")[0], "partial")
 
     def test_unknown_commit_drops_the_row(self):
         self.record({"Z1": self.good(code="abcdef1")})
-        self.assertEqual(self.grade("Z1")[0], "basic")
+        self.assertEqual(self.grade("Z1")[0], "partial")
 
     def test_changed_file_drops_the_row(self):
         self.record({"Z1": self.good()})
@@ -264,8 +268,11 @@ class Records(unittest.TestCase):
 
     def test_arrival_needs_evidence(self):
         self.record({"Z2": self.good(seen=["the owner confirmed that both arrived"])})
-        self.assertEqual(self.grade("Z2")[0], "basic")
+        self.assertEqual(self.grade("Z2")[0], "partial")
         self.record({"Z2": self.good(evidence=["mail queue id 4F1A2B; Slack message ts 1700000000.000100"])})
+        self.assertEqual(self.grade("Z2")[0], "partial")   # free text is someone's word (round 17)
+        self.record({"Z2": self.good(evidence=[{"kind": "message-id", "value": "4F1A2B"},
+                                               {"kind": "message-id", "value": "1700000000.000100"}])})
         self.assertEqual(self.grade("Z2")[0], "green")
 
     def test_rows_that_cite_the_record_are_checked(self):

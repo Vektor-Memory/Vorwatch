@@ -468,6 +468,14 @@ def validated(test):
     return yes - {None}, no - {None}
 
 
+def renamed(aliases, name):
+    """a dotted name with a from-import alias or a module imported under another name written out"""
+    if name in aliases:
+        return aliases[name]
+    head, dot, rest = name.partition(".")
+    return aliases[head + "."] + rest if dot and head + "." in aliases else name
+
+
 def module_of(tree):
     """(imported top names, from-import aliases, functions and classes defined at top level)"""
     imports, aliases, local = set(), {}, {}
@@ -478,6 +486,8 @@ def module_of(tree):
     for n in sorted((x for x in ast.walk(tree) if isinstance(x, (ast.Import, ast.ImportFrom))), key=lambda x: (x.lineno, x.col_offset)):
         if isinstance(n, ast.Import):
             imports.update(a.name.split(".")[0] for a in n.names)
+            # import os as o: "o." stands for "os." (a key no name can be), see renamed()
+            aliases.update((a.asname + ".", a.name + ".") for a in n.names if a.asname)
         elif isinstance(n, ast.ImportFrom) and n.module:
             imports.add(n.module.split(".")[0])
             for a in n.names:
@@ -1073,7 +1083,7 @@ class Flow:
             env[target.id] = value.copy(deps=value.deps - {target.id}, items=value.items)
             made = getattr(st, "value", None)
             if isinstance(made, (ast.Name, ast.Attribute)):
-                full = self.aliases.get(dotted(made), dotted(made))
+                full = renamed(self.aliases, dotted(made))
                 held = env.get(made.id) if isinstance(made, ast.Name) else None
                 full = held.__dict__.get("sink", full) if held else full
                 if full in SHELL_CALLS:
@@ -1147,6 +1157,9 @@ class Flow:
                 return known
             return mix([value], kind=None if value.kind == "object" else value.kind)
         if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id == "dict" and "dict" not in env and not node.args:
+                # dict(shell=True) kept for **o, as {"shell": True} is
+                return Val(items={k.arg: self.ev(k.value, env) for k in node.keywords if k.arg})
             return self.call(node, env)
         if isinstance(node, ast.BinOp):
             a, b = self.ev(node.left, env), self.ev(node.right, env)
@@ -1205,6 +1218,9 @@ class Flow:
             for k, v in zip(node.keys, node.values):
                 key = self.ev(k, env).const if k is not None else UNKNOWN
                 value = self.ev(v, env)
+                if k is None and isinstance(value.items, dict):     # {**{"shell": True}}
+                    items.update(value.items)
+                    continue
                 items[key if key is not UNKNOWN else ("?", len(items))] = value
             return Val(items=items)
         if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
@@ -1275,7 +1291,8 @@ class Flow:
             kw.update((k, v) for k, v in spread.items.items() if isinstance(k, str) and k not in kw)
         receiver = self.ev(node.func.value, env) if isinstance(node.func, ast.Attribute) else Val()
         name = dotted(node.func)
-        name = self.aliases.get(name, name)
+        held = isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id in env
+        name = self.aliases.get(name, name) if held else renamed(self.aliases, name)
         if isinstance(node.func, ast.Name) and node.func.id in env:
             name = env[node.func.id].__dict__.get("sink", name)      # run = os.system
         last = node.func.attr if isinstance(node.func, ast.Attribute) else name.rsplit(".", 1)[-1]
@@ -1496,7 +1513,11 @@ class Flow:
         if name in ("render_template_string", "flask.render_template_string") and first.dirty():
             self.hit("ssti", name, node)
         # Jinja: the text given to from_string() or Template() is the program; render() values are not
-        if first.dirty() and (name == "jinja2.Template" or last == "from_string" and (self.imports & {"jinja2"} or ".jinja_env." in name)):
+        root = name.split(".")[0]
+        # Version.from_string(): a class of this file or one imported from elsewhere than Jinja is not a template
+        theirs = root in self.local or root in self.aliases and not self.aliases[root].startswith(("jinja2.", "flask.", "starlette.", "fastapi."))
+        if first.dirty() and (name == "jinja2.Template" or last == "from_string" and not theirs
+                              and (self.imports & {"jinja2"} or ".jinja_env." in name)):
             self.hit("ssti", name, node)
         if re.match(r"(?:c?[Pp]ickle|_pickle|dill|marshal)\.loads?$|jsonpickle\.decode$|yaml\.unsafe_load(?:_all)?$", name) and first.dirty():
             self.hit("deserialization", name, node)

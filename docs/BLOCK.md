@@ -33,7 +33,8 @@ Then, with `VORWATCH_BLOCK=true` in `vorwatch.conf`:
 1. `sudo vorwatch block apply --route ... --shape ... --yes` starts log-only mode. nginx is not changed: the rule is tried on your access
    logs (`VORWATCH_HIT_LOGS`, else the usual places).
 2. `sudo vorwatch block list` says how many requests it would have blocked, and how many of those got a normal answer.
-3. After 24 hours, `sudo vorwatch block enforce ID --yes` answers such requests with 403. It runs `nginx -t` before and after
+3. After 24 hours, `sudo vorwatch block enforce ID --yes` answers such requests with 403. It stops when the logs cannot be read, when a log named is no web log (a folder, a pipe, another kind of file),
+   and when the usual places hold only logs nobody writes to any more (name the live one with `--log FILE`). It runs `nginx -t` before and after
    it writes the two files, and takes them out again when nginx refuses them or cannot reload.
 4. `sudo vorwatch block undo ID` (or `all`) takes a rule out and reloads nginx.
 
@@ -43,7 +44,7 @@ Leave out `--yes` in steps 1 and 3 to see the exact rule first. A rule stops by 
 ## Who is never blocked
 
 This machine, the addresses now signed in over SSH, `--allow`, `VORWATCH_BLOCK_ALLOW` and your trusted ranges (`VORWATCH_TRUSTED_CIDRS`).
-If your own address cannot be told, `enforce` stops until you give `--allow ADDRESS` or `--allow none`. Ranges wider than /8 (IPv6: /16) are not used.
+If your own address cannot be told, `enforce` stops until you give `--allow ADDRESS` or `--allow none`. A value in `VORWATCH_BLOCK_ALLOW` that is not an address, or is too wide, stops `enforce` too. Ranges wider than /8 (IPv6: /16) are not used.
 Requests are refused one by one; no address is banned. The printed fail2ban jail does ban addresses, and starts with banning off.
 
 ## Limits

@@ -40,7 +40,7 @@ class Exposed(unittest.TestCase):
                 return docker if docker is None else "c1\n" if args[1] == "ps" else docker
             return {"ss": ss, "ip": addr, "ufw": ufw, "iptables": ipt, "ip6tables": ipt if ip6 is None else ip6, "nft": nft}[args[0]]
         H.run, H.command_of = fake, lambda pid: (commands or {}).get(int(pid), "")
-        H.web_panels, H.docker_tls = lambda root: panels or {}, lambda programs: tls
+        H.web_panels, H.docker_tls = lambda root, **k: panels or {}, lambda programs: tls
         self.finds, self.unread, _ = H.exposed()
         return [(f[1], f[3]) for f in self.finds]
 
