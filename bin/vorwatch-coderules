@@ -283,6 +283,15 @@ PATH_PROBES = ("exists", "is_file", "is_dir", "stat", "iterdir")
 
 # calls that are still themselves under another name
 SHELL_CALLS = ("os.system", "os.popen", "subprocess.getoutput", "subprocess.getstatusoutput")
+# a name given one of these keeps it: run = subprocess.check_output; run(cmd, shell=True) is judged as that call
+HELD_CALLS = SHELL_CALLS + ("subprocess.run", "subprocess.call", "subprocess.Popen", "subprocess.check_output", "subprocess.check_call",
+                            "asyncio.create_subprocess_shell", "eval", "exec")
+
+
+class Part:
+    """one element of a, b = x, y: assigned as if written alone (its value and its line)"""
+    def __init__(self, value, st):
+        self.value, self.lineno = value, getattr(st, "lineno", 0)
 
 
 class Val:
@@ -786,6 +795,8 @@ class Flow:
         if self.steps > BUDGET:
             raise Spent()
         if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if self.depth:                  # a function inside a function: followed where it is called, with what it is given
+                env["<defs>"] = dict(env.get("<defs>") or {}, **{st.name: st})
             if not self.following:
                 self.function(st, env)
         elif isinstance(st, ast.ClassDef):
@@ -1028,6 +1039,26 @@ class Flow:
             out = merge(out, other)
         return out.copy(deps=frozenset().union(*[a.deps for a in args + list(kw.values())]) if out.dirty() else frozenset())
 
+    def closure(self, node, outer, args, kw):
+        """a function defined inside this one, called here: it sees the names around it, and its parameters hold what it is given"""
+        env = {k: v for k, v in outer.items() if isinstance(v, Val) or k in ("<defs>", "<route>", "<page>", "<ends>")}
+        env["<returns>"], env["<function>"] = [], node.name
+        params = [a.arg for a in node.args.posonlyargs + node.args.args]
+        for i, p in enumerate(params):
+            env[p] = args[i] if i < len(args) else kw.get(p, Val())
+        line = self.line
+        self.following += 1
+        try:
+            self.block(node.body, env)
+        finally:
+            self.following -= 1
+            self.line = line
+        returns = env["<returns>"]
+        out = returns[0] if returns else Val()
+        for other in returns[1:]:
+            out = merge(out, other)
+        return out
+
     def follow(self, name, last, receiver, args, kw):
         """the result of calling project code, or None when the call cannot be followed"""
         if self.following >= 3:
@@ -1086,11 +1117,17 @@ class Flow:
                 full = renamed(self.aliases, dotted(made))
                 held = env.get(made.id) if isinstance(made, ast.Name) else None
                 full = held.__dict__.get("sink", full) if held else full
-                if full in SHELL_CALLS:
+                if full in HELD_CALLS:
                     env[target.id].sink = full
             if value.weak and SECURITYISH.search(target.id):
                 self.hit("weakrand", "random", st)
         elif isinstance(target, (ast.Tuple, ast.List)):
+            made = getattr(st, "value", None)
+            if isinstance(made, (ast.Tuple, ast.List)) and isinstance(value.items, list) and len(made.elts) == len(target.elts) == len(value.items) \
+                    and not any(isinstance(e, ast.Starred) for e in list(made.elts) + list(target.elts)):
+                for element, part, v in zip(target.elts, made.elts, value.items):     # a, b = os.system, 1
+                    self.assign(element, v, env, Part(part, st))
+                return
             for element in target.elts:
                 self.assign(element, mix([value]), env, st)
         elif isinstance(target, ast.Starred):
@@ -1348,6 +1385,9 @@ class Flow:
                 str(next((v.const for k, v in kw.items() if k in ("mimetype", "content_type", "media_type") and isinstance(v.const, str)), "html"))):
             return Val(weak=any(v.weak for v in every))         # a JSON or plain-text body is not read as a page
         self.line = node.lineno
+        inner = (env.get("<defs>") or {}).get(node.func.id) if isinstance(node.func, ast.Name) else None
+        if inner is not None and self.following < 3 and any(v.dirty() for v in every) and not inner.args.vararg and not inner.args.kwarg:
+            return self.closure(inner, env, args, kw)
         followed = self.follow(name, last, receiver, args, kw)
         if followed is not None:
             return followed

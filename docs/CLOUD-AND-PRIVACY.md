@@ -31,7 +31,7 @@ Several of these do nothing until you give a key or address.
 | `token-verify` | api.cloudflare.com | The watched token, only if set |
 | `ip-reputation` | api.abuseipdb.com | Visitor IP addresses from your web log, only with a key |
 | `email` | api.resend.com | Alert or report text and recipients, only if set |
-| `webhook` | your webhook | Alert text and server name, only if set |
+| `webhook` | your webhook | Alert text and server name, as for `slack`, only if set |
 | `ui-forward` | your webhook, Slack or Telegram | Finding titles and file paths, only if set up |
 
 ## Off until you turn them on
@@ -66,9 +66,9 @@ Several of these do nothing until you give a key or address.
 | `hetzner-account`, `do-account` | api.hetzner.cloud, api.digitalocean.com | Your token; servers, droplets and databases are read (`vorwatch-cloudapi`, not tried live) |
 | `aws-api`, `azure-api`, `gcp-api` | amazonaws.com, management.azure.com, googleapis.com | Your read-only key or token; resources are listed and read, no vendor CLI (`vorwatch-cloudapi`; AWS and Azure have connected live, with most rules untested on real resources; the Google Cloud API connects) |
 | `syslog` | a collector on another machine | Alert and finding text, server name |
-| `slack` | hooks.slack.com | Alert text, server name |
-| `telegram` | api.telegram.org | Alert text, server name |
-| `alert-webhook` | your second webhook | Alerts as JSON, server name |
+| `slack` | hooks.slack.com | Alert text with secrets taken out; addresses, paths and e-mail addresses are kept so that an attacker's address can be blocked (sign-in alerts name the network only), server name |
+| `telegram` | api.telegram.org | Alert text with secrets taken out; addresses, paths and e-mail addresses are kept so that an attacker's address can be blocked (sign-in alerts name the network only), server name |
+| `alert-webhook` | your second webhook | Alerts as JSON, as for `slack`, server name |
 | `aws-posture`, `azure-posture`, `gcp-posture` | your cloud provider, through its CLI | Your CLI sign-in; resources are listed and read |
 | `epss` | api.first.org | CVE ids found on this server |
 | `k8s-live` | your cluster, through `kubectl` | Read requests with your sign-in |

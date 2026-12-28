@@ -25,11 +25,11 @@ green: shipped and tested. basic: works, but narrower. partial: not fully run fo
 | G18 | Checksum and signature checks | green |  |
 | G19 | Attack paths | basic | a new live run: the code it speaks for changed after the last one. Run as root on 2026-12-27 (parity/records) on a local WSL2 sandbox with systemd, nginx and Docker, made-up apps only, not an internet server. A container is matched by its mounted or compose folder, root inside a container is not counted as root, and a secret file only its owner can read gives no path |
 | G20 | Personal data exposure | green | nothing; names, addresses and health words inside running text are not read, only in named columns, keys and dumps; the number types added in 0.17.0 are proven on made-up data only |
-| G21 | Passive web checks | green | nothing; own public sites are opt-in, one GET each. Run for real on 2026-12-27 (parity/records) on two public sites the owner approved: one redirect and one page, with header findings on both; the page content was read and nothing was found in it, so content findings are proven on local servers only |
+| G21 | Passive web checks | basic | a new live run: the code it speaks for changed after the last one. Own public sites are opt-in, one GET each. Run for real on 2026-12-27 (parity/records) on two public sites the owner approved: one redirect and one page, with header findings on both; the page content was read and nothing was found in it, so content findings are proven on local servers only |
 | G22 | Merge gate, new findings only | green |  |
 | G23 | SARIF and GitLab reports | green |  |
 | G24 | Triage and ignore | green |  |
-| G25 | Many servers | green | nothing; collected over real SSH on 2026-12-27 (parity/records) from two local WSL2 sandbox servers, one of them the collecting machine itself, not internet servers. Application, library and software findings are collected; attack paths and posture findings are not. With an SSH key locked to the export command use `fleet pull`: the live `fleet` page says such a server did not answer |
+| G25 | Many servers | basic | a new live run: the code it speaks for changed after the last one. Collected over real SSH on 2026-12-27 (parity/records) from two local WSL2 sandbox servers, one of them the collecting machine itself, not internet servers. Application, library and software findings are collected; attack paths and posture findings are not. With an SSH key locked to the export command use `fleet pull`: the live `fleet` page says such a server did not answer |
 | G26 | MCP server, read only | green |  |
 | G27 | Findings probed in web logs | basic | a run on a live server. Off by default, read only. Tested on made-up apps in seven frameworks and planted nginx, Apache and Caddy logs. Rewritten or proxied paths may not match, request bodies are not seen, and a probe is not a breach |
 | 1 | Secrets in git history | green |  |
@@ -55,7 +55,7 @@ green: shipped and tested. basic: works, but narrower. partial: not fully run fo
 | 21 | Image and file signatures | green |  |
 | 22 | Live key check | green | nothing; live with Groq only on 2026-12-27: a real throwaway key passed and a made-up one was rejected (parity/records). The other providers are tested with a mocked network |
 | 23 | Ticket creation | basic | a new live run: the code it speaks for changed after the last one. Run live on 2026-12-26 (parity/records) on GitHub Issues, and on Jira Cloud with made-up scan data (Jira Data Center not tried) |
-| 24 | Ticket closing | green | nothing; run live on 2026-12-26 (parity/records) on GitHub Issues, and on Jira Cloud with made-up scan data (Jira Data Center not tried) |
+| 24 | Ticket closing | basic | a new live run: the code it speaks for changed after the last one. Run live on 2026-12-26 (parity/records) on GitHub Issues, and on Jira Cloud with made-up scan data (Jira Data Center not tried) |
 | 25 | Sign-in through a proxy | green |  |
 | 26 | Dashboard install | green | nothing; `install.sh --with-dashboard` gets a preview for Linux x86_64 or aarch64, a GitHub pre-release since 2026-12-27, pinned by SHA-256 and not signed. The x86_64 file is downloaded, installed and opened in every scoreboard run; the aarch64 program was run when it was built, not downloaded again since. Not in the npm package |
 | 27 | Runtime detections (Tracee) | green |  |
