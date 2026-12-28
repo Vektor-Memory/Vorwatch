@@ -33,7 +33,7 @@ class OwnRequests(unittest.TestCase):
 
     def test_own_probe_is_still_left_out(self):
         for ip in (b"127.0.0.1", b"::1"):
-            self.assertTrue(hits.common_line(self.LINE % (ip, b"-", b"vorwatch"))[5])
+            self.assertTrue(hits.common_line(self.LINE % (ip, b"-", b"vorwatch-probe"))[5])
 
 
 class ShortIPv6(unittest.TestCase):
