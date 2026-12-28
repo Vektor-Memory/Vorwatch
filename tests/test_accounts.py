@@ -18,7 +18,7 @@ _l = importlib.machinery.SourceFileLoader("iam", os.path.join(BIN, "vorwatch-iam
 iam = importlib.util.module_from_spec(importlib.util.spec_from_loader("iam", _l))
 _l.exec_module(iam)
 DAY = 86400
-PASSWD = "root:x:0:0::/root:/bin/bash\namy:x:1000:1000::/home/amy:/bin/bash\n"
+USERS = "root:x:0:0::/root:/bin/bash\namy:x:1000:1000::/home/amy:/bin/bash\n"
 SHADOW = "root:!:1::\namy:$6$fakehash:1::\n"
 
 
@@ -32,7 +32,7 @@ class Accounts(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = os.path.realpath(tmp.name)
-        self.put("etc/passwd", PASSWD)
+        self.put("etc/passwd", USERS)
         self.put("etc/shadow", SHADOW)
 
     def put(self, path, data):
@@ -106,7 +106,7 @@ class Accounts(unittest.TestCase):
         self.assertIn("lastlog2) could not be read", self.run_iam())
 
     def test_password_missing_in_passwd_itself(self):
-        self.put("etc/passwd", PASSWD + "eve::1001:1001::/home/eve:/bin/sh\nnob::1002:1002::/:/usr/sbin/nologin\n")
+        self.put("etc/passwd", USERS + "eve::1001:1001::/home/eve:/bin/sh\nnob::1002:1002::/:/usr/sbin/nologin\n")
         out = self.run_iam()
         self.assertIn("account eve has an empty password", out)
         self.assertNotIn("nob has an empty", out)

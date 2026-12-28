@@ -144,7 +144,7 @@ class Logins(unittest.TestCase):
         self.assertEqual(self.check(), [])
         self.log(at(0, ok("203.0.113.9", "a\x1b[2Jb\x07")), mode="a")
         out = self.show()
-        self.assertNotRegex(out.stdout, re.compile("[\x00-\x08\x0b-\x1f]"))
+        self.assertEqual([c for c in out.stdout if c < " " and c not in "\t\n"], [])
 
     def test_hostile_lines_do_not_stall(self):
         self.learn()

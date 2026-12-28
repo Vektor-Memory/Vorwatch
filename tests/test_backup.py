@@ -20,7 +20,7 @@ TOOL = os.path.join(ROOT, "bin", "vorwatch-backup")
 _l = importlib.machinery.SourceFileLoader("vwbackup", TOOL)
 b = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwbackup", _l))
 _l.exec_module(b)
-SECRET = "made-up-" + "Zq7" * 5
+CANARY = "made-up-" + "Zq7" * 5
 # every stand-in writes down how it was called
 LOG = "import sys,os,json\nopen(%r,'a').write(json.dumps([os.path.basename(sys.argv[0])]+sys.argv[1:])+'\\n')\na=sys.argv[1:]\n"
 
@@ -48,7 +48,7 @@ class Box(unittest.TestCase):
             os.makedirs(self.at(d))
         self.put("live/etc/a.conf", "hello")
         self.put("live/app/x.js", "x")
-        self.put("pw", SECRET, 0o600)
+        self.put("pw", CANARY, 0o600)
         old = dict(os.environ)
         self.addCleanup(lambda: (os.environ.clear(), os.environ.update(old)))
         os.environ.update(PATH=self.at("bin") + ":" + old.get("PATH", ""), VORWATCH_DIR=self.at("data"), VORWATCH_BACKUP_CONFIG=self.at("backups.json"),
@@ -84,7 +84,7 @@ class Box(unittest.TestCase):
             b.scan(run, alerts)
         self.alerts = [l.split("\t", 1)[1] for l in out.getvalue().splitlines()]
         everything = repr((run.finds, run.stats, run.errors, out.getvalue())) + read(self.at("data", b.STATUS))
-        self.assertNotIn(SECRET, everything)
+        self.assertNotIn(CANARY, everything)
         self.doc = json.loads(read(self.at("data", b.STATUS)))
         self.finds = [(f[1], f[3]) for f in run.finds]
         self.errors = [e[1] for e in run.errors]
@@ -217,7 +217,7 @@ class Restic(Box):
         self.assertIn("open to other accounts (mode 644)", self.text)
         for place, words in (("repo/pw", "inside the repository"), ("www/pw", "inside a web folder")):
             os.environ["VORWATCH_WEB_ROOTS"] = self.at("www")
-            self.check(self.entry(password_file=self.put(place, SECRET, 0o600)))
+            self.check(self.entry(password_file=self.put(place, CANARY, 0o600)))
             self.assertIn(words, self.text)
         b.TEMP = (self.t,)
         self.check(self.entry())
@@ -226,7 +226,7 @@ class Restic(Box):
 
     def test_remote_needs_the_switch(self):
         self.restic({})
-        repo = "rest:https://bob:%s@backup.example/r" % SECRET
+        repo = "rest:https://bob:%s@backup.example/r" % CANARY
         self.assertEqual(self.check(self.entry(repository=repo)), "unknown")
         self.assertIn("backup-read is off", self.errors[0])
         self.assertFalse(self.called())
@@ -235,7 +235,7 @@ class Restic(Box):
         self.assertIn("not confirmed as append only", self.text)
         ledger = read(self.at("data/outbound.jsonl"))
         self.assertIn("backup.example", ledger)
-        self.assertNotIn(SECRET, ledger + repr(self.called()))      # not in the program's arguments either
+        self.assertNotIn(CANARY, ledger + repr(self.called()))      # not in the program's arguments either
         self.check(self.entry(repository=repo, append_only=True))
         self.assertNotIn("append only", self.text)
         self.assertNotIn("holds a password", self.text)

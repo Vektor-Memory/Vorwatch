@@ -16,7 +16,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FLAG = "WEAK"        # marks the line a finding points at
 DOTS = "..%2f..%2fetc%2fpasswd"
 SQL = "1%27%20or%20%271%27=%271"
-SECRET = "k9Tq" + "2mZp" + "7Lw4" + "Xc8rAAbb"
+CANARY = "k9Tq" + "2mZp" + "7Lw4" + "Xc8rAAbb"
 
 APPS = {
     "express": ({
@@ -91,7 +91,7 @@ def combined(target, method="GET", status=200, ago=3600, client="198.51.100.7", 
 def caddy(target, method="GET", status=200, ago=3600):
     return json.dumps({"level": "info", "ts": time.time() - ago, "logger": "http.log.access", "status": status,
                        "request": {"remote_ip": "198.51.100.7", "method": method, "host": "example.com", "uri": target,
-                                   "headers": {"Authorization": ["Bearer " + SECRET]}}}) + "\n"
+                                   "headers": {"Authorization": ["Bearer " + CANARY]}}}) + "\n"
 
 
 class Hits(unittest.TestCase):
@@ -148,7 +148,7 @@ class Hits(unittest.TestCase):
         self.put("access.log.1.gz", gzip.compress(combined(hit, ago=2 * 86400).encode()))
         got = self.run_it("--log", log)
         self.assertIn("probed 2 time(s)", got[0][5])
-        self.assertNotIn(SECRET, self.out)
+        self.assertNotIn(CANARY, self.out)
 
     def test_ordinary_requests_are_not_probes(self):
         self.app("flask")
@@ -158,9 +158,9 @@ class Hits(unittest.TestCase):
 
     def test_nothing_from_the_log_is_printed(self):
         self.app("flask", tail="")
-        log = self.put("a.log", combined("/shop/item/%s?token=%s&q=%s" % ("bob@example.com", SECRET, SQL)) + "junk \x1b[31m" + SECRET + "\n")
+        log = self.put("a.log", combined("/shop/item/%s?token=%s&q=%s" % ("bob@example.com", CANARY, SQL)) + "junk \x1b[31m" + CANARY + "\n")
         self.assertEqual(len(self.run_it("--log", log)), 1, self.out)
-        for text in (SECRET, "bob@", "198.51", "' or", "%27", "\x1b"):
+        for text in (CANARY, "bob@", "198.51", "' or", "%27", "\x1b"):
             self.assertNotIn(text, self.out)
 
     def test_off_until_switched_on(self):
