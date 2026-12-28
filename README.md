@@ -37,7 +37,7 @@ Each check writes what it finds to a local log. With email or a chat channel set
 - a rootkit scan finding
 - software on the CISA known-exploited list
 
-Email also treats certificate and watched-token warnings as urgent. Everything else is in the report and the scheduled email digest. Chat channels can be set to send all alerts (`VORWATCH_NOTIFY_LEVEL=all`). It only alerts: it never blocks, bans or fixes anything it watches.
+Email also treats certificate and watched-token warnings as urgent. Everything else is in the report and the scheduled email digest. Chat channels can be set to send all alerts (`VORWATCH_NOTIFY_LEVEL=all`). It only alerts: it never blocks, bans or fixes anything it watches, unless you put a [block rule](docs/BLOCK.md) into nginx yourself (off by default). Such a rule checks the request line only: attacks in headers or a request body pass.
 
 ## Why and who for
 
@@ -246,6 +246,6 @@ The npm package `@vektormemory/vorwatch` gives an earlier version until 0.17.0 i
 
 ## More
 
-[Docs index](docs/README.md) · [Commands](docs/COMMANDS.md) · [Configuration](docs/CONFIG.md) · [Security](docs/SECURITY.md) · [Threat model](docs/THREAT-MODEL.md) · [Tracee](docs/TRACEE.md) · [Is it being hit?](docs/HITS.md) · [Changelog](CHANGELOG.md) · [Licence](LICENSE)
+[Docs index](docs/README.md) · [Commands](docs/COMMANDS.md) · [Configuration](docs/CONFIG.md) · [Security](docs/SECURITY.md) · [Threat model](docs/THREAT-MODEL.md) · [Tracee](docs/TRACEE.md) · [Is it being hit?](docs/HITS.md) · [Block rules](docs/BLOCK.md) · [Changelog](CHANGELOG.md) · [Licence](LICENSE)
 
 The idea of checking a finding again and filing evidence comes from [Strix](https://github.com/usestrix/strix) (Apache-2.0). No Strix code is included.

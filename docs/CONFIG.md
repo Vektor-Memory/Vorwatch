@@ -80,6 +80,10 @@ Used only when the matching service is switched on. Use read-only credentials.
 | `VORWATCH_URGENT_ALSO` | comma separated pieces of alert text that are also sent at once |
 | `VORWATCH_HIT_LOGS` | match code findings with your web access logs: `auto` or a list of files. Unset: off ([HITS.md](HITS.md)) |
 | `VORWATCH_HIT_DAYS` | how many days of requests to count (default 7) |
+| `VORWATCH_BLOCK` | `true` allows `vorwatch block apply` and `enforce`. Unset: rules are only printed ([BLOCK.md](BLOCK.md)) |
+| `VORWATCH_BLOCK_ALLOW` | addresses and ranges a block rule always lets through |
+| `VORWATCH_BLOCK_WATCH_HOURS` | hours a rule must be log-only before it may block (default 24) |
+| `VORWATCH_BLOCK_DIR`, `VORWATCH_NGINX` | folder for the rule files (default `/etc/nginx/vorwatch`), and the path of the nginx program |
 | `VORWATCH_NEW_WATCH` | set to `false` to turn off the watch for new things |
 | `VORWATCH_CROWDSEC_API_KEY`, `VORWATCH_CROWDSEC_BLOCKLIST_ID` | use a CrowdSec blocklist too |
 | `VORWATCH_WEBHOOK_URL`, `VORWATCH_WEBHOOK_LEVEL` | https webhook; `urgent` (default) or `all` |

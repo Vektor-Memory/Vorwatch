@@ -2,6 +2,7 @@
 
 Vorwatch can match code findings with your web access logs and tell you which weak routes are being probed.
 
+- To stop such requests until the code is fixed, you can make a [block rule](BLOCK.md) yourself.
 - Off until you set `VORWATCH_HIT_LOGS`, or name a log with `--log`.
 - Read only and alert only: nothing is blocked, changed or repaired.
 - Nothing leaves the machine. Queries, addresses and names from the log are never printed, only counts, dates and status codes.

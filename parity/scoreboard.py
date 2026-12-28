@@ -1501,7 +1501,7 @@ ROWS = [
     ("32", "Hetzner and DigitalOcean", P, "read-only tokens", T("cloudapi"), None),
     ("33", "Independent accuracy", P, "better recall on unseen test sets", [], None),
     ("34", "Active web attack testing", M, "not built by choice", [], None),
-    ("35", "Runtime blocking", M, "not built by choice", [], None),
+    ("35", "Runtime blocking", B, "nginx only, and never tried on a live server. Off by default: you put in one rule for one route, first log-only, then blocking, with an end date and undo. Only the address line is looked at, so attacks in a request body or header pass, and a determined attacker can word a request around the patterns. fail2ban and Cloudflare rules are printed only, and neither product has read them yet. No blocking inside the application", T("block"), None),
     ("36", "Automated penetration agents", M, "not built by choice", [], None),
     ("37", "Automatic fix pull requests", M, "not built by choice (a fix plan is printed)", [], None),
     ("38", "Backup health", B, "a run with a real Tarsnap account and a real borg; both were tried with stand-in programs only. Off by default, reads only. restic is run for real on a local repository; other tools by a folder or marker file, age, size and access only", T("backup"), backup_health),

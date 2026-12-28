@@ -66,7 +66,7 @@ green: shipped and tested. basic: works, but narrower. partial: not fully run fo
 | 32 | Hetzner and DigitalOcean | partial | read-only tokens |
 | 33 | Independent accuracy | partial | better recall on unseen test sets |
 | 34 | Active web attack testing | missing | not built by choice |
-| 35 | Runtime blocking | missing | not built by choice |
+| 35 | Runtime blocking | basic | nginx only, and never tried on a live server. Off by default: you put in one rule for one route, first log-only, then blocking, with an end date and undo. Only the address line is looked at, so attacks in a request body or header pass, and a determined attacker can word a request around the patterns. fail2ban and Cloudflare rules are printed only, and neither product has read them yet. No blocking inside the application |
 | 36 | Automated penetration agents | missing | not built by choice |
 | 37 | Automatic fix pull requests | missing | not built by choice (a fix plan is printed) |
 | 38 | Backup health | basic | a run with a real Tarsnap account and a real borg; both were tried with stand-in programs only. Off by default, reads only. restic is run for real on a local repository; other tools by a folder or marker file, age, size and access only |
