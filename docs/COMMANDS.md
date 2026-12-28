@@ -198,6 +198,44 @@ Vorwatch makes no backups. It checks the ones your own tool makes, and it never 
 
 restic 0.20.0 was run for real on a local repository. Tarsnap and borg were tried with stand-in programs only, and remote repositories not at all.
 
+## Scheduled jobs (off by default)
+
+`vorwatch jobs` checks only the jobs you list in `/etc/vorwatch/jobs.json` (owned by root, not writable by others). For the scheduled check
+also set `VORWATCH_JOB_CHECKS=true`. No job is started, stopped or changed, and no command can be written in that file.
+
+```json
+{"max_age_hours": 26, "jobs": [
+  {"name": "nightly report", "timer": "report.timer"},
+  {"name": "cleanup", "cron": "/usr/local/bin/cleanup.sh", "user": "root"},
+  {"name": "log rotation", "cron": "/etc/cron.daily/logrotate"},
+  {"name": "sync", "marker": "/var/lib/sync/last-ok", "max_age_hours": 2}]}
+```
+
+| Entry | What is reported |
+|---|---|
+| `timer` | The timer is missing, masked, stopped or has no next run; its last run failed, hangs, or is older than `max_age_hours` |
+| `cron` | The line is gone or commented out; cron is not running; the job did not start when it was last due; a failed run, where the log names it. On Debian and Ubuntu also files in `/etc/cron.d` that cron passes over (a dot in the name, wrong owner or mode, no line end) |
+| `cron` with a script in `/etc/cron.daily`, `hourly`, `weekly` or `monthly` | The script is missing, not executable, or has a name that is passed over; the folder was not run |
+| `marker` | The file your job touches after a good run is missing or older than `max_age_hours`. Can be added to a timer or cron entry |
+
+- **Most cron logs name the start of a job, not how it ended.** End the job's line with `&& touch /var/lib/myjob/last-ok` and name that file as `marker` to be sure.
+- A job that was due before the server started is not called missed.
+- What cannot be judged, such as a log that does not reach back far enough, is said, never counted as good.
+- Alerts start with `JOB-WATCH:`. A problem is told once, and again only after it was gone for a day.
+
+## Databases and admin panels open to the internet
+
+`sudo vorwatch exposed` names the databases and admin panels that listen beyond this machine and that its firewall lets in from anywhere.
+`check` runs it too (`VORWATCH_EXPOSURE=false` turns it off) and alerts with `EXPOSURE-WATCH:`, also on the first run. Nothing is contacted: it reads
+`ss`, `ufw`, `iptables`, `nft`, `ip` and `docker inspect` on this server.
+
+- Known by program, Docker image or usual port: PostgreSQL, MySQL and MariaDB, Redis and Valkey, MongoDB, Elasticsearch and OpenSearch, memcached, the Docker API,
+  phpMyAdmin, Adminer, pgAdmin, mongo-express, Grafana, Jenkins. phpMyAdmin and Adminer are also found as files in the web folders under `/var/www`, `/srv/www` and `/usr/share/nginx/html`.
+- Docker's published ports go around ufw, so they are judged by the `DOCKER-USER` rules instead.
+- On a server with no public IPv4 address of its own (behind a router or a cloud provider's address) the command lists the finding one level lower, and `check` raises no alert by name.
+- Not seen: a firewall in front of the server, and a panel that listens on 127.0.0.1 behind a reverse proxy. Rules written in nftables or firewalld are not
+  worked out port by port; such a port is listed as not checked.
+
 ## Outside calls
 
 | Command | What it does |

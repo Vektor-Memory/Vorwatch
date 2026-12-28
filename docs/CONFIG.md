@@ -51,6 +51,8 @@ File: `/etc/vorwatch/vorwatch.conf` (another path: `VORWATCH_CONFIG`). It is run
 | `VORWATCH_BACKUP_CONFIG` | Another place for that file |
 | `VORWATCH_PROBE_ACTIVE=true` | GET-only open redirect, CORS, echo and debug-page checks on your `VORWATCH_PROBE_URLS` sites (loopback only) |
 | `VORWATCH_TOKEN_ENV_FILE`, `VORWATCH_TOKEN_NAMES`, `VORWATCH_TOKEN_MAX_AGE_DAYS` | Watch the age and validity of named tokens in a file (names default `CF_API_TOKEN`, 90 days) |
+| `VORWATCH_JOB_CHECKS=true` | Watch the scheduled jobs listed in `/etc/vorwatch/jobs.json` ([COMMANDS.md](COMMANDS.md)) |
+| `VORWATCH_JOBS_CONFIG` | Another place for that file |
 | `VORWATCH_VERIFY_LIST` | JSON list for `verify watch`, checked with the daily posture run |
 | `VORWATCH_CERT_HOSTS` | Extra hosts whose certificates are watched |
 

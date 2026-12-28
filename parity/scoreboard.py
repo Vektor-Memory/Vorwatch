@@ -447,6 +447,47 @@ def docker_audit(b):
     return "privileged, socket and open port alerts on a real container"
 
 
+def job_watch(b):
+    """real systemd timers and a real cron table made here: the failing, stopped, missing and passed-over ones are named, the good one is not"""
+    units = "/run/systemd/system/vw-score-%s"
+    try:
+        for name, run in (("good", "/bin/true"), ("bad", "/bin/false"), ("off", "/bin/true")):
+            sh(["sudo", "tee", units % name + ".service"], stdin="[Service]\nType=oneshot\nExecStart=%s\n" % run, ok=(0,))
+            sh(["sudo", "tee", units % name + ".timer"], stdin="[Timer]\nOnActiveSec=1\nOnUnitActiveSec=1h\nAccuracySec=1\n", ok=(0,))
+        sh(["sudo", "tee", "/etc/cron.d/vw-score.cron"], stdin="0 3 * * * root /bin/true vw-score-dotted\n", ok=(0,))
+        sh(["sudo", "systemctl", "daemon-reload"], ok=(0,))
+        sh(["sudo", "systemctl", "start", "vw-score-good.timer", "vw-score-bad.timer"], ok=(0,))
+        time.sleep(8)
+        jobs = [{"name": n, "timer": "vw-score-%s.timer" % n} for n in ("good", "bad", "off", "none")]
+        jobs += [{"name": "dotted", "cron": "vw-score-dotted"}, {"name": "fresh", "marker": b.put("ok", "")}, {"name": "gone", "marker": b.path("no")}]
+        os.chmod(b.put("jobs.json", json.dumps({"max_age_hours": 26, "jobs": jobs})), 0o600)
+        out = b.vw("jobs", env={"VORWATCH_JOBS_CONFIG": b.path("jobs.json")})[1]
+    finally:
+        sh(["sudo", "systemctl", "stop", "vw-score-good.timer", "vw-score-bad.timer"])
+        sh(["sudo", "rm", "-f", "/etc/cron.d/vw-score.cron"] + [units % n + end for n in ("good", "bad", "off") for end in (".timer", ".service")])
+        sh(["sudo", "systemctl", "daemon-reload"])
+        sh(["sudo", "systemctl", "reset-failed", "vw-score-bad.service"])
+    for words in ("\tbad\tits last run failed (exit-code 1)", "\toff\tvw-score-off.timer is not running", "\tnone\tvw-score-none.timer does not exist",
+                  "\tdotted\tcron does not read", "\tgone\tits marker file does not exist", "good: last run ended well", "fresh: last good run"):
+        need(words in out, "not told: " + words.replace("\t", " ").strip())
+    need(out.count("FIND\t") == 5, "a healthy job was reported")
+    return "real systemd timers and a real cron table: 5 broken jobs named, 2 healthy ones quiet"
+
+
+def open_databases(b):
+    """a container port that looks like Redis, published to every network, beside the same one on 127.0.0.1"""
+    names = ("vw-score-open", "vw-score-closed")
+    try:
+        for name, where in zip(names, ("0.0.0.0:16379", "127.0.0.1:16380")):
+            sh(["docker", "run", "-d", "--name", name, "-p", where + ":6379", "alpine:3.20", "sleep", "300"], ok=(0,))
+        out = b.vw("exposed", ok=(0, 2))[1]
+    finally:
+        sh(["docker", "rm", "-f", *names])
+    need("Redis (port 16379, Docker container vw-score-open)" in out, "a published Redis port was not named")
+    need("vw-score-closed" not in out, "a port on 127.0.0.1 was reported")
+    return "a published container port named, its 127.0.0.1 twin quiet"
+
+
 def server_checks(b):
     work = tempfile.mkdtemp(prefix="vw-e2e-", dir="/tmp")
     os.rmdir(work)
@@ -1468,6 +1509,8 @@ ROWS = [
     ("40", "Unusual sign-ins and log changes", G, "nothing; run on made-up logs. SSH sign-ins only; an account that already signs in from many networks is no longer named for a known key", T("logins"), unusual_logins),
     ("41", "Domain registration and dangling DNS", B, "a way to tell whether an alias to a service that answers for every name (GitHub Pages, S3) is still yours, "
      "and end dates for registries without RDAP. Run live on one healthy domain; the problems were found on stand-in servers only", T("domain"), own_domain),
+    ("42", "Scheduled jobs that stopped", G, "nothing; off by default, only the jobs you name. Most cron logs do not say how a job ended, so a marker file is needed for that. Tried on Ubuntu; Fedora and Alpine by made-up logs", T("jobs"), job_watch),
+    ("43", "Databases and panels open to the internet", B, "a run on a server with a public address, and rules written in nftables or firewalld worked out port by port (they are listed as not checked). Reads this server only; a firewall in front of it is not seen", T("exposed"), open_databases),
 ]
 
 

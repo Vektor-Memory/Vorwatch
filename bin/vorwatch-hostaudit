@@ -2,13 +2,17 @@
 """Read-only host checks: who changed a file, general log rules, extra hardening. Prints one finding per line.
 
 usage: vorwatch-hostaudit who|logs|signins|harden [--root DIR] [FILE...]
+       vorwatch-hostaudit exposed [--alerts]   databases and admin panels the internet can reach, from this server's own
+                                               sockets, firewall rules and Docker ports; nothing is contacted
 logs reads auth.log/secure/syslog/messages/kern.log and their newest uncompressed rotation, or the journal when
 there is no text log; it exits 3 when nothing could be read.
 """
 import datetime
 import glob
+import ipaddress
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -439,7 +443,464 @@ def sudo_rules(base):
             yield "Full root without a password through sudo (a shell): " + clean(m.group(1))
 
 
+# --- databases and admin panels open to the internet --------------------------
+# service: (severity, usual ports, program names, container images, {container ports}; none = any port of that image)
+SERVICES = {
+    "PostgreSQL": ("HIGH", (5432,), r"postgres|postmaster|pgbouncer", r"postgres|postgresql|postgis|timescaledb|pgbouncer|pgvector", (5432, 6432)),
+    "MySQL or MariaDB": ("HIGH", (3306,), r"mysqld|mariadbd|mysqld_safe", r"mysql|mysql-server|mariadb|percona|percona-server", (3306, 33060)),
+    "Redis": ("HIGH", (6379,), r"redis-server|valkey-server|redis-sentinel", r"redis|redis-stack|redis-stack-server|valkey|keydb", (6379,)),
+    "MongoDB": ("HIGH", (27017,), r"mongod|mongos", r"mongo|mongodb|mongodb-community-server", (27017,)),
+    "Elasticsearch or OpenSearch": ("HIGH", (9200,), "", r"elasticsearch|opensearch", (9200, 9300)),
+    "memcached": ("HIGH", (11211,), r"memcached", r"memcached", (11211,)),
+    "Docker API": ("HIGH", (2375, 2376), r"dockerd", r"docker|dind", (2375,)),
+    "phpMyAdmin": ("MEDIUM", (), "", r"phpmyadmin", ()),
+    "Adminer": ("MEDIUM", (), "", r"adminer", ()),
+    "pgAdmin": ("MEDIUM", (), "", r"pgadmin4?", ()),
+    "mongo-express": ("MEDIUM", (), "", r"mongo-express", ()),
+    "Grafana": ("MEDIUM", (), r"grafana|grafana-server", r"grafana|grafana-oss|grafana-enterprise", ()),
+    "Jenkins": ("MEDIUM", (), "", r"jenkins", (8080, 8443)),
+}
+COMMANDS = {"Jenkins": r"jenkins[\w.-]*\.war", "Elasticsearch or OpenSearch": r"org\.(?:elasticsearch|opensearch)\."}   # programs that run as "java"
+PASSED_ON = re.compile(r"^(?:docker-proxy|rootlessport|conmon|haproxy|socat|systemd|exe|slirp4netns|pasta(?:\.avx2)?|kubectl|ssh|sshd)$")   # hand a port on
+WEB_SERVERS = re.compile(r"^(?:nginx|apache2|httpd|caddy|lighttpd|litespeed|lshttpd|frankenphp)$")
+INNER = re.compile(r"^(?:lo|docker|br-|veth|virbr|cni|flannel|cali|tun|tap|wg|tailscale|podman|lxc|lxd|incus)")
+PANEL_DIR = re.compile(r"(?i)^(?:phpmyadmin|pma|adminer)$")
+LIMITED = re.compile(r"(?im)^\s*(?:Require\s+(?:local|ip|host|not|valid-user|user|group|all\s+denied)|Allow\s+from\s+(?!all)|Deny\s+from\s+all)\b")
+
+
+def run(*args):
+    """a read-only system command: its text, None when it is not installed, False when it failed or was not allowed"""
+    path = shutil.which(args[0], path=os.environ.get("PATH", "") + os.pathsep + os.pathsep.join(("/usr/sbin", "/sbin", "/usr/bin", "/bin")))
+    if not path:
+        return None
+    ways = [(path,) + args[1:]]
+    if os.geteuid() != 0 and shutil.which("sudo"):
+        ways.insert(0, ("sudo", "-n") + ways[0])
+    for way in ways:
+        try:
+            r = subprocess.run(way, capture_output=True, timeout=30, stdin=subprocess.DEVNULL, env=dict(os.environ, LC_ALL="C"))
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if r.returncode == 0:
+            return r.stdout.decode("utf-8", "replace")
+    return False
+
+
+def sockets(text):
+    """[(address, port, [(program, pid)])] from ss -tlnp"""
+    out = []
+    for line in text.split("\n"):
+        part = line.split(None, 5)
+        if len(part) < 5 or part[0] != "LISTEN":
+            continue
+        host, _, port = part[3].rpartition(":")
+        if port.isdigit():
+            out.append((host.split("%")[0].strip("[]") or "*", int(port), re.findall(r'\("([^"]*)",pid=(\d+)', part[5] if len(part) > 5 else "")))
+    return out
+
+
+def families(host):
+    """the IP versions a socket on this address answers from other machines, () for this machine only"""
+    if host in ("*", "::", ""):
+        return ("4", "6")
+    if host == "0.0.0.0":
+        return ("4",)
+    try:
+        a = ipaddress.ip_address(host)
+    except ValueError:
+        return ()
+    a = getattr(a, "ipv4_mapped", None) or a
+    return () if a.is_loopback or a.is_link_local else (str(a.version),)
+
+
+def is_public(host):
+    try:
+        return ipaddress.ip_address(host).is_global
+    except ValueError:
+        return False
+
+
+def covers(ports, port):
+    """whether "80,443", "6000:7000" or "22" holds this port"""
+    for p in ports.split(","):
+        low, _, high = p.partition(":")
+        if low.isdigit() and (high or low).isdigit() and int(low) <= port <= int(high or low):
+            return True
+    return False
+
+
+def ufw_verdict(text, port, family):
+    """open or blocked for a connection from anywhere: the first rule that fits decides, else the default"""
+    default = re.search(r"(?m)^Default: (\w+) \(incoming\)", text)
+    for line in text.split("\n"):
+        m = re.match(r"^(.+?)\s{2,}(ALLOW|DENY|REJECT|LIMIT)(?: (IN|OUT|FWD))?\s+(.+?)\s*(?:#.*)?$", line)
+        if not m or m.group(3) in ("OUT", "FWD") or not re.match(r"^Anywhere(?: \(v6\))?$", m.group(4)):
+            continue
+        if ("(v6)" in line) != (family == "6"):
+            continue
+        to = m.group(1).replace("(v6)", "").strip()
+        inner = re.search(r" on (\S+)$", to)
+        if inner and INNER.match(inner.group(1)):
+            continue
+        to = re.sub(r" on \S+$", "", to).split(" ")[-1]
+        ports, _, proto = to.partition("/")
+        if proto in ("", "tcp") and (ports == "Anywhere" or covers(ports, port)):
+            return "open" if m.group(2) in ("ALLOW", "LIMIT") else "blocked"
+    return "open" if default and default.group(1) == "allow" else "blocked"
+
+
+def tables_rules(text):
+    """(policy of INPUT, {chain: [words of each rule]}) from iptables -S"""
+    policy, chains = "ACCEPT", {}
+    for line in text.split("\n"):
+        try:
+            words = shlex.split(line)
+        except ValueError:
+            continue
+        if words[:2] == ["-P", "INPUT"] and len(words) > 2:
+            policy = words[2]
+        elif len(words) > 2 and words[0] == "-A":
+            chains.setdefault(words[1], []).append(words[2:])
+    return policy, chains
+
+
+def fits(words, port, outer, forward):
+    """(True, False or None for perhaps, target): does this rule catch a new TCP connection from anywhere to the port"""
+    sure, target, i, no = True, "", 0, False
+    while i < len(words):
+        w, value = words[i], words[i + 1] if i + 1 < len(words) else ""
+        i += 1
+        if w == "!":
+            no = True
+            continue
+        hit = True
+        if w in ("-j", "-g"):
+            return sure, value
+        if w == "--syn":
+            pass
+        elif w == "--tcp-flags":
+            hit = True if words[i + 1:i + 2] == ["SYN"] else None
+            i += 2
+        elif w in ("-m", "--comment", "--reject-with", "--limit-burst"):
+            if w == "-m" and value not in ("tcp", "udp", "multiport", "conntrack", "state", "comment", "addrtype"):
+                hit = None
+            i += 1
+        else:
+            i += 1
+            if w == "-p":
+                hit = value in ("tcp", "all")
+            elif w in ("--dport", "--dports", "--destination-port", "--destination-ports"):
+                hit = covers(value, port)
+            elif w == "--ctorigdstport":
+                hit = covers(value, outer)
+            elif w == "--ctstate" or w == "--state":
+                hit = "NEW" in value.split(",")
+            elif w == "-i":
+                hit = not INNER.match(value)
+            elif w == "-s":
+                hit = value.endswith("/0")
+            elif w == "-d":
+                hit = True if value.endswith("/0") else False if value.startswith(("127.", "224.", "ff", "255.")) else None
+            elif w == "--dst-type":
+                hit = value == "LOCAL" or (None if forward else False)
+            elif w == "-o":
+                hit = None if forward else False
+            else:
+                hit = None
+        if no and hit is not None:
+            hit = not hit
+        no = False
+        if hit is False:
+            return False, ""
+        if hit is None:
+            sure = None
+    return sure, target
+
+
+def walk(chains, name, port, outer, forward, doubt, depth=0):
+    """ACCEPT or DROP when the chain decides, else "". doubt collects verdicts of rules that only perhaps fit"""
+    for words in chains.get(name, []) if depth < 12 else []:
+        hit, target = fits(words, port, outer, forward)
+        if hit is False:
+            continue
+        if target in ("ACCEPT", "DROP", "REJECT", "RETURN"):
+            target = "DROP" if target == "REJECT" else target
+            if hit:
+                return target if target != "RETURN" else ""
+            doubt.add(target)
+        elif target in chains:
+            inside = set()
+            got = walk(chains, target, port, outer, forward, inside, depth + 1)
+            doubt |= inside
+            if got and hit:
+                return got
+            if got:
+                doubt.add(got)
+    return ""
+
+
+def settled(verdict, doubt):
+    """a rule that drops only some callers (a block list, a rate limit) does not close a port"""
+    if verdict == "DROP":
+        return "unknown" if doubt & {"ACCEPT", "RETURN"} else "blocked"
+    return "unknown" if "DROP" in doubt and "exact" in doubt else "open"
+
+
+def nft_holds(text):
+    """whether nftables rules that iptables does not show hold back incoming traffic (as vorwatch's _nft_blocks_input)"""
+    skip = hook = False
+    for line in text.split("\n"):
+        w = line.split()
+        if w[:1] == ["table"]:
+            skip = len(w) > 2 and (w[2].startswith(("f2b", "crowdsec")) or w[1] in ("ip", "ip6") and w[2] in ("filter", "nat", "mangle", "raw", "security"))
+        elif w[:1] == ["chain"]:
+            hook = False
+        if skip:
+            continue
+        if "hook input" in line:
+            hook = True
+            if "policy drop" in line:
+                return True
+        elif hook and (re.search(r"(?:^|\s)(?:drop|reject)(?:[\s;]|$)", line) or re.search(r"\b(?:jump|goto) (?!f2b|ts-|DOCKER|KUBE|CROWDSEC)", line)):
+            return True
+    return False
+
+
+class Firewall:
+    """what this server's own firewall does with a new connection from anywhere: open, blocked or unknown"""
+
+    def __init__(self):
+        self.ufw = run("ufw", "status", "verbose")
+        self.on = isinstance(self.ufw, str) and "Status: active" in self.ufw
+        self.rules = {"4": run("iptables", "-S"), "6": run("ip6tables", "-S")}
+        self.nft = None if self.on else run("nft", "list", "ruleset")
+
+    def port(self, port, family):
+        if self.ufw is False:
+            return "unknown"
+        if self.on:
+            return ufw_verdict(self.ufw, port, family)
+        rules = self.rules[family]
+        if rules is False or self.nft is False:
+            return "unknown"
+        if rules:
+            policy, chains = tables_rules(rules)
+            doubt = set()
+            got = settled("DROP" if (walk(chains, "INPUT", port, port, False, doubt) or policy) != "ACCEPT" else "ACCEPT", doubt)
+            if got != "open":
+                return got
+        return "unknown" if self.nft and nft_holds(self.nft) else "open"
+
+    def container(self, port, outer, family):
+        """Docker's published ports go around ufw and the INPUT rules: only the DOCKER-USER chain is asked"""
+        rules = self.rules[family]
+        if rules is False:
+            return "unknown"
+        if not rules:
+            return "open"
+        doubt = {"exact"} if re.search(r"(?m)^-A DOCKER-USER\b.* -d ", rules) else set()     # "-d" names container networks here
+        return settled(walk(tables_rules(rules)[1], "DOCKER-USER", port, outer, True, doubt), doubt)
+
+
+def containers(text):
+    """[(name, image without registry and tag, [(address, outer port, inner port)])]"""
+    out = []
+    for line in text.split("\n"):
+        part = line.split("\x1f")
+        if len(part) != 3:
+            continue
+        image = re.sub(r"@.*$|:[^/:]*$", "", part[1]).rsplit("/", 1)[-1].lower()
+        ports = [(h.strip("[]") or "*", int(o), int(i)) for h, o, i in re.findall(r"(\S*):(\d+)->(\d+)/tcp", part[2])]
+        out.append((part[0].lstrip("/"), image, ports))
+    return out
+
+
+def command_of(pid):
+    try:
+        with open("/proc/%d/cmdline" % int(pid), "rb") as f:
+            return f.read(65536).replace(b"\0", b" ").decode("utf-8", "replace")
+    except (OSError, ValueError):
+        return ""
+
+
+def service_of(port, programs):
+    """the service behind a socket: by program name, else by the port when the program is not known or only hands it on"""
+    for name, pid in programs:
+        if name == "dockerd" and port in (2377, 7946, 9323):     # swarm and metrics, not the API
+            return None
+        for service, (_, _, rx, _, _) in SERVICES.items():
+            if rx and re.match(r"(?:%s)$" % rx, name) or name == "java" and service in COMMANDS and re.search(COMMANDS[service], command_of(pid)):
+                return service
+    if all(PASSED_ON.match(n) for n, _ in programs):
+        return next((s for s, v in SERVICES.items() if port in v[1]), None)
+    return None
+
+
+def docker_tls(programs):
+    """whether dockerd asks callers for a certificate; None when its settings cannot be read"""
+    lines = [command_of(pid) for name, pid in programs if name == "dockerd"]
+    try:
+        with open("/etc/docker/daemon.json", encoding="utf-8", errors="replace") as f:
+            lines.append(f.read(65536))
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return None
+    return any(re.search(r"--tlsverify(?!=false)|\"tlsverify\"\s*:\s*true", x) for x in lines) or (None if not any(lines) else False)
+
+
+def web_panels(root):
+    """{panel: where} for phpMyAdmin and Adminer files a web server on this machine serves without a limit that can be seen"""
+    base, out = at(root, ""), {}
+
+    def named(text):
+        return "Adminer" if "adminer" in text.lower() else "phpMyAdmin"
+
+    def shown(path):
+        return "/" + clean(os.path.relpath(path, base).replace(os.sep, "/"))
+    for pattern in ("etc/apache2/conf-enabled/*.conf", "etc/httpd/conf.d/*.conf"):
+        for path in sorted(glob.glob(os.path.join(glob.escape(base), pattern))):
+            if not re.search(r"(?i)phpmyadmin|adminer", os.path.basename(path)):
+                continue
+            blocks = re.findall(r"(?is)<(?:Directory|Location)\s+\"?([^\">]+)\"?\s*>(.*?)</(?:Directory|Location)>", "\n".join(tail(path)))
+            main_ = [body for where, body in blocks if re.match(r"(?i)^(?:phpmyadmin|adminer)$", where.strip().rstrip("/").rsplit("/", 1)[-1])]
+            if not any(LIMITED.search(body) for body in main_):
+                out.setdefault(named(os.path.basename(path)), shown(path))
+    limits = "\n".join("\n".join(tail(p)) for pattern in ("etc/nginx/nginx.conf", "etc/nginx/*/*")
+                       for p in glob.glob(os.path.join(glob.escape(base), pattern)))
+    for top in ("var/www", "usr/share/nginx/html", "srv/www"):
+        for pattern in ("*", "*/*", "*/*/*"):
+            for path in sorted(glob.glob(os.path.join(glob.escape(base), top, pattern)))[:2000]:
+                name = os.path.basename(path)
+                panel = PANEL_DIR.match(name) and os.path.isfile(os.path.join(path, "index.php")) or \
+                    re.match(r"(?i)^adminer(?:-[\d.]+)?(?:-[a-z]+)*\.php$", name) and os.path.isfile(path)
+                if not panel or os.path.exists(os.path.join(path, ".htaccess")) or \
+                        re.search(r"(?is)location[^{]*%s[^{]*\{[^}]*\b(?:deny\s+all|auth_basic\s+[^o]|return\s+4)" % re.escape(name.split(".")[0]), limits):
+                    continue
+                out.setdefault(named(name), shown(path))
+    return out
+
+
+def exposed():
+    """([(severity, service, place, sure, what, fix)], [what could not be judged], sockets looked at)"""
+    unread, finds = [], []
+    text = run("ss", "-tlnp")
+    if not isinstance(text, str):
+        return [], ["the list of listening ports could not be read (ss, package iproute2)"], 0
+    # a public address first, then every address: one finding for each service and port, the surest one
+    listening, wall = sorted(sockets(text), key=lambda s: (not is_public(s[0]), s[0] not in ("*", "::", "0.0.0.0"))), Firewall()
+    if os.geteuid() != 0 and any(not ps for _, _, ps in listening):
+        unread.append("the programs behind some ports could not be read, so only well-known ports were judged there (run it with sudo)")
+    addresses = re.findall(r"\sinet6? ([0-9a-fA-F.:]+)", run("ip", "-o", "addr", "show", "scope", "global") or "")
+    # an IPv6 address alone proves little: most home routers give one out and still hold back what comes in
+    here = any(":" not in a and is_public(a) for a in addresses)
+    has = {"4": not addresses or any(":" not in a for a in addresses), "6": not addresses or any(":" in a for a in addresses)}
+    direct = {"4": here, "6": here and any(":" in a and is_public(a) for a in addresses)}
+    inspect = "{{.Name}}\x1f{{.Config.Image}}\x1f{{range $p,$b := .NetworkSettings.Ports}}{{range $b}}{{.HostIp}}:{{.HostPort}}->{{$p}} {{end}}{{end}}"
+    ids = run("docker", "ps", "-q")
+    boxes = run("docker", "inspect", "--format", inspect, *ids.split()) if ids and ids.split() else ""
+    if boxes is False or ids is False and any(n == "docker-proxy" for _, _, ps in listening for n, _ in ps):
+        unread.append("Docker's published ports could not be read (run it with sudo)")
+    boxes = containers(boxes or "")
+    published = {outer for _, _, ports in boxes for _, outer, _ in ports}
+
+    def judge(service, host, port, state, place, bind):
+        """state: family -> verdict"""
+        got = {f: state(f) for f in families(host) if has[f]}
+        if "open" not in got.values():
+            if "unknown" in got.values():
+                unread.append("%s, port %d: whether the firewall lets the internet in could not be told" % (service, port))
+            return
+        sev = SERVICES[service][0]
+        sure = is_public(host) or host in ("*", "::", "0.0.0.0") and any(direct[f] for f in got if got[f] == "open")
+        if service == "Docker API":
+            what = "whoever reaches it controls this server"
+        elif sev == "HIGH":
+            what = "only its own sign-in, if it has one, protects the data"
+        else:
+            what = "only its sign-in page protects it"
+        if sure:
+            text = "%s (port %d%s) can be reached from the internet unless a firewall in front of this server stops it; %s" % (service, port, place, what)
+        else:
+            sev = {"HIGH": "MEDIUM", "MEDIUM": "LOW"}[sev]
+            text = ("%s (port %d%s) is open on every network of this server; it has no public IPv4 address of its own, so a router or cloud "
+                    "firewall decides about the internet; %s" % (service, port, place, what))
+        finds.append((sev, service, "port %d" % port, sure, text, bind))
+
+    seen = set()
+    for host, port, programs in listening:
+        if any(n == "docker-proxy" for n, _ in programs) and boxes or not programs and port in published:
+            continue     # judged below, by the rules that apply to Docker
+        service = service_of(port, programs)
+        if not service or (service, port) in seen or not families(host):
+            continue
+        if service == "Docker API":
+            tls = docker_tls(programs)
+            if tls or tls is None and port == 2376:     # 2376 is the port for callers with a certificate
+                continue
+        proxied = any(n == "docker-proxy" for n, _ in programs)
+        before = len(finds)
+        judge(service, host, port, (lambda f, p=port: wall.container(p, p, f)) if proxied else (lambda f, p=port: wall.port(p, f)), "",
+              "let it listen on 127.0.0.1 only, or allow only your own addresses in the firewall")
+        if len(finds) > before:
+            seen.add((service, port))
+    for name, image, ports in boxes:
+        service = next((s for s, v in SERVICES.items() if re.match(r"(?:%s)$" % v[3], image)), None)
+        for host, outer, inner in ports:
+            mine = service or next((s for s, v in SERVICES.items() if inner in v[1]), None)
+            if not mine or SERVICES[mine][4] and inner not in SERVICES[mine][4] or (name, outer) in seen:
+                continue
+            before = len(finds)
+            judge(mine, host, outer, lambda f, i=inner, o=outer: wall.container(i, o, f), ", Docker container %s" % clean(name, 60),
+                  "publish it as 127.0.0.1:%d:%d, or not at all; Docker's ports go around ufw" % (outer, inner))
+            if len(finds) > before:
+                seen.add((name, outer))
+    panels = web_panels("")
+    if panels:
+        for host, port, programs in listening:
+            if port in (80, 443, 8080, 8443) and any(WEB_SERVERS.match(n) for n, _ in programs) and families(host):
+                for panel in sorted(set(panels) - {f[1] for f in finds}):     # once for each panel, not for each port
+                    judge(panel, host, port, lambda f, p=port: wall.port(p, f), ", from %s" % panels[panel],
+                          "limit it to your own addresses in the web server, or remove it")
+    return finds, list(dict.fromkeys(unread)), len(listening)
+
+
+def exposed_self_test():
+    text = "-P INPUT DROP\n-A INPUT -s 10.0.0.0/8 -p tcp -m tcp --dport 6379 -j ACCEPT\n-A INPUT -p tcp -m tcp --dport 5432 -j ACCEPT\n"
+    policy, chains = tables_rules(text)
+    if [walk(chains, "INPUT", p, p, False, set()) or policy for p in (6379, 5432)] != ["DROP", "ACCEPT"]:
+        return "a firewall rule was misread"
+    if service_of(6379, [("redis-server", "0")]) != "Redis" or families("127.0.0.1") or service_of(5432, [("nginx", "0")]):
+        return "a listening service was misread"
+    return ""
+
+
+def exposed_main(alerts):
+    try:
+        problem = exposed_self_test()
+        if problem:
+            print("ERR\texposed\tself-test failed: " + problem)
+            return 0
+        finds, unread, count = exposed()
+    except Exception as e:   # a crash must never look like "nothing found"
+        print("ERR\texposed\tthe check crashed: %s" % type(e).__name__)
+        return 0
+    print("OK\tself-test")
+    for sev, service, place, sure, what, fix in sorted(finds, key=lambda f: ("HIGH", "MEDIUM", "LOW").index(f[0])):
+        if not alerts:
+            print("\t".join(("FIND", "exposed", sev, place, clean(what, 400), "databases and admin pages on the internet are tried by bots all day", fix)))
+        elif sure:
+            print("ALERT\t%s:%s\t%s (%s)" % (service, place, clean(what, 400), fix))
+    if not alerts:
+        print("STAT\t%d listening ports of this server; nothing was contacted" % count)
+        for text in unread:
+            print("ERR\texposed\t" + clean(text, 300))
+    return 0
+
+
 def main(argv):
+    if argv in (["exposed"], ["exposed", "--alerts"]):
+        return exposed_main(argv[1:] == ["--alerts"])
     root = ""
     if "--root" in argv[1:2] and len(argv) > 2:
         root, argv = argv[2], argv[:1] + argv[3:]

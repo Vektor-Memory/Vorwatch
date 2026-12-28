@@ -50,7 +50,7 @@ Vörwatch is for people who look after one server or a handful: developers, smal
 | Group | What it looks at |
 |---|---|
 | Server changes | changed files, new listening ports, cron jobs, services, SSH keys, setuid programs, account changes, rootkit signs |
-| Server health and hardening | hardening settings, users and sudo rules, running programs, disk and health |
+| Server health and hardening | hardening settings, users and sudo rules, running programs, disk and health, databases and admin panels open to the internet, scheduled jobs you name |
 | Network and logs | first connection to a new address, threat blocklist, certificate expiry, scans and floods in nginx logs, SSH and sudo log rules |
 | Software | vulnerable system packages and libraries, known-exploited CVEs, end-of-life tools and Docker images |
 | Supply chain | risky dependencies, install scripts, look-alike names, suspicious behaviour in installed JavaScript and Python packages |
