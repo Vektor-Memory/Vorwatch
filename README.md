@@ -58,7 +58,7 @@ Vörwatch is for people who look after one server or a handful: developers, smal
 | Config and infrastructure | Docker, compose, nginx, systemd, PM2, Kubernetes, Terraform, CloudFormation, ARM, Bicep, Helm |
 | CI and git | workflow and repository settings |
 | Images and artifacts | packages in saved or pulled container images, checksums and signatures |
-| Cloud accounts (opt-in) | AWS, Azure and Google Cloud posture; Hetzner and DigitalOcean; Cloudflare, DNS and certificate records |
+| Cloud accounts (opt-in) | AWS, Azure and Google Cloud posture; Hetzner and DigitalOcean; Cloudflare, DNS and certificate records; end of domain registration |
 
 Findings can be ranked into one list (`vorwatch triage`), set aside with a reason and an end date, and tracked with CVE history. It also writes SBOMs (CycloneDX, SPDX), VEX, SARIF, JSON, syslog, HTML and an evidence report.
 
@@ -172,7 +172,8 @@ It finds common signs and known problems. It will miss things. It is not a penet
 - Slack: one real test message only; alerts raised by `vorwatch check` itself were not sent there. Telegram and the other chat services not tried. Gotify, Mattermost, Matrix, Zulip, Healthchecks and Uptime Kuma: local stand-in servers only
 - AWS has connected, but several services were refused and are untested. Azure ran on an empty subscription only. The Google Cloud API connects, results unchecked. Hetzner and DigitalOcean not tried
 - Kubernetes: a local test cluster only
-- certificate, DNS and model endpoint checks
+- certificate and model endpoint checks
+- domain and mail record checks: one healthy domain only; problems were found on stand-in servers
 - reverse-proxy sign-in, the Azure, Bitbucket, Jenkins and CircleCI templates, VS Code on Linux and macOS
 - Tracee: one capture from a running Tracee, on a hosted runner
 

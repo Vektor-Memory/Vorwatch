@@ -64,7 +64,7 @@ Releases are published at https://github.com/Vektor-Memory/Vorwatch and as the n
 
 **On, but idle until you give a key or address:** email, webhook, AbuseIPDB, CrowdSec, trusted address ranges, Cloudflare edge and token checks, dashboard forwarding.
 
-**Opt-in.** Every other outside service is off until `sudo vorwatch cloud on NAME`: chat and paging channels, cloud accounts, Cloudflare settings, certificate and mail records, EPSS, Kubernetes, registry pull, signature checks, Fedora and Amazon Linux advisories, Maven Central, pull request comments, remote syslog, the live key check and anything that uses a model.
+**Opt-in.** Every other outside service is off until `sudo vorwatch cloud on NAME`: chat and paging channels, cloud accounts, Cloudflare settings, certificate, domain and mail records, EPSS, Kubernetes, registry pull, signature checks, Fedora and Amazon Linux advisories, Maven Central, pull request comments, remote syslog, the live key check and anything that uses a model.
 
 Also opt-in, without a switch of their own: matching findings with your web logs (`VORWATCH_HIT_LOGS`), personal data search (`vorwatch data`), extra-tier results (`--extra-tier`), active site checks (`VORWATCH_PROBE_ACTIVE=true`), and dashboard team sign-in and second factor.
 

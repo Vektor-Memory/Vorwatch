@@ -507,6 +507,21 @@ def mail_dns(b):
     return "live SPF and DMARC lookup"
 
 
+def own_domain(b):
+    """registration, DNS and mail records of a domain you name, asked for real. Without one nobody's domain is looked up"""
+    name = os.environ.get("VORWATCH_PARITY_DOMAIN", "").strip().lower()
+    if not name:
+        raise Narrow("its own tests pass, on stand-in servers; set VORWATCH_PARITY_DOMAIN to your own domain to ask for real")
+    for service in ("domain-dns", "domain-rdap", "dns-mail"):
+        b.on(service)
+    own = {"VORWATCH_DOMAINS": name, "VORWATCH_MAIL_DOMAINS": name}
+    out = b.vw("cloud", "domain", ok=(0, 1), env=own)[1] + b.vw("cloud", "dns", ok=(0, 1), env=own)[1]
+    need(not re.search(r"(?m)^ERR", out), "the live domain check had an error")
+    for words in ("registration of %s: ends on 20" % name, "DNS of %s: 2 host name(s)" % name, "mail records of %s: SPF" % name):
+        need(words in out, "the live domain check did not say: " + words)
+    return "live registration, DNS and mail lookup of the domain that was named; problems are found on stand-in servers only"
+
+
 def subdomains(b):
     b.on("ct")
     out = b.vw("cloud", "ct", ok=(0, 1, 2), env={"VORWATCH_DOMAINS": "example.com"})[1]
@@ -1423,7 +1438,7 @@ ROWS = [
     ("10", "Alert delivery", B, "a new live run: the code it speaks for changed after the last one. It should save a message id or a delivery log line. One real test email and one real Slack message sent on 2026-12-27 (parity/records); the owner confirmed the same day that both arrived. Sent with the helpers: alerts raised by vorwatch check itself, and the other chat services, not run for real", T("notify_more notify_push"), live_saved("10")),
     ("11", "End of life", G, "", T("watchmore"), end_of_life),
     ("12", "Dashboard and roles", G, "", [], dashboard),
-    ("13", "DNS mail records", G, "", T("cloudrules"), mail_dns),
+    ("13", "DNS mail records", G, "", T("cloudrules domain"), mail_dns),
     ("14", "Subdomains from certificate records", G, "", [], subdomains),
     ("15", "Pre-commit hook", G, "", T("devflow"), None),
     ("16", "Model explain, scan, review", G, "nothing; one live run is saved: gpt-oss-120b passed 5 of 5 steps on made-up samples. A slower-thinking model (GLM 5.3 Flash) passed 4 of 5: it used up the reply limit", T("aiscan review modelcheck"), model_steps),
@@ -1451,6 +1466,8 @@ ROWS = [
     ("38", "Backup health", B, "a run with a real Tarsnap account and a real borg; both were tried with stand-in programs only. Off by default, reads only. restic is run for real on a local repository; other tools by a folder or marker file, age, size and access only", T("backup"), backup_health),
     ("39", "Account and SSH key audit", G, "nothing; run on made-up servers. Settings are read from the files, not from the running SSH server; accounts from a directory service are not read", T("accounts"), account_audit),
     ("40", "Unusual sign-ins and log changes", G, "nothing; run on made-up logs. SSH sign-ins only; an account that already signs in from many networks is no longer named for a known key", T("logins"), unusual_logins),
+    ("41", "Domain registration and dangling DNS", B, "a way to tell whether an alias to a service that answers for every name (GitHub Pages, S3) is still yours, "
+     "and end dates for registries without RDAP. Run live on one healthy domain; the problems were found on stand-in servers only", T("domain"), own_domain),
 ]
 
 

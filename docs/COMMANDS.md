@@ -209,6 +209,7 @@ restic 0.20.0 was run for real on a local repository. Tarsnap and borg were trie
 | `vorwatch keycheck [--dry-run]` | Ask each found key's own provider whether it still works. Off until `cloud on key-check`; `--dry-run` sends nothing |
 | `vorwatch cloud cloudflare\|ct\|dns` | Check Cloudflare settings, certificate records, mail records |
 | `vorwatch cloud dkim` | Check DKIM keys (switch `dns-mail`) |
+| `vorwatch cloud domain` | Check your domains: end of registration (switch `domain-rdap`); aliases and name servers that lead nowhere, CAA, DNSSEC (switch `domain-dns`) |
 | `vorwatch cloud firewall hetzner\|digitalocean` | Read your cloud firewall rules |
 | `vorwatch cloud aws\|azure\|gcp` | Read-only checks through your own cloud CLI |
 | `vorwatch cloud api aws\|azure\|gcp\|hetzner\|digitalocean` | Read-only account checks over the provider's API with your read-only key (switches `aws-api`, `azure-api`, `gcp-api`, `hetzner-account`, `do-account`; off by default). The AWS, Azure and Google Cloud APIs have connected live (see the docs page on what has not been tried); Hetzner and DigitalOcean have not been tried |

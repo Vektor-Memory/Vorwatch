@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""vorwatch-dnsq: a small DNS client for the domain and mail checks. Standard library only; asks nothing by itself.
+
+ask(server, name, kind) returns an Answer or raises OSError. An answer is data from strangers: every read is bounded,
+one question never takes longer than LIMIT seconds, names are escaped, and records that do not belong to the
+question (another owner, another id, another question) are not used.
+"""
+import random
+import re
+import socket
+import struct
+import sys
+import time
+
+sys.dont_write_bytecode = True
+LIMIT = 8.0      # seconds for one question, retries and TCP included
+TRIES = 2
+KINDS = {"A": 1, "NS": 2, "CNAME": 5, "SOA": 6, "MX": 15, "TXT": 16, "AAAA": 28, "DS": 43, "DNSKEY": 48, "CAA": 257}
+HOST = re.compile(r"(?!-)[a-z0-9_-]{1,63}(?:\.[a-z0-9_-]{1,63})+")
+
+
+class Refused(OSError):
+    """the server did answer, with an error code"""
+
+
+class Answer:
+    def __init__(self, missing, chain, records, zone):
+        self.missing = missing      # True: the server says that this name does not exist
+        self.chain = chain          # the names the question was led through by CNAME records
+        self.records = records      # values of the kind that was asked for
+        self.zone = zone            # the zone that said "no", from the SOA record beside it, or ""
+
+
+def host_name(text):
+    """a host name in lower case without the last dot, or "" when it is not one that can be asked or printed"""
+    text = str(text).strip().lower()
+    text = text[:-1] if text.endswith(".") else text
+    return text if len(text) <= 253 and HOST.fullmatch(text) else ""
+
+
+def _name(data, pos):
+    """(name, position after it). Compression pointers may only go backwards, so a loop cannot happen."""
+    labels, after, total, lowest = [], None, 0, pos
+    while True:
+        size = data[pos]
+        if size & 0xC0 == 0xC0:
+            to = (size & 0x3F) << 8 | data[pos + 1]
+            after = pos + 2 if after is None else after
+            if to >= lowest:
+                raise ValueError("a name points forward or at itself")
+            pos = lowest = to
+            continue
+        if size & 0xC0:
+            raise ValueError("unknown label type")
+        pos += 1
+        if not size:
+            return ".".join(labels), pos if after is None else after
+        label = data[pos:pos + size]
+        total += size + 1
+        if len(label) != size or total > 254:
+            raise ValueError("a name is too long or cut off")
+        labels.append("".join(chr(b) if 48 <= b < 58 or 97 <= b < 123 or b in (45, 95) else chr(b + 32) if 65 <= b < 91
+                              else "\\%03d" % b for b in label))
+        pos += size
+
+
+def _strings(raw):
+    out, i = [], 0
+    while i < len(raw):
+        if i + 1 + raw[i] > len(raw):
+            raise ValueError("a text is cut off")
+        out.append(raw[i + 1:i + 1 + raw[i]])
+        i += raw[i] + 1
+    return b"".join(out).decode("utf-8", "replace")
+
+
+def _value(data, kind, pos, size):
+    raw = data[pos:pos + size]
+    if kind == "TXT":
+        return _strings(raw)
+    if kind in ("NS", "CNAME", "SOA"):
+        return _name(data, pos)[0]
+    if kind == "MX":
+        return struct.unpack(">H", raw[:2])[0], _name(data, pos + 2)[0]
+    if kind == "CAA":
+        return raw[2:2 + raw[1]].decode("ascii", "replace").lower(), raw[2 + raw[1]:].decode("utf-8", "replace")
+    if kind == "A":
+        return socket.inet_ntop(socket.AF_INET, raw)
+    if kind == "AAAA":
+        return socket.inet_ntop(socket.AF_INET6, raw)
+    return len(raw)     # DS, DNSKEY: only that there is one
+
+
+def parse(data, qid, question, name, kind):
+    """None when this is not the answer to our question (a late or forged one)"""
+    if len(data) < 12:
+        return None
+    rid, flags, qd, an, ns, _ = struct.unpack(">HHHHHH", data[:12])
+    if rid != qid or not flags & 0x8000 or qd != 1 or data[12:12 + len(question)].lower() != question.lower():
+        return None
+    rcode = flags & 15
+    if rcode not in (0, 3):
+        raise Refused("the DNS server answered with error %d" % rcode)
+    rows, zone, pos = [], "", 12 + len(question)
+    for n in range(an + ns):
+        owner, pos = _name(data, pos)
+        number, klass, _, size = struct.unpack(">HHIH", data[pos:pos + 10])
+        pos += 10
+        if pos + size > len(data):
+            raise ValueError("a record is cut off")
+        if klass == 1:
+            if n < an and number in (KINDS[kind], KINDS["CNAME"]):
+                rows.append((owner, "CNAME" if number == 5 else kind, pos, size))
+            elif n >= an and number == KINDS["SOA"]:
+                zone = owner
+        pos += size
+    alias = {}
+    for owner, k, at, size in rows:
+        if k == "CNAME":
+            alias.setdefault(owner, _name(data, at)[0])
+    end, chain = name, []
+    while kind != "CNAME" and end in alias and alias[end] not in chain and len(chain) < 16:
+        end = alias[end]
+        chain.append(end)
+    records = [_value(data, kind, at, size) for owner, k, at, size in rows if k == kind and owner == end]
+    return Answer(rcode == 3, chain, records, zone)
+
+
+def _read(sock, count, end):
+    """exactly count bytes, all of them before the time is up"""
+    out = b""
+    while len(out) < count:
+        left = end - time.monotonic()
+        if left <= 0:
+            raise OSError("the DNS server did not answer in time")
+        sock.settimeout(left)
+        got = sock.recv(count - len(out))
+        if not got:
+            raise OSError("the DNS server closed the connection")
+        out += got
+    return out
+
+
+def ask(server, name, kind):
+    name = name.lower().rstrip(".")
+    labels = name.encode("utf-8").split(b".")
+    if len(name) > 253 or not all(0 < len(p) < 64 for p in labels):
+        raise OSError("not a name that DNS can hold")
+    qid = random.SystemRandom().randrange(65536)
+    question = b"".join(bytes([len(p)]) + p for p in labels) + b"\0" + struct.pack(">HH", KINDS[kind], 1)
+    packet = struct.pack(">HHHHHH", qid, 0x0100, 1, 0, 0, 1) + question
+    packet += b"\0" + struct.pack(">HHIH", 41, 1232, 0, 0)      # EDNS: allow a larger answer
+    family = socket.AF_INET6 if ":" in server[0] else socket.AF_INET
+    end = time.monotonic() + LIMIT
+    try:
+        with socket.socket(family, socket.SOCK_DGRAM) as s:
+            s.connect(server)
+            for _ in range(TRIES):
+                stop = min(end, time.monotonic() + LIMIT / (TRIES + 1))
+                s.send(packet)
+                while True:
+                    left = stop - time.monotonic()
+                    if left <= 0:
+                        break
+                    s.settimeout(left)
+                    try:
+                        data = s.recv(65535)
+                    except socket.timeout:
+                        break
+                    if data[:2] == packet[:2] and len(data) > 3 and data[2] & 0x02:      # too long for one datagram
+                        with socket.create_connection(server, timeout=max(0.1, end - time.monotonic())) as t:
+                            t.sendall(struct.pack(">H", len(packet)) + packet)
+                            data = _read(t, struct.unpack(">H", _read(t, 2, end))[0], end)
+                        got = parse(data, qid, question, name, kind)
+                        if got is None:
+                            raise OSError("the DNS answer does not belong to the question")
+                        return got
+                    got = parse(data, qid, question, name, kind)
+                    if got is not None:
+                        return got
+    except (IndexError, ValueError, struct.error):
+        raise OSError("the DNS answer could not be read")
+    except socket.timeout:
+        pass
+    raise OSError("the DNS server did not answer in time")
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.stderr.write(__doc__)
+    sys.exit(0 if set(sys.argv[1:]) & {"-h", "--help"} else 2)

@@ -74,7 +74,9 @@ Several of these do nothing until you give a key or address.
 | `cf-posture` | api.cloudflare.com | Your token and zone id |
 | `ct` | crt.sh, api.certspotter.com | Your domain names |
 | `licences` | api.deps.dev | Names and versions of packages with no known licence (`sbom --online`) |
-| `dns-mail` | your DNS resolver | Your domain names |
+| `dns-mail` | your DNS resolver | Your mail domain names, and the names in their SPF and MX records |
+| `domain-dns` | your DNS resolver | Your domain and host names, and the names their records point to |
+| `domain-rdap` | data.iana.org, then the registry of each domain (for .com: rdap.verisign.com) | Nothing to IANA, a list is downloaded; your domain name to its registry |
 | `ai` | a model on this machine | One finding, redacted |
 | `ai-remote` | a model on another machine | One finding, redacted (needs `ai` on too) |
 | `ai-code` | a model on this machine | Your source code, comments and recognised secrets removed, only with `ai-scan --send` |
@@ -85,6 +87,17 @@ Redaction is pattern based. Run `vorwatch cloud explain FINDINGS --dry-run` to s
 ## Code sent by `ai-scan`
 
 Comments, recognised secrets, email addresses and IP addresses are removed by pattern. Heredocs, strings over more than one line, statements that give a secret-like name a written value, and lines that still look secret are withheld. For a model on another machine every string of 4 characters or more is also replaced (`VORWATCH_AI_STRINGS=keep` turns that off). Patterns can miss things, and the rest of your code is sent as it is. Look first with `vorwatch ai-scan FOLDER --show FILE`. A model on another machine is subject to that provider's terms. A local server can itself forward to a remote one; Vorwatch cannot see that. The estimated cost uses your prices (`VORWATCH_AI_PRICE_IN`, `VORWATCH_AI_PRICE_OUT`, USD per million tokens) or, for a preview only, assumed ones. Sending to a model on another machine needs both prices. Set a limit with your provider too.
+
+## Your own domains (off by default)
+
+List the registered domains you own in `VORWATCH_DOMAINS`, then `sudo vorwatch cloud on domain-dns` and `domain-rdap`. They run daily, and with `vorwatch cloud domain`.
+
+- **Who is asked:** your DNS resolver, which asks the name servers of the names in question; IANA for the list of registries; the registry of each domain. No WHOIS, and no request to the hosts themselves. Each question is in `vorwatch cloud ledger`.
+- **Names looked at:** the domain, `www`, the names in `VORWATCH_CT_KNOWN`, and names under your domain that the last daily `ct` check found.
+- **An alias (CNAME) to a missing name** is a risk, not a proven takeover: Vorwatch never tries to claim it. GitHub Pages, S3 and some other services answer for every name, so DNS cannot tell; those aliases are listed for you to look at. An alias hidden behind a proxy such as Cloudflare, and an address you gave back to a cloud provider, are not seen.
+- **Registration:** warns 30 days before the end (`VORWATCH_DOMAIN_WARN_DAYS`), HIGH in the last 7. Only HIGH findings raise an alert; the others are in the report. Some registries, mostly of countries, offer no RDAP or no end date; that is said, not passed over.
+- Missing CAA, DNSSEC or transfer lock is advice, in the extra tier.
+- **Not checked: whether your domain is on a blocklist.** Read on 2026-12-28: Spamhaus allows free use for non-commercial purposes only, abuse.ch may ask commercial users for a paid subscription, and SURBL limits free use by size of organisation. Vorwatch cannot know whether you qualify, so it does not ask them.
 
 ## Not listed by `vorwatch cloud`
 
