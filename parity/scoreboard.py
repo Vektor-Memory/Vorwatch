@@ -1516,7 +1516,7 @@ ROWS = [
     ("G22", "Merge gate, new findings only", G, "", T("policy"), merge_gate),
     ("G23", "SARIF and GitLab reports", G, "", T("devflow"), report_formats),
     ("G24", "Triage and ignore", G, "", T("devflow falsealarm"), ignore_applied),
-    ("G25", "Many servers", B, "Collected over real SSH on 2026-12-29 (parity/records) from two local WSL2 sandbox servers, one of them the collecting machine itself, not internet servers. Application, library and software findings are collected; attack paths and posture findings are not. With an SSH key locked to the export command use `fleet pull`: the live `fleet` page says such a server did not answer", T("next fleetpull"), live_saved("G25")),
+    ("G25", "Many servers", B, "Collected over real SSH on 2026-12-30 (parity/records) from two local WSL2 sandbox servers, one of them the collecting machine itself, not internet servers. Application, library and software findings are collected; attack paths and posture findings are not. With an SSH key locked to the export command use `fleet pull`: the live `fleet` page says such a server did not answer", T("next fleetpull"), live_saved("G25")),
     ("G26", "MCP server, read only", G, "", T("mcp"), None),
     ("G27", "Findings probed in web logs", B, "a run on a live server. Off by default, read only. Tested on made-up apps in seven frameworks and planted nginx, Apache and Caddy logs. "
      "Rewritten or proxied paths may not match, request bodies are not seen, and a probe is not a breach", T("hits"), None),
