@@ -28,6 +28,7 @@ Entries that are gone are left out.
 |---|---|
 | `vorwatch baseline` | Record ports, processes and file hashes as known good |
 | `vorwatch check [--now]` | Run all checks, record alerts, send configured notices. Application, library, software, posture and file scans run once a day; `--now` runs them again, for use after a fix |
+| (part of `check`) | Services still using a library that an update deleted or replaced, from `/proc/*/maps` (needs root, else "not checked"). Alert only, never urgent unless you add it, nothing is restarted. A waiting reboot is a hardening finding. Off with `VORWATCH_PROC_WATCH=false` |
 | `vorwatch report [--range all\|today\|24h\|7d] [--json] [--email]` | Show results. `--email` sends instead of printing |
 | `vorwatch status` | Is the monitor itself set up |
 | `vorwatch install` | Add the cron jobs |
@@ -96,6 +97,8 @@ Entries that are gone are left out.
 | `vorwatch sarif FILE... [--base FOLDER] [--fail-on HIGH\|MEDIUM\|LOW]` | Convert findings to SARIF (writes to standard output) |
 | `vorwatch pr-comment FILE.sarif [--changed FILE] [--max N]` | Print pull-request comment text from SARIF. Posts nothing |
 | `vorwatch export json [FILE...]` / `vorwatch export syslog [FILE...]` | JSON lines, or send to syslog |
+| `vorwatch export junit [FILE...]` | One JUnit XML report, written to standard output: each finding or alert is a failed test, a check that could not run is an error |
+| `vorwatch export asff [FILE...] --account-id ID --region NAME` | AWS Security Hub findings (ASFF), as a JSON array on standard output; nothing is sent. The account id and region may come from `AWS_ACCOUNT_ID` and `AWS_REGION` instead. AWS takes at most 100 findings per import call. Not validated against AWS |
 | `vorwatch html [FILE] [--range R]` | One web page of the report (default range `24h`, unlike `report`). `FILE` is the output (default `vorwatch-report.html`) and is written over |
 | `vorwatch inventory add SERVER sbom.cdx.json` | Store a server's SBOM |
 | `vorwatch inventory where NAME [--below V\|--version V]` | Where a library is used |

@@ -1,14 +1,21 @@
 #!/usr/bin/env python3
-"""vorwatch-export: alerts and findings as JSON lines or syslog, for a SIEM.
+"""vorwatch-export: alerts and findings for a SIEM, a CI system or AWS Security Hub.
 
   vorwatch-export json   [FILE...]    print one JSON object per line
   vorwatch-export syslog [FILE...]    send as RFC 5424 to VORWATCH_SYSLOG_ADDR
+  vorwatch-export junit  [FILE...]    print one JUnit XML report
+  vorwatch-export asff   [FILE...] --account-id ID --region NAME
+                                      print AWS Security Hub findings (ASFF) as a JSON array
 
 FILE is alerts.log or the output of a check (FIND lines); without FILE, standard input.
 --plain-alerts: input is bare alert text, one per line (what the engine holds during a run).
 VORWATCH_SYSLOG_ADDR: unix:/dev/log (default), udp://host:514, tcp://host:601 or tls://host:6514.
 An address on another machine needs: vorwatch-cloud on syslog. udp and tcp are not encrypted.
+asff needs a 12-digit account id and a region: the options, else VORWATCH_ASFF_ACCOUNT_ID / VORWATCH_ASFF_REGION,
+else AWS_ACCOUNT_ID / AWS_REGION / AWS_DEFAULT_REGION. junit and asff only print; nothing is sent anywhere.
+AWS takes at most 100 findings in one batch-import-findings call.
 """
+import hashlib
 import importlib.machinery
 import importlib.util
 import json
@@ -19,6 +26,7 @@ import ssl
 import sys
 import time
 import urllib.parse
+import xml.etree.ElementTree as ET
 
 sys.dont_write_bytecode = True
 _l = importlib.machinery.SourceFileLoader("vwc", os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-cloud"))
@@ -99,6 +107,71 @@ def send(items):
 
 
 
+def _xml(s):
+    """clean(), less the characters XML 1.0 cannot hold even when escaped"""
+    return re.sub("[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]", " ", s)
+
+
+def junit(items):
+    errors = sum(e["severity"] == "ERROR" for e in items)
+    top = ET.Element("testsuites")
+    suite = ET.SubElement(top, "testsuite", name="vorwatch", tests=str(len(items)), failures=str(len(items) - errors),
+                          errors=str(errors), skipped="0", hostname=_xml(clean(socket.gethostname())),
+                          timestamp=time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()))
+    for e in items:
+        where = e.get("where")
+        name = "%s %s%s" % (e["severity"], where + ": " if where else "", e["message"])
+        case = ET.SubElement(suite, "testcase", classname=_xml("vorwatch." + (e.get("check") or e["kind"])),
+                             name=_xml(name[:500]))
+        bad = ET.SubElement(case, "error" if e["severity"] == "ERROR" else "failure",
+                            type=e["severity"], message=_xml(e["message"]))
+        bad.text = _xml("\n".join("%s: %s" % (k, e[k]) for k in ("where", "message", "why", "fix", "tier", "logged") if e.get(k)))
+    return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(top, encoding="unicode")
+
+
+ASFF_LABEL = {"HIGH": "HIGH", "MEDIUM": "MEDIUM", "LOW": "LOW", "ALERT": "MEDIUM", "ERROR": "INFORMATIONAL"}
+
+
+def aws_target(options):
+    """(account id, region) from the options or the environment; ValueError when either is missing or malformed"""
+    def pick(option, *names):
+        return options.get(option) or next((os.environ[n] for n in names if os.environ.get(n)), "")
+    account = pick("--account-id", "VORWATCH_ASFF_ACCOUNT_ID", "AWS_ACCOUNT_ID")
+    region = pick("--region", "VORWATCH_ASFF_REGION", "AWS_REGION", "AWS_DEFAULT_REGION")
+    if not re.fullmatch(r"[0-9]{12}", account):
+        raise ValueError("asff needs a 12-digit AWS account id: --account-id or AWS_ACCOUNT_ID")
+    if not re.fullmatch(r"[a-z]{2,4}(-[a-z]+)+-[0-9]{1,2}", region):
+        raise ValueError("asff needs an AWS region such as eu-west-1: --region or AWS_REGION")
+    return account, region
+
+
+def asff(items, account, region):
+    partition = "aws-cn" if region.startswith("cn-") else "aws-us-gov" if region.startswith("us-gov-") else "aws"
+    product = "arn:%s:securityhub:%s:%s:product/%s/default" % (partition, region, account, account)
+    found = {}
+    for e in items:
+        check = e.get("check") or e["kind"]
+        where = e.get("where") or clean(e["host"])
+        # from the cleaned text and not the time of the export: the same finding keeps its Id on the next run
+        key = json.dumps([clean(e["host"]), e["kind"], check, where, e["message"], e.get("logged", "")])
+        ident = "vorwatch/" + hashlib.sha256(key.encode("utf-8", "replace")).hexdigest()
+        title = "check could not run: %s" % check if e["kind"] == "check-error" else e["message"]
+        text = ". ".join(e[k] for k in ("message", "why") if e.get(k))
+        if e.get("logged"):
+            text += " (logged %s)" % e["logged"]
+        finding = {"SchemaVersion": "2018-10-08", "Id": ident, "ProductArn": product, "AwsAccountId": account,
+                   "GeneratorId": ("vorwatch/" + check)[:512], "Types": ["Software and Configuration Checks"],
+                   "CreatedAt": e["time"], "UpdatedAt": e["time"], "Severity": {"Label": ASFF_LABEL[e["severity"]]},
+                   "Title": title.strip()[:256] or "vorwatch " + e["kind"],
+                   "Description": text.strip()[:1024] or "vorwatch " + e["kind"],
+                   "Resources": [{"Type": "Other", "Id": where.strip()[:512] or "unknown",
+                                  "Partition": partition, "Region": region}]}
+        if e.get("fix", "").strip():
+            finding["Remediation"] = {"Recommendation": {"Text": e["fix"].strip()[:512]}}
+        found[ident] = finding   # one batch may not hold the same Id twice
+    return json.dumps(list(found.values()), ensure_ascii=True, indent=1)
+
+
 def _plain(path):
     """refuse a pipe, device or link to one: reading one can hang or never end"""
     if not os.path.isfile(path):
@@ -108,10 +181,24 @@ def _plain(path):
 def main(argv):
     plain = "--plain-alerts" in argv
     argv = [a for a in argv if a != "--plain-alerts"]
-    if not argv or argv[0] not in ("json", "syslog"):
+    if not argv or argv[0] not in ("json", "syslog", "junit", "asff"):
         sys.stderr.write(__doc__)
         return 2
     try:
+        if argv[0] == "asff":
+            options, rest, words = {}, [], iter(argv)
+            for a in words:
+                name, eq, value = a.partition("=")
+                if name in ("--account-id", "--region"):
+                    options[name] = value if eq else next(words, "")
+                else:
+                    rest.append(a)
+            argv = rest
+            try:
+                account, region = aws_target(options)
+            except ValueError as e:
+                sys.stderr.write("vorwatch-export: %s\n" % e)
+                return 2
         lines = []
         for path in argv[1:]:
             with open(_plain(path), encoding="utf-8", errors="replace") as f:
@@ -119,12 +206,17 @@ def main(argv):
         if len(argv) == 1:
             lines = sys.stdin.buffer.read().decode("utf-8", "replace").split("\n")
         items = list(events(lines, plain))
-        if not items and len(argv) > 1 and not any(l.startswith(("OK\t", "STAT\t")) for l in lines):
-            sys.stderr.write("vorwatch-export: the file holds no findings or alerts\n")
+        # junit and asff: empty input must not read as a clean result, so standard input is held to the same rule
+        if not items and (len(argv) > 1 or argv[0] in ("junit", "asff")) and not any(l.startswith(("OK\t", "STAT\t")) for l in lines):
+            sys.stderr.write("vorwatch-export: %s holds no findings or alerts\n" % ("the file" if len(argv) > 1 else "the input"))
             return 1
         if argv[0] == "json":
             for e in items:
                 print(json.dumps(e, ensure_ascii=True))
+        elif argv[0] == "junit":
+            print(junit(items))
+        elif argv[0] == "asff":
+            print(asff(items, account, region))
         elif items:
             try:
                 send(items)
