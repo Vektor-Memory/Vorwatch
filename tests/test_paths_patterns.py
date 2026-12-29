@@ -89,9 +89,10 @@ class SlowExpressions(unittest.TestCase):
             with self.subTest(src):
                 self.assertIsNone(jf.slow_regex(src))
 
-    def test_only_exponential_is_default(self):
-        self.assertTrue(sure("redos", "const r = /^(a+)+$/;\n"))
-        self.assertTrue(sure("redos", "const r = new RegExp('^(a+)+$');\n"))
+    def test_slow_expressions_are_extra_tier(self):
+        for text in ("const r = /^(a+)+$/;\n", "const r = new RegExp('^(a+)+$');\n"):
+            self.assertTrue(found("redos", text))
+            self.assertFalse(sure("redos", text))
         self.assertTrue(found("redos", "s = t.replace(/\\s+$/, '');\n"))
         self.assertFalse(sure("redos", "s = t.replace(/\\s+$/, '');\n"))
 

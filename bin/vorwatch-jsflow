@@ -218,6 +218,8 @@ SERVICE_WORKER = re.compile(r"""\bself\s*\.\s*addEventListener\(\s*['"](?:instal
 PROCESS_HANDLE = re.compile(r"(?i)^(?:p|cp|ps|proc|process|subprocess|child|kid|spawned|forked|worker|task|runner|server|daemon)\d*$|(?:child|proc|process|worker|spawn|fork|daemon|server)\w*$")
 KEY_GUARD = re.compile(r"""__proto__|['"](?:prototype|constructor)['"]|Object\.create\(\s*null|\bin Object\.prototype\b|(?i:is(?:safe|unsafe|forbidden|dangerous)\w*(?:key|prop))|\bnew (?:Map|Set)\b[^\n]*(?i:key)""")
 
+MERGE_GUARD = re.compile(KEY_GUARD.pattern.replace("__proto__|", "", 1))
+
 
 # ---------------------------------------------------------------- library call specs (data file beside this script)
 
@@ -330,6 +332,11 @@ class Val:
 NONE = Val()
 REQUEST = Val(req=True)
 SHOWN = Val(PARAM, frozenset(("cmdi", "codeinj", "sqli", "redirect", "ssrf", "pathtraver")))      # text the page already shows: plain text, until it is put back in as markup
+
+
+PLUGIN = re.compile(r"(?:\$|jQuery)\.fn(?:\.[\w$]+|\[[^\]\n]{1,40}\])\s*=(?!=)|(?:\$|jQuery)\.fn\.extend\s*\(")
+OPTION_NAMES = ("options", "opts", "settings", "config")
+OPTION = Val(PARAM, frozenset(("opt", "cmdi", "codeinj", "sqli", "redirect", "ssrf", "pathtraver")))
 
 
 class Func:
@@ -688,6 +695,7 @@ class Flow:
         self.fed = set()                # starts of callbacks whose arguments arrive from outside
         self.held = []                  # (token, names, name, value before, value inside) of checks that hold up to that token
         self.routes = set()             # starts of the callbacks given to app.get('/path', ...)
+        self.lines = None
         self.shell_modules, self.shell_funcs = {"cp", "child_process", "shell", "shelljs", "sh"}, set()
         self.find_shell_names()
         self.find_functions()
@@ -891,6 +899,9 @@ class Flow:
                     continue
                 o = self.m[j]
                 before = self.v(o - 1)
+                if before == "*" and self.v(o - 2) == "function":      # function*(req, res)
+                    self.add(o, self.params(o + 1, j), i + 1, self.m[i])
+                    continue
                 if before in ("if", "for", "while", "switch", "catch", "with", "await") or o == 0:
                     continue
                 if self.t[o - 1].k != "id" and before != ">":
@@ -1179,6 +1190,9 @@ class Flow:
             name = self.v(k)
         elif self.v(k) in ("=", ":") and self.t[k - 1].k == "id":
             name = self.v(k - 1)
+        elif self.v(k) == "=" and self.v(k - 1) == "]" and self.v(k - 3) == "[" and self.t[k - 2].k == "str":
+            name = self.v(k - 2)[1:-1]                                       # dispatch["static"] = function
+        stored = self.v(k - 4) + "." + name if self.v(k) == "=" and self.v(k - 1) == "]" and name else None
         decor, b = [], k - 1
         while b >= 1 and len(decor) < 8:                                       # @Get('x') @Redirect(...) name(
             if self.v(b) == ")" and b in self.m and self.v(self.m[b] - 2) == "@":
@@ -1203,6 +1217,8 @@ class Flow:
         self.heads[start], self.starts[head] = head, start
         if name:
             self.funcs.setdefault(name, f)
+        if stored:
+            self.funcs.setdefault(stored, f)             # d["static"] = function, called as d["static"](x)
 
     def routed(self, k):
         """is the function whose parameters follow token k the handler in app.get('/path', [middleware,] handler)?"""
@@ -1237,9 +1253,9 @@ class Flow:
             i += 2
         if i < b and self.v(i) == "!" and self.v(i + 1) in (".", "["):
             i += 1
-        # ejs['render'](x) is ejs.render(x)
-        if i + 3 < b and self.v(i) == "[" and self.t[i + 1].k == "str" and self.v(i + 1)[1:-1] in ("render", "renderString", "compile") \
-                and self.v(i + 2) == "]" and self.v(i + 3) == "(":
+        # ejs['render'](x) is ejs.render(x); dispatch["static"](x) is dispatch.static(x)
+        if i + 3 < b and self.v(i) == "[" and self.t[i + 1].k == "str" and re.fullmatch(r"[A-Za-z_$][\w$]*", self.v(i + 1)[1:-1]) \
+                and self.v(i + 2) == "]" and self.v(i + 3) == "(" and self.v(i - 1) not in ("window", "global", "self", "globalThis"):
             names.append(self.v(i + 1)[1:-1])
             i += 3
         return names, i
@@ -1257,6 +1273,10 @@ class Flow:
         if len(names) > 1 and self.has(*ARCHIVE_LIBS) and (names[-1] == "entryName"
                                                         or names[1] in ENTRY_NAMES and len(names) == 2 and head in self.entries()):
             return Val(REMOTE, NOT_A_PATH)
+        if env.get("\0plugin"):
+            own = names[1:] if head == "this" else names
+            if len(own) > 1 and own[0] in OPTION_NAMES and own[-1] != "length" and not re.search(r"(?i)html|template", own[-1]):
+                return OPTION
         if LOCATION.search(".".join(names)):
             # "own": the page's whole address. Going there again is no redirect; a part cut out of it may be
             return Val(REMOTE, frozenset(("own",)) if names[-1] in ("href", "URL", "documentURI") else frozenset())
@@ -1426,6 +1446,8 @@ class Flow:
                 got = self.picked_at(names, j)
                 self.at = None if got else j - 1        # where the called name stands, for call()
                 val = self.dispatch(got[0], args, env) if got else self.call(names, args, val, env)
+                if not val.level and self.page_text(names, parts):
+                    val = SHOWN
                 if names[-1] in ("replace", "replaceAll") and val.level and self.t[j + 1].k == "re" and self.t[j + 1].v.startswith("/[^") and "g" in self.t[j + 1].v.rsplit("/", 1)[1]:
                     kept = self.t[j + 1].v[3:].split("]")[0]                # everything but these characters is removed
                     if not re.search(r"""[<>"'`;&|$\\ /]""", kept.replace("\\w", "").replace("\\-", "-").replace("\\.", ".").replace("\\s", " ")):
@@ -1458,9 +1480,26 @@ class Flow:
                 continue
             else:
                 break
+        if not val.level and len(names) > 1 and (names[-1] in ("innerText", "textContent") or names[-2:] == ["target", "value"]):
+            val = SHOWN
         if not val.level and ("dataset" in names[1:-1] or names[-1] == "value" and {"getElementById", "querySelector"} & set(names)):
             val = SHOWN
         return val, j
+
+    def page_text(self, names, parts):
+        """$(x).val(), .text(), .attr('title'), el.getAttribute('data-x'): what somebody wrote into the page"""
+        last = names[-1]
+        if len(names) < 2:
+            return False
+        jq = names[0].startswith("$") or names[0] == "jQuery"
+        if last in ("text", "val"):
+            return jq and not parts
+        if last == "getAttribute" or jq and last in ("attr", "prop"):
+            if len(parts) != 1 or self.t[parts[0][0]].k != "str":
+                return False
+            word = self.v(parts[0][0])[1:-1]
+            return word in ("name", "value", "title", "alt") or word.startswith(("data-", "aria-"))
+        return False
 
     def given(self, x, y, env):
         """the value of one argument; the request object handed on as a whole is marked as that"""
@@ -1617,7 +1656,7 @@ class Flow:
         self.memo[key] = NONE
         if self.depth >= 3 or not (any(a.level or a.req for a in args) or self.reads_address(f)):
             return NONE
-        inside = {k: v for k, v in env.items() if k.startswith("\0req:")}
+        inside = {k: v for k, v in env.items() if k.startswith("\0req:") or k == "\0plugin"}
         for n, (names, _, _) in enumerate(f.params):
             for name in names:
                 inside[name] = args[n] if n < len(args) else NONE
@@ -1654,11 +1693,13 @@ class Flow:
                         inside[name] = NONE if decor & {"ParseIntPipe", "ParseBoolPipe", "ParseUUIDPipe"} else Val(REMOTE)
                 elif not destructured and k == 0 and (f.start in self.routes or (self.typed(name, f.start) or ("", "", ""))[2] in REQ_TYPES):
                     inside[name], inside["\0req:" + name] = NONE, True
-                elif not destructured and name in REQ_NAMES and (k == 0 or name == "ctx"):
+                elif not destructured and name.lower() in REQ_NAMES and (k == 0 or name == "ctx"):
                     inside[name], inside["\0req:" + name] = NONE, True
-                elif not destructured and k == 0 and len(f.params) > 1 and names[1] in ("res", "response", "reply"):
+                elif not destructured and k == 0 and len(f.params) > 1 and names[1].lower() in ("res", "response", "reply"):
                     inside[name], inside["\0req:" + name] = NONE, True
-                elif name in ("res", "response", "reply", "next", "callback", "cb", "done", "resolve", "reject"):
+                elif not destructured and k == 2 and name == "params" and names[0].lower() in REQ_NAMES and names[1].lower() in ("res", "response"):
+                    inside[name] = Val(REMOTE)          # (req, res, params): what the router matched in the address
+                elif name.lower() in ("res", "response") or name in ("reply", "next", "callback", "cb", "done", "resolve", "reject"):
                     inside[name] = NONE
                 elif destructured and k == 1 and name.key == "params" and f.name in VERBS and re.search(r"(?:^|/)route\.[jt]s$", self.path.replace("\\", "/")):
                     inside[name] = Val(REMOTE)
@@ -2472,7 +2513,9 @@ class Flow:
             self.hit("hash", "argon2 weak variant", PARAM, line)
 
         # ---- DOM, jQuery, Angular, React
-        if last == "insertAdjacentHTML" and len(args) > 1:
+        if last == "createElement" and base == "document" and "<" in self.built(x, y):
+            self.hit("xss", "createElement", first, line)
+        elif last == "insertAdjacentHTML" and len(args) > 1:
             self.hit("xss", "insertAdjacentHTML", arg(1), line)
         elif base in ("bootbox", "Swal", "swal") and last in ("alert", "confirm", "dialog", "prompt", "fire"):
             text = (x, y)                                   # these dialogs take their message as HTML
@@ -2493,7 +2536,7 @@ class Flow:
         if len(names) == 1 and last in ("$", "jQuery") and not self.is_function(x, y):
             joined = any(t.v == "+" for t in self.t[x:y])
             v = first | self.outside(x, y, env) if (y == x + 1 or joined) else first
-            if v.level and (self.HTMLISH.search(self.built(x, y)) or y == x + 1 or joined or v.level == REMOTE):
+            if v.level and (self.HTMLISH.search(self.built(x, y)) or y == x + 1 or joined or v.level == REMOTE or "opt" in v.safe):
                 # fixed text in front that is not a tag: jQuery reads the whole string as a selector, never as HTML
                 lead = self.t[x].v.strip("'\"`").lstrip() if self.t[x].k == "str" else ""
                 selector = bool(lead) and lead[0] != "<" and "<" not in self.built(x, y)
@@ -2514,7 +2557,7 @@ class Flow:
         if last == "concat" and env.get("\0lambda") and self.HTMLISH.search(self.tmpl.get(base, "")):
             self.hit("xss", "HTML string", first, line)
         if self.v(start - 1) not in (".", "new") or head == "()" and self.v(start - 2) == ")":
-            f = self.funcs.get(last) if len(names) == 1 or (len(names) == 2 and head == "this") else None
+            f = self.funcs.get(last) if len(names) == 1 or (len(names) == 2 and head == "this") else self.funcs.get(full)
             far = [] if f else self.reached(names, j - 1) if head != "()" else self.fars(names, j - 1) if len(names) == 2 else []
             if f or far:
                 given = [NONE if p in self.by_start else self.given(p, q, env) for p, q in args]
@@ -2548,15 +2591,24 @@ class Flow:
         self.hit("injection", "shell", value, line)
 
     def pollution(self):
-        """a function that copies or walks keys it was given can write into Object.prototype"""
-        if KEY_GUARD.search(self.text):
-            return
+        """a function that copies or walks keys it was given can write into Object.prototype
+        (the shapes are those of CodeQL js/prototype-polluting-function)"""
+        guarded = KEY_GUARD.search(self.text)          # silences the path walk, anywhere in the file
+        # a merge is silenced only by a check of its own, or of a function it calls, that stops more than __proto__:
+        # constructor.prototype is the other way in
+        checking = set()
+        if guarded:
+            checking = {f.name for f in self.by_start.values() if f.name and f.end - f.start <= 300 and MERGE_GUARD.search(self.source_of(f))}
         for f in list(self.by_start.values()):
             names = {n for p in f.params for n in p[0]}
-            if not names or f.end - f.start > 700:
+            if f.end - f.start > 1500:
                 continue
             self.spend(3 * (f.end - f.start))
-            body = " ".join(t.v if t.k != "str" else "''" for t in self.t[f.start:f.end])
+            body = " ".join(t.v if t.k != "str" else "\'\'" for t in self.t[f.start:f.end])
+            safe = guarded and (MERGE_GUARD.search(self.source_of(f))
+                                or (checking - {f.name}).intersection(re.findall(r"(?<![\w$])([\w$]{1,80}) \(", body)))
+            if not names and "arguments" not in body:
+                continue
             # recursive merge: for (k in from) { ... merge(to[k], from[k]) ... to[k] = from[k] }
             keys = set(re.findall(r"for \( (?:(?:const|let|var) )?([\w$]+) (?:in [\w$]|of Object \. (?:keys|getOwnPropertyNames) \()", body))
             keys |= set(re.findall(r"(?:Object \. (?:keys|getOwnPropertyNames) \( [\w$.]+ \)) \. (?:forEach|map|reduce) \( (?:function )?(?:\( )?(?:[\w$]+ , (?=[\w$]+ \) =>))?([\w$]+)", body))
@@ -2564,16 +2616,43 @@ class Flow:
                 keys |= set(re.findall(r"for \( (?:const|let|var) ([\w$]+) of %s \)" % re.escape(given), body))
                 keys |= set(re.findall(r"(?<![\w$])%s \. (?:forEach|map) \( (?:function )?(?:\( )?([\w$]+)" % re.escape(given), body))
             keys |= set(re.findall(r"(?:forOwn|forIn|each|forEach) \( [\w$]+ , (?:function )?\( [\w$]+ , ([\w$]+)", body))
-            recurses = f.name and re.search(r"(?<![\w$] \. )(?<![\w$])%s \(|this \. %s \(" % (re.escape(f.name), re.escape(f.name)), body)
-            for key in keys:
+            # a function stored on an object calls itself through that object: jQuery.extend(...)
+            member = f.name and re.search(r"\. %s = (?:[\w$]+ \. )*(?:async )?(?:function|\()" % re.escape(f.name), self.text_around(f))
+            recurses = f.name and re.search((r"(?<![\w$])%s \(" if member else r"(?<![\w$] \. )(?<![\w$])%s \(|this \. %s \(")
+                                            % ((re.escape(f.name),) * (1 if member else 2)), body)
+            for key in () if safe else keys:
                 k = re.escape(key)
                 if recurses and re.search(r"%s \( [^;{}]*\[ %s \]" % (re.escape(f.name), k), body):
                     self.pollution_write(f, k, "recursive merge of keys", level=PARAM)     # extra tier: as common in fixed code
+            # one step of a merge: to[k] = merge(to[k], from[k])
+            for m in () if safe else re.finditer(r"([\w$]+) \[ ([\w$]+) \] = [\w$]{0,60}(?i:merge|extend|mixin|deep)[\w$]{0,60} \( [^;{}]{0,80}?(?<![\w$.])\1 \[ \2 \]", body):
+                self.pollution_write(f, re.escape(m.group(2)), "recursive merge of keys", level=PARAM)
+            # the step written as its own function: old = to[k] ... merge(old, value) ... to[k] = value
+            for m in () if safe else re.finditer(r"(?<![\w$.])([\w$]+) = ([\w$]+) \[ ([\w$]+) \] ", body):
+                old, to, key = m.groups()
+                if key in names and re.search(r"(?i:merge|extend|mixin|deep)[\w$]{0,60} \( %s , " % re.escape(old), body[m.end():]):
+                    self.pollution_write(f, re.escape(key), "recursive merge of keys", level=PARAM)
             # path walk: for (...) { node = node[part] } node[last] = value
-            for m in re.finditer(r"(?<![\w$.] )(?<![\w$])([\w$]+) = (?:\1 \[|[\w$]+ = \1 \[)", body):
-                node = m.group(1)
-                if re.search(r"(?:for|while) \(|\. (?:forEach|reduce) \(", body) and len(names) > 1:
-                    self.pollution_write(f, None, "walk along a path of keys", node)
+            if not guarded and f.end - f.start <= 700:
+                for m in re.finditer(r"(?<![\w$.] )(?<![\w$])([\w$]+) = (?:\1 \[|[\w$]+ = \1 \[)", body):
+                    node = m.group(1)
+                    if re.search(r"(?:for|while) \(|\. (?:forEach|reduce) \(", body) and len(names) > 1:
+                        self.pollution_write(f, None, "walk along a path of keys", node)
+
+    def source_of(self, f):
+        """the lines of one function, comments left out"""
+        if self.lines is None:
+            self.lines = self.text.split("\n")
+        a = self.t[min(self.heads.get(f.start, f.start), self.n - 1)].line
+        b = self.t[min(max(f.start, f.end - 1), self.n - 1)].line
+        text = "\n".join(self.lines[a - 1:b])
+        self.spend(len(text) // 100)         # many functions on one long line share it
+        return re.sub(r"/\*(?:[^*]|\*(?!/))*(?:\*/|\Z)|(?<![:\\])//[^\n]*", " ", text)
+
+    def text_around(self, f):
+        """the few tokens before a function, joined: enough to see what it is assigned to"""
+        k = self.heads.get(f.start, f.start)
+        return " ".join(t.v for t in self.t[max(0, k - 8):k + 1])
 
     def pollution_write(self, f, key, detail, node=None, level=REMOTE):
         for i in range(f.start, f.end):
@@ -2601,6 +2680,8 @@ class Flow:
 
     def analyse(self):
         env = {}
+        if PLUGIN.search(self.text):
+            env["\0plugin"] = True
         if re.search(r"\bexports\.handler\b|\bAPIGatewayProxy|\bexport\s+(?:const|async function)\s+handler\b", self.text):
             env["\0lambda"] = True
         if re.search(r"\b(?:req|res|ctx|event)\b", self.text):
@@ -2611,7 +2692,7 @@ class Flow:
 
 
 JS_WORDS = re.compile(r"req\b|request|ctx|event|location|document\.|innerHTML|outerHTML|eval|Function|exec|spawn|query|redirect|send\(|\$\(|\$sce|"
-                      r"trustAs|dangerouslySetInnerHTML|href=|goto|setContent|evaluate|parse|fs\.|readFile|writeFile|createWriteStream|entryName|sendfile|vm2|argon2|launch|generate|"
+                      r"trustAs|dangerouslySetInnerHTML|mixin|forIn|forOwn|[Mm]erge\w{0,20}\(|href=|goto|setContent|evaluate|parse|fs\.|readFile|writeFile|createWriteStream|entryName|sendfile|vm2|argon2|launch|generate|"
                       r"fetch|axios|@Redirect|@(?:Param|Body|Query|Headers|Req|Request|Cookies|UploadedFile)\b|nextUrl|searchParams|toFastProperties|\.escape|insertAdjacentHTML|sendFile|download|runIn|for\s*\(|Object\.keys|\.split\(")
 
 
@@ -3172,7 +3253,8 @@ def pattern_findings(toks, m):
             continue
         kind = slow_regex(src, flags, budget)
         if kind and (("redos", t.line) not in out or kind == "exponential"):
-            out[("redos", t.line)] = "exponential backtracking" if kind == "exponential" else "polynomial backtracking?"
+            # both in the extra tier: fixed releases keep such expressions on lines that read short, trusted text
+            out[("redos", t.line)] = "%s backtracking?" % kind
         if budget[0] <= 0:
             break
     for line, detail, sure in partial_escapes(toks, m):
@@ -3221,7 +3303,9 @@ def check_file(path, text, linked=None):
     toks = tokenize(code)
     aside = ASIDE.search(inside_project(path))
     shown = {}
-    for (rule, line), detail in sorted(pattern_findings(toks, pairs(toks)).items(), key=lambda x: (x[0][1], x[0][0])):
+    # exponential expressions first, so that the limit per file does not drop them for polynomial ones
+    for (rule, line), detail in sorted(pattern_findings(toks, pairs(toks)).items(),
+                                       key=lambda x: (not x[1].startswith("exponential"), x[0][1], x[0][0])):
         if aside and not detail.endswith("?"):
             detail += "?"
         if detail.endswith("?"):
