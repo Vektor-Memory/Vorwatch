@@ -25,7 +25,7 @@ green: shipped and tested. basic: works, but narrower. partial: not fully run fo
 | G18 | Checksum and signature checks | green |  |
 | G19 | Attack paths | basic | Run as root on 2026-12-29 (parity/records) on a local WSL2 sandbox with systemd, nginx and Docker, made-up apps only, not an internet server. A container is matched by its mounted or compose folder, root inside a container is not counted as root, and a secret file only its owner can read gives no path |
 | G20 | Personal data exposure | green | nothing; names, addresses and health words inside running text are not read, only in named columns, keys and dumps; the number types added in 0.17.0 are proven on made-up data only |
-| G21 | Passive web checks | basic | Own public sites are opt-in, one GET each. Run for real on 2026-12-29 (parity/records) on two public sites the owner approved: one redirect and one page, with header findings on both; the page content was read and nothing was found in it, so content findings are proven on local servers only |
+| G21 | Passive web checks | basic | Own public sites are opt-in, one GET each. Run for real on 2026-12-30 (parity/records) on two public sites the owner approved: one redirect and one page, with header findings on both; the page content was read and nothing was found in it, so content findings are proven on local servers only |
 | G22 | Merge gate, new findings only | green |  |
 | G23 | SARIF and GitLab reports | green |  |
 | G24 | Triage and ignore | green |  |
@@ -41,7 +41,7 @@ green: shipped and tested. basic: works, but narrower. partial: not fully run fo
 | 7 | Registry pull | green |  |
 | 8 | Docker runtime audit | green |  |
 | 9 | Server checks | green |  |
-| 10 | Alert delivery | basic | Each send now keeps a delivery log line with the receiver's message id (deliveries.jsonl, beside the call ledger); the last live run had none. One real test email and one real Slack message sent on 2026-12-29 (parity/records); the owner confirmed the same day that both arrived. Sent with the helpers: alerts raised by vorwatch check itself, and the other chat services, not run for real |
+| 10 | Alert delivery | basic | Each send now keeps a delivery log line with the receiver's message id (deliveries.jsonl, beside the call ledger); the last live run had none. One real test email and one real Slack message sent on 2026-12-30 (parity/records) and accepted by both services; that they arrived was not confirmed for this run. Sent with the helpers: alerts raised by vorwatch check itself, and the other chat services, not run for real |
 | 11 | End of life | green |  |
 | 12 | Dashboard and roles | green |  |
 | 13 | DNS mail records | green |  |
@@ -49,13 +49,13 @@ green: shipped and tested. basic: works, but narrower. partial: not fully run fo
 | 15 | Pre-commit hook | green |  |
 | 16 | Model explain, scan, review | green | nothing; one live run is saved: gpt-oss-120b passed 5 of 5 steps on made-up samples. A slower-thinking model (GLM 5.3 Flash) passed 4 of 5: it used up the reply limit |
 | 17 | VS Code extension | green | nothing; public in the Visual Studio Marketplace since 2026-12-27. Run in VS Code on Windows only |
-| 18 | Cloudflare posture | basic | Run for real on 2026-12-29 (parity/records) with read requests only (whether the token could also write was not checked) |
+| 18 | Cloudflare posture | basic | Run for real on 2026-12-30 (parity/records) with read requests only (whether the token could also write was not checked) |
 | 19 | Pull request comments | green |  |
 | 20 | CI templates | green |  |
 | 21 | Image and file signatures | green |  |
 | 22 | Live key check | green | nothing; live with Groq only on 2026-12-27: a real throwaway key passed and a made-up one was rejected (parity/records). The other providers are tested with a mocked network |
-| 23 | Ticket creation | basic | Run live on 2026-12-29 (parity/records) on GitHub Issues, and on Jira Cloud with made-up scan data (Jira Data Center not tried) |
-| 24 | Ticket closing | basic | Run live on 2026-12-29 (parity/records) on GitHub Issues, and on Jira Cloud with made-up scan data (Jira Data Center not tried) |
+| 23 | Ticket creation | basic | Run live on 2026-12-30 (parity/records) on GitHub Issues, and on Jira Cloud with made-up scan data (Jira Data Center not tried) |
+| 24 | Ticket closing | basic | Run live on 2026-12-30 (parity/records) on GitHub Issues, and on Jira Cloud with made-up scan data (Jira Data Center not tried) |
 | 25 | Sign-in through a proxy | green |  |
 | 26 | Dashboard install | green | nothing; `install.sh --with-dashboard` gets a preview for Linux x86_64 or aarch64, a GitHub pre-release since 2026-12-27, pinned by SHA-256 and not signed. The x86_64 file is downloaded, installed and opened in every scoreboard run; the aarch64 program was run when it was built, not downloaded again since. Not in the npm package |
 | 27 | Runtime detections (Tracee) | green |  |
