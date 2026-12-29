@@ -44,6 +44,13 @@ class Merges(unittest.TestCase):
     STEP = ("function step(to, value, key) {\n  var old = to[key];\n  if (isObject(old)) merge(old, value);\n"
             "  else to[key] = value;\n}\n")
 
+    def test_walk_after_else(self):
+        walk = ("function set(o, path, val) {\n  var k = path.split('.');\n  for (var i = 0; i < k.length; i++) {\n"
+                "    var p = k[i];\n%s    if (i === k.length - 1) o[p] = val;\n    else o = o[p] = o[p] || {};\n  }\n}\n")
+        self.assertTrue(found("pollution", walk % ""))
+        self.assertFalse(found("pollution", walk % "    if (p === '__proto__' || p === 'constructor') return;\n"))
+        self.assertFalse(found("pollution", walk.replace("o = o[p] = o[p] || {}", "n[p] = 1") % ""))
+
     def test_merge(self):
         self.assertTrue(found("pollution", self.MERGE % ""))
         self.assertTrue(found("pollution", self.MERGE % "if (key === '__proto__') continue;"))
