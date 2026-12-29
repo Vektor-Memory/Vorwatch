@@ -4,9 +4,13 @@
   vorwatch-domain            registration and DNS of VORWATCH_DOMAINS  (vorwatch cloud domain)
   vorwatch-domain mail       SPF, DMARC and MX of VORWATCH_MAIL_DOMAINS  (vorwatch cloud dns)
 
-Two switches, both off until you turn them on:
+Switches, all off until you turn them on:
   domain-dns    asks your DNS resolver: aliases that lead nowhere, name servers, CAA, DNSSEC
   domain-rdap   asks data.iana.org which registry serves the domain, then that registry: end date and status
+  domain-whois  with domain-rdap, for a registry without RDAP: asks whois.iana.org for the registry's WHOIS server, then
+                that server (plain text, port 43) for the end date. Hold and transfer lock are not checked this way
+  domain-web    with domain-dns, for an alias to GitHub Pages or S3: one plain HTTP GET of "/" on your own host name, to see
+                whether the service says that nothing is set up there. Nothing is claimed or changed
 The mail part uses the dns-mail switch.
 
   VORWATCH_DOMAINS            the registered domains you own, e.g. "example.com example.org"
@@ -14,12 +18,16 @@ The mail part uses the dns-mail switch.
   VORWATCH_DOMAIN_WARN_DAYS   warn this many days before a registration ends (default 30)
 
 An alias that leads to a missing name is reported as a risk. Whether someone could take it over is never tried.
+An answer from GitHub Pages or S3 does not show that the site is yours; only the "nothing is here" answer is reported.
 """
 import datetime
+import http.client
+import ipaddress
 import json
 import os
 import random
 import re
+import socket
 import sys
 import threading
 import time
@@ -50,6 +58,17 @@ SHARED = ("elasticbeanstalk.com", "azurewebsites.net", "cloudapp.net", "cloudapp
 ANSWERS_ALL = ("github.io", "gitlab.io", "netlify.app", "vercel.app", "pages.dev", "surge.sh", "readthedocs.io", "myshopify.com",
                "zendesk.com", "bitbucket.io", "webflow.io", "herokuapp.com", "firebaseapp.com", "web.app")
 S3 = re.compile(r"(?:^|\.)s3[a-z0-9.-]*\.amazonaws\.com$")
+# what a service says when nothing is set up under the name asked for. Status 404 and one of these words, or nothing
+UNCLAIMED = (("GitHub Pages", re.compile(r"(?:^|\.)github\.io$"), (b"There isn't a GitHub Pages site here.",)),
+             ("Amazon S3", S3, (b"<Code>NoSuchBucket</Code>", b"<li>Code: NoSuchBucket</li>")))
+WEB_SECONDS = 15
+WEB_BYTES = 64 * 1024
+IANA_WHOIS = "whois.iana.org"
+WHOIS_BYTES = 128 * 1024
+WHOIS_SECONDS = 15
+# the registry's own end date. A registrar's date ("Registrar Registration Expiration Date") is not one of these
+WHOIS_END = ("registry expiry date", "expiry date", "expiration date", "expiration time", "expires", "expires on", "paid-till")
+MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
 HOLD = {"client hold": "its registrar", "server hold": "the registry"}
 ENDING = {"redemption period", "pending delete"}
 
@@ -109,14 +128,89 @@ def names_of(run, domain):
     return names[:MAX_NAMES]
 
 
-def check_alias(run, name, own):
-    """the alias of one name. Returns the target when DNS cannot tell whether it is still yours"""
+def public_address(records):
+    """an address outside this machine and its networks: what a record says must not steer a request inwards"""
+    for r in records:
+        try:
+            if ipaddress.ip_address(r).is_global:
+                return r
+        except ValueError:
+            pass
+
+
+def get_root(address, port, host):
+    """(status, start of the body) of one GET of "/", with one limit for the whole answer; no redirect is followed"""
+    box, end = {}, time.monotonic() + WEB_SECONDS
+
+    def work():
+        conn = http.client.HTTPConnection(address, port, timeout=10)
+        try:
+            conn.request("GET", "/", headers={"Host": host, "User-Agent": "vorwatch", "Connection": "close"})
+            r = conn.getresponse()
+            body = b""
+            while len(body) < WEB_BYTES and time.monotonic() < end:
+                part = r.read1(WEB_BYTES - len(body))
+                if not part:
+                    break
+                body += part
+            box["answer"] = (r.status, body)
+        except Exception as e:      # also http.client errors, which are not OSErrors
+            box["error"] = e
+        finally:
+            conn.close()
+
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join(WEB_SECONDS)
+    if "answer" not in box:
+        e = box.get("error")
+        raise e if isinstance(e, OSError) else OSError(type(e).__name__ if e else "no whole answer in time")
+    return box["answer"]
+
+
+def check_web(run, name, target, records):
+    """True: the service says that nothing is set up for the name. False: it answers, which does not show that it is yours.
+    OSError: not checked"""
+    found = [(label, words) for label, where, words in UNCLAIMED if where.search(target)]
+    if not found:
+        return False
+    label, words = found[0]
+    ok, why = vwc.allowed("domain-web")
+    if not ok:
+        raise OSError(why)
+    fixed = os.environ.get("VORWATCH_WEB_SERVER", "")       # a stand-in, for tests
+    if fixed:
+        address, _, port = fixed.rpartition(":")
+    else:
+        address, port = public_address(records), 80
+        if not address:
+            raise OSError("it has no public IPv4 address")
+    vwc.record("domain-web", name, "GET / of %s" % name)
+    status, body = get_root(address, int(port), name)
+    if status != 404 or not any(w in body for w in words):
+        return False
+    run.find("cloud", "HIGH", name, "its alias (CNAME) leads to %s, and %s says that nothing is set up for this name" % (target, label),
+             "another customer may be able to set it up and answer for your name; this was not tried",
+             "remove the CNAME record, or set the site up again in your own account")
+    return True
+
+
+def check_alias(run, name, own, unchecked):
+    """the alias of one name. Returns the target when it cannot be told whether it is still yours"""
     answer = ask("domain-dns", name, "A")
     if not answer.chain:
         return None
     target = answer.chain[-1]
     if not answer.missing:
-        return target if within(target, ANSWERS_ALL) or S3.search(target) else None
+        if not (within(target, ANSWERS_ALL) or S3.search(target)):
+            return None
+        if vwc.allowed("domain-web")[0]:
+            try:
+                if check_web(run, name, target, answer.records):
+                    return None
+            except OSError as e:
+                unchecked.append("%s (%s)" % (name, str(e)[:80]))
+        return target
     if not dnsq.host_name(target):
         run.find("cloud", "MEDIUM", name, "its alias (CNAME) leads to something that is not a host name", "the name does not work",
                  "correct or remove the CNAME record")
@@ -215,12 +309,12 @@ def check_names(run, domains):
             except OSError as e:
                 said[label] = "unknown"
                 run.err("cloud", "%s of %s could not be read (%s)" % (label, domain, str(e)[:80]))
-        looked, failed, why, open_ = 0, 0, "", []
+        looked, failed, why, open_, unchecked = 0, 0, "", [], []
         for name in names_of(run, domain):
             if run.late("cloud"):
                 break
             try:
-                target = check_alias(run, name, domains)
+                target = check_alias(run, name, domains, unchecked)
                 looked += 1
                 if target:
                     open_.append("%s -> %s" % (name, target))
@@ -228,10 +322,14 @@ def check_names(run, domains):
                 failed, why = failed + 1, why or "%s: %s" % (name, str(e)[:80])
         if failed:
             run.err("cloud", "%d host name(s) under %s could not be looked up (first: %s)" % (failed, domain, why))
+        if unchecked:
+            run.err("cloud", "%d alias(es) under %s were not checked over HTTP (first: %s)" % (len(unchecked), domain, unchecked[0]))
         run.stats.append("DNS of %s: %d host name(s), CAA %s, DNSSEC %s" % (domain, looked, said["CAA"], said["DNSSEC"]))
         if open_:
-            run.stats.append("DNS cannot tell whether these are still yours, look at them yourself: " + ", ".join(open_[:10]) +
-                             (" and %d more" % (len(open_) - 10) if len(open_) > 10 else ""))
+            run.stats.append("not checked whether these are still yours, look at them yourself: " + ", ".join(open_[:10]) +
+                             (" and %d more" % (len(open_) - 10) if len(open_) > 10 else "") +
+                             ("" if vwc.allowed("domain-web")[0] else
+                              " (vorwatch cloud on domain-web asks GitHub Pages and S3 names whether anything is set up)"))
 
 
 # ---------------------------------------------------------------- registration (RDAP)
@@ -325,6 +423,110 @@ def warn_days(run):
     return 30
 
 
+def whois_ask(server, question):
+    """the text a WHOIS server answers, recorded first; one limit for the whole exchange"""
+    ok, why = vwc.allowed("domain-whois")
+    if not ok:
+        raise OSError(why)
+    fixed = os.environ.get("VORWATCH_WHOIS_SERVER", "")     # a stand-in, for tests
+    if fixed:
+        address, _, port = fixed.rpartition(":")
+    else:
+        port = 43
+        address = public_address(i[4][0] for i in socket.getaddrinfo(server, port, type=socket.SOCK_STREAM))
+        if not address:
+            raise OSError("%s has no public address" % server)
+    vwc.record("domain-whois", server, "WHOIS question for %s" % question)
+    end = time.monotonic() + WHOIS_SECONDS
+
+    def left():
+        rest = end - time.monotonic()
+        if rest <= 0:
+            raise OSError("no whole answer within %d seconds" % WHOIS_SECONDS)
+        return rest
+
+    data = b""
+    with socket.create_connection((address, int(port)), timeout=left()) as s:
+        s.settimeout(left())
+        s.sendall(question.encode("ascii") + b"\r\n")
+        while True:
+            s.settimeout(left())
+            part = s.recv(4096)
+            if not part:
+                return data.decode("utf-8", "replace")
+            data += part
+            if len(data) > WHOIS_BYTES:
+                raise OSError("the answer was too large")
+
+
+def whois_server(tld):
+    """the registry's WHOIS server as IANA names it, or "" when it names none"""
+    for line in whois_ask(IANA_WHOIS, tld).splitlines():
+        key, _, value = line.partition(":")
+        if key.strip().lower() == "whois":
+            return dnsq.host_name(value.strip())
+    return ""
+
+
+def whois_day(text):
+    """a date whose order of day and month cannot be mistaken, else None"""
+    text = text.strip()
+    m = re.match(r"(\d{4})([-./])(\d\d)\2(\d\d)(?=$|[T ])", text) or re.match(r"(\d{4})()(\d\d)(\d\d)$", text)
+    try:
+        if m:
+            return datetime.date(int(m.group(1)), int(m.group(3)), int(m.group(4)))
+        m = re.match(r"(\d\d?)-([A-Za-z]{3})-(\d{4})(?=$|[T ])", text)
+        if m and m.group(2).lower() in MONTHS:
+            return datetime.date(int(m.group(3)), MONTHS.index(m.group(2).lower()) + 1, int(m.group(1)))
+    except ValueError:
+        pass
+
+
+def whois_end(domain, text):
+    """the registry's end date from its answer. ValueError when anything is unsure: a date is never guessed"""
+    names, days, unread = set(), set(), False
+    for line in text.splitlines():
+        key, sep, value = line.partition(":")
+        key, value = key.strip().lower(), value.strip()
+        if not sep or not value:
+            continue
+        if key in ("domain", "domain name"):
+            names.add(value.lower().split()[0].rstrip("."))
+        elif key in WHOIS_END:
+            day = whois_day(value)
+            unread = unread or day is None
+            days.add(day)
+    if names != {domain}:
+        raise ValueError("the answer does not clearly name this domain")
+    if not days:
+        raise ValueError("it gives no end date in a known form")
+    if unread:
+        raise ValueError("its end date is in a form that is not read")
+    if len(days) > 1:
+        raise ValueError("it gives different end dates")
+    return days.pop()
+
+
+def check_whois(run, domain, today, warn):
+    """the end date of a domain whose registry offers no RDAP"""
+    tld = domain.rpartition(".")[2]
+    ok, why = vwc.allowed("domain-whois")
+    if not ok:
+        run.err("cloud", "the registry of .%s offers no open lookup (RDAP), so the end date of %s was not checked; look at your "
+                "registrar, or turn on the WHOIS lookup (vorwatch cloud on domain-whois)" % (tld, domain))
+        return
+    try:
+        server = whois_server(tld)
+        if not server:
+            raise ValueError("IANA names no WHOIS server for .%s" % tld)
+        end = whois_end(domain, whois_ask(server, domain))
+    except (OSError, ValueError, IndexError) as e:
+        run.err("cloud", "the end date of %s was not checked over WHOIS (%s); look at your registrar" % (domain, str(e)[:100]))
+        return
+    judge_registration(run, domain, {"events": [{"eventAction": "expiration", "eventDate": str(end)}]}, today, warn)
+    run.stats.append("registration of %s: ends on %s by WHOIS; hold and transfer lock not checked" % (domain, end))
+
+
 def check_registration(run, domains):
     warn, fixed = warn_days(run), os.environ.get("VORWATCH_RDAP_BASE", "")
     table = {}
@@ -342,8 +544,7 @@ def check_registration(run, domains):
             return
         base = fixed or registry_for(domain, table)
         if not base:
-            run.err("cloud", "the registry of .%s offers no open lookup (RDAP), so the end date of %s is unknown; look at your registrar"
-                    % (domain.rpartition(".")[2], domain))
+            check_whois(run, domain, today, warn)
             continue
         try:
             doc = fetch(base.rstrip("/") + "/domain/" + urllib.parse.quote(domain), "domain name " + domain)
