@@ -49,7 +49,7 @@ green: shipped and tested. basic: works, but narrower. partial: not fully run fo
 | 15 | Pre-commit hook | green |  |
 | 16 | Model explain, scan, review | green | nothing; one live run is saved: gpt-oss-120b passed 5 of 5 steps on made-up samples. A slower-thinking model (GLM 5.3 Flash) passed 4 of 5: it used up the reply limit |
 | 17 | VS Code extension | green | nothing; public in the Visual Studio Marketplace since 2026-12-27. Run in VS Code on Windows only |
-| 18 | Cloudflare posture | basic | a new live run: the code it speaks for changed after the last one. Run for real on 2026-12-26 (parity/records) with read requests only (the token used also had write access) |
+| 18 | Cloudflare posture | basic | Run for real on 2026-12-29 (parity/records) with read requests only (whether the token could also write was not checked) |
 | 19 | Pull request comments | green |  |
 | 20 | CI templates | green |  |
 | 21 | Image and file signatures | green |  |

@@ -1538,7 +1538,7 @@ ROWS = [
     ("15", "Pre-commit hook", G, "", T("devflow"), None),
     ("16", "Model explain, scan, review", G, "nothing; one live run is saved: gpt-oss-120b passed 5 of 5 steps on made-up samples. A slower-thinking model (GLM 5.3 Flash) passed 4 of 5: it used up the reply limit", T("aiscan review modelcheck"), model_steps),
     ("17", "VS Code extension", G, "nothing; public in the Visual Studio Marketplace since 2026-12-27. Run in VS Code on Windows only", [], vscode),
-    ("18", "Cloudflare posture", B, "a new live run: the code it speaks for changed after the last one. Run for real on 2026-12-26 (parity/records) with read requests only (the token used also had write access)", T("cloudapi"), live_saved("18", cloudflare_stand_in)),
+    ("18", "Cloudflare posture", B, "Run for real on 2026-12-29 (parity/records) with read requests only (whether the token could also write was not checked)", T("cloudapi"), live_saved("18", cloudflare_stand_in)),
     ("19", "Pull request comments", G, "", T("prcomment"), comment_from_scan),
     ("20", "CI templates", G, "", T("ci_hosts"), None),
     ("21", "Image and file signatures", G, "", T("pull_sig"), signatures),
