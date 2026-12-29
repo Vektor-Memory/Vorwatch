@@ -95,7 +95,7 @@ Used only when the matching service is switched on. Use read-only credentials.
 | `VORWATCH_ABUSEIPDB_KEY` | Address reputation in reports |
 | `VORWATCH_CF_API_TOKEN`, `VORWATCH_CF_ZONE_ID` | Cloudflare, read only |
 | `VORWATCH_HETZNER_TOKEN`, `VORWATCH_DO_TOKEN` | Read-only cloud firewall tokens |
-| `VORWATCH_DOMAINS`, `VORWATCH_CT_KNOWN` | Your registered domains and known host names, for certificate records (switch `ct`) and domain checks (`domain-dns`, `domain-rdap`) |
+| `VORWATCH_DOMAINS`, `VORWATCH_CT_KNOWN` | Your registered domains and known host names, for certificate records (switch `ct`) and domain checks (`domain-dns`, `domain-rdap`, `domain-whois`, `domain-web`) |
 | `VORWATCH_DOMAIN_WARN_DAYS` | Days before a registration ends to warn (default 30) |
 | `VORWATCH_DNS_SERVER` | DNS server for the domain and mail checks, `ADDRESS` or `ADDRESS:PORT` (default: the system's) |
 | `VORWATCH_MAIL_DOMAINS`, `VORWATCH_DKIM_SELECTORS` | Mail record checks |

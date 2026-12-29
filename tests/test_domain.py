@@ -388,6 +388,158 @@ class Mail(Base):
         self.assertEqual([f[0] for f in self.look(zone_with_free_mx(self.zone()), soa="test")[0]], ["HIGH"])
 
 
+class Web(Base):
+    """aliases to GitHub Pages and S3, with a stand-in for the service"""
+    pages = {}
+    seen = []
+
+    def setUp(self):
+        super().setUp()
+        Web.pages, Web.seen = {}, []
+
+        class Site(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                Web.seen.append((self.headers["Host"], self.path))
+                status, body = Web.pages[self.headers["Host"]]
+                self.send_response(status)
+                self.send_header("Location", "http://127.0.0.1:1/never")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site)
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        self.addCleanup(s.server_close)
+        self.addCleanup(s.shutdown)
+        self.env["VORWATCH_WEB_SERVER"] = "127.0.0.1:%d" % s.server_port
+        targets = {"gone": "me.github.io", "bucket": "b.s3-website-eu-west-1.amazonaws.com", "live": "me.github.io",
+                   "words": "me.github.io", "cross": "me.github.io", "other": "x.netlify.app"}
+        zone = {"mine.example": GOOD}
+        for name, target in targets.items():
+            zone[name + ".mine.example"], zone[target] = {"CNAME": target}, {"A": ["192.0.2.4"]}
+        self.dns(zone)
+        self.env["VORWATCH_CT_KNOWN"] = " ".join(n for n in zone if n.endswith(".mine.example"))
+        missing = b"<p>There isn't a GitHub Pages site here.</p>"
+        Web.pages = {"gone.mine.example": (404, missing), "live.mine.example": (200, b"hello"),
+                     "bucket.mine.example": (404, b"<li>Code: NoSuchBucket</li>"), "words.mine.example": (200, missing),
+                     "cross.mine.example": (404, b"<Code>NoSuchBucket</Code>")}
+        self.on("domain-dns")
+
+    def test_only_the_nothing_here_answer_is_reported(self):
+        self.on("domain-web")
+        finds, _, errors, out = self.cli()
+        self.assertEqual(sorted((f[3].split(".")[0], f[2]) for f in finds), [("bucket", "HIGH"), ("gone", "HIGH")], out)
+        self.assertEqual(errors, [])
+        left = [l for l in out.splitlines() if "not checked whether" in l][0]
+        for name in ("live", "words", "cross", "other"):
+            self.assertIn(name + ".mine.example", left)
+        self.assertNotIn("gone.mine.example", left)
+        self.assertNotIn("other.mine.example", [h for h, _ in Web.seen])
+        self.assertEqual({p for _, p in Web.seen}, {"/"})
+
+    def test_off_by_default(self):
+        finds, _, errors, out = self.cli()
+        self.assertEqual((finds, errors, Web.seen), ([], [], []), out)
+        self.assertIn("domain-web", out)
+
+    def test_no_answer_is_not_checked(self):
+        self.on("domain-web")
+        self.env["VORWATCH_WEB_SERVER"] = "127.0.0.1:1"
+        finds, _, errors, out = self.cli()
+        self.assertEqual(finds, [], out)
+        self.assertIn("5 alias(es) under mine.example were not checked", errors[0])
+
+    def test_inside_addresses_are_never_asked(self):
+        self.assertIsNone(dom.public_address(["127.0.0.1", "10.0.0.1", "169.254.169.254", "192.168.1.1", "x", "::1"]))
+        self.assertEqual(dom.public_address(["10.0.0.1", "8.8.8.8"]), "8.8.8.8")
+
+
+class Whois(Base):
+    """a registry without RDAP, with a stand-in WHOIS server"""
+    def setUp(self):
+        super().setUp()
+        self.answers, self.seen = {"zz": "refer: x\nwhois:        whois.nic.zz\n"}, []
+        s = socket.socket()
+        self.addCleanup(s.close)
+        s.bind(("127.0.0.1", 0))
+        s.listen(5)
+
+        def serve():
+            while True:
+                try:
+                    c, _ = s.accept()
+                    with c:
+                        q = c.makefile("rb").readline().decode().strip()
+                        self.seen.append(q)
+                        c.sendall(self.answers.get(q, "").encode())
+                except OSError:
+                    return
+        threading.Thread(target=serve, daemon=True).start()
+        self.env["VORWATCH_WHOIS_SERVER"] = "127.0.0.1:%d" % s.getsockname()[1]
+        self.env["VORWATCH_DOMAINS"] = "mine.zz"
+        self.on("domain-rdap")
+
+    def run_check(self):
+        was, fetch = dict(os.environ), dom.fetch
+        os.environ.clear()
+        os.environ.update(self.env)
+        dom.fetch = lambda url, sent: {"services": [[["com"], ["https://rdap.one.example/"]]]}
+        try:
+            run = dom.vwp.Run()
+            dom.check_registration(run, ["mine.zz"])
+            return run
+        finally:
+            dom.fetch = fetch
+            os.environ.clear()
+            os.environ.update(was)
+
+    def answer(self, days, *lines, form="%Y-%m-%dT04:00:00Z"):
+        day = datetime.datetime.now(datetime.timezone.utc).date() + datetime.timedelta(days)
+        self.answers["mine.zz"] = "\n".join(("Domain Name: MINE.ZZ", "Registry Expiry Date: " + day.strftime(form)) + lines)
+        return day
+
+    def test_end_date(self):
+        self.on("domain-whois")
+        for days, want in ((200, []), (20, ["MEDIUM"]), (-2, ["HIGH"])):
+            day = self.answer(days, "Registrar Registration Expiration Date: 1999-01-01")
+            run = self.run_check()
+            self.assertEqual([f[1] for f in run.finds], want, run.finds)
+            self.assertIn("ends on %s by WHOIS" % day, str(run.stats))
+        self.assertEqual(self.seen[:2], ["zz", "mine.zz"])
+        with open(self.file("l.jsonl")) as f:
+            self.assertEqual(len(f.readlines()), len(self.seen))
+
+    def test_unsure_is_not_checked(self):
+        self.on("domain-whois")
+        bad = ("", "No match for mine.zz", "Domain Name: other.zz\nExpiry Date: 2020-01-01",
+               "domain: mine.zz", "domain: mine.zz\nexpires: 03/04/2020", "domain: mine.zz\nexpires: 03.04.2020",
+               "domain: mine.zz\nexpires: 2020-13-01", "domain: mine.zz\nexpires: 2020-01-01\nExpiry Date: 2021-01-01",
+               "domain: mine.zz\nRegistrar Registration Expiration Date: 2020-01-01", "Expiry Date: 2020-01-01",
+               "x" * (dom.WHOIS_BYTES + 10))
+        for text in bad:
+            self.answers["mine.zz"] = text
+            run = self.run_check()
+            self.assertEqual(run.finds, [], text[:80])
+            self.assertIn("not checked", str(vars(run)), text[:80])
+        self.answers["zz"] = "domain: ZZ\n"
+        self.seen.clear()
+        self.assertIn("names no WHOIS server", str(vars(self.run_check())))
+        self.assertEqual(self.seen, ["zz"])
+
+    def test_clear_date_forms(self):
+        for text in ("2031-02-03", "2031.02.03 10:00:00", "2031/02/03", "20310203", "03-Feb-2031", "2031-02-03T00:00:00+01:00"):
+            self.assertEqual(dom.whois_day(text), datetime.date(2031, 2, 3), text)
+        for text in ("02/03/2031", "3 February 2031", "2031-2-3", "soon", "2031-02/03"):
+            self.assertIsNone(dom.whois_day(text), text)
+
+    def test_off_by_default(self):
+        run = self.run_check()
+        self.assertEqual((run.finds, self.seen), ([], []))
+        self.assertIn("domain-whois", str(vars(run)))
+
+
 def zone_with_free_mx(zone):
     zone["mine.example"]["MX"] = [(5, "mx.deadcorp.test")]
     return zone
