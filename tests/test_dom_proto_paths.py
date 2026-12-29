@@ -51,6 +51,15 @@ class Merges(unittest.TestCase):
         self.assertFalse(found("pollution", walk % "    if (p === '__proto__' || p === 'constructor') return;\n"))
         self.assertFalse(found("pollution", walk.replace("o = o[p] = o[p] || {}", "n[p] = 1") % ""))
 
+    def test_guard_that_is_only_about_its_own_function(self):
+        walk = ("function set(o, path, val) {\n  var keys = path.split('.'), i = 0;\n%s  while (i < keys.length) {\n    var next = keys[i++];\n"
+                "    if (i === keys.length) o[next] = val;\n    else {\n      if (!(next in o)) o[next] = {};\n"
+                "      o = o[next];\n    }\n  }\n}\n")
+        other = "function list(x) {\n  var seen = Object.create(null);\n  return seen;\n}\n"
+        self.assertTrue(found("pollution", walk % "" + other))
+        self.assertFalse(found("pollution", walk % "  if (keys[0] in Object.prototype) return;\n" + other))
+        self.assertFalse(found("pollution", walk % "" + "var bad = ['__proto__', 'constructor', 'prototype'];\n"))
+
     def test_merge(self):
         self.assertTrue(found("pollution", self.MERGE % ""))
         self.assertTrue(found("pollution", self.MERGE % "if (key === '__proto__') continue;"))
