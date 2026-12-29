@@ -4,6 +4,7 @@ All notable changes to Vörwatch are documented here.
 
 ## Unreleased
 
+- New in Java and Kotlin: more risky calls are followed (Groovy, OGNL, SpEL, Ktor client and HTML response bodies). Rust: fewer extra-tier false alarms when input was escaped or checked.
 - Fixed: with ufw active, `vorwatch exposed` called a port blocked when a rule that `ufw status` does not show let it in (an ACCEPT added with `iptables` or in ufw's `before.rules`). The whole `iptables -S` list is now read too. Where it cannot be read or judged, or nothing in it closes the port and the INPUT policy is ACCEPT (as for IPv6 that ufw does not manage), the port is "not checked".
 - Fixed: passwords shown in alerts, reports and fix-pr diffs: `curl -uUSER:PASSWORD` (also `-su`, `-sSu`), `mosquitto_pub`/`mosquitto_sub -P PASSWORD`, and SonarQube `squ_`, `sqp_` and `sqa_` tokens. Vorwatch's own words "also unset" are no longer redacted.
 - Fixed: the JavaScript/TypeScript check could run for minutes on a crafted file of wide regular expressions, or on a file where many functions declare the same name (jQuery plugins), and then drop that file.
