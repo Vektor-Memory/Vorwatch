@@ -4,7 +4,7 @@ All notable changes to Vörwatch are documented here.
 
 ## Unreleased
 
-- `vorwatch fix-pr` also changes yarn 1, pnpm 9, Go, Bundler and Poetry lock files where the new version needs exactly what the old one needed, and can open a merge request on gitlab.com (`--host gitlab`). Tested on stand-in servers only.
+- `vorwatch fix-pr` also changes yarn 1, pnpm 9, Go, Bundler and Poetry lock files where the new version needs exactly what the old one needed, and can open a merge request on gitlab.com (`--host gitlab`). The changed yarn 1, pnpm 9, Go, Bundler and Poetry files were accepted by those tools on small made-up projects; the GitHub and GitLab steps for them ran on stand-in servers only.
 - Benchmark scorer: Python `deserialization` and Java `nullderef` findings are now matched to the answer files. They were reported before but scored 0. No detection changed.
 
 - New in JavaScript/TypeScript: regular expressions that can take exponential or polynomial time are reported in the extra tier (`redos`). The check is not complete: it says nothing about an expression it cannot judge within its limit.

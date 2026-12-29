@@ -337,6 +337,12 @@ class Poetry(Base):
         got = self.change(pr.edit_poetry, {"poetry.lock": POETRY, "pyproject.toml": PROJECT}, "poetry.lock", "lib", "PyPI")["poetry.lock"]
         self.assertEqual(got, POETRY.replace('version = "1.0.0"', 'version = "1.0.1"').replace("lib-1.0.0", "lib-1.0.1").replace("b" * 64, HEX))
 
+    def test_same_need_written_another_way(self):
+        info = self.server.public["/pypi/pypi/lib/1.0.0/json"]["info"]
+        info["requires_dist"] = ['dep (>=1)', "extra-dep (>=2) ; extra == 'more'"]
+        self.server.public["/pypi/pypi/lib/1.0.1/json"]["info"]["requires_dist"] = ['dep >=1', 'extra-dep>=2; extra == "more"']
+        self.change(pr.edit_poetry, {"poetry.lock": POETRY, "pyproject.toml": PROJECT}, "poetry.lock", "lib", "PyPI")
+
     def test_refusals(self):
         for project, why in ((PROJECT.replace("<2.0", "<1.0.1"), "does not fit"),
                              (PROJECT + '[tool.poetry.dependencies]\nlib = "1.0.0"\n', "does not fit")):

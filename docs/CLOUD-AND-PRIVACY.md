@@ -140,7 +140,7 @@ vorwatch fix-pr /srv/app --repo me/app --open PLAN-ID  # open the pull request
 vorwatch fix-pr /srv/app --host gitlab --repo group/app  # the same on gitlab.com: a merge request
 ```
 
-**Run for real once (2026-12-28), on a throwaway private GitHub repository: one pull request for one npm and one Python package.** Everything else was tested against local stand-ins with a local git repository behind them. GitLab, and the yarn, pnpm, Go, Ruby and Poetry lock files, have never been run against the real service or read by the real tool.
+**Run for real once (2026-12-28), on a throwaway private GitHub repository: one pull request for one npm and one Python package.** Everything else was tested against local stand-ins with a local git repository behind them. GitLab has never been run against the real service. On 2026-12-29 the changed `yarn.lock`, `pnpm-lock.yaml`, `go.mod`/`go.sum`, `Gemfile.lock` and `poetry.lock` of small made-up projects with a few public packages were accepted by yarn 1.22, pnpm 9.15, Go 1.24, Bundler 2.5 and 4.1 and Poetry 2.5 (frozen or verifying install); no pull request was opened in that check.
 
 - Nothing runs on its own: no scheduled check, dashboard or MCP call starts it. `--open` needs the plan id of a diff you were shown. If the repository or the plan changed since, the id does not fit and nothing is sent.
 - It makes one commit on a new `vorwatch/fix-ID` branch and one pull request. It has no code to merge, delete, force or move an existing branch. Use a fine-grained token for that one repository (Contents and Pull requests, write), and protect your default branch as well. On GitLab use a project access token (the `api` scope is needed); only gitlab.com, not your own GitLab server.
