@@ -80,7 +80,7 @@ Several of these do nothing until you give a key or address.
 | `domain-dns` | your DNS resolver | Your domain and host names, and the names their records point to |
 | `domain-rdap` | data.iana.org, then the registry of each domain (for .com: rdap.verisign.com) | Nothing to IANA, a list is downloaded; your domain name to its registry |
 | `domain-whois` | whois.iana.org, then the WHOIS server of a registry without RDAP, in plain text | The top-level name to IANA; your domain name to that registry. Its server's address is looked up with the system resolver, which the ledger does not list. Needs `domain-rdap` too |
-| `domain-web` | Your own host names that lead to GitHub Pages or S3 | One plain HTTP request for `/`. Needs `domain-dns` too |
+| `domain-web` | Your own host names that lead to a hosting service | One plain HTTP request for `/` (GitHub Pages, S3). With `VORWATCH_SITE_PROOF`, also a request for your proof file, over HTTPS when redirected there. Needs `domain-dns` too |
 | `ai` | a model on this machine | One finding, redacted |
 | `ai-remote` | a model on another machine | One finding, redacted (needs `ai` on too) |
 | `ai-code` | a model on this machine | Your source code, comments and recognised secrets removed, only with `ai-scan --send` |
@@ -99,6 +99,7 @@ List the registered domains you own in `VORWATCH_DOMAINS`, then `sudo vorwatch c
 - **Who is asked:** your DNS resolver, which asks the name servers of the names in question; IANA for the list of registries; the registry of each domain. With `domain-whois` and `domain-web` off, no WHOIS and no request to the hosts themselves. Each question is in `vorwatch cloud ledger`.
 - **Names looked at:** the domain, `www`, the names in `VORWATCH_CT_KNOWN`, and names under your domain that the last daily `ct` check found.
 - **An alias (CNAME) to a missing name** is a risk, not a proven takeover: Vorwatch never tries to claim it. GitHub Pages, S3 and some other services answer for every name, so DNS cannot tell; those aliases are listed for you to look at. An alias hidden behind a proxy such as Cloudflare, and an address you gave back to a cloud provider, are not seen.
+- **Is the site yours?** Optional. Set `VORWATCH_SITE_PROOF` to a secret word (16 to 64 letters, digits, `-`) and publish `/vorwatch-<word>.txt`, holding that word, on each site you keep at a hosting service. With `domain-web` on, an alias whose site answers without it is reported (MEDIUM). This covers the services listed in the check that answer for every name (GitHub Pages, S3, Netlify, Vercel, Heroku and others) and Azure-style names. Someone who has read the word could copy the file; over a service without HTTPS it travels in plain text.
 - **Registration:** warns 30 days before the end (`VORWATCH_DOMAIN_WARN_DAYS`), HIGH in the last 7. Only HIGH findings raise an alert; the others are in the report. Some registries, mostly of countries, offer no RDAP or no end date; that is said, not passed over.
 - Missing CAA, DNSSEC or transfer lock is advice, in the extra tier.
 - **Not checked: whether your domain is on a blocklist.** Read on 2026-12-28: Spamhaus allows free use for non-commercial purposes only, abuse.ch may ask commercial users for a paid subscription, and SURBL limits free use by size of organisation. Vorwatch cannot know whether you qualify, so it does not ask them.

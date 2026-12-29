@@ -11,6 +11,9 @@ Switches, all off until you turn them on:
                 that server (plain text, port 43) for the end date. Hold and transfer lock are not checked this way
   domain-web    with domain-dns, for an alias to GitHub Pages or S3: one plain HTTP GET of "/" on your own host name, to see
                 whether the service says that nothing is set up there. Nothing is claimed or changed
+  VORWATCH_SITE_PROOF         with domain-web: a secret word of your own (16 to 64 letters, digits, "-"). Publish a file
+                              /vorwatch-<word>.txt that holds that word on each site you have at a hosting service. An
+                              alias to such a service whose site answers without the file is reported
 The mail part uses the dns-mail switch.
 
   VORWATCH_DOMAINS            the registered domains you own, e.g. "example.com example.org"
@@ -18,7 +21,9 @@ The mail part uses the dns-mail switch.
   VORWATCH_DOMAIN_WARN_DAYS   warn this many days before a registration ends (default 30)
 
 An alias that leads to a missing name is reported as a risk. Whether someone could take it over is never tried.
-An answer from GitHub Pages or S3 does not show that the site is yours; only the "nothing is here" answer is reported.
+An answer from a hosting service does not show that the site is yours. Without VORWATCH_SITE_PROOF only the "nothing is
+here" answer of GitHub Pages and S3 is reported. With it, a site that shows the file is taken as yours; someone who has
+read the word (it travels in plain HTTP where the service has no HTTPS) could copy it.
 """
 import datetime
 import http.client
@@ -28,6 +33,7 @@ import os
 import random
 import re
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -138,14 +144,26 @@ def public_address(records):
             pass
 
 
-def get_root(address, port, host):
-    """(status, start of the body) of one GET of "/", with one limit for the whole answer; no redirect is followed"""
+class Pinned(http.client.HTTPSConnection):
+    """HTTPS to an address chosen beforehand; the certificate must still be the host name's"""
+    def __init__(self, address, port, host):
+        super().__init__(host, port, timeout=10, context=ssl.create_default_context())
+        self.address = address
+
+    def connect(self):
+        raw = socket.create_connection((self.address, self.port), self.timeout)
+        self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+
+
+def get_page(address, port, host, path="/", tls=False):
+    """(status, start of the body, Location) of one GET, with one limit for the whole answer; no redirect is followed"""
     box, end = {}, time.monotonic() + WEB_SECONDS
 
     def work():
-        conn = http.client.HTTPConnection(address, port, timeout=10)
+        conn = None
         try:
-            conn.request("GET", "/", headers={"Host": host, "User-Agent": "vorwatch", "Connection": "close"})
+            conn = Pinned(address, port, host) if tls else http.client.HTTPConnection(address, port, timeout=10)
+            conn.request("GET", path, headers={"Host": host, "User-Agent": "vorwatch", "Connection": "close"})
             r = conn.getresponse()
             body = b""
             while len(body) < WEB_BYTES and time.monotonic() < end:
@@ -153,11 +171,12 @@ def get_root(address, port, host):
                 if not part:
                     break
                 body += part
-            box["answer"] = (r.status, body)
+            box["answer"] = (r.status, body, r.getheader("Location") or "")
         except Exception as e:      # also http.client errors, which are not OSErrors
             box["error"] = e
         finally:
-            conn.close()
+            if conn:
+                conn.close()
 
     t = threading.Thread(target=work, daemon=True)
     t.start()
@@ -166,6 +185,22 @@ def get_root(address, port, host):
         e = box.get("error")
         raise e if isinstance(e, OSError) else OSError(type(e).__name__ if e else "no whole answer in time")
     return box["answer"]
+
+
+def web_address(records, tls=False):
+    """where to connect for a name; VORWATCH_WEB_SERVER and VORWATCH_WEB_TLS_SERVER are stand-ins, for tests"""
+    fixed = os.environ.get("VORWATCH_WEB_SERVER", "")
+    if fixed:
+        if tls:
+            fixed = os.environ.get("VORWATCH_WEB_TLS_SERVER", "")
+        address, _, port = fixed.rpartition(":")
+        if not address:
+            raise OSError("no HTTPS stand-in")
+        return address, int(port)
+    address = public_address(records)
+    if not address:
+        raise OSError("it has no public IPv4 address")
+    return address, 443 if tls else 80
 
 
 def check_web(run, name, target, records):
@@ -178,20 +213,47 @@ def check_web(run, name, target, records):
     ok, why = vwc.allowed("domain-web")
     if not ok:
         raise OSError(why)
-    fixed = os.environ.get("VORWATCH_WEB_SERVER", "")       # a stand-in, for tests
-    if fixed:
-        address, _, port = fixed.rpartition(":")
-    else:
-        address, port = public_address(records), 80
-        if not address:
-            raise OSError("it has no public IPv4 address")
+    address, port = web_address(records)
     vwc.record("domain-web", name, "GET / of %s" % name)
-    status, body = get_root(address, int(port), name)
+    status, body, _ = get_page(address, port, name)
     if status != 404 or not any(w in body for w in words):
         return False
     run.find("cloud", "HIGH", name, "its alias (CNAME) leads to %s, and %s says that nothing is set up for this name" % (target, label),
              "another customer may be able to set it up and answer for your name; this was not tried",
              "remove the CNAME record, or set the site up again in your own account")
+    return True
+
+
+def site_proof(run=None):
+    """the word of VORWATCH_SITE_PROOF, or "" when none is set or it cannot be used (said when run is given)"""
+    word = os.environ.get("VORWATCH_SITE_PROOF", "").strip()
+    if not word or re.fullmatch(r"[A-Za-z0-9-]{16,64}", word):
+        return word
+    if run:
+        run.err("cloud", "VORWATCH_SITE_PROOF must be 16 to 64 letters, digits or \"-\", so no site was asked for its proof file")
+    return ""
+
+
+def check_proof(run, name, target, records, word):
+    """True when a finding was made, False when the site shows your proof file. OSError: not checked"""
+    ok, why = vwc.allowed("domain-web")
+    if not ok:
+        raise OSError(why)
+    path = "/vorwatch-%s.txt" % word
+    address, port = web_address(records)
+    vwc.record("domain-web", name, "GET of your proof file on %s" % name)
+    status, body, where = get_page(address, port, name, path)
+    if status in (301, 302, 307, 308) and where == "https://%s%s" % (name, path):     # the same file over HTTPS, nothing else
+        address, port = web_address(records, tls=True)
+        vwc.record("domain-web", name, "GET of your proof file on %s over HTTPS" % name)
+        status, body, where = get_page(address, port, name, path, tls=True)
+    if status == 200 and body.strip() == word.encode():
+        return False
+    if status != 200 and status not in (401, 403, 404, 410):
+        raise OSError("its proof file was answered with status %d" % status)
+    run.find("cloud", "MEDIUM", name, "its alias (CNAME) leads to %s, and the site that answers does not show your proof file" % target,
+             "the site may be someone else's, answering under your name; or the file was never put there",
+             "publish the proof file on your site, or remove the CNAME record if the site is not yours")
     return True
 
 
@@ -202,11 +264,15 @@ def check_alias(run, name, own, unchecked):
         return None
     target = answer.chain[-1]
     if not answer.missing:
-        if not (within(target, ANSWERS_ALL) or S3.search(target)):
+        word = site_proof()
+        if not (within(target, ANSWERS_ALL) or S3.search(target) or (word and within(target, SHARED))):
             return None
         if vwc.allowed("domain-web")[0]:
             try:
                 if check_web(run, name, target, answer.records):
+                    return None
+                if word:
+                    check_proof(run, name, target, answer.records, word)
                     return None
             except OSError as e:
                 unchecked.append("%s (%s)" % (name, str(e)[:80]))
@@ -287,6 +353,7 @@ def invents_answers():
 
 
 def check_names(run, domains):
+    site_proof(run)
     if invents_answers():
         run.err("cloud", "your DNS resolver gives an address for names that do not exist, so aliases that lead nowhere cannot be seen "
                 "(set VORWATCH_DNS_SERVER to another resolver)")
@@ -329,7 +396,8 @@ def check_names(run, domains):
             run.stats.append("not checked whether these are still yours, look at them yourself: " + ", ".join(open_[:10]) +
                              (" and %d more" % (len(open_) - 10) if len(open_) > 10 else "") +
                              ("" if vwc.allowed("domain-web")[0] else
-                              " (vorwatch cloud on domain-web asks GitHub Pages and S3 names whether anything is set up)"))
+                              " (vorwatch cloud on domain-web asks GitHub Pages and S3 names whether anything is set up; "
+                               "VORWATCH_SITE_PROOF lets it tell your sites from others)"))
 
 
 # ---------------------------------------------------------------- registration (RDAP)

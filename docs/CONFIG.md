@@ -96,6 +96,7 @@ Used only when the matching service is switched on. Use read-only credentials.
 | `VORWATCH_CF_API_TOKEN`, `VORWATCH_CF_ZONE_ID` | Cloudflare, read only |
 | `VORWATCH_HETZNER_TOKEN`, `VORWATCH_DO_TOKEN` | Read-only cloud firewall tokens |
 | `VORWATCH_DOMAINS`, `VORWATCH_CT_KNOWN` | Your registered domains and known host names, for certificate records (switch `ct`) and domain checks (`domain-dns`, `domain-rdap`, `domain-whois`, `domain-web`) |
+| `VORWATCH_SITE_PROOF` | A secret word; your sites at a hosting service show it in `/vorwatch-<word>.txt`, so that a site that is not yours is reported (switch `domain-web`) |
 | `VORWATCH_DOMAIN_WARN_DAYS` | Days before a registration ends to warn (default 30) |
 | `VORWATCH_DNS_SERVER` | DNS server for the domain and mail checks, `ADDRESS` or `ADDRESS:PORT` (default: the system's) |
 | `VORWATCH_MAIL_DOMAINS`, `VORWATCH_DKIM_SELECTORS` | Mail record checks |

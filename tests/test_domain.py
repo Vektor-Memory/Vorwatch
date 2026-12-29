@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -400,9 +401,9 @@ class Web(Base):
         class Site(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 Web.seen.append((self.headers["Host"], self.path))
-                status, body = Web.pages[self.headers["Host"]]
+                status, body, *to = Web.pages[self.headers["Host"]]
                 self.send_response(status)
-                self.send_header("Location", "http://127.0.0.1:1/never")
+                self.send_header("Location", to[0] if to else "http://127.0.0.1:1/never")
                 self.end_headers()
                 self.wfile.write(body)
 
@@ -450,6 +451,75 @@ class Web(Base):
         finds, _, errors, out = self.cli()
         self.assertEqual(finds, [], out)
         self.assertIn("5 alias(es) under mine.example were not checked", errors[0])
+
+    def proofs(self):
+        self.on("domain-web")
+        self.env["VORWATCH_SITE_PROOF"] = word = "made-up-word-0123456789"
+        Web.pages.update({"live.mine.example": (200, word.encode() + b"\n"), "words.mine.example": (200, b"someone else"),
+                          "cross.mine.example": (404, b""), "other.mine.example": (200, word.encode())})
+        return word
+
+    def test_proof_file_tells_your_sites_from_others(self):
+        word = self.proofs()
+        finds, _, errors, out = self.cli()
+        self.assertEqual(sorted((f[3].split(".")[0], f[2]) for f in finds),
+                         [("bucket", "HIGH"), ("cross", "MEDIUM"), ("gone", "HIGH"), ("words", "MEDIUM")], out)
+        self.assertEqual(errors, [])
+        self.assertNotIn("not checked whether", out)      # live and other (Netlify) showed the file
+        self.assertIn(("other.mine.example", "/vorwatch-%s.txt" % word), Web.seen)
+        self.assertNotIn(word, out)
+        with open(self.file("l.jsonl")) as f:
+            self.assertNotIn(word, f.read())
+
+    def test_a_server_error_or_a_redirect_elsewhere_is_not_checked(self):
+        self.proofs()
+        Web.pages.update({"words.mine.example": (503, b""), "cross.mine.example": (302, b"")})
+        finds, _, errors, out = self.cli()
+        self.assertEqual(sorted(f[3].split(".")[0] for f in finds), ["bucket", "gone"], out)
+        self.assertIn("2 alias(es) under mine.example were not checked", errors[0])
+
+    def test_a_weak_proof_word_is_not_used(self):
+        self.on("domain-web")
+        self.env["VORWATCH_SITE_PROOF"] = "short"
+        _, _, errors, out = self.cli()
+        self.assertEqual({p for _, p in Web.seen}, {"/"}, out)
+        self.assertIn("VORWATCH_SITE_PROOF must be", errors[0])
+
+    def test_redirect_to_https_is_followed_only_with_a_good_certificate(self):
+        word = self.proofs()
+        crt, key = self.file("s.crt"), self.file("s.key")
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-keyout", key, "-out", crt,
+                        "-subj", "/CN=live.mine.example", "-addext", "subjectAltName=DNS:live.mine.example"],
+                       check=True, capture_output=True)
+
+        class Secure(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(word.encode())
+
+            def log_message(self, *a):
+                pass
+
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(crt, key)
+        s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Secure)
+        s.handle_error = lambda *a: None
+        s.socket = ctx.wrap_socket(s.socket, server_side=True)
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        self.addCleanup(s.server_close)
+        self.addCleanup(s.shutdown)
+        self.env["VORWATCH_WEB_TLS_SERVER"] = "127.0.0.1:%d" % s.server_port
+        for name in ("live", "words"):
+            host = name + ".mine.example"
+            Web.pages[host] = (301, b"", "https://%s/vorwatch-%s.txt" % (host, word))
+        _, _, errors, out = self.cli()        # the certificate is not trusted yet
+        self.assertIn("2 alias(es) under mine.example were not checked", errors[0])
+        self.env["SSL_CERT_FILE"] = crt
+        finds, _, errors, out = self.cli()
+        self.assertIn("1 alias(es) under mine.example were not checked", errors[0])      # words: a certificate for another name
+        self.assertNotIn("live.mine.example", [f[3] for f in finds], out)
+        self.assertNotIn("live.mine.example", errors[0])
 
     def test_inside_addresses_are_never_asked(self):
         self.assertIsNone(dom.public_address(["127.0.0.1", "10.0.0.1", "169.254.169.254", "192.168.1.1", "x", "::1"]))
