@@ -16,7 +16,7 @@ green: shipped and tested. basic: works, but narrower. partial: not fully run fo
 | G9 | Public files and admin addresses | green |  |
 | G10 | Code scan, request to sink | basic | better recall on unseen code |
 | G11 | Cross-file flow | green | nothing; types are read from declarations, constructor calls and return types across the project, not worked out as a compiler does: list and map contents, conflicting or generated types stay unknown, and object types in Rust, Swift and Scala are not resolved |
-| G12 | More languages | basic | Kotlin, Rust, Swift and Scala are followed through functions and files, without type inference. Rust paths, redirects and pages are in the extra tier: they were noisy on projects not seen before. First-run recall on small sample apps was 23 of 36 by our own count (Rust, Swift and Scala; none measured for Kotlin); the other added languages keep pattern rules |
+| G12 | More languages | basic | Kotlin, Rust, Swift and Scala are followed through functions and files, without type inference. Rust paths, redirects and pages are in the extra tier: they were noisy on projects not seen before. First-run recall on small sample apps was 23 of 36 by our own count (Rust, Swift and Scala) and 14 of 18 with no safe twin flagged (Kotlin, follower only; written by someone who had read it, and its four misses have been added since); the other added languages keep pattern rules |
 | G13 | Custom rules | green |  |
 | G14 | Docker, compose, nginx, systemd | green |  |
 | G15 | Kubernetes and Terraform | green |  |

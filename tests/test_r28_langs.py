@@ -35,6 +35,11 @@ CASES = {
         (KT, "file", 'Files.readAllBytes(Paths.get("/x").resolve(a))', 'Files.readAllBytes(Paths.get("/x").resolve(a.toInt().toString()))'),
         (KT, "redirect", 'return "redirect:$a"', 'return "redirect:/users/$a"'),
         (KT, "redirect", 'return ModelAndView("redirect:" + a)', 'call.respondText("redirect:" + a)'),
+        (KT, "redirect", 'return ResponseEntity.status(302).location(URI.create(a)).build()', 'return ResponseEntity.status(302).location(URI.create("/home")).build()'),
+        (KT, "ssrf", 'HttpClient(CIO).get(a)', 'HttpClient(CIO).get("https://api.example.com/")'),
+        (KT, "xss", 'return ResponseEntity.ok().contentType(MediaType.TEXT_HTML).body("<p>$a</p>")', 'return ResponseEntity.ok().contentType(MediaType.TEXT_PLAIN).body("<p>$a</p>")'),
+        (KT, "code", 'SpelExpressionParser().parseExpression(a).getValue()', 'SpelExpressionParser().parseExpression("1+1").getValue()'),
+        (KT, "code", 'GroovyShell().evaluate(a)', 'GroovyShell().evaluate("1+1")'),
     ),
     "rsflow": (
         (RS, "sql", 'sqlx::query_as::<_, User>(&format!("select {}", p.n)).fetch_all(&db).await;',
@@ -76,3 +81,16 @@ for name, cases in CASES.items():
             failed.append("%s flagged %s: %s" % (name, got, good))
 assert not failed, "\n".join(failed)
 print("ok  r28 langs (%d positive, %d negative)" % (count, count))
+
+# Rust paths, pages and redirects are extra tier; these read them through the extra-tier scan
+_rs = load("rsflow")
+_F = "async fn h(Path(name): Path<String>) -> impl IntoResponse {\n    %s\n}\n"
+for bad, good in (
+        ('Html(format!("<p>{name}</p>"))', 'Html(format!("<p>{}</p>", html_escape_string(&name)))'),
+        ('Html(unescape(&name))', 'Html(my::encode_for_page(&name))'),
+        ('fs::write(format!("p/{name}"), "x")', 'let id = slugify(&name);\n    fs::write(format!("p/{id}"), "x")'),
+        ('if !is_valid_id(&name) {\n        log("x");\n    }\n    fs::read(format!("files/{name}"))',
+         'if !is_valid_id(&name) {\n        return Err(E);\n    }\n    fs::read(format!("files/{name}"))')):
+    assert _rs.fc.scan_text(_F % bad, _rs.LANG), "rsflow missed: " + bad
+    assert not _rs.fc.scan_text(_F % good, _rs.LANG), "rsflow flagged: " + good
+print("ok  rsflow extra tier (4 pairs)")
