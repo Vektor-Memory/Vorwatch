@@ -79,6 +79,8 @@ Several of these do nothing until you give a key or address.
 | `dns-mail` | your DNS resolver | Your mail domain names, and the names in their SPF and MX records |
 | `domain-dns` | your DNS resolver | Your domain and host names, and the names their records point to |
 | `domain-rdap` | data.iana.org, then the registry of each domain (for .com: rdap.verisign.com) | Nothing to IANA, a list is downloaded; your domain name to its registry |
+| `domain-whois` | whois.iana.org, then the WHOIS server of a registry without RDAP, in plain text | The top-level name to IANA; your domain name to that registry. Its server's address is looked up with the system resolver, which the ledger does not list. Needs `domain-rdap` too |
+| `domain-web` | Your own host names that lead to GitHub Pages or S3 | One plain HTTP request for `/`. Needs `domain-dns` too |
 | `ai` | a model on this machine | One finding, redacted |
 | `ai-remote` | a model on another machine | One finding, redacted (needs `ai` on too) |
 | `ai-code` | a model on this machine | Your source code, comments and recognised secrets removed, only with `ai-scan --send` |
@@ -94,7 +96,7 @@ Comments, recognised secrets, email addresses and IP addresses are removed by pa
 
 List the registered domains you own in `VORWATCH_DOMAINS`, then `sudo vorwatch cloud on domain-dns` and `domain-rdap`. They run daily, and with `vorwatch cloud domain`.
 
-- **Who is asked:** your DNS resolver, which asks the name servers of the names in question; IANA for the list of registries; the registry of each domain. No WHOIS, and no request to the hosts themselves. Each question is in `vorwatch cloud ledger`.
+- **Who is asked:** your DNS resolver, which asks the name servers of the names in question; IANA for the list of registries; the registry of each domain. With `domain-whois` and `domain-web` off, no WHOIS and no request to the hosts themselves. Each question is in `vorwatch cloud ledger`.
 - **Names looked at:** the domain, `www`, the names in `VORWATCH_CT_KNOWN`, and names under your domain that the last daily `ct` check found.
 - **An alias (CNAME) to a missing name** is a risk, not a proven takeover: Vorwatch never tries to claim it. GitHub Pages, S3 and some other services answer for every name, so DNS cannot tell; those aliases are listed for you to look at. An alias hidden behind a proxy such as Cloudflare, and an address you gave back to a cloud provider, are not seen.
 - **Registration:** warns 30 days before the end (`VORWATCH_DOMAIN_WARN_DAYS`), HIGH in the last 7. Only HIGH findings raise an alert; the others are in the report. Some registries, mostly of countries, offer no RDAP or no end date; that is said, not passed over.

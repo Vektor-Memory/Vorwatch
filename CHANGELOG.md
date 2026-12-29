@@ -4,6 +4,7 @@ All notable changes to Vörwatch are documented here.
 
 ## Unreleased
 
+- Fixed: `vorwatch exposed` could say blocked when an iptables rule with a match taking no value or two let the port in. Passwords in `curl -U`/`--proxy-user`, `mosquitto_passwd -b` and account SQL are now masked. `fix-pr` no longer drops a table after `files = []` in poetry.lock or leaves quoted pnpm versions behind. An odd NVD record no longer ends the library scan. Rust: `regex::escape` and shell quoting no longer count as HTML escaping.
 - The extra tier keeps at most 8 JavaScript results of a kind per file. It now says how many more it left out.
 - New in Java and Kotlin: more risky calls are followed (Groovy, OGNL, SpEL, Ktor client and HTML response bodies). Rust: fewer extra-tier false alarms when input was escaped or checked.
 - Changed, secrets: in test, example and document files, a secret that local scoring is very sure of, an `Authorization` header value, a signed web token and a Docker registry sign-in are now listed without `--extra-tier`, ranked LOW (they do not fail `--fail-on HIGH`), unless the line shows the value is made up. Expect more LOW findings in test folders. New: HTTP Basic sign-ins (`Basic` followed by base64 of user:password) and passwords written into `CREATE`/`ALTER USER` or `IDENTIFIED BY` SQL.
