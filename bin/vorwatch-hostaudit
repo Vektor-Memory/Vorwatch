@@ -9,6 +9,7 @@ there is no text log; it exits 3 when nothing could be read.
 """
 import datetime
 import glob
+import functools
 import ipaddress
 import json
 import os
@@ -552,6 +553,7 @@ def ufw_verdict(text, port, family):
     return "open" if default and default.group(1) == "allow" else "blocked"
 
 
+@functools.lru_cache(maxsize=8)     # read once, not again for every listening port: long block lists take seconds
 def tables_rules(text):
     """(policy of INPUT, {chain: [words of each rule]}) from iptables -S"""
     policy, chains = "ACCEPT", {}
@@ -565,6 +567,8 @@ def tables_rules(text):
             policy = words[2]
         elif len(words) > 2 and words[0] == "-A":
             chains.setdefault(words[1], []).append(words[2:])
+        elif len(words) == 2 and words[0] == "-N":     # a chain with no rules yet: going to it ends the calling chain
+            chains.setdefault(words[1], [])
     return policy, chains
 
 
@@ -584,7 +588,12 @@ def private(value):
 
 def fits(words, port, outer, forward):
     """(True, False or None for perhaps, target): does this rule catch a new TCP connection from anywhere to the port"""
-    sure, target, i, no = True, "", 0, False
+    return rule_fits(words, port, outer, forward)[:2]
+
+
+def rule_fits(words, port, outer, forward):
+    """as fits, with a third value: whether the target is gone to (-g) rather than jumped to (-j)"""
+    sure, target, i, no, goto = True, "", 0, False, False
     while i < len(words):
         w = words[i]
         i += 1
@@ -592,7 +601,7 @@ def fits(words, port, outer, forward):
             no = True
             continue
         if w in ("-j", "-g"):     # iptables -S puts the target after every match; what follows are its own options
-            target = words[i] if i < len(words) else ""
+            target, goto = (words[i] if i < len(words) else ""), w == "-g"
             break
         takes = OPTIONS.get(w)
         if takes is None:         # not known: it may take no value or several, all of which are passed over
@@ -637,16 +646,31 @@ def fits(words, port, outer, forward):
             hit = not hit
         no = False
         if hit is False:
-            return False, ""
+            return False, "", False
         if hit is None:
             sure = None
-    return sure, target
+    return sure, target, goto
 
 
-def walk(chains, name, port, outer, forward, doubt, depth=0):
-    """ACCEPT or DROP when the chain decides, else "". doubt collects verdicts of rules that only perhaps fit"""
-    for words in chains.get(name, []) if depth < 12 else []:
-        hit, target = fits(words, port, outer, forward)
+def walk(chains, name, port, outer, forward, doubt, depth=0, memo=None):
+    """ACCEPT or DROP when the chain decides, else "". doubt collects verdicts of rules that only perhaps fit. A chain
+    reached many times is worked out once (else chains that jump to the same chain twice, a few levels deep, take for ever)"""
+    memo = {} if memo is None else memo
+    if (name, depth) not in memo:
+        inside = set()
+        memo[(name, depth)] = (chain_verdict(chains, name, port, outer, forward, inside, depth, memo), inside)
+    got, inside = memo[(name, depth)]
+    doubt |= inside
+    return got
+
+
+def chain_verdict(chains, name, port, outer, forward, doubt, depth, memo):
+    if depth >= 12:     # deeper than this is not read: what it holds is not known
+        if chains.get(name):
+            doubt.update(("ACCEPT", "DROP"))
+        return ""
+    for words in chains.get(name, []):
+        hit, target, goto = rule_fits(words, port, outer, forward)
         if hit is False:
             continue
         if target in ("ACCEPT", "DROP", "REJECT", "RETURN"):
@@ -658,12 +682,16 @@ def walk(chains, name, port, outer, forward, doubt, depth=0):
             doubt.add("ACCEPT")
         elif target in chains:
             inside = set()
-            got = walk(chains, target, port, outer, forward, inside, depth + 1)
+            got = walk(chains, target, port, outer, forward, inside, depth + 1, memo)
             doubt |= inside
             if got and hit:
                 return got
             if got:
                 doubt.add(got)
+            if goto:       # a chain gone to that ends (or returns) goes back to this chain's caller, not to its next rule
+                if hit:
+                    return ""
+                doubt.add("RETURN")
     return ""
 
 
@@ -1009,7 +1037,7 @@ class Firewall:
                 if got == "ACCEPT":
                     return "open"
                 # nothing decides and the policy lets in: IPv6 that ufw does not manage, or flushed chains
-                if "ACCEPT" in doubt or not got and policy == "ACCEPT":
+                if "ACCEPT" in doubt or policy == "ACCEPT" and (not got or "RETURN" in doubt):
                     return "unknown"
             return verdict
         if rules is False or self.nft is False:
