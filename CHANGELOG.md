@@ -4,6 +4,7 @@ All notable changes to Vörwatch are documented here.
 
 ## Unreleased
 
+- `vorwatch report` now names system packages with known issues that have no upgrade in apt's lists, such as a glibc waiting for `apt-get update` or Ubuntu Pro; before, they were left out without a word.
 - Fixed: `vorwatch exposed` could say blocked when an iptables rule with a match taking no value or two let the port in. Passwords in `curl -U`/`--proxy-user`, `mosquitto_passwd -b` and account SQL are now masked. `fix-pr` no longer drops a table after `files = []` in poetry.lock or leaves quoted pnpm versions behind. An odd NVD record no longer ends the library scan. Rust: `regex::escape` and shell quoting no longer count as HTML escaping.
 - The extra tier keeps at most 8 JavaScript results of a kind per file. It now says how many more it left out.
 - New in Java and Kotlin: more risky calls are followed (Groovy, OGNL, SpEL, Ktor client and HTML response bodies). Rust: fewer extra-tier false alarms when input was escaped or checked.
