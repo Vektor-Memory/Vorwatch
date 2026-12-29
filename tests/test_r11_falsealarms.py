@@ -186,8 +186,12 @@ with tempfile.TemporaryDirectory() as d:
     out = subprocess.run([sys.executable, os.path.join(BIN, "vorwatch-secrets2")], capture_output=True, text=True, env=env).stdout
     rows = {os.path.relpath(l.split("\t")[3].rsplit(":", 1)[0], d).replace("\\", "/"): "extra tier" in l
             for l in out.splitlines() if l.startswith("FIND") and l.split("\t")[3].startswith(d)}
-    report("guesses in tests, documents and man pages: extra tier; code and a provider's token: listed",
-           rows == {"src/a.py": False, "tests/test_a.py": True, "docs/a.md": True, "app.1": True, "tests/test_b.py": False}, rows)
+    # a guess that local scoring is very sure of is listed there too (ranked LOW); the value here is a random one
+    report("sure guesses in tests, documents and man pages, code and a provider's token: listed",
+           rows == {"src/a.py": False, "tests/test_a.py": False, "docs/a.md": False, "app.1": False, "tests/test_b.py": False}, rows)
+    report("and never above LOW in tests, documents and man pages",
+           all(l.split("\t")[2] == "LOW" for l in out.splitlines() if l.startswith("FIND") and l.split("\t")[3].startswith(d)
+               and "src" not in l.split("\t")[3][len(d):] and "test_b" not in l), out.count("LOW"))
 
 print("%d failed" % len(failed))
 sys.exit(1 if failed else 0)

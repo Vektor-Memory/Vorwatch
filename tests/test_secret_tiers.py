@@ -56,8 +56,17 @@ def tiers(files):
 
 
 HEADER = "Authorization: Bearer %s\n" % (RAND * 2)
-got = tiers({"tests/test_header.py": HEADER, "tests/test_made_up.py": "Authorization: Bearer %s  # fake example\n" % (RAND * 2)})
+strong = 'client_secret = "%s"\n' % "Zk3vQ9pLw2Rt8YbN5mXc7HdJ1sFg4Ta6"
+got = tiers({"tests/test_client.py": strong, "tests/test_header.py": HEADER,
+             "tests/test_made_up.py": 'client_secret = "%s"  # fake example\n' % "Zk3vQ9pLw2Rt8YbN5mXc7HdJ1sFg4Ta6"})
 # listed as usual, never above LOW: a test file must not start failing builds
+assert got["tests/test_client.py"] == {("LOW", False)}, got
 assert got["tests/test_header.py"] == {("LOW", False)}, got
-assert all(extra for _, extra in got.get("tests/test_made_up.py", ())), got
+assert all(extra for _, extra in got["tests/test_made_up.py"]), got
+
+# a value the local score is not sure of stays in the extra tier
+weak = "tests/test_weak.py"
+assert second.scored_lines(weak, ['api_key = "abc-12"']).get(1, -99) < second.SAMPLE_SCORE
+got = tiers({weak: 'api_key = "abc-12"\n'})
+assert all(extra for _, extra in got.get(weak, ())), got
 print("ok: secret tiers in test files, Basic sign-ins and account SQL")
