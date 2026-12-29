@@ -4,6 +4,7 @@ All notable changes to Vörwatch are documented here.
 
 ## Unreleased
 
+- Changed, secrets: in test, example and document files, an `Authorization` header value, a signed web token and a Docker registry sign-in are now listed without `--extra-tier`, ranked LOW (they do not fail `--fail-on HIGH`), unless the line shows the value is made up. Expect more LOW findings in test folders. New: HTTP Basic sign-ins (`Basic` followed by base64 of user:password) and passwords written into `CREATE`/`ALTER USER` or `IDENTIFIED BY` SQL.
 - Fixed: with ufw active, `vorwatch exposed` called a port blocked when a rule that `ufw status` does not show let it in (an ACCEPT added with `iptables` or in ufw's `before.rules`). The whole `iptables -S` list is now read too. Where it cannot be read or judged, or nothing in it closes the port and the INPUT policy is ACCEPT (as for IPv6 that ufw does not manage), the port is "not checked".
 - Fixed: passwords shown in alerts, reports and fix-pr diffs: `curl -uUSER:PASSWORD` (also `-su`, `-sSu`), `mosquitto_pub`/`mosquitto_sub -P PASSWORD`, and SonarQube `squ_`, `sqp_` and `sqa_` tokens. Vorwatch's own words "also unset" are no longer redacted.
 - Fixed: the JavaScript/TypeScript check could run for minutes on a crafted file of wide regular expressions, or on a file where many functions declare the same name (jQuery plugins), and then drop that file.
