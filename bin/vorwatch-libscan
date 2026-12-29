@@ -1843,6 +1843,7 @@ def pod_scan(pods, local, down):
         ids[i] = (ids.get(i, set()) | more) - less
         if more is UNREAD:
             unread.add(i)
+    nvd_note = nvd_scan(cloud, mapped, ids)
     hits = []
     for i, (name, ver, src, repo, _, _) in enumerate(mapped):
         if ids.get(i):
@@ -1855,12 +1856,78 @@ def pod_scan(pods, local, down):
         print("ERR\t%d pod(s) NOT checked: the podspec could not be read" % failed)
     names = ", ".join(left[:8]) + (" and %d more" % (len(left) - 8) if len(left) > 8 else "")
     print("GAP\tCocoaPods: %d of %d public pod(s) were compared with Swift advisories and CVE records by source repository and tag, "
-          "%d matched%s. An advisory that names no repository is not seen, so no pod is cleared. %d pod(s) from local folders or "
-          "other sources were not looked up" % (len(asked), len(public), len(hits), " (not compared: %s)" % field(names) if left else "",
+          "%d matched%s. %s. An advisory that names no repository or matching product is not seen, so no pod is cleared. %d pod(s) from local folders or "
+          "other sources were not looked up" % (len(asked), len(public), len(hits), " (not compared: %s)" % field(names) if left else "", nvd_note,
                                                len({(name, ver) for name, ver, _ in pods} - public)))
     return hits
 
 
+def nvd_scan(cloud, mapped, ids):
+    """add to ids the CVEs NVD states by product and version for each pod's repository; returns what was done, in words.
+    NVD's public service allows 5 requests in 30 seconds, so answers are kept a week and new ones are limited per run."""
+    ok, why = cloud.allowed("nvd-pods")
+    if not ok:
+        return "NVD was not asked (%s)" % field(why)[:100]
+    saved = os.path.join(os.path.dirname(os.path.abspath(CACHE)), "vorwatch-nvd-pods.json")
+    try:
+        with open(saved, encoding="utf-8") as f:
+            kept = {k: v for k, v in json.load(f).items() if time.time() - v["at"] < 7 * 86400}
+    except Exception:
+        kept = {}
+    asked, later, failed, unsure, done = 0, set(), set(), set(), 0
+    for i, (_, ver, _, repo, tag, _) in enumerate(mapped):
+        wanted = _more.nvd_product(repo)
+        if not wanted:
+            continue
+        product = wanted[0]
+        if product not in kept:
+            if product in failed or asked >= MAX_NVD:
+                later.add(product)
+                continue
+            if asked:
+                time.sleep(NVD_PAUSE)
+            asked += 1
+            try:
+                got = cloud.call("nvd-pods", _more.NVD_URL % product, "a public repository name", timeout=60, limit=32 * 1024 * 1024)
+                if got["totalResults"] > len(got["vulnerabilities"]):
+                    raise ValueError("more results than one page holds")
+                kept[product] = {"at": int(time.time()), "data": {"vulnerabilities": [{"cve": {
+                    k: x["cve"].get(k) for k in ("id", "vulnStatus", "configurations", "metrics")}} for x in got["vulnerabilities"]]}}
+            except Exception as e:
+                failed.add(product)
+                later.add(product)
+                print("ERR\tNVD could not be asked about %s (%s)" % (field(product), field(e)[:80]))
+                continue
+        done += 1
+        number = _copied.number
+        records, odd = _more.nvd_records(kept[product]["data"], repo, tag if number(tag) else ver, number)
+        unsure |= odd
+        for vid, record in records.items():
+            try:
+                theirs = repo_records(repo).get(vid)
+            except Exception:
+                theirs = None
+            if theirs and _copied.judge(theirs, repo, tag) is False:
+                continue      # OSV.dev states that this version is outside it
+            ids.setdefault(i, set()).add(vid)
+            if not theirs:
+                REPO_RECORDS.setdefault(vid, dict(record, _at=int(time.time())))
+    try:
+        temp = "%s.%d" % (saved, os.getpid())
+        with io.open(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+            json.dump(kept, f)
+        os.replace(temp, saved)
+    except OSError:
+        pass
+    said = "%d were also compared with NVD by product name (this product uses the NVD API but is not endorsed or certified by the NVD)" % done
+    if later:
+        said += "; %d not yet asked of NVD (limit of %d a run or a failed request)" % (len(later), MAX_NVD)
+    if unsure:
+        said += "; %d CVE(s) of those products give no version that can be compared" % len(unsure)
+    return said
+
+
+MAX_NVD, NVD_PAUSE = 20, 6.5
 UNREAD = frozenset()
 INCOMPLETE = []        # repositories whose records could not be read: the scan is then not called complete
 REPO_RECORDS = {}      # id -> record, read while comparing by repository

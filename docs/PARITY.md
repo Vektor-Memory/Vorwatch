@@ -34,7 +34,7 @@ green: shipped and tested. basic: works, but narrower. partial: not fully run fo
 | G27 | Findings probed in web logs | basic | a run on a live server. Off by default, read only. Tested on made-up apps in seven frameworks and planted nginx, Apache and Caddy logs. Rewritten or proxied paths may not match, request bodies are not seen, and a probe is not a breach |
 | 1 | Secrets in git history | green |  |
 | 2 | Secrets in image layers | green |  |
-| 3 | Reachability | basic | the affected functions: most advisories list none (Ruby, Java and all GHSA records never do), and reading them from the fix commit is off by default and often finds none |
+| 3 | Reachability | basic | the affected functions: most advisories list none (Ruby, Java and all GHSA records never do), and reading them from the fix commit is off by default and often finds none (a commit named only by the advisory's CVE or PYSEC record is now read too, and can show a path but not rule one out) |
 | 4 | Go programs | green |  |
 | 5 | Published parity table | green |  |
 | 6 | Image package scan | green |  |
@@ -59,7 +59,7 @@ green: shipped and tested. basic: works, but narrower. partial: not fully run fo
 | 25 | Sign-in through a proxy | green |  |
 | 26 | Dashboard install | green | nothing; `install.sh --with-dashboard` gets a preview for Linux x86_64 or aarch64, a GitHub pre-release since 2026-12-27, pinned by SHA-256 and not signed. The x86_64 file is downloaded, installed and opened in every scoreboard run; the aarch64 program was run when it was built, not downloaded again since. Not in the npm package |
 | 27 | Runtime detections (Tracee) | green |  |
-| 28 | renv, Podfile, cpanfile | basic | an open advisory source that lists pods by name; public pods are matched by repository and version (164 of 171 compared in four public apps, 2026-12-27). libwebp before 1.3.2 (CVE-2023-4863) is now reported; AFNetworking 2.5.1 (CVE-2015-3996) is not |
+| 28 | renv, Podfile, cpanfile | basic | an open advisory source that lists pods by name; public pods are matched by repository and version (164 of 171 compared in four public apps, 2026-12-27) and, with `nvd-pods` on, by product name in NVD. libwebp before 1.3.2 (CVE-2023-4863) and AFNetworking 2.5.1 (CVE-2015-3996, NVD only) are reported; NVD matching by name misses products named otherwise and has not been measured on real apps |
 | 29 | Your own data-flow records | green |  |
 | 30 | OpenVEX import | green |  |
 | 31 | AWS, Azure, Google Cloud | partial | read-only cloud credentials |

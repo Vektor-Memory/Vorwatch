@@ -6,6 +6,7 @@ import io
 import json
 import os
 import sys
+import tempfile
 
 sys.dont_write_bytecode = True
 _l = importlib.machinery.SourceFileLoader("s", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", "vorwatch-libscan"))
@@ -57,6 +58,8 @@ class Cloud:
 
     def call(self, name, url, what, **kw):
         self.sent.append(url)
+        if name == "nvd-pods":
+            return NVD.get(url.rsplit(":", 1)[1], {"totalResults": 0, "vulnerabilities": []})
         if "/Quiet/" in url:
             return spec(git="https://github.com/o/quiet.git", tag="3.0")
         return spec(http="https://github.com/sparkle-project/Sparkle/releases/download/2.0.0/S.tar.xz")
@@ -84,16 +87,46 @@ def scan(**kw):
     return hits, out.getvalue()
 
 
+def cve(vid, vendor="sparkle_project", product="sparkle", version="*", sw="*", status="Analyzed", **bounds):
+    cpe = "cpe:2.3:a:%s:%s:%s:*:*:*:*:%s:*:*" % (vendor, product, version, sw)
+    return {"cve": {"id": vid, "vulnStatus": status, "metrics": {"cvssMetricV2": [{"baseSeverity": "MEDIUM"}]},
+                    "configurations": [{"nodes": [{"cpeMatch": [dict(bounds, vulnerable=True, criteria=cpe)]}]}]}}
+
+
+ENTRIES = [cve("CVE-2000-0001", versionEndIncluding="2.0"), cve("CVE-2000-0002", versionEndExcluding="2.0"),
+           cve("CVE-2000-0003", version="2.0.0"), cve("CVE-2000-0004"), cve("CVE-2000-0005", vendor="other", versionEndIncluding="9.0"),
+           cve("CVE-2000-0006", sw="node.js", versionEndIncluding="9.0"), cve("CVE-2000-0007", status="Rejected", version="2.0.0"),
+           cve("CVE-2000-0008", versionStartExcluding="2.0.0", versionEndIncluding="3.0")]
+NVD = {"sparkle": {"totalResults": len(ENTRIES), "vulnerabilities": ENTRIES}}
+assert m.nvd_product("https://github.com/o/Sparkle")[0] == "sparkle"
+got, unsure = m.nvd_records(NVD["sparkle"], "https://github.com/sparkle-project/Sparkle", "2.0.0", s._copied.number)
+assert sorted(got) == ["CVE-2000-0001", "CVE-2000-0003"] and unsure == {"CVE-2000-0004"}, (got, unsure)
+assert s.sev_of(got["CVE-2000-0001"]) == "MEDIUM"
+s.CACHE, s.NVD_PAUSE = os.path.join(tempfile.mkdtemp(), "cache.json"), 0
 s._cloud, s.post = Cloud, post
 hits, out = scan()
-assert hits == [("CocoaPods", "Sparkle", "2.0.0", "Podfile.lock", ["CVE-1", "CVE-2", "GHSA-x"])], hits
+assert hits == [("CocoaPods", "Sparkle", "2.0.0", "Podfile.lock", ["CVE-1", "CVE-2", "CVE-2000-0001", "CVE-2000-0003", "GHSA-x"])], hits
 assert "2 of 2 public pod(s)" in out and "no pod is cleared" in out and "1 pod(s) from local" in out, out
 assert not any("Mine" in u for u in Cloud.sent), Cloud.sent
+assert "2 were also compared with NVD" in out and "1 CVE(s) of those products" in out, out
+assert s.REPO_RECORDS["CVE-2000-0001"]["database_specific"] == {"severity": "MEDIUM"}
+del Cloud.sent[:]
+assert scan()[0] == hits and not any("nvd.nist" in u for u in Cloud.sent), Cloud.sent      # kept answers are used
+os.remove(os.path.join(os.path.dirname(s.CACHE), "vorwatch-nvd-pods.json"))
+s.MAX_NVD = 0
+later, out = scan()
+assert "2 not yet asked of NVD" in out and later[0][4] == ["CVE-1", "CVE-2", "GHSA-x"], out
+s.MAX_NVD = 20
+Cloud.allowed = lambda self, name: (name != "nvd-pods", "nvd-pods is off" if name == "nvd-pods" else "")
+del Cloud.sent[:]
+later, out = scan()
+assert "NVD was not asked (nvd-pods is off)" in out and not any("nvd.nist" in u for u in Cloud.sent), out
+Cloud.allowed = lambda self, name: (self.on, "" if self.on else "cocoapods-specs is off")
 for kw in ({"local": True}, {"down": True}):
     assert scan(**kw)[0] == [] and "not checked" in scan(**kw)[1]
 s.post = lambda path, body, timeout=0: {"results": []}      # a short answer is an error, and nothing counts as compared
 hits, out = scan()
-assert not hits and "ERR\t" in out and "0 of 2" in out and "not compared: Quiet, Sparkle" in out, out
+assert hits[0][4] == ["CVE-2000-0001", "CVE-2000-0003"] and "ERR\t" in out and "0 of 2" in out and "not compared: Quiet, Sparkle" in out, out
 s.post = post
 
 # the fixed version of a CVE record stands beside its commits; commits and other repositories are left out

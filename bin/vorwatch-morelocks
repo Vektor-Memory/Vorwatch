@@ -128,6 +128,78 @@ def pod_queries(repo, tag, version, swift):
     return asks + ([("SwiftURL", name, version) for name in sorted({swift, swift.lower()})] if swift else [])
 
 
+# NVD states versions by CPE (vendor and product), not by repository. Only a product named as the repository is, from
+# a vendor named as its owner or the product, is taken as the same library.
+NVD_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0?virtualMatchString=cpe:2.3:a:*:%s"
+NVD_PLATFORMS = ("*", "-", "iphone_os", "ios", "mac_os", "macos", "swift", "objective-c")
+
+
+def nvd_product(repo):
+    """(product, vendors) for a repository address, or None for a name that cannot be asked"""
+    parts = repo.lower().split("/")
+    owner, base = parts[-2], parts[-1]
+    if not re.match(r"^[a-z0-9_][a-z0-9_.\-]*$", base):
+        return None
+    return base, {x + end for x in (owner, base) for end in ("", "_project", "project")}
+
+
+def _nvd_inside(match, have, number):
+    """True, False, or None when the entry gives no version that can be compared"""
+    exact = match["criteria"].split(":")[5]
+    bounds = [(k, match[k]) for k in ("versionStartIncluding", "versionStartExcluding", "versionEndIncluding", "versionEndExcluding")
+              if k in match]
+    if exact not in ("*", "-"):
+        if match["criteria"].split(":")[6] not in ("*", "-"):      # a beta or release candidate of that number
+            return False
+        return None if number(exact) is None else number(exact) == have
+    if exact == "-" or not bounds:        # "every version" is not a range that can be trusted
+        return None
+    for key, text in bounds:
+        edge = number(text)
+        if edge is None:
+            return None
+        if not {"versionStartIncluding": have >= edge, "versionStartExcluding": have > edge,
+                "versionEndIncluding": have <= edge, "versionEndExcluding": have < edge}[key]:
+            return False
+    return True
+
+
+def nvd_records(payload, repo, version, number):
+    """({CVE id: advisory record} for this version, CVE ids of this library whose versions could not be compared)"""
+    product, vendors = nvd_product(repo)
+    have, found, unsure = number(version), {}, set()
+    for item in payload.get("vulnerabilities") or []:
+        cve = item.get("cve") or {}
+        vid = str(cve.get("id") or "")
+        if not vid.startswith("CVE-") or cve.get("vulnStatus") == "Rejected":
+            continue
+        inside, fixed = False, []
+        for conf in cve.get("configurations") or []:
+            for node in conf.get("nodes") or []:
+                for m in node.get("cpeMatch") or []:
+                    p = str(m.get("criteria") or "").split(":")
+                    if not (m.get("vulnerable") and len(p) == 13 and p[2] == "a" and p[4] == product and p[3] in vendors
+                            and p[10] in NVD_PLATFORMS):
+                        continue
+                    hit = None if have is None else _nvd_inside(m, have, number)
+                    if hit is None:
+                        unsure.add(vid)
+                    elif hit:
+                        inside = True
+                        fixed += [m["versionEndExcluding"]] if "versionEndExcluding" in m else []
+        if not inside:
+            continue
+        unsure.discard(vid)
+        metrics, severity = cve.get("metrics") or {}, None
+        for key in ("cvssMetricV40", "cvssMetricV31", "cvssMetricV30", "cvssMetricV2"):
+            for x in metrics.get(key) or []:
+                severity = severity or (x.get("cvssData") or {}).get("baseSeverity") or x.get("baseSeverity")
+        found[vid] = {"id": vid, "database_specific": {"severity": severity} if severity else {},
+                      "affected": [{"package": {"name": re.sub(r"^https://", "", repo)},
+                                    "ranges": [{"events": [{"fixed": f} for f in sorted(set(fixed))]}]}]}
+    return found, unsure
+
+
 def renv_lock(path, read, gap):
     pk, missed = {}, []
     for name, p in json.loads(read(path))["Packages"].items():
