@@ -52,7 +52,7 @@ Vörwatch is for people who look after one server or a handful: developers, smal
 | Server changes | changed files, new listening ports, cron jobs, services, SSH keys, setuid programs, account changes, rootkit signs |
 | Server health and hardening | hardening settings, users and sudo rules, running programs, disk and health, databases and admin panels open to the internet, scheduled jobs you name |
 | Network and logs | first connection to a new address, threat blocklist, certificate expiry, scans and floods in nginx logs, SSH and sudo log rules |
-| Software | vulnerable system packages and libraries, known-exploited CVEs, end-of-life tools and Docker images |
+| Software | vulnerable system packages and libraries, known-exploited CVEs, end-of-life tools and Docker images, programs still running a library an update replaced |
 | Supply chain | risky dependencies, install scripts, look-alike names, suspicious behaviour in installed JavaScript and Python packages |
 | Your apps | exposed secrets and files, open admin pages, unsafe handling of request input, personal data in files |
 | Config and infrastructure | Docker, compose, nginx, systemd, PM2, Kubernetes, Terraform, CloudFormation, ARM, Bicep, Helm |
@@ -60,7 +60,7 @@ Vörwatch is for people who look after one server or a handful: developers, smal
 | Images and artifacts | packages in saved or pulled container images, checksums and signatures |
 | Cloud accounts (opt-in) | AWS, Azure and Google Cloud posture; Hetzner and DigitalOcean; Cloudflare, DNS and certificate records; end of domain registration |
 
-Findings can be ranked into one list (`vorwatch triage`), set aside with a reason and an end date, and tracked with CVE history. It also writes SBOMs (CycloneDX, SPDX), VEX, SARIF, JSON, syslog, HTML and an evidence report.
+Findings can be ranked into one list (`vorwatch triage`), set aside with a reason and an end date, and tracked with CVE history. It also writes SBOMs (CycloneDX, SPDX), VEX, SARIF, JSON, syslog, JUnit, AWS Security Hub (ASFF, not checked against AWS), HTML and an evidence report.
 
 You can add your own checks as data files ([docs/CHECKS.md](docs/CHECKS.md)) and your own code rules ([docs/RULES.md](docs/RULES.md)). Commands are listed in [docs/COMMANDS.md](docs/COMMANDS.md), and `vorwatch doctor` shows what your machine supports.
 
@@ -170,7 +170,11 @@ It finds common signs and known problems. It will miss things, so a clean result
 
 - tickets: created and closed on live GitHub Issues (test repository) and Jira Cloud (made-up scan data). Jira Data Center not tried
 - Slack: one real test message only; alerts raised by `vorwatch check` itself were not sent there. Telegram and the other chat services not tried. Gotify, Mattermost, Matrix, Zulip, Healthchecks and Uptime Kuma: local stand-in servers only
-- AWS has connected, but several services were refused and are untested. Azure ran on an empty subscription only. The Google Cloud API connects, results unchecked. Hetzner and DigitalOcean not tried
+- AWS has connected to one new, nearly empty account; several services were refused without a named region. Azure ran on an empty subscription only. Google Cloud accepted the token and the project refused all four checks. DigitalOcean: an empty account only. Hetzner: the token was rejected, so its checks have not run
+- databases and panels open to the internet: not run on a server with a public address. Rules in nftables were compared with real `nft` output in containers; firewalld only with made-up output
+- programs needing a restart: tried with real library updates in containers, not with systemd services or on a real server
+- backup checks: restic and borg run for real, Tarsnap only with a stand-in
+- the block rule and probed-route matching: never on a live server
 - Kubernetes: a local test cluster only
 - certificate and model endpoint checks
 - domain and mail record checks: one healthy domain only; problems were found on stand-in servers
