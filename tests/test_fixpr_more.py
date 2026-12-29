@@ -292,7 +292,7 @@ class Go(Base):
         got = self.change(pr.edit_gomod, self.files(), "go.mod", "example.com/Lib", "Go")
         self.assertEqual(got["go.mod"], GOMOD.replace("Lib v1.0.0", "Lib v1.0.1"))
         lines = GOSUM.splitlines(True)
-        self.assertEqual(got["go.sum"], "".join(lines[:2]) + "example.com/Lib v1.0.1 %s\nexample.com/Lib v1.0.1/go.mod %s\n" % (ZIP, self.h1) + lines[2])
+        self.assertEqual(got["go.sum"], lines[1] + "example.com/Lib v1.0.1 %s\nexample.com/Lib v1.0.1/go.mod %s\n" % (ZIP, self.h1) + lines[2])
 
     def refused(self, why, files):
         with self.assertRaisesRegex(pr.Refuse, why):
