@@ -1530,7 +1530,7 @@ ROWS = [
     ("7", "Registry pull", G, "", T("pull_sig"), registry_pull),
     ("8", "Docker runtime audit", G, "", T("opsfix"), docker_audit),
     ("9", "Server checks", G, "", T("hostchecks"), server_checks),
-    ("10", "Alert delivery", B, "Each send now keeps a delivery log line with the receiver's message id (deliveries.jsonl, beside the call ledger); the last live run had none. One real test email and one real Slack message sent on 2026-12-30 (parity/records) and accepted by both services; that they arrived was not confirmed for this run. Sent with the helpers: alerts raised by vorwatch check itself, and the other chat services, not run for real", T("notify_more notify_push"), live_saved("10")),
+    ("10", "Alert delivery", B, "Each send now keeps a delivery log line with the receiver's message id (deliveries.jsonl, beside the call ledger); the last live run had none. One real test email and one real Slack message sent on 2026-12-30 (parity/records) and both arrived, as the owner confirmed. Sent with the helpers: alerts raised by vorwatch check itself, and the other chat services, not run for real", T("notify_more notify_push"), live_saved("10")),
     ("11", "End of life", G, "", T("watchmore"), end_of_life),
     ("12", "Dashboard and roles", G, "", [], dashboard),
     ("13", "DNS mail records", G, "", T("cloudrules domain"), mail_dns),
