@@ -41,7 +41,7 @@ green: shipped and tested. basic: works, but narrower. partial: not fully run fo
 | 7 | Registry pull | green |  |
 | 8 | Docker runtime audit | green |  |
 | 9 | Server checks | green |  |
-| 10 | Alert delivery | basic | Each send now keeps a delivery log line with the receiver's message id (deliveries.jsonl, beside the call ledger); the last live run had none. One real test email and one real Slack message sent on 2026-12-30 (parity/records) and both arrived, as the owner confirmed. Sent with the helpers: alerts raised by vorwatch check itself, and the other chat services, not run for real |
+| 10 | Alert delivery | basic | The urgent email, plain digest email and webhook that vorwatch sends itself now keep a delivery log line too (deliveries.jsonl, beside the call ledger), as the report email, Slack, Telegram, second webhook and chat helpers do: the receiver's message id, or "accepted" when it gives none (a webhook often gives none). The signed webhook, Google Chat, Jira, GitHub, ping, syslog and scheduled-report sends keep none. No live run has had such a line. One real test email and one real Slack message sent on 2026-12-30 (parity/records) and both arrived, as the owner confirmed. Sent with the helpers: the sends of vorwatch check itself (urgent email and webhook) and the other chat services have run only against local stand-ins, not for real |
 | 11 | End of life | green |  |
 | 12 | Dashboard and roles | green |  |
 | 13 | DNS mail records | green |  |
