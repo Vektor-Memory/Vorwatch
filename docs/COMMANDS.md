@@ -111,7 +111,7 @@ Entries that are gone are left out.
 |---|---|
 | `vorwatch fleet [FILE]` | Ask each server in `/etc/vorwatch/fleet.conf` over SSH keys |
 | `vorwatch fleet pull FOLDER` | Fetch each listed server's report over SSH keys. Each server gets `VORWATCH_FLEET_TIMEOUT` seconds (300); one that fails is shown by `fleet view` as not current. To sign and limit the key, on the server use `authorized_keys`: `restrict,command="VORWATCH_FLEET_KEY_FILE=/etc/vorwatch/fleet.key vorwatch fleet export - --name web1"` |
-| `vorwatch fleet export OUTFILE [--name NAME]` | Write one server's findings to a file you move yourself |
+| `vorwatch fleet export OUTFILE [--name NAME]` | Write one server's findings (application, library, software, posture and attack paths) to a file you move yourself. A fixed finding stays in it until the next daily scan; `vorwatch check --now` scans again at once |
 | `vorwatch fleet view FOLDER [--json]` | Read the exported files; each must be named `NAME.json`, matching its `--name`. Set `VORWATCH_FLEET_KEY_FILE` to sign and verify them |
 
 ## Model review of code (off until you turn it on)
