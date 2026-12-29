@@ -1564,7 +1564,7 @@ ROWS = [
     ("41", "Domain registration and dangling DNS", B, "a way to tell whether an alias to a service that answers for every name (GitHub Pages, S3) is still yours, "
      "and end dates for registries without RDAP. Run live on one healthy domain; the problems were found on stand-in servers only", T("domain"), own_domain),
     ("42", "Scheduled jobs that stopped", G, "nothing; off by default, only the jobs you name. Most cron logs do not say how a job ended, so a marker file is needed for that. Tried on Ubuntu; Fedora and Alpine by made-up logs", T("jobs"), job_watch),
-    ("43", "Databases and panels open to the internet", B, "a run on a server with a public address, and firewalld rules tried against real output (nftables and firewalld rules are now worked out port by port; nftables was compared with real output in containers, firewalld with made-up output only; jumps to your own chains, named sets, maps and rich rules are listed as not checked). Reads this server only; a firewall in front of it is not seen", T("exposed"), open_databases),
+    ("43", "Databases and panels open to the internet", B, "a run on a server with a public address, and firewalld rules tried on a real server (nftables and firewalld rules are now worked out port by port; nftables was compared with real output in containers, firewalld with real connections in containers; jumps to your own chains, named sets, maps and rich rules are listed as not checked). Reads this server only; a firewall in front of it is not seen", T("exposed"), open_databases),
 ]
 
 

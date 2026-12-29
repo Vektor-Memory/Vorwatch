@@ -37,6 +37,18 @@ ok "told once" '[ ! -s "$T/log" ]'
 reset; proc 10 /system.slice/nginx.service nginx; map 10 r-xp /usr/lib/libssl.so.3; check_restart_needed
 ok "clean tree is quiet" '[ ! -s "$T/log" ]'
 
+# /proc/PID/cgroup lines as systemd 255 wrote them (Ubuntu 24.04, throwaway container, libssl reinstalled under the services)
+reset
+proc 20 '/system.slice/system-vw.slice/vw@a\x2db.service' python3; map 20 r-xp "/usr/lib/x86_64-linux-gnu/libssl.so.3 (deleted)"
+proc 21 /user.slice/user-1001.slice/user@1001.service/app.slice/mine.service python3; map 21 r-xp "/usr/lib/x86_64-linux-gnu/libssl.so.3 (deleted)"
+proc 22 /user.slice/user-1001.slice/user@1001.service/init.scope systemd; map 22 r-xp "/usr/lib/x86_64-linux-gnu/libcrypto.so.3 (deleted)"
+proc 23 /system.slice/sess1.scope python3; map 23 r-xp "/usr/lib/x86_64-linux-gnu/libz.so.1.3 (deleted)"
+check_restart_needed
+ok "escaped unit name kept" 'grep -qxF "PROCESS-WATCH: restart to load updated libraries: vw@a\x2db.service (libssl.so.3)" "$T/log"'
+ok "user service told apart" 'grep -qx "PROCESS-WATCH: restart to load updated libraries: mine.service of user@1001.service (libssl.so.3)" "$T/log"'
+ok "user manager itself: program" 'grep -qx "PROCESS-WATCH: restart to load updated libraries: program systemd (libcrypto.so.3)" "$T/log"'
+ok "scope: program" 'grep -qx "PROCESS-WATCH: restart to load updated libraries: program python3 (libz.so.1.3)" "$T/log"'
+
 reset; FAKE_UID=1000; proc 10 /system.slice/nginx.service nginx; map 10 r-xp "/usr/lib/libssl.so.3 (deleted)"; check_restart_needed
 ok "not root: not checked" 'grep -q "^PROCESS-WATCH: not checked: " "$T/log" && ! grep -q nginx "$T/log"'
 FAKE_UID=0
