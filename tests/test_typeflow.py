@@ -234,6 +234,63 @@ SAMPLES["cpp"] = ({"local": C("Repo r;\n  r.go(v);"), "pointer": C("Repo *r = ne
 FLOWS["cpp"] = "cflow"
 
 
+# ---------------------------------------------------------------- Swift
+SM = "import Foundation\nfinal class Repo: Store {\n  func lookup(_ c: String) {\n    system(\"ls \" + c)\n  }\n}\n"
+SO = "import Foundation\nfinal class Other {\n  func lookup(_ c: String) -> Int {\n    return c.count\n  }\n}\n"
+SI = "protocol Store {\n  func lookup(_ c: String)\n}\n"
+
+
+def S(body, field="", more={}):
+    return dict({"Repo.swift": SM, "Other.swift": SO, "Store.swift": SI,
+                 "A.swift": "import Vapor\nstruct A {\n%s  func h(req: Request) throws -> String {\n    let c = req.query[\"c\"] ?? \"\"\n    %s\n    return \"ok\"\n  }\n}\n" % (field, body)}, **more)
+
+
+SF = "enum Make {\n  static func repo() -> Repo {\n    return Repo()\n  }\n  static func other() -> Other {\n    return Other()\n  }\n}\n"
+SS = "final class Box {\n  let repo = Repo()\n  let other = Other()\n  static let shared = Box()\n}\n"
+SAMPLES["swift"] = ({
+    "local": S("let r = Repo()\n    r.lookup(c)"),
+    "made and called": S("Repo().lookup(c)"),
+    "factory": S("let r = Make.repo()\n    r.lookup(c)", more={"F.swift": SF}),
+    "factory chain": S("Make.repo().lookup(c)", more={"F.swift": SF}),
+    "field with no type written": S("repo.lookup(c)", "  let repo = Repo()\n"),
+    "self field": S("self.repo.lookup(c)", "  var repo: Repo?\n"),
+    "property of another object": S("let b = Box()\n    b.repo.lookup(c)", more={"B.swift": SS}),
+    "shared instance": S("Box.shared.repo.lookup(c)", more={"B.swift": SS}),
+    "inherited": S("let r = Sub()\n    r.lookup(c)", more={"Sub.swift": "final class Sub: Repo {\n}\n"}),
+    "extension in another file": S("let r = Make.tool()\n    r.lookup(c)", more={"F.swift": "struct Tool {}\nenum Make {\n  static func tool() -> Tool {\n    return Tool()\n  }\n}\n",
+                                   "Repo+Tool.swift": "extension Tool {\n  func lookup(_ c: String) {\n    system(\"ls \" + c)\n  }\n}\n"}),
+    "protocol": S("store.lookup(c)", "  let store: any Store\n"),
+}, {
+    "local of the other class": S("let r = Other()\n    _ = r.lookup(c)"),
+    "factory of the other class": S("let r = Make.other()\n    _ = r.lookup(c)", more={"F.swift": SF}),
+    "field of the other class": S("_ = other.lookup(c)", "  let other = Other()\n"),
+    "property of the other class": S("let b = Box()\n    _ = b.other.lookup(c)", more={"B.swift": SS}),
+    "shared, the other class": S("_ = Box.shared.other.lookup(c)", more={"B.swift": SS}),
+    "no such method on that class": S("let r = Make.plain()\n    r.lookup(c)", more={"F.swift": "struct Plain {}\nenum Make {\n  static func plain() -> Plain {\n    return Plain()\n  }\n}\n"}),
+    "two types of one name": S("let r = make()\n    r.lookup(c)", more={"F.swift": "func make() -> Kind {\n  return Kind()\n}\n",
+                               "x/K.swift": "struct Kind {\n  func lookup(_ c: String) {\n    system(\"ls \" + c)\n  }\n}\n",
+                               "y/K.swift": "struct Kind {\n  func lookup(_ c: String) -> Int {\n    return c.count\n  }\n}\n"}),
+    "fixed value": S("let r = Repo()\n    r.lookup(\"/tmp\")"),
+})
+SG = "func build() -> Repo? {\n  return Repo()\n}\nfunc list() -> [Repo] {\n  return []\n}\nfunc plain() -> Other {\n  return Other()\n}\n"
+SAMPLES["swift"][0].update({
+    "guard let": S("guard let r = build() else { return \"\" }\n    r.lookup(c)", more={"F.swift": SG}),
+    "if let": S("if let r = build() {\n      r.lookup(c)\n    }", more={"F.swift": SG}),
+    "written return of an optional": S("let r = build()\n    r?.lookup(c)", more={"F.swift": SG}),
+    "conformance in an extension": S("store.lookup(c)", "  let store: Store\n", more={
+        "Repo.swift": "final class Repo {\n}\nextension Repo: Store {\n  func lookup(_ c: String) {\n    system(\"ls \" + c)\n  }\n}\n"}),
+})
+SAMPLES["swift"][1].update({
+    "a list of them": S("let r = list()\n    r.lookup(c)", more={"F.swift": SG}),
+    "guard let of the other": S("guard let r = Optional(plain()) else { return \"\" }\n    _ = r.lookup(c)", more={"F.swift": SG}),
+    "if let of the other": S("if let r = plain() {\n      _ = r.lookup(c)\n    }", more={"F.swift": SG}),
+    "local hides the field": S("let repo = Other()\n    _ = repo.lookup(c)", "  let repo = Repo()\n"),
+    "two local types in one function": S("if c.isEmpty {\n      let r = Repo()\n      r.lookup(\"/tmp\")\n    }\n    let r = Other()\n    _ = r.lookup(c)"),
+})
+FLOWS["swift"] = "swiftflow"
+SINK_FILES += ("Repo+",)
+
+
 def findings(lang, files):
     """{file name} with a finding of the default tier"""
     with tempfile.TemporaryDirectory(prefix="typeflow-") as d:
