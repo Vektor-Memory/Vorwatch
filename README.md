@@ -187,11 +187,11 @@ The package behaviour checks read text signs. They are not proof, and hidden var
 
 **The high scores below do not carry over to real code.** Vörwatch's rules were tuned on these five suites. On real vulnerabilities it had not been tuned on, the default tier finds very little.
 
-Independent tests, with our own line-matching scorers. The CrossVul rows are from 2026-12-27, the others from earlier 0.17.0 code (2026-12-23 and 2026-12-25):
+Independent tests, with our own line-matching scorers. The OpenSSF, CrossVul and CredData figures were measured on 2026-12-29 (commit 4728a29), CASTLE on earlier 0.17.0 code:
 
 | Real-world or third-party test | Default | With `--extra-tier` |
 |---|--:|--:|
-| OpenSSF CVE Benchmark, JavaScript and TypeScript: flagged on the exact line, of 218 CVEs | 0.9% | 17.0% |
+| OpenSSF CVE Benchmark, JavaScript and TypeScript: flagged on the exact line, of 218 CVEs | 10.1% | 20.2% |
 | CrossVul PHP fix pairs: found, by file (177 injection-type) | 2.3% | 9.0% |
 | CrossVul Ruby (55) | 3.6% | 12.7% |
 | CrossVul JavaScript and TypeScript (66) | 3.0% | 19.7% |
@@ -200,11 +200,11 @@ Independent tests, with our own line-matching scorers. The CrossVul rows are fro
 
 CrossVul Ruby fell from 7.3% when SQL text not traced to a request moved to the extra tier.
 
-The OpenSSF row is from earlier code. A rerun on 2026-12-26 (commit c16aa80) flagged 7.8% on the exact line (18.3% with `--extra-tier`), and 9.6% (24.3%) within 5 lines.
+Within 5 lines, OpenSSF is 11.9% (26.6% with `--extra-tier`). The same scorer gave 7.8% (18.3%) on the exact line for commit c16aa80 of 2026-12-26. The request-following rules have changed since this set was first run, and whether any were shaped by its cases has not been checked, so do not read the rise as an independent result.
 
 A change on 2026-12-27 taught the JavaScript and Python followers many common request shapes. It moved the unseen sets very little: read one labelled file at a time, OpenSSF went from 16 to 18 of 221 CVEs on the exact line (40 to 42 with `--extra-tier`), and the CrossVul JavaScript row stayed the same.
 
-False alarms are common too. On CASTLE, 17 of 100 clean programs were flagged (22 with `--extra-tier`). Of the patched CrossVul files in PHP, Ruby and JavaScript, 6.8% to 13.6% still had a finding (31.1% to 34.9% with `--extra-tier`); these were not checked by hand.
+False alarms are common too. On CASTLE, 17 of 100 clean programs were flagged (22 with `--extra-tier`). Of the patched CrossVul files in PHP, Ruby and JavaScript, 8.5% to 13.6% still had a finding (31.1% to 35.2% with `--extra-tier`); these were not checked by hand.
 
 Before the last change, an AI model judged about 95% of the default code findings on projects the rules were not tuned on to be false. The weakest forms have since moved to the extra tier; this has not been judged again. Treat each one as a place to look, not as a confirmed hole.
 

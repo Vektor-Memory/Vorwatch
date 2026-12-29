@@ -4,7 +4,7 @@ Measured on a Windows desktop with Python 3.13.3: the two OWASP suites on 2026-1
 
 ## Read this first
 
-**Vorwatch's rules were tuned on all five of these benchmarks.** The held-out half shares code templates with the development half, so these are not independent results or detection rates for your code. On real vulnerabilities the rules were not tuned on, the default tier finds very little: 0.9% of 218 JavaScript and TypeScript CVEs on the exact line, and 2.3% to 3.6% of CrossVul PHP, Ruby and JavaScript pairs. See the README.
+**Vorwatch's rules were tuned on all five of these benchmarks.** The held-out half shares code templates with the development half, so these are not independent results or detection rates for your code. On real vulnerabilities the rules were not tuned on, the default tier finds very little: 10.1% of 218 JavaScript and TypeScript CVEs (measured 2026-12-29) on the exact line, and 2.3% to 3.6% of CrossVul PHP, Ruby and JavaScript pairs. See the README.
 
 Code results have two precision tiers. The default shows the higher-precision ones. The extra tier is always counted and is shown with `--extra-tier`; it finds more, with more false alarms. Without that option it does not fail the CI gate.
 

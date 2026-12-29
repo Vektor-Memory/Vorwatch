@@ -8,6 +8,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -123,7 +124,7 @@ class Records(unittest.TestCase):
         rows = [list(r) for r in self.sb.ROWS]
         for r in rows:
             if r[0] == "G19":
-                r[3] = r[3].replace("2026-12-27 (parity/records)", "2099-01-01 (parity/records)")
+                r[3] = re.sub(r"\d{4}-\d\d-\d\d \(parity/records\)", "2099-01-01 (parity/records)", r[3])
         self.sb.ROWS = [tuple(r) for r in rows]
         self.records(lambda r: r["G19"].update(date="2099-01-01"))
         with self.assertRaisesRegex(self.sb.Unsupported, "in the future"):
@@ -185,6 +186,8 @@ class Records(unittest.TestCase):
 
     def test_the_stand_in_runs_even_when_the_record_is_stale(self):
         ran = []
+        with open(os.path.join(self.repo, "bin", "vorwatch-cloudapi"), "a") as f:
+            f.write("\n# changed since the run\n")
         with self.assertRaises(self.sb.Narrow):
             self.sb.live_saved("18", lambda b: ran.append(1) or "stand-in")(None)
         self.assertEqual(ran, [1])
