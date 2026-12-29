@@ -32,6 +32,36 @@ ESCAPER = re.compile(r"\bfunction\s+(\w+)\s*\(\s*(?:\??[\w\\|]+\s+)?(\$\w+)[^(){
                      r"\{\s*return\s+(?:htmlspecialchars|htmlentities)\s*\(\s*(?:\(string\)\s*)?\2\s*(?:,[^(){};.?]*)?\)\s*;\s*\}")
 
 
+# second-order taint (Dahse and Holz, USENIX Security 2014): what a database read returns, then written to the page as it
+# is. CodeQL's stored XSS sources (MIT). Extra tier only
+DB_READ = re.compile(r"(?:->|::)(?:query|fetch\w*|find|findOrFail|findAll|findBy\w*|findOneBy\w*|get_results|get_row|get_var)\(|"
+                     r"(?<![\w>:$])(?:mysqli?_fetch_\w+|pg_fetch_\w+|sqlite_fetch_\w+|mysqli_query|mysql_query)\(")
+ASSIGNED = re.compile(r"(?<![\w$>:])(\$\w+)\s*=(?![=>~])\s*&?")
+FIELD = re.compile(r"\{?(\$\w+)((?:\[[^\]\n]{0,60}\]|->\w+(?!\w|\s*\())*)\}?")
+NUMBER_KEY = re.compile(r"(?:\[\s*['\"]?|->)(?:id|\w*_id|\w*Id|count|total|num\w*)(?:['\"]?\s*\])?$")
+
+
+def _written(code, masked):
+    """(variable, fields) of each part of what echo writes that is a variable, alone or inside a double-quoted string"""
+    depth, start = 0, 0
+    for at, c in enumerate(masked + ";"):
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+        elif not depth and c in ".,;":
+            piece = code[start:at].strip()
+            if piece.startswith('"'):
+                yield from FIELD.findall(piece)
+            else:
+                m = FIELD.fullmatch(piece.strip("() \\t\\r\\n"))
+                if m:
+                    yield m.groups()
+            start = at + 1
+            if c == ";":
+                return
+
+
 ROUTE_MARK = re.compile(r"(?:#\[|@|,\s*)\\?(?:\w+\\)*Route\(")
 ROUTE_VERB = re.compile(r"""(?:\bRoute::|->)(?:(?:get|post|put|patch|delete|options|any)\(\s*|match\(\s*\[[^\]]{0,300}\]\s*,\s*)(['"])(?P<path>[^'"\n]*)\1\s*,\s*"""
                         r"""(?:\[\s*(?:['"]uses['"]\s*=>\s*)?)?(?:(?P<cls>[\w\\]+)::class(?:\s*,\s*['"](?P<to>\w+)['"])?|['"](?:(?P<old>[\w\\]+)@)?(?P<name>\w+)['"])""")
@@ -400,6 +430,7 @@ include require include_once require_once exit die list unset function fn catch 
             and re.search(r"\bCodeIgniter\\|\bBaseController\b|\$this->request->getVar\(", text)) or igniter4(reader, text, space)
         reader.uploads = {}
         reader.php_text = text
+        reader.stored = {}
         reader.own_escape = bool(re.search(r"\bfunction\s+escape\s*\([^(){}]*\)\s*(?::\s*\??\w+\s*)?\{", text))
 
     def creation(self, value):
@@ -451,7 +482,25 @@ include require include_once require_once exit die list unset function fn catch 
             return None
         return [m.group(1)], (code[m.end():], masked[m.end():]), m.group(3) == ".=" or bool(m.group(2))
 
+    def stored(self, reader, unit, line, code, masked):
+        held = reader.stored.setdefault(id(unit), set())
+        each = re.search(r"(?<![\w$>:])foreach\s*\(\s*(.+?)\s+as\s+(?:\$\w+\s*=>\s*)?&?(\$\w+)", masked, re.S)
+        if each:
+            over = code[each.start(1):each.end(1)].strip()
+            (held.add if over in held or DB_READ.search(masked, each.start(1), each.end(1)) else held.discard)(each.group(2))
+        for m in ASSIGNED.finditer(masked):
+            value = masked[m.end():m.end() + 400].partition(";")[0]          # a bound: a long line of "=" stays linear
+            (held.add if DB_READ.search(value) else held.discard)(m.group(1))
+        if not held:
+            return
+        for m in re.finditer(r"(?<![\w>:$])(?:echo|print)\b|<\?=", masked):
+            stop = masked.find("?>", m.end())
+            stop = min(len(masked) if stop < 0 else stop, m.end() + 2000)
+            if any(name in held and not NUMBER_KEY.search(fields) for name, fields in _written(code[m.end():stop], masked[m.end():stop])):
+                reader.found.add(("xss-maybe", line + masked.count("\n", 0, m.start())))
+
     def extra(self, reader, unit, line, indent, code, masked):
+        self.stored(reader, unit, line, code, masked)
         # also after "if (...)" or "for (...)" on the same line: the statement ends with the head
         m = re.search(r"(?<![\w$>:])foreach\s*\(\s*(.+?)\s+as\s+(?:(\$\w+)\s*=>\s*)?&?(\$\w+)", masked, re.S)
         if m:
