@@ -604,6 +604,9 @@ class Asis(tuple):
 HANDED_ON = "%s, handed on unchanged and unchecked,"        # put into the message after "request input"
 
 
+SQL_START = re.compile(r"(?i)\s*(?:select|insert|update|delete|with)\b")
+
+
 def make_flow(cr, project):
     class Deep(cr.Flow):
         def __init__(self, mod, found):
@@ -633,6 +636,7 @@ def make_flow(cr, project):
             super().sinks(node, env, name, last, receiver, first, args, kw)
             method = isinstance(node.func, ast.Attribute)
             empty = cr.Val()
+            self.more_sinks(node, env, name, last, receiver, first, args, kw)
             head, _, rest = name.partition(".")
             full = self.aliases.get(head, head) + "." + rest                 # pd.read_sql
             if re.match(r"pandas(?:\.io\.sql)?\.read_sql(?:_query)?$", full) and (args or "sql" in kw):
@@ -657,6 +661,68 @@ def make_flow(cr, project):
                 url = kw.get("url", kw.get("redirect_to", empty))
                 if url.dirty() and not (url.prefix and re.match(r"/[^/\\]|https?://[^/]+/", url.prefix)):
                     self.hit("redirect", last, node)
+
+        def more_sinks(self, node, env, name, last, receiver, first, args, kw):
+            method = isinstance(node.func, ast.Attribute)
+            empty = cr.Val()
+            second = args[1] if len(args) > 1 else empty
+            word = node.args[0] if node.args else None           # the query argument, by place or by name
+            query = first
+            for key in ("query", "sql", "statement", "operation") if not args else ():
+                if key in kw:
+                    query, word = kw[key], next(k.value for k in node.keywords if k.arg == key)
+                    break
+            # a text the program builds, not a query object made by select().where(), which binds its values
+            text = (isinstance(word, (ast.BinOp, ast.JoinedStr)) or isinstance(word, ast.Call) and name_of(word.func).endswith("text")
+                    or isinstance(query.prefix, str) and bool(SQL_START.match(query.prefix)))
+            if query.dirty() and query.kind != "request" and method:
+                if (last in ("exec_driver_sql", "execute_query", "execute_query_dict", "execute_script")
+                        or not args and last in ("execute", "executemany", "fetch", "fetchrow", "fetchval") and text
+                        or last in ("fetch_all", "fetch_one", "fetch_val", "iterate") and "databases" in self.imports and text
+                        or last == "exec" and "sqlmodel" in self.imports and text):
+                    self.hit("sqli", last, node)
+            if name == "peewee.SQL" and first.dirty():
+                self.hit("sqli", last, node)
+            if method and last == "exec_command" and "paramiko" in self.imports and first.dirty():
+                self.hit("injection", last, node)
+            if name == "asyncio.create_subprocess_exec" and args:
+                shell = str(first.const).rsplit("/", 1)[-1] in cr.SHELLS
+                if first.dirty() or shell and any(x.dirty() for x in args[1:]):
+                    self.hit("injection", name, node)
+            if name == "importlib.import_module" and first.dirty() and not first.prefix:
+                self.hit("injection", name, node)
+            paths = []
+            head, dot, rest = name.partition(".")
+            full = self.aliases.get(head, head) + dot + rest        # web.FileResponse after "from aiohttp import web"
+            if full in ("anyio.open_file", "sanic.response.file", "sanic.response.file_stream", "aiohttp.web.FileResponse") \
+                    or re.match(r"aiofiles\.os\.(?:remove|unlink|rmdir|rename|replace|makedirs|mkdir|listdir|scandir|stat)$", name):
+                paths.append(first)
+            if name == "bottle.static_file":
+                paths.append(kw.get("root", second))
+            # an uploaded file handed to ZipFile is content, so only a path the program puts together counts
+            if name in ("zipfile.ZipFile", "tarfile.open") and isinstance(word, (ast.BinOp, ast.JoinedStr)):
+                paths.append(first)
+            for value in paths:
+                if value.dirty() and value.kind != "buffer":
+                    self.path_hit(value, name, node)
+            if receiver.kind == "http" and last in ("build_request", "urlopen"):
+                url = second if args[1:] else kw.get("url", empty)
+                if url.raw() and not (url.prefix and re.match(r"https?://[^/]+/", url.prefix)):
+                    self.hit("ssrf", name, node)
+            if last.endswith(("Response", "Redirect")):
+                headers = kw.get("headers")
+                for key, value in headers.items.items() if headers is not None and isinstance(headers.items, dict) else ():
+                    if str(key).lower() == "location" and value.dirty() and not (value.prefix and re.match(r"/[^/\\]|https?://[^/]+/", value.prefix)):
+                        self.hit("redirect", last, node)
+            # a function handed to something that calls it: judged as the call it becomes
+            at = None
+            if name in ("asyncio.to_thread", "functools.partial", "starlette.concurrency.run_in_threadpool",
+                        "fastapi.concurrency.run_in_threadpool", "anyio.to_thread.run_sync") or method and last == "add_task":
+                at = 0
+            elif method and last == "run_in_executor":
+                at = 1
+            if at is not None and len(node.args) > at + 1 and isinstance(node.args[at], (ast.Name, ast.Attribute)):
+                self.call(ast.copy_location(ast.Call(func=node.args[at], args=node.args[at + 1:], keywords=[]), node), env)
 
         @staticmethod
         def captured(pattern):
@@ -719,6 +785,12 @@ def make_flow(cr, project):
         def function(self, node, outer):
             # a method walked on its own still knows its class, so self.helper() is followed
             args = node.args.posonlyargs + node.args.args
+            if "litestar" in self.imports and "fastapi" not in self.imports:     # hands a route its parameters the same way
+                saved, self.imports = self.imports, self.imports | {"fastapi"}
+                try:
+                    return self.function(node, outer)
+                finally:
+                    self.imports = saved
             if self.klass is not None and node in self.klass.body and args and args[0].arg == "self":
                 a = node.args
                 rest = ast.arguments(posonlyargs=[], args=args[1:], vararg=a.vararg, kwonlyargs=a.kwonlyargs, kw_defaults=a.kw_defaults,
@@ -734,6 +806,15 @@ def make_flow(cr, project):
 
         def call(self, node, env):
             func = node.func
+            head, dot, rest = name_of(func).partition(".")
+            full = self.aliases.get(head, head) + dot + rest
+            if full in ("urllib3.PoolManager", "urllib3.ProxyManager"):
+                super().call(node, env)
+                return cr.Val(kind="http")
+            if full == "urllib.request.Request":            # the address is what counts, not the body or headers sent
+                super().call(node, env)
+                url = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "url"), None)
+                return self.ev(url, env)
             if isinstance(func, ast.Name) and func.id == "super" and self.holder and not node.keywords:      # the same object, read as its base
                 me = next((v for k, v in env.items() if k == "self"), None)
                 if me is not None and me.kind == "object":

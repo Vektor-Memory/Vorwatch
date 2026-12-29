@@ -10,6 +10,7 @@ there is no text log; it exits 3 when nothing could be read.
 import datetime
 import glob
 import ipaddress
+import json
 import os
 import re
 import shlex
@@ -668,6 +669,265 @@ def nft_holds(text):
     return False
 
 
+# --- nftables and firewalld rules, port by port (only what is fully understood; the rest stays "unknown") ---
+NFT_LISTS = ("f2b", "ts-", "DOCKER", "KUBE", "CROWDSEC")     # jumps to block lists and to what other programs manage
+
+
+def both(verdicts):
+    """a drop in any base chain is final, an accept is not: blocked beats unknown beats open"""
+    verdicts = set(verdicts)
+    return "blocked" if "blocked" in verdicts else "unknown" if "unknown" in verdicts else "open"
+
+
+def nft_address(value):
+    try:
+        return ipaddress.ip_address(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def nft_set(left, items, port, family, devices):
+    """True, False or None for "is one of" a literal anonymous set, the {"set": [...]} of the JSON form. One element that
+    is not a plain value, range or address prefix makes the whole set unknown (named sets are "@name", never this form)"""
+    if not isinstance(items, list) or not items:
+        return None
+    pay, meta, ct = left.get("payload"), left.get("meta"), left.get("ct")
+    if isinstance(meta, dict) and meta.get("key") in ("iif", "iifname"):
+        if not all(isinstance(x, str) and x and not x.startswith("@") and "*" not in x for x in items):
+            return None
+        if all(INNER.match(x) for x in items):
+            return False
+        return True if devices and devices <= set(items) else None
+    saddr = isinstance(pay, dict) and pay.get("protocol") in ("ip", "ip6") and pay.get("field") == "saddr"
+    got = []
+    for x in items:
+        kind, value = next(iter(x.items())) if isinstance(x, dict) and len(x) == 1 else (None, x)
+        if kind not in (None, "range", "prefix"):
+            return None
+        if saddr:
+            if kind == "range":     # nft joins neighbouring addresses into ranges
+                ends = [nft_address(v) for v in value] if isinstance(value, list) else []
+                if len(ends) != 2 or None in ends or ends[0].version != ends[1].version \
+                        or not 0 <= int(ends[1]) - int(ends[0]) < 2 ** (ends[0].max_prefixlen - 8):
+                    return None
+                got.append(False)     # some callers only, not anywhere
+                continue
+            if nft_address(value.get("addr") if kind == "prefix" and isinstance(value, dict) else value) is None:
+                return None
+        elif isinstance(ct, dict) and ct.get("key") == "state":
+            if kind or value not in ("new", "established", "related", "invalid", "untracked"):
+                return None
+        elif kind == "prefix" or not (type(value) is int or isinstance(value, (str, list))):
+            return None
+        got.append(nft_match({"op": "==", "left": left, "right": x}, port, family, devices))
+    return None if None in got else any(got)
+
+
+def nft_match(m, port, family, devices):
+    """True, False, or None when it cannot be told: does this match catch a new TCP connection from anywhere"""
+    op, left, right = m.get("op"), m.get("left"), m.get("right")
+    if op not in ("==", "!=", "in") or not isinstance(left, dict):
+        return None
+    hit = None
+    pay, meta, ct = left.get("payload"), left.get("meta"), left.get("ct")
+    anonymous = isinstance(right, dict) and list(right) == ["set"]
+    if isinstance(ct, dict) and ct.get("key") == "state" and not anonymous:
+        if isinstance(right, str) and right.startswith("@"):
+            return None
+        states = [right] if isinstance(right, str) else right
+        if op != "!=" and isinstance(states, list) and all(isinstance(x, str) for x in states):
+            return "new" in states
+        return None
+    key = meta.get("key") if isinstance(meta, dict) else None
+    proto, field = (pay.get("protocol"), pay.get("field")) if isinstance(pay, dict) else (None, None)
+    if proto in ("udp", "udplite", "sctp", "dccp", "icmp", "icmpv6") or proto in ("ip", "ip6") and proto != ("ip" if family == "4" else "ip6"):
+        return False     # the match needs a packet of another kind, whatever its operator
+    if anonymous:
+        hit = nft_set(left, right["set"], port, family, devices)
+    elif proto in ("tcp", "th") and field == "dport":
+        if type(right) is int:
+            hit = right == port
+        elif isinstance(right, dict) and list(right) == ["range"] and all(type(x) is int for x in right["range"]):
+            hit = right["range"][0] <= port <= right["range"][1]
+    elif key == "l4proto" or (proto, field) in (("ip", "protocol"), ("ip6", "nexthdr")):
+        if isinstance(right, (str, int)) and not str(right).startswith("@"):
+            hit = right in ("tcp", 6)
+    elif key == "nfproto":
+        if right in ("ipv4", "ipv6"):
+            hit = right == ("ipv4" if family == "4" else "ipv6")
+    elif key in ("iif", "iifname"):
+        if isinstance(right, str) and not right.startswith("@") and "*" not in right:
+            hit = False if INNER.match(right) else True if devices == {right} else None
+    elif proto in ("ip", "ip6") and field == "saddr":
+        length = None
+        if isinstance(right, str) and not right.startswith("@"):
+            length = 128
+        elif isinstance(right, dict) and list(right) == ["prefix"]:
+            length = right["prefix"].get("len")
+        if length == 0:
+            hit = True
+        elif type(length) is int and length >= 8:
+            hit = False     # some callers only, not anywhere
+    return None if hit is None else hit if op != "!=" else not hit
+
+
+def nft_chain(chain, rules, port, family, devices):
+    """open, blocked or unknown: what one input chain does with the connection"""
+    policy, doubt, verdict = chain.get("policy", "accept"), set(), ""
+    for expr in rules:
+        hit, action = True, ""
+        for e in expr:
+            kind, value = next(iter(e.items())) if isinstance(e, dict) and len(e) == 1 else ("?", None)
+            if kind == "match":
+                got = nft_match(value, port, family, devices)
+                hit = False if got is False or hit is False else None if got is None else hit
+            elif kind in ("limit", "quota"):
+                hit = hit and None
+            elif kind not in ("counter", "log", "comment"):
+                action = kind if kind in ("accept", "drop", "reject", "return", "jump", "goto") else "?"
+                if action in ("jump", "goto") and str((value or {}).get("target", "")).startswith(NFT_LISTS):
+                    action = "list"
+                break
+        if hit is False or not action:
+            continue
+        if action in ("?", "jump", "goto"):
+            return "unknown"     # a jump, a map or a statement that is not known may decide anything
+        if action == "list":
+            doubt.add("accept")     # it may let some in, so it cannot be called closed
+            continue
+        action = {"reject": "drop", "return": policy}.get(action, action)
+        if hit:
+            verdict = action
+            break
+        doubt.add(action)
+    verdict = verdict or policy
+    if verdict == "drop":
+        return "unknown" if "accept" in doubt else "blocked"
+    return "unknown" if verdict != "accept" or "drop" in doubt else "open"
+
+
+def nft_verdict(items, port, family, devices, tables, firewalld):
+    """what native nftables rules do with the port. tables: whether iptables showed its own rules (they are judged there);
+    firewalld: whether firewalld's table is judged by asking firewalld"""
+    chains, rules, dormant = [], {}, set()
+    for item in items:
+        if "table" in item and "dormant" in str(item["table"].get("flags", "")):
+            dormant.add((item["table"].get("family"), item["table"].get("name")))
+        elif "chain" in item and "hook" in item["chain"]:
+            chains.append(item["chain"])
+        elif "rule" in item:
+            r = item["rule"]
+            rules.setdefault((r.get("family"), r.get("table"), r.get("chain")), []).append(r.get("expr", []))
+    out = []
+    for c in chains:
+        fam, table, name, hook = c.get("family"), c.get("table", ""), c.get("name", ""), c.get("hook")
+        if fam not in ("inet", "ip" if family == "4" else "ip6", "netdev") or (fam, table) in dormant or \
+                hook not in ("input", "prerouting", "ingress") or table.startswith(("f2b", "crowdsec")):
+            continue
+        if firewalld and (fam, table) == ("inet", "firewalld"):
+            continue
+        if tables and fam in ("ip", "ip6") and table in ("filter", "nat", "mangle", "raw", "security") and name.isupper():
+            continue
+        mine = rules.get((fam, table, name), [])
+        if hook == "input" and c.get("type", "filter") == "filter":
+            out.append(nft_chain(c, mine, port, family, devices))
+        elif c.get("policy") == "drop" or any(k in e for expr in mine for e in expr for k in ("drop", "reject", "jump", "goto", "vmap", "queue")):
+            out.append("unknown")     # rules before the input chain are not followed
+    return both(out)
+
+
+def zone_fields(text):
+    """{key: value} of one block of firewall-cmd --info-zone, --info-service or --list-all-policies"""
+    out, key = {}, ""
+    for line in text.split("\n"):
+        m = re.match(r"^  ([a-z][a-z -]*):(.*)$", line)
+        if m:
+            key = m.group(1)
+            out[key] = m.group(2).strip()
+        elif key and line.startswith("\t") and line.strip():
+            out[key] = (out[key] + "\n" + line.strip()).strip()
+    return out
+
+
+class Firewalld:
+    """the running firewalld, asked with read-only commands"""
+
+    def __init__(self):
+        self.seen = {}
+
+    def ask(self, *args):
+        if args not in self.seen:
+            got = run("firewall-cmd", *args)
+            self.seen[args] = got if isinstance(got, str) else None
+        return self.seen[args]
+
+    def service(self, name, port, depth=0):
+        text = self.ask("--info-service=" + name)
+        if text is None or depth > 4:
+            return "unknown"
+        f = zone_fields(text)
+        if "ports" not in f or "tcp" in f.get("protocols", "").split():
+            return "unknown"
+        got = []
+        if firewalld_ports(f["ports"], port):
+            got.append("unknown" if f.get("destination") else "open")
+        got += [self.service(n, port, depth + 1) for n in f.get("includes", "").split()]
+        return "open" if "open" in got else "unknown" if "unknown" in got else "blocked"
+
+    def zone(self, name, port):
+        text = self.ask("--info-zone=" + name)
+        f = zone_fields(text or "")
+        target = f.get("target")
+        if target is None or any(f.get(k) for k in ("rich rules", "forward-ports", "source-ports")) or "tcp" in f.get("protocols", "").split():
+            return "unknown"
+        if target == "ACCEPT" or firewalld_ports(f.get("ports", ""), port):
+            return "open"
+        if target not in ("default", "DROP", "%%REJECT%%", "REJECT"):
+            return "unknown"
+        got = [self.service(n, port) for n in f.get("services", "").split()]
+        return "open" if "open" in got else "unknown" if "unknown" in got else "blocked"
+
+    def port(self, port, devices):
+        state, default, active = self.ask("--state"), self.ask("--get-default-zone"), self.ask("--get-active-zones")
+        direct = [self.ask("--direct", "--get-all-rules"), self.ask("--direct", "--get-all-passthroughs")]
+        policies = self.ask("--list-all-policies")
+        if (state or "").strip() != "running" or not (default or "").strip() or active is None or policies is None \
+                or any(d is None or d.strip() for d in direct):
+            return "unknown"
+        for block in re.split(r"(?m)^(?=\S)", policies):
+            f = zone_fields(block)
+            if "(active)" not in block.split("\n")[0] or "HOST" not in f.get("egress-zones", "").split():
+                continue
+            if f.get("target") != "CONTINUE" or any(f.get(k) for k in ("services", "ports", "protocols", "forward-ports", "source-ports")) \
+                    or any("icmp" not in r for r in f.get("rich rules", "").split("\n") if r):
+                return "unknown"
+        zones, zone = {}, ""
+        for line in active.split("\n"):
+            if line[:1].strip():
+                zone = line.split()[0]
+            elif line.strip().startswith("interfaces:"):
+                for device in line.split(":", 1)[1].split():
+                    zones[device] = zone
+            elif line.strip().startswith("sources:") and re.search(r"/0(?:\s|$)", line):
+                return "unknown"
+        if any("+" in d or "*" in d for d in zones):
+            return "unknown"
+        used = {zones.get(d, default.strip()) for d in devices} or {default.strip()} | {z for d, z in zones.items() if not INNER.match(d)}
+        got = {self.zone(z, port) for z in used}
+        return got.pop() if len(got) == 1 else "unknown"
+
+
+def firewalld_ports(text, port):
+    """whether "80/tcp 6000-7000/tcp" holds this TCP port"""
+    return any(covers(p.partition("/")[0].replace("-", ":"), port) for p in text.split() if p.endswith("/tcp"))
+
+
+def internet_devices(text):
+    """the network cards facing outward: those with a public address, else all with a global one"""
+    found = [(d, a) for d, a in re.findall(r"(?m)^\d+:\s+([^\s@]+)\S*\s+inet6?\s+([0-9a-fA-F.:]+)", text) if not INNER.match(d)]
+    return {d for d, a in found if is_public(a)} or {d for d, _ in found}
+
+
 class Firewall:
     """what this server's own firewall does with a new connection from anywhere: open, blocked or unknown"""
 
@@ -675,7 +935,21 @@ class Firewall:
         self.ufw = run("ufw", "status", "verbose")
         self.on = isinstance(self.ufw, str) and "Status: active" in self.ufw
         self.rules = {"4": run("iptables", "-S"), "6": run("ip6tables", "-S")}
-        self.nft = None if self.on else run("nft", "list", "ruleset")
+        self.nft, self.items, self.devices, self.firewalld = None, None, set(), None
+        if self.on:
+            return
+        got = run("nft", "-j", "list", "ruleset")
+        try:
+            self.items = [x for x in json.loads(got)["nftables"] if isinstance(x, dict)]
+            self.nft = got
+        except (TypeError, ValueError, KeyError):     # no JSON from this nft: the text says only whether anything is held back
+            self.nft = None if got is None else run("nft", "list", "ruleset")
+        managed = any("-N INPUT_ZONES" in r for r in self.rules.values() if isinstance(r, str)) or \
+            any(x.get("table", {}).get("family") == "inet" and x.get("table", {}).get("name") == "firewalld" for x in self.items or [])
+        if managed:
+            self.firewalld = Firewalld()
+        if managed or self.items:
+            self.devices = internet_devices(run("ip", "-o", "addr", "show", "scope", "global") or "")
 
     def port(self, port, family):
         if self.ufw is False:
@@ -685,13 +959,21 @@ class Firewall:
         rules = self.rules[family]
         if rules is False or self.nft is False:
             return "unknown"
+        got = ["open"]
         if rules:
             policy, chains = tables_rules(rules)
             doubt = set()
-            got = settled("DROP" if (walk(chains, "INPUT", port, port, False, doubt) or policy) != "ACCEPT" else "ACCEPT", doubt)
-            if got != "open":
-                return got
-        return "unknown" if self.nft and nft_holds(self.nft) else "open"
+            got.append(settled("DROP" if (walk(chains, "INPUT", port, port, False, doubt) or policy) != "ACCEPT" else "ACCEPT", doubt))
+        if self.firewalld:
+            got.append(self.firewalld.port(port, self.devices))
+        try:
+            if self.items is not None:
+                got.append(nft_verdict(self.items, port, family, self.devices, isinstance(rules, str), bool(self.firewalld)))
+            elif self.nft and nft_holds(self.nft):
+                got.append("unknown")
+        except (AttributeError, TypeError, KeyError, IndexError):     # a shape of rule list this does not know
+            got.append("unknown")
+        return both(got)
 
     def container(self, port, outer, family):
         """Docker's published ports go around ufw and the INPUT rules: only the DOCKER-USER chain is asked"""
