@@ -4,7 +4,7 @@ Measured on a Windows desktop with Python 3.13.3. The five accuracy benchmarks w
 
 ## Read this first
 
-**Vorwatch's rules were tuned on all five of these benchmarks.** The held-out half shares code templates with the development half, so these are not independent results or detection rates for your code. On real vulnerabilities the rules were not tuned on, the default tier finds very little: 13.8% of 218 JavaScript and TypeScript CVEs (measured 2026-12-29) on the exact line, and 2.3% to 3.6% of CrossVul PHP, Ruby and JavaScript pairs. These two sets are no longer independent: rules were added on 2026-12-29 after studying one half of them. On the other half the OpenSSF figure is 15.2% of 112 CVEs. See the README.
+**Vorwatch's rules were tuned on all five of these benchmarks.** The held-out half shares code templates with the development half, so these are not independent results or detection rates for your code. On real vulnerabilities the rules were not tuned on, the default tier finds very little: 14.2% of 218 JavaScript and TypeScript CVEs (measured 2026-12-30) on the exact line, and 2.3% to 3.6% of CrossVul PHP, Ruby and JavaScript pairs. These two sets are no longer independent: rules were added on 2026-12-29 after studying one half of them. On the other half the OpenSSF figure is 15.2% of 112 CVEs. On 219 2026 CVEs that nobody had studied, in six languages, it is 5.5% (Semgrep `p/default`: 6.4%). See the README.
 
 Code results have two precision tiers. The default shows the higher-precision ones. The extra tier is always counted and is shown with `--extra-tier`; it finds more, with more false alarms. Without that option it does not fail the CI gate.
 
