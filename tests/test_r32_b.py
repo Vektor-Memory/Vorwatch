@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """round 32, part b: SET PASSWORD FOR ... = '...' and PASSWORD('...') stayed in clear; password arguments of curl, wget,
-mysql, mosquitto and sqlplus now come from one per-tool table (vorwatch-cloud TOOL_PASSWORDS).
+mysql, mosquitto and sqlplus now come from one per-tool table (vorwatch-cloud TOOL_ARGS).
 Made-up text only: nothing is run or sent."""
 import itertools
 import os
@@ -71,7 +71,7 @@ class Masking(unittest.TestCase):
                      "mosquitto_passwd -b ", "sqlplus a/", "set password for ", "password(", "password('''", "identified by '\\"):
             line = (unit * (100000 // len(unit) + 1))[:100000]
             start = time.monotonic()
-            C._tool_passwords(line)
+            C._mask_tool_args(line)
             C.redact_secrets(line)
             self.assertLess(time.monotonic() - start, 10, unit)
 
