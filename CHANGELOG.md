@@ -6,6 +6,10 @@ All notable changes to Vörwatch are documented here.
 
 - Benchmark scorer: Python `deserialization` and Java `nullderef` findings are now matched to the answer files. They were reported before but scored 0. No detection changed.
 
+- New in JavaScript/TypeScript: regular expressions that can take exponential or polynomial time are reported in the extra tier (`redos`). The check is not complete: it says nothing about an expression it cannot judge within its limit.
+- More JavaScript/TypeScript in the extra tier: jQuery plugin options read as HTML, text read back from the page and put in as markup, and further kinds of merge that can write into `Object.prototype`. Input is now followed into generator functions, functions stored as `x["name"]` and handlers whose arguments are written `Request, Response`.
+- New in JavaScript/TypeScript: a `replace` that changes only the first `<`, quote or `../` is reported (`escaping`); weaker forms are in the extra tier.
+- More JavaScript/TypeScript file path sinks (`fs.exists`, `fs.lstat`, `send`, `require` of request input) and names read from zip and tar entries.
 - New: `vorwatch check` says which services still run a library that was replaced by an update and need a restart (`PROCESS-WATCH`). It reads only and restarts nothing. It needs root; otherwise it says it did not check. Tried on made-up process trees only.
 - New: `vorwatch export junit` and `vorwatch export asff` (AWS Security Hub format). Both only print; nothing is sent. The ASFF output has not been checked against AWS.
 - `vorwatch exposed` now works out nftables and firewalld rules port by port where it can, and says "not checked" where it cannot (jumps to your own chains, named sets, maps, rich rules). The nftables reading was compared with real `nft` output in containers, and firewalld with real connections in containers.

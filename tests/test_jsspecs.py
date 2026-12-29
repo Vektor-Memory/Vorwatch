@@ -31,7 +31,7 @@ class SpecTest(unittest.TestCase):
             records = json.load(f)["specs"]
         jf.read_specs()
         self.assertEqual(sum(map(len, jf.SPECS.values())), len(records))
-        self.assertTrue(all(r["cves"] and r["source"] and r["model"] for r in records))
+        self.assertTrue(all(r["source"] and (r.get("cves") and r.get("model") or r.get("file") and r.get("commit")) for r in records))
 
     def test_sink_matches_the_import_only(self):
         self.load(role="sink", **{"class": "injection", "arg": 0})
