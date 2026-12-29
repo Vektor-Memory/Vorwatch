@@ -23,13 +23,13 @@ green: shipped and tested. basic: works, but narrower. partial: not fully run fo
 | G16 | CloudFormation, ARM, Bicep, Helm | green | nothing; compared with the real Helm and Bicep on made-up samples. Registry modules and remote templates are counted, parameter files are not read |
 | G17 | CI and git posture | green |  |
 | G18 | Checksum and signature checks | green |  |
-| G19 | Attack paths | basic | a new live run: the code it speaks for changed after the last one. Run as root on 2026-12-27 (parity/records) on a local WSL2 sandbox with systemd, nginx and Docker, made-up apps only, not an internet server. A container is matched by its mounted or compose folder, root inside a container is not counted as root, and a secret file only its owner can read gives no path |
+| G19 | Attack paths | basic | Run as root on 2026-12-29 (parity/records) on a local WSL2 sandbox with systemd, nginx and Docker, made-up apps only, not an internet server. A container is matched by its mounted or compose folder, root inside a container is not counted as root, and a secret file only its owner can read gives no path |
 | G20 | Personal data exposure | green | nothing; names, addresses and health words inside running text are not read, only in named columns, keys and dumps; the number types added in 0.17.0 are proven on made-up data only |
 | G21 | Passive web checks | basic | a new live run: the code it speaks for changed after the last one. Own public sites are opt-in, one GET each. Run for real on 2026-12-27 (parity/records) on two public sites the owner approved: one redirect and one page, with header findings on both; the page content was read and nothing was found in it, so content findings are proven on local servers only |
 | G22 | Merge gate, new findings only | green |  |
 | G23 | SARIF and GitLab reports | green |  |
 | G24 | Triage and ignore | green |  |
-| G25 | Many servers | basic | a new live run: the code it speaks for changed after the last one. Collected over real SSH on 2026-12-27 (parity/records) from two local WSL2 sandbox servers, one of them the collecting machine itself, not internet servers. Application, library and software findings are collected; attack paths and posture findings are not. With an SSH key locked to the export command use `fleet pull`: the live `fleet` page says such a server did not answer |
+| G25 | Many servers | basic | Collected over real SSH on 2026-12-29 (parity/records) from two local WSL2 sandbox servers, one of them the collecting machine itself, not internet servers. Application, library and software findings are collected; attack paths and posture findings are not. With an SSH key locked to the export command use `fleet pull`: the live `fleet` page says such a server did not answer |
 | G26 | MCP server, read only | green |  |
 | G27 | Findings probed in web logs | basic | a run on a live server. Off by default, read only. Tested on made-up apps in seven frameworks and planted nginx, Apache and Caddy logs. Rewritten or proxied paths may not match, request bodies are not seen, and a probe is not a breach |
 | 1 | Secrets in git history | green |  |
