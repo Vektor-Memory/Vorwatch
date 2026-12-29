@@ -37,6 +37,7 @@ INFO = {
     "command": ("HIGH", "request input reaches a system command", "a visitor can run programs on the server", "pass fixed arguments as a list; never build a command line"),
     "sql": ("HIGH", "request input is built into a database query", "a visitor can read or change the database", "use placeholders and pass the value separately"),
     "code": ("HIGH", "request input is run as code", "a visitor can take over the application", "remove the eval; map allowed names to functions"),
+    "view": ("HIGH", "request input chooses the template that is rendered", "a caller can render any template, or run an expression in the name", "choose the view from a fixed list"),
     "unsafe-load": ("HIGH", "request input is turned back into objects", "crafted data can run code", "use JSON, or a safe loader"),
     "include": ("HIGH", "request input chooses which file is included", "a visitor can load other files or code", "pick from a fixed list of names"),
     "file": ("MEDIUM", "request input is used as a file path", "a visitor may read or write other files", "keep only the base name, or check the resolved folder"),
@@ -186,6 +187,7 @@ SINKS = {
         "code": r"(?<![\w.])eval\b|\b(?:instance_eval|class_eval)\b|\.(?:constantize|send|public_send)\b",
         "unsafe-load": r"\b(?:Marshal\.load|YAML\.(?:load|unsafe_load)|Oj\.load)\b",
         "file": r"\b(?:File\.(?:open|read|write|delete|new)|IO\.read|send_file|FileUtils\.\w+)\b",
+        "view": r"(?<![\w.:])(?:erb|haml|slim|erubi)\b(?=[ \t]*\(?[ \t]*params\[[^\]\n]{0,60}\]\.to_sym\b)",
         "xss": r"\.html_safe\b|\braw\b|<%==",
         "redirect": r"\bredirect_to\b|(?<![\w.])redirect\b",
         "ssrf": r"\b(?:Net::HTTP\.(?:get|get_response|post)|URI\.open|HTTParty\.\w+|Faraday\.(?:get|post))\b|(?<![\w.])open\b(?=\s*\(?\s*params)",
@@ -628,6 +630,33 @@ YAML_NAME = re.compile(r"\b(\w+)\s*(?::\s*[\w.]+\s*)?=\s*(?:new\s+)?(?:org\.yaml
 SPEL_NAME = re.compile(r"\b(\w+)\s*(?::\s*[\w.]+\s*)?=\s*(?:new\s+)?(?:org\.springframework\.expression\.spel\.standard\.)?SpelExpressionParser\s*\(")
 
 
+SPRING_MAPPED = re.compile(r"@(?:Get|Post|Put|Delete|Patch|Request)Mapping\b")
+SPRING_PARAM = re.compile(r"@(?:RequestParam|PathVariable)\b(?:\([^()\n]{0,100}\))?\s+(?:final\s+)?String\s+(\w+)")
+
+
+def view_names(plain):
+    """lines where a Spring @Controller method returns a view name built from a request parameter (Thymeleaf runs
+    expressions written in a view name); @ResponseBody and @RestController methods return the text itself"""
+    if not re.search(r"@Controller\b", plain) or re.search(r"@(?:RestController|ResponseBody)\b[^;{]*\bclass\b", plain):
+        return
+    marks = [m.start() for m in SPRING_MAPPED.finditer(plain)]
+    for i, start in enumerate(marks):
+        chunk = plain[start:marks[i + 1] if i + 1 < len(marks) else len(plain)]
+        brace = re.search(r"\)\s*(?:throws\s+[\w.,\s]{0,200})?\{", chunk[:2000])
+        if not brace or not re.search(r"\bString\s+\w+\s*\(", chunk[:brace.end()]) \
+                or "ResponseBody" in chunk[:brace.end()] or "ResponseBody" in plain[max(0, start - 100):start]:
+            continue
+        for name in SPRING_PARAM.findall(chunk[:brace.end()]):
+            body = chunk[brace.end():]
+            if re.search(r"\b(?:contains|containsKey|equals|matches|valueOf|getOrDefault)\(\s*%s\b|\b%s\.(?:equals|matches)\(|\bswitch\s*\(\s*%s\b"
+                         % (name, name, name), body):
+                continue
+            if re.search(r"(?<![\w.])%s\s*=(?!=)(?![^;]{0,200}\b%s\b)" % (name, name), body):
+                continue               # given another value that is not made from the request's
+            for m in re.finditer(r'\breturn\s+(?:"(?!redirect:|forward:[^"\n]*\?)[^"\n]{0,100}"\s*\+\s*)?%s\s*(?:\+\s*"[^"\n]{0,100}"\s*)?;' % name, body):
+                yield plain.count("\n", 0, start + brace.end() + m.start()) + 1
+
+
 def scan_text(text, lang, skipped=None):
     """set of (rule, line). Very long statements (data tables, minified code) are not judged; their lines go in skipped."""
     if lang in lr.LANGS:
@@ -654,15 +683,24 @@ def scan_text(text, lang, skipped=None):
             continue
         for m in go_weakrand(plain) if rule == "weakrand" else re.finditer(pattern, plain):
             out.add((rule, plain.count("\n", 0, m.start()) + 1))
+    if lang == "java":
+        out.update(("view", n) for n in view_names(plain))
     params, fixed, sinks, any_sink = compiled(lang)
     # the names a SpEL parser is kept under: parser = new SpelExpressionParser(), val p = SpelExpressionParser()
     spel = {"parser"} | set(SPEL_NAME.findall(plain)) if lang in JVM else set()
     # the names a SnakeYAML parser with no SafeConstructor is kept under: Yaml y = new Yaml(); val y = Yaml()
     yamls = {"yaml", "new Yaml()"} | set(YAML_NAME.findall(plain)) if lang in JVM else set()
+    if "Properties" in plain and "yaml" not in YAML_NAME.findall(plain) and re.search(r"\bProperties\s+yaml\b|\byaml\s*=\s*(?:new\s+)?(?:java\.util\.)?Properties\s*\(", plain):
+        yamls.discard("yaml")      # java.util.Properties that happens to be called yaml
     yamls = {re.sub(r"\s+", " ", y) for y in yamls}
     formatters = {"formatter", "binaryFormatter", "BinaryFormatter()"}
     if lang == "csharp":
         formatters |= {a or b for a, b in CS_FORMATTER_NAME.findall(strip_comments(text, lang))}
+    # Jackson told to take the class name from the data, with no list of classes it may build
+    if lang in JVM and "DefaultTyping" in plain and re.search(
+            r"\.enableDefaultTyping\w*\(|\.activateDefaultTyping\w*\([^;]{0,200}?(?:LaissezFaireSubTypeValidator|getPolymorphicTypeValidator\(\))", plain):
+        sinks = list(sinks) + [("unsafe-load", re.compile(r"\.readValue\("))]
+        any_sink = re.compile(any_sink.pattern + r"|\.readValue\(", any_sink.flags)
     for line, stmt in statements(text, lang):
         if len(stmt) > LONG:
             if skipped is not None:
@@ -695,7 +733,7 @@ def scan_text(text, lang, skipped=None):
                     if rule == "code" and lang in JVM and SPEL_CALL.match(m.group(0)) \
                             and SPEL_CALL.match(m.group(0)).group(1) not in spel:
                         continue           # x.parseExpression() of another parser than SpEL's
-                    if rule == "unsafe-load" and lang in JVM and re.match(r"(?:\w+|new\s+Yaml\(\s*\))\.load(?:All)?\($", m.group(0)) \
+                    if rule == "unsafe-load" and lang in JVM and m.group(0) != ".readValue(" and re.match(r"(?:\w+|new\s+Yaml\(\s*\))\.load(?:All)?\($", m.group(0)) \
                             and re.sub(r"\s+", " ", m.group(0).split(".")[0]) not in yamls:
                         continue           # x.load() of something that is not a plain SnakeYAML parser
                     if rule == "unsafe-load" and lang == "csharp" and m.group(0).split(".")[0] not in formatters:

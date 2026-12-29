@@ -308,22 +308,29 @@ def git(folder, *args):
                            capture_output=True, timeout=120, env=env)
     except (OSError, subprocess.TimeoutExpired):
         return None
-    return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else None
+    # -z output is a list of file names: their bytes are kept, or a name that is not UTF-8 would not be found again
+    return r.stdout.decode("utf-8", "surrogateescape" if "-z" in args else "replace") if r.returncode == 0 else None
 
 
-def changed_files(folder, since):
-    """(paths relative to folder, problem)"""
+def shown(name):
+    """a file name from git, made safe to print and to write as UTF-8"""
+    return name.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+
+
+def changed_files(folder, since, absent=None):
+    """(paths relative to folder, problem); absent: a set that gets the submodules that are not checked out"""
+    absent = set() if absent is None else absent
     if not since:
         # the same base the gate trusts; else what is not committed yet, or when nothing is (a CI job), the last commit
         since = base_ref()
         if not since:
-            found, problem = changed_files(folder, "HEAD")
+            found, problem = changed_files(folder, "HEAD", absent)
             if found or problem:
                 return found, problem
             # a push of several commits: every commit since the one before the push, not the last one alone
             # (a commit that is not fetched makes git fail, and the caller then scans the whole repository)
             before = push_before()
-            return changed_files(folder, before) if before else changed_files(folder, "HEAD~1")
+            return changed_files(folder, before or "HEAD~1", absent)
     if since.startswith("-"):
         return None, "%s is not a git revision" % since
     base = git(folder, "merge-base", since, "HEAD")
@@ -332,21 +339,33 @@ def changed_files(folder, since):
     diff = git(folder, "diff", "--name-only", "-z", "--relative", "--no-renames", "--no-ext-diff", "--diff-filter=d",
                base.strip(), "--")
     new = git(folder, "ls-files", "-z", "--others", "--exclude-standard")
-    if diff is None or new is None:
+    # the index too: a submodule whose folder is not there at all reads as deleted in the working tree
+    staged = git(folder, "diff", "--cached", "--name-only", "-z", "--relative", "--no-renames", "--no-ext-diff",
+                 "--diff-filter=d", base.strip(), "--")
+    if diff is None or new is None or staged is None:
         return None, "git could not list the changed files"
     names = set()
-    for p in (diff + new).split("\0"):
+    for p in (diff + new + staged).split("\0"):
         if not p:
             continue
         # a submodule that was added or moved to another commit is one name in the diff (its folder): every file of it is
         # read, since its code changed with it and the copy below skips folders without a word
         full = os.path.join(folder, p)
-        if os.path.isdir(full) and not os.path.islink(full):
+        if not os.path.islink(full) and not os.path.isfile(full) and (git(folder, "ls-files", "-s", "--", p) or "").startswith("160000") \
+                and not os.path.exists(os.path.join(full, ".git")):
+            absent.add(shown(p))
+        elif os.path.isdir(full) and not os.path.islink(full):
             # --recurse-submodules: a submodule inside it is a folder name too, and its files are read the same way
             inside = git(full, "ls-files", "-z", "--recurse-submodules")
             if inside is None:
-                return None, "git could not list the files of the submodule %s" % p
-            names.update(p.rstrip("/") + "/" + q for q in inside.split("\0") if q)
+                return None, "git could not list the files of the submodule %s" % shown(p)
+            for q in filter(None, inside.split("\0")):
+                rel = p.rstrip("/") + "/" + q
+                # one inside it that is not checked out is listed as its folder alone
+                if os.path.isdir(os.path.join(folder, rel)) and not os.path.exists(os.path.join(folder, rel, ".git")):
+                    absent.add(shown(rel))
+                else:
+                    names.add(rel)
         else:
             names.add(p)
     return sorted(names), None
@@ -643,7 +662,7 @@ def added_lines(folder, base, head):
         diff = git(top, "--literal-pathspecs", "diff", "-U0", "--text", "--no-color", *safe, start.strip(), head, "--", name)
         for m in re.finditer(r"(?m)^@@ -\S+ \+(\d+)(?:,(\d+))? @@", diff or ""):
             first = int(m.group(1))
-            out.setdefault(name, set()).update(range(first, first + int(m.group(2) or 1)))
+            out.setdefault(shown(name), set()).update(range(first, first + int(m.group(2) or 1)))
     return out
 
 
@@ -756,7 +775,7 @@ def staged(folder):
         diff = git(top, "--literal-pathspecs", "diff", "--cached", "-U0", "--text", "--no-color", "--no-renames",
                    "--no-ext-diff", "--no-textconv", "--", name)
         if diff is None:
-            sys.stderr.write("vorwatch: %s could not be checked for secrets\n" % vwg.vwp.clean(name))
+            sys.stderr.write("vorwatch: %s could not be checked for secrets\n" % vwg.vwp.clean(shown(name)))
             return 2
         hunks, row = [], None
         for line in diff.split("\n"):
@@ -771,7 +790,7 @@ def staged(folder):
                 if kind.endswith(" (on a very long line)"):   # minified code: as before, not a reason to stop a commit
                     continue
                 found += 1
-                print("%s:%d  looks like it contains %s" % (vwg.redact(vwg.vwp.clean(name)), start + n - 1, kind))
+                print("%s:%d  looks like it contains %s" % (vwg.redact(vwg.vwp.clean(shown(name))), start + n - 1, kind))
     if found:
         print("vorwatch: commit stopped, %d possible secret(s). Remove them and issue new ones. "
               "If it is a false alarm: git commit --no-verify" % found)
@@ -906,7 +925,7 @@ def pr_marks(folder, root, base, scratch, said):
             if before is None or not exclude.HEADER.search(before.encode("utf-8")[:1500].decode("utf-8", "replace")):
                 untrusted.append(os.path.join(root, rel))
     listing = os.path.join(scratch, "untrusted-headers")
-    with open(listing, "w", encoding="utf-8") as f:
+    with open(listing, "w", encoding="utf-8", errors="surrogateescape") as f:
         f.write("\0".join(untrusted))
     os.environ["VORWATCH_UNTRUSTED_HEADERS"] = listing
     try:
@@ -938,7 +957,7 @@ def comments_used():
 
 def masked(lines):
     """lines that quote names from the repository, for every report: a token-shaped file or function name is hidden"""
-    return [vwg.redact(vwg.vwp.clean(l)) for l in lines]
+    return [vwg.redact(vwg.vwp.clean(shown(l))) for l in lines]
 
 
 def ignored_by_comment(files):
@@ -979,7 +998,7 @@ def scan(folder, libs, scratch, out_dir, untrusted_headers=""):
         path = os.path.join(scratch, name + ".txt")
         # a CI job has no running programs, which is expected and keeps severity from being lowered
         out = "\n".join(l for l in out.split("\n") if not l.startswith("ERR\tcontext\t"))
-        with open(path, "w", encoding="utf-8") as f:
+        with open(path, "w", encoding="utf-8", errors="replace") as f:   # a file name that is not UTF-8
             f.write(out or "ERR\t%s\tno output\n" % name)
         files.append(path)
         return path
@@ -1049,7 +1068,8 @@ def main(argv):
     only, context, narrowed = None, set(), "--changed" in flags or "--since" in opts
     said = []
     if narrowed:
-        only, problem = changed_files(folder, opts.get("--since"))
+        absent = set()
+        only, problem = changed_files(folder, opts.get("--since"), absent)
         if only is None:     # never a smaller scan than asked for by mistake: fall back to everything
             said.append("%s, so the whole repository was scanned" % problem)
             narrowed = False
@@ -1085,6 +1105,8 @@ def main(argv):
                     f.write(text)
         finds, notes, live = vwg.read_inputs(files)
         more_finds, broken_inputs, _ = vwg.read_inputs(extra)
+    if narrowed:
+        notes = list(notes) + ["submodule %s is not checked out, so its files were not checked" % p for p in sorted(absent)]
     notes = masked(one_line_per_pipe(notes))
     # our own reports from an earlier run, and the copied helpers, are not part of the repository
     finds = [f for f in finds + more_finds if not own_report(f["path"], out_dir)]

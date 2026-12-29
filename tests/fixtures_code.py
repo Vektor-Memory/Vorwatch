@@ -63,6 +63,7 @@ def f; params[:q].html_safe; end # EXPECT xss
 def g; redirect_to params[:to]; end # EXPECT redirect
 def h; u = params[:u]; Net::HTTP.get(URI(u)); end # EXPECT ssrf
 def i(http); http.verify_mode = OpenSSL::SSL::VERIFY_NONE; end # EXPECT tls
+def j; erb(params[:page].to_sym); end # EXPECT view
 '''
 CLEAN["ruby"] = r'''# system(params[:x])
 =begin
@@ -74,6 +75,7 @@ def c; File.read("/srv/" + File.basename(params[:f])); end
 def d; YAML.safe_load(params[:y]); end
 def e; redirect_to "/users/#{params[:id].to_i}"; end
 def f; log("do not use VERIFY_NONE"[0]); end
+def g; erb(:home); end
 '''
 
 VULN["java"] = r'''class A {

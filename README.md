@@ -156,7 +156,7 @@ Scanners you installed yourself are separate programs, and Vörwatch cannot bloc
 
 ## Limits
 
-It finds common signs and known problems. It will miss things. It is not a penetration test, an audit or a certification. An attacker with root can edit Vörwatch and its records, and activity between runs can be missed. Severity, confidence and ranking are judgements, not measured rates.
+It finds common signs and known problems. It will miss things, so a clean result does not prove that code or a server is safe. It is not a penetration test, an audit or a certification. An attacker with root can edit Vörwatch and its records, and activity between runs can be missed. Severity, confidence and ranking are judgements, not measured rates.
 
 **Where it has run:** installed on one aarch64 server, plus new-user runs in Ubuntu 24.04 and Debian 12 containers on x86_64.
 
