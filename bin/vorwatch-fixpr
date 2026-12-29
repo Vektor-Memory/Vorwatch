@@ -28,6 +28,7 @@ Problems found in your own code are not changed: `vorwatch cloud explain` descri
 Exit code: 0 fine, 1 failed, 2 wrong use or something was not checked.
 """
 import base64
+import collections
 import contextlib
 import copy
 import difflib
@@ -613,8 +614,13 @@ def edit_pnpm(read, path, name, old, new, registry):
     if re.search(r"(?<![\w@/.\-])%s@%s(?![\w.\-])" % (n, re.escape(new)), text):
         raise Refuse("the lockfile already holds the new version in another entry")
     meta = _same_needs(registry, name, old, new)
+    for project in (_yaml(text).get("importers") or {}).values():     # read as a whole: the two keys come in any order
+        for group in ("dependencies", "devDependencies", "optionalDependencies"):
+            entry = ((project or {}).get(group) or {}).get(name)
+            if entry and entry.get("version") == old and not satisfies(new, entry.get("specifier")):
+                raise Refuse("package.json asks for %s, which the new version does not fit" % entry.get("specifier"))
     lines = text.splitlines(keepends=True)
-    section = key = dep = spec = ""
+    section = key = dep = ""
     hit, resolution, drop, dependents = 0, 0, [], {}
     for i, line in enumerate(lines):
         bare = line.rstrip("\r\n")
@@ -651,12 +657,8 @@ def edit_pnpm(read, path, name, old, new, registry):
                 dependents[(who, version)] = 1
         if section == "importers":
             if indent == 6:
-                dep, spec = bare.strip()[:-1].strip("'\""), ""
-            elif indent == 8 and bare.strip().startswith("specifier:"):
-                spec = bare.split(":", 1)[1].strip().strip("'\"")
+                dep = bare.strip()[:-1].strip("'\"")
             elif indent == 8 and dep == name and bare.strip() in ("version: " + old, "version: '%s'" % old, 'version: "%s"' % old):
-                if not satisfies(new, spec):
-                    raise Refuse("package.json asks for %s, which the new version does not fit" % spec)
                 lines[i] = re.sub(r"(?<=version: )(['\"]?)%s(?=\1\s*$)" % o, lambda m: m.group(1) + new, line, count=1)
     if not hit or resolution != 1:
         raise Refuse("the file no longer holds this version")
@@ -755,6 +757,8 @@ def edit_gomod(read, path, name, old, new, registry):
                 raise Refuse("go.sum holds another checksum for the new version")
             add = [a for a in add if a.rstrip() != r.rstrip()]
     rows[at[-1] + 1:at[-1] + 1] = add
+    # the old version's source is never built again; its go.mod row stays, another module may still name that version
+    rows = [r for r in rows if not r.startswith("%s %s " % (name, old))]
     return {path: "".join(lines), beside(path, "go.sum"): "".join(rows)}
 
 
@@ -1017,6 +1021,265 @@ def proven(path, before, after, eco, name, old, new):
     return bool(gone) and all(e == eco and fp.same_name(eco, n, name) and v == old for e, n, v in gone) and \
         all(e == eco and fp.same_name(eco, n, name) and v == new for e, n, v in came) and \
         any(e == eco and fp.same_name(eco, n, name) and v == new for e, n, v in b)
+
+
+# ---------------------------------------------------------------- lock files read again as a whole
+
+UNREADABLE = "the lockfile could not be read as a whole"
+_QUOTED = r"""'(?:[^']|'')*'|"(?:[^"\\]|\\.)*\""""
+
+
+def _need(ok):
+    if not ok:
+        raise Refuse(UNREADABLE)
+
+
+def _scalar(text):
+    if text[:1] not in ("'", '"'):
+        return text
+    _need(re.fullmatch(_QUOTED, text))
+    return text[1:-1].replace("''", "'") if text[0] == "'" else text[1:-1]
+
+
+def _flow(text, at):
+    """-> (value, end) of a YAML {...}, [...] or scalar inside one"""
+    at = re.compile(" *").match(text, at).end()
+    if text[at:at + 1] in ("{", "["):
+        close = "}" if text[at] == "{" else "]"
+        out, at = {} if close == "}" else [], at + 1
+        while True:
+            at = re.compile("[ ,]*").match(text, at).end()
+            if text[at:at + 1] == close:
+                return out, at + 1
+            _need(at < len(text))
+            if close == "]":
+                value, at = _flow(text, at)
+                out.append(value)
+                continue
+            m = re.compile(r"(%s|[^,{}\[\]'\"]+?): " % _QUOTED).match(text, at)
+            _need(m and _scalar(m.group(1)) not in out)
+            out[_scalar(m.group(1))], at = _flow(text, m.end())
+    m = re.compile(r"%s|[^,{}\[\]]+" % _QUOTED).match(text, at)
+    _need(m)
+    return _scalar(m.group().strip()), m.end()
+
+
+def _yaml(text):
+    """the part of YAML that pnpm writes; anything else is refused"""
+    lines = [l.rstrip("\r") for l in text.split("\n")]
+    at = 0
+
+    def peek():
+        nonlocal at
+        while at < len(lines) and (not lines[at].strip() or lines[at].lstrip().startswith("#")):
+            at += 1
+        return len(lines[at]) - len(lines[at].lstrip(" ")) if at < len(lines) else -1
+
+    def block(indent):
+        nonlocal at
+        out = [] if lines[at][indent:].startswith("- ") else {}
+        while peek() == indent:
+            line = lines[at][indent:]
+            at += 1
+            if isinstance(out, list):
+                _need(line.startswith("- ") and not re.search(r":( |$)", line[2:]))
+                out.append(_value(line[2:].strip()))
+                continue
+            m = re.fullmatch(r"""(%s|[^\s'"?&*!|>\[\]{}#,].*?):(?: (.*))?""" % _QUOTED, line)
+            _need(m)
+            key, rest = _scalar(m.group(1)), (m.group(2) or "").strip()
+            _need(key not in out)
+            if not rest:
+                out[key] = block(peek()) if peek() > indent else None
+            elif rest[0] in "|>":
+                body = []
+                while at < len(lines) and (not lines[at].strip() or len(lines[at]) - len(lines[at].lstrip(" ")) > indent):
+                    body.append(lines[at].strip())
+                    at += 1
+                out[key] = (rest, body)
+            else:
+                out[key] = _value(rest)
+        _need(peek() < indent)
+        return out
+
+    def _value(text):
+        if text[:1] not in ("{", "["):
+            return _scalar(text)
+        value, end = _flow(text, 0)
+        _need(end == len(text))
+        return value
+
+    _need(peek() == 0)
+    out = block(0)
+    _need(peek() == -1 and isinstance(out, dict))
+    return out
+
+
+def _yarn_read(text):
+    """{header: {key: value or table}} of a yarn 1 lock file"""
+    out, entry, table = {}, None, None
+    word = r"(%s|[^\s\"']+)" % _QUOTED
+    for line in text.split("\n"):
+        line = line.rstrip()
+        if not line or line.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent == 0:
+            _need(line.endswith(":") and line[:-1] not in out)
+            entry, table = out.setdefault(line[:-1], {}), None
+            continue
+        m = re.fullmatch(r"%s(?: %s|(:))" % (word, word), line[indent:])
+        _need(m and indent in (2, 4) and entry is not None)
+        into = entry if indent == 2 else table
+        _need(into is not None and _scalar(m.group(1)) not in into)
+        value = {} if m.group(3) else _scalar(m.group(2))
+        into[_scalar(m.group(1))] = value
+        table = value if m.group(3) else table if indent == 4 else None
+    return out
+
+
+def _gems_read(text):
+    """Gemfile.lock as a tree by indentation: [[line, [lines below it]]]"""
+    top, above = [], {-1: None}
+    for line in text.split("\n"):
+        line = line.rstrip("\r")
+        if not line:
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        parents = [i for i in above if i < indent]
+        node, under = [line, []], above[max(parents)]
+        (top if under is None else under[1]).append(node)
+        above = {i: n for i, n in above.items() if i < indent}
+        above[indent] = node
+    return top
+
+
+def _take(into, source, keys):
+    """make these keys of one table what they are in the other"""
+    for key in keys:
+        if key in source:
+            into[key] = source[key]
+        else:
+            into.pop(key, None)
+
+
+def _npm_same(before, after, name, old, new):
+    want, got = json.loads(before), json.loads(after)
+    for key, entry in want["packages"].items():
+        other = got["packages"][key]
+        if key.endswith("node_modules/" + name) and entry.get("version") == old and not entry.get("link"):
+            if other.get("version") != new:
+                return False
+            _take(entry, other, ("version", "resolved", "integrity", "dependencies", "optionalDependencies", "peerDependencies",
+                                 "peerDependenciesMeta", "engines", "license", "bin", "os", "cpu", "libc", "hasInstallScript", "deprecated"))
+        elif "node_modules/" not in key:          # the project's own range may move up
+            for group in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies"):
+                if name in (entry.get(group) or {}):
+                    _take(entry[group], other.get(group) or {}, (name,))
+
+    def older(a, b):                              # the second half of a version 2 file
+        for dep, node in a.items():
+            if dep == name and node.get("version") == old:
+                if b[dep].get("version") != new:
+                    return False
+                _take(node, b[dep], ("version", "resolved", "integrity", "requires"))
+            if node.get("dependencies") and not older(node["dependencies"], b[dep]["dependencies"]):
+                return False
+        return True
+
+    return older(want.get("dependencies") or {}, got.get("dependencies") or {}) and want == got
+
+
+def _yarn_same(before, after, name, old, new):
+    want, got = _yarn_read(before), _yarn_read(after)
+    for header, entry in want.items():
+        specs = [p.strip().strip('"') for p in header.split(",")]
+        if entry.get("version") == old and any(p.rsplit("@", 1)[0] == name for p in specs):
+            if got[header].get("version") != new:
+                return False
+            _take(entry, got[header], ("version", "resolved", "integrity"))
+    return want == got
+
+
+def _pnpm_same(before, after, name, old, new):
+    want, got = _yaml(before), _yaml(after)
+    was, now = "%s@%s" % (name, old), "%s@%s" % (name, new)
+    for part in ("packages", "snapshots"):
+        table = want.get(part) or {}
+        if was in table:
+            if now in table:
+                return False
+            entry = table[now] = table.pop(was)
+            if part == "packages":
+                entry.pop("deprecated", None)
+                entry["resolution"]["integrity"] = got[part][now]["resolution"]["integrity"]
+    for entry in (want.get("snapshots") or {}).values():
+        for group in ("dependencies", "optionalDependencies"):
+            if ((entry or {}).get(group) or {}).get(name) == old:
+                entry[group][name] = new
+    for project in want["importers"].values():
+        for group in ("dependencies", "devDependencies", "optionalDependencies"):
+            entry = ((project or {}).get(group) or {}).get(name)
+            if entry and entry.get("version") == old:
+                entry["version"] = new
+    return want == got
+
+
+def _gosum_same(before, after, name, old, new):
+    def rows(text):
+        out = [tuple(l.split()) for l in text.split("\n") if l.strip()]
+        _need(all(len(r) == 3 and r[2].startswith("h1:") for r in out))
+        return collections.Counter(out)
+
+    a, b = rows(before), rows(after)
+    old, new = "v" + old.lstrip("v"), "v" + new.lstrip("v")
+    # gone: only the old version's own rows. come: only the new version's
+    return all(r[:2] in ((name, old), (name, old + "/go.mod")) for r in a - b) and \
+        all(r[:2] in ((name, new), (name, new + "/go.mod")) for r in b - a)
+
+
+def _gems_same(before, after, name, old, new):
+    want, got = _gems_read(before), _gems_read(after)
+    if len(want) != len(got):
+        return False
+    for section, other in zip(want, got):
+        if section[0] == "GEM":
+            for part in section[1]:
+                for spec in part[1] if part[0] == "  specs:" else []:
+                    if spec[0] == "    %s (%s)" % (name, old):
+                        spec[0] = "    %s (%s)" % (name, new)
+        elif section[0] == "CHECKSUMS" and len(section[1]) == len(other[1]):
+            for row, to in zip(section[1], other[1]):
+                if row[0].startswith("  %s (%s) " % (name, old)) and \
+                        re.fullmatch(r"  %s sha256=[0-9a-f]{64}" % re.escape("%s (%s)" % (name, new)), to[0]):
+                    row[0] = to[0]
+    return want == got
+
+
+def _poetry_same(before, after, name, old, new):
+    import tomllib
+    want, got = tomllib.loads(before), tomllib.loads(after)
+    if len(want["package"]) != len(got["package"]):
+        return False
+    for entry, other in zip(want["package"], got["package"]):
+        if fp.same_name("PyPI", str(entry.get("name")), name) and entry.get("version") == old:
+            if other.get("version") != new or not all(set(f) == {"file", "hash"} for f in other["files"]):
+                return False
+            _take(entry, other, ("version", "files"))
+    return want == got
+
+
+LOCKS = {"package-lock.json": _npm_same, "npm-shrinkwrap.json": _npm_same, "yarn.lock": _yarn_same, "pnpm-lock.yaml": _pnpm_same,
+         "go.sum": _gosum_same, "Gemfile.lock": _gems_same, "poetry.lock": _poetry_same}
+
+
+def only_this(path, before, after, name, old, new):
+    """a lock file read again in full: no package or table differs but where this change belongs. Other files: True"""
+    same = LOCKS.get(path.rsplit("/", 1)[-1])
+    try:
+        return same is None or same(before, after, name, old, new)
+    except (Refuse, ValueError, KeyError, TypeError, AttributeError, IndexError, RecursionError):
+        return False
 
 
 # ---------------------------------------------------------------- where the files come from
@@ -1364,6 +1627,8 @@ def build(plans, top, source, only, major, registry):
                     raise Refuse("the file could not be read as expected")
                 if not proven(path, now[path], changed[path], eco, name, old, new):
                     raise Refuse("reading the changed file again did not show just this change")
+                if not all(only_this(p, now.get(p), text, name, old, new) for p, text in changed.items()):
+                    raise Refuse("reading the whole lockfile again showed more changed than this package")
                 now.update(changed)
                 done.append({"eco": eco, "name": name, "old": old, "new": new, "path": path, "rel": rel, "ids": list(dict.fromkeys(ids)),
                              "still": sorted(still), "major": breaking(old, new)})
