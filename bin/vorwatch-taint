@@ -629,7 +629,62 @@ def make_flow(cr, project):
             if key not in self.found or len(self.chain) < len(self.found[key]):
                 self.found[key] = tuple(self.chain)
 
+        def sinks(self, node, env, name, last, receiver, first, args, kw):
+            super().sinks(node, env, name, last, receiver, first, args, kw)
+            method = isinstance(node.func, ast.Attribute)
+            empty = cr.Val()
+            head, _, rest = name.partition(".")
+            full = self.aliases.get(head, head) + "." + rest                 # pd.read_sql
+            if re.match(r"pandas(?:\.io\.sql)?\.read_sql(?:_query)?$", full) and (args or "sql" in kw):
+                if (first if args else kw["sql"]).dirty():
+                    self.hit("sqli", last, node)
+            if method and last in ("fetch", "fetchrow", "fetchval") and "asyncpg" in self.imports and first.dirty() and first.kind != "request":
+                self.hit("sqli", last, node)
+            if name in ("shutil.copy", "shutil.copy2", "shutil.copyfile", "shutil.copytree", "shutil.move", "os.rename", "os.replace"):
+                for value in args[:2]:
+                    if value.dirty() and value.kind != "buffer":
+                        self.path_hit(value, name, node)
+            if name in ("os.makedirs", "os.mkdir", "os.scandir") and first.dirty():
+                self.path_hit(first, name, node)
+            if re.match(r"os\.(?:exec|spawn|posix_spawn)\w*$", name):
+                rest = args[1:] if name.startswith("os.spawn") else args       # spawn takes a mode first
+                program, others = (rest[0] if rest else empty), rest[1:]
+                argv = [x for v in others for x in (v.items if isinstance(v.items, list) else [v])]
+                shell = str(program.const).rsplit("/", 1)[-1] in cr.SHELLS or any(str(x.const) in cr.SHELLS for x in argv)
+                if program.dirty() or shell and any(x.dirty() for x in argv):
+                    self.hit("injection", name, node)
+            if last in ("RedirectResponse", "HttpResponseRedirect") and not args:
+                url = kw.get("url", kw.get("redirect_to", empty))
+                if url.dirty() and not (url.prefix and re.match(r"/[^/\\]|https?://[^/]+/", url.prefix)):
+                    self.hit("redirect", last, node)
+
+        @staticmethod
+        def captured(pattern):
+            """the names a case pattern binds to parts of the subject"""
+            kind = type(pattern).__name__
+            if kind == "MatchAs":
+                inner = pattern.pattern
+                options = getattr(inner, "patterns", [inner])
+                # "a" | "b" as x: x is one of the words written here
+                if inner is not None and all(type(p).__name__ in ("MatchValue", "MatchSingleton") for p in options):
+                    return
+                if pattern.name:
+                    yield pattern.name
+            elif kind in ("MatchStar", "MatchMapping"):
+                name = pattern.name if kind == "MatchStar" else pattern.rest
+                if name:
+                    yield name
+            for child in ast.iter_child_nodes(pattern):
+                if type(child).__name__.startswith("Match"):
+                    yield from Deep.captured(child)
+
         def stmt(self, st, env):
+            if type(st).__name__ == "Match":
+                names = {n for case in st.cases for n in self.captured(case.pattern)}
+                if names:
+                    subject = self.ev(st.subject, env)
+                    if subject.dirty():
+                        env = dict(env, **{n: cr.mix([subject]) for n in names})
             if isinstance(st, ast.ClassDef) and not self.following:
                 saved, self.klass = self.klass, st
                 try:
@@ -781,7 +836,14 @@ def make_flow(cr, project):
                     value = self.instance(label)
                     if value is not None:
                         return value
-            return super().ev(node, env)
+            out = super().ev(node, env)
+            if isinstance(node, ast.Dict):                  # {**request.args, "a": 1}: any other key is the visitor's
+                for key, value in zip(node.keys, node.values):
+                    if key is None and isinstance(value, (ast.Name, ast.Attribute)):
+                        spread = super().ev(value, env)
+                        if spread.items is None and spread.dirty():
+                            out.tainted = True
+            return out
 
         def instance(self, label):
             """a module-level object of a project class, of this file or imported"""

@@ -18,7 +18,8 @@ the id no longer fits and nothing is sent. To undo: close the pull request and d
 No project code, package manager or install script is run here. Your own CI does run when the branch arrives.
 
 Changed: requirements files with exact versions, package-lock.json (version 2 and 3) with package.json, versions written
-out in pom.xml, project files and Directory.Packages.props. All other files are listed with the command to run yourself.
+out in pom.xml, project files and Directory.Packages.props, versions in a Gradle version catalog (*.versions.toml) and
+exact pins in pyproject.toml, the last two only with no lock or checksum file that would have to follow. All other files are listed with the command to run yourself.
 Problems found in your own code are not changed: `vorwatch cloud explain` describes a fix.
 Exit code: 0 fine, 1 failed, 2 wrong use or something was not checked.
 """
@@ -361,6 +362,140 @@ def edit_nuget(read, path, name, old, new, registry):
     return {path: text}
 
 
+PY_LOCKS = ("poetry.lock", "uv.lock", "Pipfile.lock", "pdm.lock", "pylock.toml")
+
+
+def _quoted_or_comment(line):
+    """the line with its strings emptied and its comment gone: what is left is TOML structure"""
+    return re.sub(r""""(?:\\.|[^"\\])*"|'[^']*'|#.*""", lambda m: "" if m.group()[0] == "#" else '""', line.rstrip("\r\n"))
+
+
+def edit_pyproject(read, path, name, old, new, registry):
+    """exact pins in the dependency tables of pyproject.toml, only where no lock file has to follow"""
+    folder = path.split("/")[:-1]
+    for depth in range(len(folder), -1, -1):
+        for lock in PY_LOCKS:
+            if read("/".join(folder[:depth] + [lock])) is not None:
+                raise Refuse("%s has to be made again by its own tool" % lock)
+    text = read(path)
+    if '"""' in text or "\'\'\'" in text:
+        raise Refuse("the file has strings over several lines")
+    pin = re.compile(r"""(["'])(\s*([A-Za-z0-9_.\-]+)\s*(?:\[[^\]"']*\])?\s*==\s*)%s(?=\s*(?:;|\1))""" % re.escape(old))
+    poetry = re.compile(r"""^(\s*(["']?)([A-Za-z0-9_.\-]+)\2\s*=\s*(?:\{(?:[^{}#]*,)?\s*version\s*=\s*)?(["'])\s*(?:==\s*)?)%s(?=\s*\4)"""
+                        % re.escape(old))
+    lines, table, depth, hit = text.splitlines(keepends=True), "", 0, 0
+
+    def put(m):
+        nonlocal hit
+        if not fp.same_name("PyPI", m.group(3), name):
+            return m.group()
+        hit += 1
+        return m.group(1) + m.group(2) + new
+
+    for i, line in enumerate(lines):
+        bare = _quoted_or_comment(line)
+        if not depth:
+            head = re.match(r"\s*\[\[?([^\]=]+)\]\]?\s*$", line.split("#")[0])
+            if head:
+                table = re.sub(r"""[\s"']""", "", head.group(1))
+                continue
+            if re.fullmatch(r"tool\.poetry\.(?:(?:dev-)?dependencies|group\.[\w\-]+\.dependencies)", table):
+                m = poetry.match(line)
+                if m and fp.same_name("PyPI", m.group(3), name):
+                    lines[i] = m.group(1) + new + line[m.end():]
+                    hit += 1
+                continue
+            listed = table in ("project.optional-dependencies", "dependency-groups") or \
+                table == "project" and re.match(r"\s*dependencies\s*=", line)
+            if not (listed and re.match(r"""\s*["']?[\w.\-]+["']?\s*=\s*\[""", line)):
+                depth = max(0, bare.count("[") - bare.count("]"))     # another list: skipped as a whole
+                if depth:
+                    table = "-"
+                continue
+        # a comment is not a dependency: only what stands before it is changed
+        cut = len(re.match(r"""(?:"(?:\\.|[^"\\])*"|'[^']*'|[^#"'])*""", line).group())
+        lines[i] = pin.sub(put, line[:cut]) + line[cut:]
+        depth += bare.count("[") - bare.count("]")
+    if not hit:
+        raise Refuse("no dependency table pins exactly this version")
+    return {path: "".join(lines)}
+
+
+def edit_catalog(read, path, name, old, new, registry):
+    """a Gradle version catalog: the version of the library, written out or under a name only it uses"""
+    folder = path.split("/")[:-1]
+    for depth in range(len(folder), -1, -1):
+        if read("/".join(folder[:depth] + ["gradle.lockfile"])) is not None:
+            raise Refuse("gradle.lockfile has to be made again by Gradle")
+    for file in (beside(path, "verification-metadata.xml"), "gradle/verification-metadata.xml"):
+        if read(file) is not None:
+            raise Refuse("verification-metadata.xml holds checksums that Gradle has to make again")
+    text = read(path)
+    if '"""' in text or "\'\'\'" in text:
+        raise Refuse("the file has strings over several lines")
+    group, artifact = name.split(":")
+    lines, table, spots, refs = text.splitlines(keepends=True), "", [], set()
+
+    def field(body, key):
+        m = re.search(r"""(?<![\w.\-])%s\s*=\s*(["'])([^"']*)\1""" % re.escape(key), body)
+        return m
+
+    for i, line in enumerate(lines):
+        code = re.match(r"""(?:"(?:\\.|[^"\\])*"|'[^']*'|[^#"'\r\n])*""", line).group()
+        head = re.match(r"\s*\[\s*([\w.\-]+)\s*\]\s*$", code)
+        if head:
+            table = head.group(1)
+            continue
+        if table != "libraries":
+            continue
+        m = re.match(r"""\s*["']?[\w.\-]+["']?\s*=\s*(["'])%s:%s:%s\1""" % tuple(map(re.escape, (group, artifact, old))), code)
+        if m:
+            end = m.end() - 1
+            spots.append((i, end - len(old), end))
+            continue
+        brace = re.match(r"""\s*["']?[\w.\-]+["']?\s*=\s*\{""", code)
+        if not brace:
+            continue
+        module = field(code, "module")
+        g, a = field(code, "group"), field(code, "name")
+        if not (module and module.group(2) == name or g and a and (g.group(2), a.group(2)) == (group, artifact)):
+            continue
+        version = field(code, "version")
+        ref = field(code, "version.ref") or re.search(r"""\bversion\s*=\s*\{\s*ref\s*=\s*(["'])([^"']*)\1\s*\}""", code)
+        if ref:
+            refs.add(ref.group(2))
+        elif version and version.group(2) == old:
+            spots.append((i,) + version.span(2))
+    for ref in refs:
+        uses = r"""(?:version\.ref|(?<![\w.\-])ref)\s*=\s*(["'])%s\1""" % re.escape(ref)
+        mine, total = 0, 0
+        for line in lines:
+            code = _quoted_or_comment(line)
+            if not code.strip():
+                continue
+            if re.search(uses, line.split("#")[0]):
+                total += 1
+                mine += bool(re.search(r"""["']%s["':]""" % re.escape(name), line)
+                             or field(line, "group") and field(line, "group").group(2) == group
+                             and field(line, "name") and field(line, "name").group(2) == artifact)
+        if mine != total:
+            raise Refuse("its version name %s is used by other entries of the catalog too" % ref)
+        table = ""
+        for i, line in enumerate(lines):
+            head = re.match(r"\s*\[\s*([\w.\-]+)\s*\]", line)
+            if head:
+                table = head.group(1)
+                continue
+            m = re.match(r"""\s*(["']?)%s\1\s*=\s*(["'])(%s)\2""" % (re.escape(ref), re.escape(old)), line)
+            if table == "versions" and m:
+                spots.append((i,) + m.span(3))
+    if not spots:
+        raise Refuse("its version is not written out in this file")
+    for i, start, end in sorted(set(spots), reverse=True):
+        lines[i] = lines[i][:start] + new + lines[i][end:]
+    return {path: "".join(lines)}
+
+
 def editor(eco, path):
     base = path.rsplit("/", 1)[-1]
     if eco == "npm" and base in ("package-lock.json", "npm-shrinkwrap.json"):
@@ -369,6 +504,10 @@ def editor(eco, path):
         return edit_requirements
     if eco == "Maven" and base == "pom.xml":
         return edit_pom
+    if eco == "Maven" and base.endswith(".versions.toml"):
+        return edit_catalog
+    if eco == "PyPI" and base == "pyproject.toml":
+        return edit_pyproject
     if eco == "NuGet" and (base == "Directory.Packages.props" or base.endswith(libscan.PROJECT_FILES)):
         return edit_nuget
     return None
@@ -606,6 +745,10 @@ def build(plans, top, source, only, major, registry):
                     raise Refuse("this kind of file has to be changed by its own package manager")
                 if len(done) >= MAX_BUMPS:
                     raise Refuse("%d changes are enough for one pull request" % MAX_BUMPS)
+                # a module's lockfile need not be above the catalog; the scan lists it when it holds the old version
+                if edit is edit_catalog and any(os.path.basename(s) == "gradle.lockfile" and
+                                                any(p[:2] == (eco, name) for p in plans[s]) for s in plans):
+                    raise Refuse("a gradle.lockfile holds it too and has to be made again by Gradle")
                 if read(path) is None:
                     raise Refuse("the file is not in the repository")
                 try:
