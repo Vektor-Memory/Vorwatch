@@ -93,5 +93,20 @@ class Queued(unittest.TestCase):
             self.assertEqual(sys.modules[__name__].H.settled("DROP", doubt), "unknown")
 
 
+class Again(unittest.TestCase):
+    def test_capped_lines_are_not_listed_by_the_markup_check(self):
+        mod = SourceFileLoader("cm_r32a", os.path.join(BIN, "vorwatch-coderules-more")).load_module()
+        rows = "".join("<td><?php echo $row['c%d']; ?></td>\n" % i for i in range(100))
+        text = "<?php $row = mysqli_fetch_assoc($r); htmlspecialchars($t); ?>\n" + rows
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "a.php")
+            with open(path, "w") as f:
+                f.write(text)
+            got = mod.Followed("phpflow").raw(root, path, text, [])
+        stored = [x for x in got if x[2] == "xss-maybe"]
+        self.assertEqual(len(stored), 20, got[:3])
+        self.assertEqual([x for x in got if x[2] == "markup-xss-maybe"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

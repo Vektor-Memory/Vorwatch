@@ -37,6 +37,7 @@ It is not designed to survive an attacker who already has root. Such an attacker
 - Syslog over udp or tcp is not encrypted.
 - Cross-file following of request input covers Python, Java, C, C++, C#, Go, PHP, Ruby, Kotlin, Rust, Swift and Scala, and JavaScript in part. Object types come from declarations and constructor calls, not from a compiler. In Kotlin, Rust, Swift and Scala a call into another folder is followed only when an import, a module, or a type written in the calling file says which function it is; an object reached through another one (`state.users.find()`) usually is not. It has limits and can miss flows.
 - Detection of real vulnerabilities is low. On 218 real JavaScript and TypeScript CVEs the default tier flagged the exact line for 0.9% (17.0% with `--extra-tier`). Ranking scores are judgements.
+- A system package with no advisory listed is not proven safe. OSV.dev had nothing for Debian 11's glibc on CVE-2026-136270, although the flaw reaches back to glibc 2.2. Older releases may get no advisory or no fix.
 
 ## Not verified for 0.17.0
 

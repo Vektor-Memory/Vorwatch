@@ -215,12 +215,12 @@ False alarms are common too, and the newer rules raised some of them. On CASTLE,
 
 Before the last change, an AI model judged about 95% of the default code findings on projects the rules were not tuned on to be false. The weakest forms have since moved to the extra tier; this has not been judged again. Treat each one as a place to look, not as a confirmed hole.
 
-For secrets: `vorwatch ci` also runs the second pass. Measured by running `vorwatch ci` on the whole data folder of Samsung CredData (commit 0d706cd) on 2026-12-29 (commit cf5a879's secret code; the `--extra-tier` columns are from a harness that calls the same two passes). Recall is the share of labelled secrets found; precision is the share of scored findings that are labelled secrets.
+For secrets: `vorwatch ci` also runs the second pass. Measured on the whole data folder of Samsung CredData (commit 0d706cd) on 2026-12-30, with a harness that calls the same two passes as `vorwatch ci`. Recall is the share of labelled secrets found; precision is the share of scored findings that are labelled secrets.
 
 | CredData | Default: found | Default: precision | With `--extra-tier`: found | With `--extra-tier`: precision |
 |---|--:|--:|--:|--:|
-| All repositories | 32.7% | 98.0% | 46.7% | 84.6% |
-| The half not used for development | 34.0% | 95.6% | 47.7% | 89.6% |
+| All repositories | 32.7% | 98.1% | 46.7% | 84.6% |
+| The half not used for development | 33.9% | 95.9% | 47.7% | 89.6% |
 
 Secrets in test, example and document files that local scoring is very sure of are listed by default, ranked LOW, so expect more LOW findings there: on six public projects the secret findings went from 127 to 302, all of the new ones LOW. CredData counts made-up-looking test passwords as real, which favours this. High findings, which fail a build with `--fail-on HIGH`, did not change with this: 2.5% of the labelled secrets, at 95.5% precision. Folders more than 7 levels down are not read. Our own line-matching scorer; the data had been scored before, so this is not an independent test.
 
