@@ -155,7 +155,7 @@ class Base(unittest.TestCase):
             if vid in ids:
                 events = [{"introduced": "0"}] + ([{"fixed": ids[vid]}] if ids[vid] else [])
                 return {"id": vid, "affected": [{"package": {"name": name, "ecosystem": e}, "ranges": [{"type": "ECOSYSTEM", "events": events}]}
-                                                for e in ("npm", "PyPI", "Maven", "NuGet", "Go")]}
+                                                for e in ("npm", "PyPI", "Maven", "NuGet", "Go", "crates.io")]}
         raise OSError("unknown")
 
     def files(self, **texts):
@@ -484,11 +484,11 @@ class Xml(Base):
         self.assertNotIn('+<PackageReference Include="Z"', out)
 
     def test_other_files_are_described(self):
-        self.write("go.mod", "module m\nrequire example.com/m v1.0.0\n")
-        self.vulns = {("example.com/m", "1.0.0"): {"G": "1.0.1"}, ("example.com/m", "v1.0.0"): {"G": "1.0.1"}}
+        self.write("Cargo.lock", '[[package]]\nname = "m"\nversion = "1.0.0"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n')
+        self.vulns = {("m", "1.0.0"): {"G": "1.0.1"}}
         out = self.run_it()[1]
         self.assertIn("its own package manager", out)
-        self.assertIn("go get example.com/m@v1.0.1", out)
+        self.assertIn("cargo update", out)
 
 
 if __name__ == "__main__":
