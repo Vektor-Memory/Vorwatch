@@ -16,6 +16,8 @@ TEXT = ("FIND\tcloud\tHIGH\ta<b>.tf:3\tpublic bucket %s\tanyone can read\tmake i
         + "ERR\tcloud\tboom\n"
         + "[2026-01-01 00:00:00 UTC] ALERT: curl -H 'Authorization: Bearer %s' x\n" % SECRET
         + "STAT\tx\n")
+# for the test that writes its input to a file: four findings, no planted value
+PLAIN = "FIND\tweb\tLOW\ta:1\tm1\twhy\tfix\nFIND\tweb\tHIGH\tb:2\tm2\twhy\tfix\nERR\tcloud\tboom\n[2026-01-01 00:00:00 UTC] ALERT: x\n"
 ENV = {k: v for k, v in os.environ.items() if not k.startswith(("VORWATCH_", "AWS_"))}
 AWS = ["--account-id", "123456789012", "--region", "eu-west-1"]
 
@@ -67,7 +69,7 @@ def test_files_and_empty_input():
     with tempfile.TemporaryDirectory() as t:
         path = os.path.join(t, "alerts.log")
         with open(path, "w", encoding="utf-8") as f:
-            f.write(TEXT)
+            f.write(PLAIN)
         assert run(["junit", path])[0] == 0
         assert len(json.loads(run(["asff", path] + AWS)[1])) == 4
     for args in (["junit"], ["asff"] + AWS):
