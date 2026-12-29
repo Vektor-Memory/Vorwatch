@@ -1523,7 +1523,7 @@ ROWS = [
     ("1", "Secrets in git history", G, "", T("deepsecrets packedsecrets"), history_secrets),
     ("2", "Secrets in image layers", G, "", T("deepsecrets"), image_secrets),
     ("3", "Reachability", B, "the affected functions: most advisories list none (Ruby, Java and all GHSA records never do), "
-     "and reading them from the fix commit is off by default and often finds none", T("reach reach_fn callgraph callgraph_more"), reach_calls),
+     "and reading them from the fix commit is off by default and often finds none (a commit named only by the advisory's CVE or PYSEC record is now read too, and can show a path but not rule one out)", T("reach reach_fn callgraph callgraph_more"), reach_calls),
     ("4", "Go programs", G, "", T("image"), go_binary),
     ("5", "Published parity table", G, "", [], parity_doc),
     ("6", "Image package scan", G, "", T("image oci"), images),
@@ -1548,7 +1548,7 @@ ROWS = [
     ("25", "Sign-in through a proxy", G, "", [], sso_proxy),
     ("26", "Dashboard install", G, "nothing; `install.sh --with-dashboard` gets a preview for Linux x86_64 or aarch64, a GitHub pre-release since 2026-12-27, pinned by SHA-256 and not signed. The x86_64 file is downloaded, installed and opened in every scoreboard run; the aarch64 program was run when it was built, not downloaded again since. Not in the npm package", T("engines"), dashboard_install),
     ("27", "Runtime detections (Tracee)", G, "", T("tracee"), tracee),
-    ("28", "renv, Podfile, cpanfile", B, "an open advisory source that lists pods by name; public pods are matched by repository and version (164 of 171 compared in four public apps, 2026-12-27). libwebp before 1.3.2 (CVE-2023-4863) is now reported; AFNetworking 2.5.1 (CVE-2015-3996) is not", T("cpan morelocks cocoapods copied"), more_locks),
+    ("28", "renv, Podfile, cpanfile", B, "an open advisory source that lists pods by name; public pods are matched by repository and version (164 of 171 compared in four public apps, 2026-12-27) and, with `nvd-pods` on, by product name in NVD. libwebp before 1.3.2 (CVE-2023-4863) and AFNetworking 2.5.1 (CVE-2015-3996, NVD only) are reported; NVD matching by name misses products named otherwise and has not been measured on real apps", T("cpan morelocks cocoapods copied"), more_locks),
     ("29", "Your own data-flow records", G, "", T("userflow userflow_langs"), custom_flows),
     ("30", "OpenVEX import", G, "", T("openvex"), openvex_applied),
     ("31", "AWS, Azure, Google Cloud", P, "read-only cloud credentials", T("cloudapi"), None),

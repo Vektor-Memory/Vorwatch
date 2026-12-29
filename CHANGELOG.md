@@ -4,6 +4,8 @@ All notable changes to Vörwatch are documented here.
 
 ## Unreleased
 
+- CocoaPods: with the new `nvd-pods` service (off by default), public pods are also compared with NVD by product name, so AFNetworking 2.5.1 (CVE-2015-3996) is reported. It sends repository names to services.nvd.nist.gov, asks at most 20 new names a run and keeps answers a week. This product uses the NVD API but is not endorsed or certified by the NVD.
+- `vorwatch reach`: when an advisory names no function and no fix commit, a commit named by its CVE or PYSEC record in OSV.dev is read (only with `fix-commits` on). It can show a call path, never rule one out.
 - Benchmark scorer: Python `deserialization` and Java `nullderef` findings are now matched to the answer files. They were reported before but scored 0. No detection changed.
 
 - New in JavaScript/TypeScript: regular expressions that can take exponential or polynomial time are reported in the extra tier (`redos`). The check is not complete: it says nothing about an expression it cannot judge within its limit.

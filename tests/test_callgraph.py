@@ -108,6 +108,36 @@ check("fix commit only touches tests", P("import zorblib\n", (), patch=FIX.repla
 PART = FIX + HEAD + "@@ -90,2 +90,2 @@ def gone(x):\n     a = 1\n-    b = 2\n+    b = 3\n"
 check("fix commit matched in part is not a no", P("import zorblib\nzorblib.fine(1)\n", (), patch=PART), "imported", "part of the fix")
 
+# an advisory that names no commit borrows the one its CVE record names: a path counts, the lack of one does not
+class Lib:
+    asked = []
+
+    class Cloud:
+        on = True
+
+        def allowed(self, name):
+            return self.on, ""
+
+    _cloud = Cloud
+
+    def get(self, path):
+        self.asked.append(path)
+        return {"references": [{"type": "FIX", "url": "https://github.com/zorb/zorblib/commit/abcdef1234567"}]}
+
+
+helper = reach.call_graphs()
+fixes = type(helper.fixes)(Lib())
+ADV = {"aliases": ["CVE-2000-0001", "bad id/.."], "references": []}
+links, borrowed = fixes.links(ADV)
+if not (borrowed and links[0][0] == "zorb-zorblib-abcdef1234567.patch" and Lib.asked == ["/vulns/CVE-2000-0001"]):
+    bad.append("borrowed commit: %r %r" % (links, Lib.asked))
+own = dict(ADV, references=[{"type": "FIX", "url": "https://github.com/a/b/commit/1234567abcdef"}])
+if fixes.links(own)[1] or len(Lib.asked) != 1:
+    bad.append("own commit first: %r" % Lib.asked)
+Lib.Cloud.on = False
+if fixes.links(ADV) != ([], False) or len(Lib.asked) != 1:
+    bad.append("no lookup with fix-commits off: %r" % Lib.asked)
+
 JL = {"index.js": "'use strict'\nvar inner = require('./lib/inner')\nvar LIMIT = /a+/\nfunction load (x) {\n  return inner(x)\n}\nfunction fine (x) {\n  return x\n}\n"
                   "class C {\n  constructor () { this.a = 1 }\n  go () { return this.hook() }\n  hook () { return load(1) }\n  quiet () { return 2 }\n}\n"
                   "module.exports = { load: load, fine, C }\n",
