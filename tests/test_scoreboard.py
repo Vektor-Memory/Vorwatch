@@ -209,7 +209,9 @@ class Grading(unittest.TestCase):
         for row in ("G19", "G21", "G25", "10", "18", "23", "24"):
             self.assertIn(saved[row]["date"] + " (parity/records)", notes[row], row)
             self.assertTrue(saved[row]["seen"] and saved[row]["limits"], row)
-        self.assertIn("the owner confirmed on %s that both arrived" % saved["10"]["date"], saved["10"]["seen"])
+        # the note says both arrived only if the owner said so for that run; otherwise it says it was not confirmed
+        confirmed = "the owner confirmed on %s that both arrived" % saved["10"]["date"] in saved["10"]["seen"]
+        self.assertEqual("that they arrived was not confirmed" in notes["10"], not confirmed, notes["10"])
 
     def test_unknown_only_is_refused(self):
         argv = sys.argv
