@@ -41,7 +41,7 @@ green: shipped and tested. basic: works, but narrower. partial: not fully run fo
 | 7 | Registry pull | green |  |
 | 8 | Docker runtime audit | green |  |
 | 9 | Server checks | green |  |
-| 10 | Alert delivery | basic | a new live run: the code it speaks for changed after the last one. Each send now keeps a delivery log line with the receiver's message id (deliveries.jsonl, beside the call ledger); the last live run had none. One real test email and one real Slack message sent on 2026-12-27 (parity/records); the owner confirmed the same day that both arrived. Sent with the helpers: alerts raised by vorwatch check itself, and the other chat services, not run for real |
+| 10 | Alert delivery | basic | Each send now keeps a delivery log line with the receiver's message id (deliveries.jsonl, beside the call ledger); the last live run had none. One real test email and one real Slack message sent on 2026-12-29 (parity/records); the owner confirmed the same day that both arrived. Sent with the helpers: alerts raised by vorwatch check itself, and the other chat services, not run for real |
 | 11 | End of life | green |  |
 | 12 | Dashboard and roles | green |  |
 | 13 | DNS mail records | green |  |
