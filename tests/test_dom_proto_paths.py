@@ -60,6 +60,15 @@ class Merges(unittest.TestCase):
         self.assertFalse(found("pollution", walk % "  if (keys[0] in Object.prototype) return;\n" + other))
         self.assertFalse(found("pollution", walk % "" + "var bad = ['__proto__', 'constructor', 'prototype'];\n"))
 
+    def test_merge_of_a_value_read_first(self):
+        lib = ("function isPlain(o) {\n  var C = hasOwn.call(o, 'constructor') && o.constructor;\n  return !C;\n}\n"
+               "function extend() {\n  var to = arguments[0], from = arguments[1], name, copy;\n  for (name in from) {\n"
+               "    copy = from[name];\n%s    if (isPlain(copy)) to[name] = extend(clone, copy);\n  }\n  return to;\n}\n"
+               "module.exports = extend; merge();\n")
+        self.assertTrue(found("pollution", lib % ""))
+        self.assertFalse(found("pollution", lib % "    if (name === '__proto__' || name === 'constructor') continue;\n"))
+        self.assertFalse(found("pollution", (lib % "").replace("extend(clone, copy)", "extend(clone, null)")))
+
     def test_merge(self):
         self.assertTrue(found("pollution", self.MERGE % ""))
         self.assertTrue(found("pollution", self.MERGE % "if (key === '__proto__') continue;"))
