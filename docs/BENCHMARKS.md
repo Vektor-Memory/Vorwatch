@@ -1,10 +1,10 @@
 # Benchmarks
 
-Measured on a Windows desktop with Python 3.13.3: BenchmarkPython and Juliet Java on 2026-12-29, BenchmarkJava on 2026-12-27, the rest on 2026-12-25 on earlier 0.17.0 code. Not all runs used the same version. The kit is in [`benchmarks/`](../benchmarks); `benchmarks/results/` holds these runs, with the SHA-256 of every file measured.
+Measured on a Windows desktop with Python 3.13.3. The five accuracy benchmarks were measured on 2026-12-29 on commit 32410d3. Package reading, exposure ranking and the Older Python figure were not remeasured: they date from 2026-12-25, on earlier 0.17.0 code. `bin/vorwatch-sbom` was missing from the measuring machine (removed by antivirus), so the code digests differ from those of a full checkout; it is not a scanning file. The kit is in [`benchmarks/`](../benchmarks); `benchmarks/results/` holds these runs, with the SHA-256 of every file measured.
 
 ## Read this first
 
-**Vorwatch's rules were tuned on all five of these benchmarks.** The held-out half shares code templates with the development half, so these are not independent results or detection rates for your code. On real vulnerabilities the rules were not tuned on, the default tier finds very little: 10.1% of 218 JavaScript and TypeScript CVEs (measured 2026-12-29) on the exact line, and 2.3% to 3.6% of CrossVul PHP, Ruby and JavaScript pairs. See the README.
+**Vorwatch's rules were tuned on all five of these benchmarks.** The held-out half shares code templates with the development half, so these are not independent results or detection rates for your code. On real vulnerabilities the rules were not tuned on, the default tier finds very little: 13.8% of 218 JavaScript and TypeScript CVEs (measured 2026-12-29) on the exact line, and 2.3% to 3.6% of CrossVul PHP, Ruby and JavaScript pairs. These two sets are no longer independent: rules were added on 2026-12-29 after studying one half of them. On the other half the OpenSSF figure is 15.2% of 112 CVEs. See the README.
 
 Code results have two precision tiers. The default shows the higher-precision ones. The extra tier is always counted and is shown with `--extra-tier`; it finds more, with more false alarms. Without that option it does not fail the CI gate.
 
@@ -54,6 +54,8 @@ python -I exposure/score.py final
 ```
 
 The first six fetch third-party sources at pinned commits or checksums into `benchmarks/data/`; none are stored here. The figures on this page were measured on copies fetched earlier and checked against those pins (`--src`), so the download and unzip steps themselves have not been run. The Older Python figure is `owasp-python` run with Python 3.10.
+
+OpenSSF, CrossVul, CredData and CASTLE are scored by separate scripts that are not in this kit.
 
 The kit calls the same rule and follower functions as the app scan, without the app scan's time limits. Method and licences: [`benchmarks/METHOD.md`](../benchmarks/METHOD.md).
 

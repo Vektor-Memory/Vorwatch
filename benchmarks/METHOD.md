@@ -68,7 +68,7 @@ while these benchmarks were in view. The Juliet rule here was also written after
 | Juliet Java, C/C++, C# | same, on a sample of 100 cases per weakness; per-category results on the full sets were read too |
 
 The package-reading gaps found on efcore and kafka were also worked on, so `deps` is not independent either.
-Independent tests on real vulnerabilities show low detection; see the README.
+Tests on real vulnerabilities show low detection; see the README, which says which of them are still independent.
 
 The exposure ranking benchmark has its own split and notes: `exposure/README.md`.
 

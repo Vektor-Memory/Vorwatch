@@ -187,28 +187,33 @@ The package behaviour checks read text signs. They are not proof, and hidden var
 
 **The high scores below do not carry over to real code.** Vörwatch's rules were tuned on these five suites. On real vulnerabilities it had not been tuned on, the default tier finds very little.
 
-Independent tests, with our own line-matching scorers. The OpenSSF, CrossVul and CredData figures were measured on 2026-12-29 (commit 4728a29), CASTLE on earlier 0.17.0 code:
+Tests on real or third-party code, with our own line-matching scorers, all measured on 2026-12-29 (commit 32410d3). **The OpenSSF and CrossVul rows are no longer independent:** later on that day rules were added after studying one half of their CVEs, split by CVE number. The figures for the other half, which was not studied, are given below the table.
 
 | Real-world or third-party test | Default | With `--extra-tier` |
 |---|--:|--:|
-| OpenSSF CVE Benchmark, JavaScript and TypeScript: flagged on the exact line, of 218 CVEs | 10.1% | 20.2% |
+| OpenSSF CVE Benchmark, JavaScript and TypeScript: flagged on the exact line, of 218 CVEs | 13.8% | 36.7% |
 | CrossVul PHP fix pairs: found, by file (177 injection-type) | 2.3% | 9.0% |
 | CrossVul Ruby (55) | 3.6% | 12.7% |
 | CrossVul JavaScript and TypeScript (66) | 3.0% | 19.7% |
 | CrossVul Go (6, too few to measure) | 0% | 0% |
 | CASTLE C250, hand-written C programs: recall | 18.0% | 22.7% |
 
-CrossVul Ruby fell from 7.3% when SQL text not traced to a request moved to the extra tier.
+| Half not studied | Default | With `--extra-tier` |
+|---|--:|--:|
+| OpenSSF, exact line, of 112 CVEs | 15.2% | 34.8% |
+| CrossVul PHP, found (95) | 0% | 8.4% |
+| CrossVul Ruby (43) | 4.7% | 16.3% |
+| CrossVul JavaScript and TypeScript (25) | 8.0% | 12.0% |
 
-Within 5 lines, OpenSSF is 11.9% (26.6% with `--extra-tier`). The same scorer gave 7.8% (18.3%) on the exact line for commit c16aa80 of 2026-12-26. The request-following rules have changed since this set was first run, and whether any were shaped by its cases has not been checked, so do not read the rise as an independent result.
+Within 5 lines, OpenSSF is 14.7% (43.1% with `--extra-tier`), and 15.2% (38.4%) on the half not studied. Before the new rules (commit 4728a29, also 2026-12-29) the exact-line figures were 10.1% (20.2%) over all and 12.5% (22.3%) on that half; the CrossVul found figures were the same as now. The same scorer gave 7.8% (18.3%) over all for commit c16aa80 of 2026-12-26. Repositories and rule authors are shared between the halves, so the unstudied half is a weaker test than data nobody had looked at.
 
 A change on 2026-12-27 taught the JavaScript and Python followers many common request shapes. It moved the unseen sets very little: read one labelled file at a time, OpenSSF went from 16 to 18 of 221 CVEs on the exact line (40 to 42 with `--extra-tier`), and the CrossVul JavaScript row stayed the same.
 
-False alarms are common too. On CASTLE, 17 of 100 clean programs were flagged (22 with `--extra-tier`). Of the patched CrossVul files in PHP, Ruby and JavaScript, 8.5% to 13.6% still had a finding (31.1% to 35.2% with `--extra-tier`); these were not checked by hand.
+False alarms are common too, and the newer rules raised some of them. On CASTLE, 9 of 100 clean programs were flagged (14 with `--extra-tier`; 17 and 22 on earlier 0.17.0 code). Of the patched CrossVul files in PHP, Ruby and JavaScript, 9.3% to 13.6% still had a finding (31.1% to 41.5% with `--extra-tier`; before the new rules 8.5% to 13.6% and 31.1% to 35.2%). Of the 218 patched OpenSSF trees, 12.4% had a finding in a file that had been labelled (48.6% with `--extra-tier`; before 11.0% and 33.0%). These were not checked by hand.
 
 Before the last change, an AI model judged about 95% of the default code findings on projects the rules were not tuned on to be false. The weakest forms have since moved to the extra tier; this has not been judged again. Treat each one as a place to look, not as a confirmed hole.
 
-For secrets: `vorwatch ci` also runs the second pass. Measured by running `vorwatch ci` on the whole data folder of Samsung CredData (commit 0d706cd) on 2026-12-27. Recall is the share of labelled secrets found; precision is the share of scored findings that are labelled secrets.
+For secrets: `vorwatch ci` also runs the second pass. Measured by running `vorwatch ci` on the whole data folder of Samsung CredData (commit 0d706cd) on 2026-12-29 (the figures did not change). Recall is the share of labelled secrets found; precision is the share of scored findings that are labelled secrets.
 
 | CredData | Default: found | Default: precision | With `--extra-tier`: found | With `--extra-tier`: precision |
 |---|--:|--:|--:|--:|
@@ -217,7 +222,7 @@ For secrets: `vorwatch ci` also runs the second pass. Measured by running `vorwa
 
 The default finds far less than the 33.3% this page gave for the code of 2026-12-25. Most of that drop came from earlier changes that moved findings in test, example and sample files to the extra tier (14.1% before the last change). High findings, which fail a build with `--fail-on HIGH`, are 2.5% of the labelled secrets, at 95.5% precision. Folders more than 7 levels down are not read. Our own line-matching scorer; the data had been scored before, so this is not an independent test.
 
-Tuned suites, held-out halves (Windows, Python 3.13). The BenchmarkPython and Juliet Java rows were measured on 2026-12-29, BenchmarkJava on 2026-12-27, the other Juliet rows on 2026-12-25 on earlier 0.17.0 code. Score is true positive rate minus false positive rate, averaged over categories.
+Tuned suites, held-out halves (Windows, Python 3.13), all measured on 2026-12-29. Score is true positive rate minus false positive rate, averaged over categories.
 
 | Held-out half | Default | With `--extra-tier` |
 |---|--:|--:|
