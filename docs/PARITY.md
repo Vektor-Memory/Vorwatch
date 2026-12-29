@@ -54,8 +54,8 @@ green: shipped and tested. basic: works, but narrower. partial: not fully run fo
 | 20 | CI templates | green |  |
 | 21 | Image and file signatures | green |  |
 | 22 | Live key check | green | nothing; live with Groq only on 2026-12-27: a real throwaway key passed and a made-up one was rejected (parity/records). The other providers are tested with a mocked network |
-| 23 | Ticket creation | basic | a new live run: the code it speaks for changed after the last one. Run live on 2026-12-26 (parity/records) on GitHub Issues, and on Jira Cloud with made-up scan data (Jira Data Center not tried) |
-| 24 | Ticket closing | basic | a new live run: the code it speaks for changed after the last one. Run live on 2026-12-26 (parity/records) on GitHub Issues, and on Jira Cloud with made-up scan data (Jira Data Center not tried) |
+| 23 | Ticket creation | basic | Run live on 2026-12-29 (parity/records) on GitHub Issues, and on Jira Cloud with made-up scan data (Jira Data Center not tried) |
+| 24 | Ticket closing | basic | Run live on 2026-12-29 (parity/records) on GitHub Issues, and on Jira Cloud with made-up scan data (Jira Data Center not tried) |
 | 25 | Sign-in through a proxy | green |  |
 | 26 | Dashboard install | green | nothing; `install.sh --with-dashboard` gets a preview for Linux x86_64 or aarch64, a GitHub pre-release since 2026-12-27, pinned by SHA-256 and not signed. The x86_64 file is downloaded, installed and opened in every scoreboard run; the aarch64 program was run when it was built, not downloaded again since. Not in the npm package |
 | 27 | Runtime detections (Tracee) | green |  |
