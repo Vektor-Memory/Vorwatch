@@ -52,7 +52,7 @@ Several of these do nothing until you give a key or address.
 | `jira`, `github-issues` | your Jira site; api.github.com | Redacted alert text as tickets, and your token |
 | `defectdojo` | your own DefectDojo server | Redacted findings and file paths as SARIF, and your token, only with `vorwatch send defectdojo` |
 | `finding-issues` | api.github.com | Redacted findings and file paths as issues, and your token, only with `vorwatch send issues` |
-| `fix-pr` | api.github.com, registry.npmjs.org | Your token, and a new branch and pull request with raised library versions, only with `vorwatch fix-pr`; names and versions of the npm packages to raise |
+| `fix-pr` | api.github.com or gitlab.com; registry.npmjs.org, proxy.golang.org, sum.golang.org, rubygems.org, pypi.org | Your token, and a new branch and pull or merge request with raised library versions, only with `vorwatch fix-pr`; names and versions of the packages to raise, to the registry of their kind |
 | `splunk` | your own Splunk HTTP Event Collector | Redacted findings and file paths as events, and your token, only with `vorwatch send splunk` |
 | `elasticsearch` | your own Elasticsearch server | Redacted findings and file paths as documents, and your API key, only with `vorwatch send elastic` |
 | `datadog` | your Datadog site | One event with redacted findings and file paths, and your API key, only with `vorwatch send datadog` |
@@ -137,15 +137,17 @@ sudo vorwatch cloud on fix-pr                          # VORWATCH_FIXPR_TOKEN in
 vorwatch fix-pr /srv/app                               # diff for the local files; needs no switch
 vorwatch fix-pr /srv/app --repo me/app                 # diff against the default branch, and a plan id
 vorwatch fix-pr /srv/app --repo me/app --open PLAN-ID  # open the pull request
+vorwatch fix-pr /srv/app --host gitlab --repo group/app  # the same on gitlab.com: a merge request
 ```
 
-**Run for real once (2026-12-28), on a throwaway private GitHub repository: one pull request for one npm and one Python package.** Everything else was tested against a local stand-in with a local git repository behind it. GitHub only.
+**Run for real once (2026-12-28), on a throwaway private GitHub repository: one pull request for one npm and one Python package.** Everything else was tested against local stand-ins with a local git repository behind them. GitLab, and the yarn, pnpm, Go, Ruby and Poetry lock files, have never been run against the real service or read by the real tool.
 
 - Nothing runs on its own: no scheduled check, dashboard or MCP call starts it. `--open` needs the plan id of a diff you were shown. If the repository or the plan changed since, the id does not fit and nothing is sent.
-- It makes one commit on a new `vorwatch/fix-ID` branch and one pull request. It has no code to merge, delete, force or move an existing branch. Use a fine-grained token for that one repository (Contents and Pull requests, write), and protect your default branch as well.
+- It makes one commit on a new `vorwatch/fix-ID` branch and one pull request. It has no code to merge, delete, force or move an existing branch. Use a fine-grained token for that one repository (Contents and Pull requests, write), and protect your default branch as well. On GitLab use a project access token (the `api` scope is needed); only gitlab.com, not your own GitLab server.
 - No git command, package manager, install script or project code runs on the server. **Your CI does run with the new versions when the branch arrives**, with whatever secrets it gives to branches of the same repository.
 - Files are taken from the repository, not from the server, so local changes and local secrets are not sent. Secrets in the lines around a change are masked in the diff on your screen, by pattern.
-- Changed: requirements files with exact versions, `package-lock.json` version 2 and 3 with `package.json`, and versions written out in `pom.xml`, .NET project files and `Directory.Packages.props`. Everything else (yarn, pnpm, Go, Rust, PHP, Ruby, Poetry, hashed requirements) is listed with the command to run yourself.
+- Changed: requirements files with exact versions, `package-lock.json` version 2 and 3 with `package.json`, and versions written out in `pom.xml`, .NET project files and `Directory.Packages.props`. Also the lock files in the next point. Everything else (newer yarn, uv, Pipenv, PDM, Cargo, Composer, hashed requirements) is listed with the command to run yourself.
+- `yarn.lock` (yarn 1), `pnpm-lock.yaml` (version 9), `go.mod` with `go.sum`, `Gemfile.lock` and `poetry.lock` are changed only when the new version needs exactly what the old one needed (for Go: the same `go.mod` requirements and Go version) and every range that can be read accepts it. Your manifest (`package.json`, `Gemfile`, `pyproject.toml`) is not changed for these. Checksums are the ones registry.npmjs.org, sum.golang.org, rubygems.org or pypi.org give; none is computed from a package or made up, and the signature of the Go checksum database's log is not checked. For Go, a package your code uses from the new version may need a `go.sum` line that is not there: your CI has to show that. Old `go.sum` lines stay.
 - An npm package is raised only if every package that uses it accepts the new version, everything the new version needs is already in the lockfile, and it brings no new install script. The checksum comes from registry.npmjs.org. Packages the new version no longer needs stay in the lockfile until your next `npm install`. For Python, Maven and .NET such conflicts are not checked: your CI has to show them.
 - Each changed file is read again: the old version must be gone and nothing else may differ. That does not show that your code still works.
 - Versions that may break your code are left out unless you add `--major`.
