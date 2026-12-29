@@ -217,19 +217,19 @@ For secrets: `vorwatch ci` also runs the second pass. Measured by running `vorwa
 
 The default finds far less than the 33.3% this page gave for the code of 2026-12-25. Most of that drop came from earlier changes that moved findings in test, example and sample files to the extra tier (14.1% before the last change). High findings, which fail a build with `--fail-on HIGH`, are 2.5% of the labelled secrets, at 95.5% precision. Folders more than 7 levels down are not read. Our own line-matching scorer; the data had been scored before, so this is not an independent test.
 
-Tuned suites, held-out halves (Windows, Python 3.13). The two OWASP rows were measured on 2026-12-27, the Juliet rows on 2026-12-25 on earlier 0.17.0 code. Score is true positive rate minus false positive rate, averaged over categories.
+Tuned suites, held-out halves (Windows, Python 3.13). The BenchmarkPython and Juliet Java rows were measured on 2026-12-29, BenchmarkJava on 2026-12-27, the other Juliet rows on 2026-12-25 on earlier 0.17.0 code. Score is true positive rate minus false positive rate, averaged over categories.
 
 | Held-out half | Default | With `--extra-tier` |
 |---|--:|--:|
-| OWASP BenchmarkPython | 81.0 | 87.6 |
+| OWASP BenchmarkPython | 88.1 | 94.7 |
 | OWASP BenchmarkJava | 87.5 | 87.5 |
-| NIST Juliet Java | 79.7 | 89.0 |
+| NIST Juliet Java | 79.7 | 93.9 |
 | NIST Juliet C/C++ | 62.9 | 80.8 |
 | NIST Juliet C# | 76.4 | 91.3 |
 
 - The held-out half shares code templates with the development half, so these are not independent results.
 - None of the tuned suites measures JavaScript, TypeScript, Go, PHP or Ruby.
-- Some categories score badly. Unsafe deserialisation is 0 on BenchmarkPython, and path traversal is 48 on Juliet C/C++.
+- Some categories score badly. Path traversal is 48 on Juliet C/C++, and divide by zero, integer overflow and null dereference are 0 in the default tier on Juliet.
 
 The kit is in [`benchmarks/`](benchmarks). Method and how to rerun: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 

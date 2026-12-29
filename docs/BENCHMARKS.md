@@ -1,6 +1,6 @@
 # Benchmarks
 
-Measured on a Windows desktop with Python 3.13.3: the two OWASP suites on 2026-12-27, the rest on 2026-12-25 on earlier 0.17.0 code. Not all runs used the same version. The kit is in [`benchmarks/`](../benchmarks); `benchmarks/results/` holds these runs, with the SHA-256 of every file measured.
+Measured on a Windows desktop with Python 3.13.3: BenchmarkPython and Juliet Java on 2026-12-29, BenchmarkJava on 2026-12-27, the rest on 2026-12-25 on earlier 0.17.0 code. Not all runs used the same version. The kit is in [`benchmarks/`](../benchmarks); `benchmarks/results/` holds these runs, with the SHA-256 of every file measured.
 
 ## Read this first
 
@@ -16,21 +16,24 @@ Score is true positive rate minus false positive rate, averaged over categories.
 
 | Held-out half | Default | With `--extra-tier` |
 |---|--:|--:|
-| OWASP BenchmarkPython | 81.0 | 87.6 |
+| OWASP BenchmarkPython | 88.1 | 94.7 |
 | OWASP BenchmarkJava | 87.5 | 87.5 |
-| NIST Juliet Java | 79.7 | 89.0 |
+| NIST Juliet Java | 79.7 | 93.9 |
 | NIST Juliet C/C++ | 62.9 | 80.8 |
 | NIST Juliet C# | 76.4 | 91.3 |
+
+Until 2026-12-29 the scorer did not match two finding names to the answer files (Python `deserialization`, Java `nullderef`), so both categories
+showed 0 although the findings were reported. The higher BenchmarkPython and Juliet Java figures come from that fix, not from better detection.
 
 ## Where Vorwatch loses
 
 Figures here are over all cases.
 
-- BenchmarkPython: unsafe deserialisation scores 0; weak hash scores 0 in the default tier.
+- BenchmarkPython: weak hash scores 0 in the default tier.
 - BenchmarkJava: weak hash 69 and weak crypto 75.
 - Juliet C/C++: path traversal 48, memory release 59, buffer errors 66 (with 3.6% false alarms), command injection 79.
-- Juliet C#: cleartext 47. Juliet Java: null dereference 0, path traversal 77.
-- In the default tier, Juliet divide by zero and integer overflow score 0 (Java, C/C++, C#), as does null dereference (C/C++, C#).
+- Juliet C#: cleartext 47. Juliet Java: path traversal 77.
+- In the default tier, Juliet divide by zero and integer overflow and null dereference score 0 (Java, C/C++, C#). These are reliability rules and are kept in the extra tier.
 - Package reading: against the package list of Trivy 0.77.0, all 6 of django's packages were read, and 9 of kafka's 11 (Vorwatch lists 110 names and versions for kafka).
 - Older Python does worse: BenchmarkPython held-out was 58.9 on Python 3.10 (code of 2026-12-25), where some files cannot be parsed.
 

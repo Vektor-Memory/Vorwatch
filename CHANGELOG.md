@@ -4,6 +4,8 @@ All notable changes to Vörwatch are documented here.
 
 ## Unreleased
 
+- Benchmark scorer: Python `deserialization` and Java `nullderef` findings are now matched to the answer files. They were reported before but scored 0. No detection changed.
+
 - New: `vorwatch check` says which services still run a library that was replaced by an update and need a restart (`PROCESS-WATCH`). It reads only and restarts nothing. It needs root; otherwise it says it did not check. Tried on made-up process trees only.
 - New: `vorwatch export junit` and `vorwatch export asff` (AWS Security Hub format). Both only print; nothing is sent. The ASFF output has not been checked against AWS.
 - `vorwatch exposed` now works out nftables and firewalld rules port by port where it can, and says "not checked" where it cannot (jumps to your own chains, named sets, maps, rich rules). The nftables reading was compared with real `nft` output in containers, and firewalld with real connections in containers.

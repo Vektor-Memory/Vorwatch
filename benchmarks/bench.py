@@ -208,7 +208,7 @@ GROUPS = {"cmdi": (78, 77, 88), "codeinj": (94, 95), "sqli": (89, 564, 943), "pa
 CWECAT = {c: k for k, v in GROUPS.items() for c in v}
 RULES = {"command": "cmdi", "injection": "cmdi", "sql": "sqli", "sqli": "sqli", "nosqli": "sqli", "code": "codeinj", "ssti": "codeinj",
          "unsafe-load": "deser", "deserialization": "deser", "unsafe-config": "deser", "include": "pathtraver", "file": "pathtraver",
-         "unsafe-call": "buffer", "pathtraver-call-maybe": "pathtraver"}
+         "unsafe-call": "buffer", "pathtraver-call-maybe": "pathtraver", "nullderef": "null"}
 
 
 def category(rule, detail):
@@ -254,7 +254,8 @@ def owasp(key, a, bin_dir):
         hits = collections.defaultdict(set)
         for f, _, cat, _ in finds:
             hits[f.rsplit("/", 1)[-1][:-len(ext)]].add(cat)
-        return rates([(r[1], r[2] == "true", int(r[0][-5:]) % 2, r[1] in hits[r[0]]) for r in expected])
+        # the answer file says "deserialization" where the findings say "deser"
+        return rates([(r[1], r[2] == "true", int(r[0][-5:]) % 2, category(r[1], "") in hits[r[0]]) for r in expected])
 
     tools = {"Vorwatch default": score([f for f in found if f[3] == "default"]), "Vorwatch with --extra-tier": score(found)}
     return {"cases": len(expected), "tools": tools, "errors": errors, "seconds": seconds}
