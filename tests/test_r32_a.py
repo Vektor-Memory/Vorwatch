@@ -84,5 +84,14 @@ class Stored(unittest.TestCase):
         self.assertIn("left out", r.stderr)
 
 
+class Queued(unittest.TestCase):
+    def test_a_queue_target_is_not_blocked(self):
+        for target in ("NFQUEUE", "QUEUE"):
+            doubt = set()
+            chains = {"INPUT": [["-p", "tcp", "-j", target]]}
+            sys.modules[__name__].H.walk(chains, "INPUT", 6379, True, False, doubt)
+            self.assertEqual(sys.modules[__name__].H.settled("DROP", doubt), "unknown")
+
+
 if __name__ == "__main__":
     unittest.main()
