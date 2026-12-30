@@ -157,7 +157,12 @@ class Parser:
                 self.i += 1
                 found.append(self.qualified().rsplit(".", 1)[-1])
                 if self.peek() == "(":
+                    start = self.i
                     self.skip_pair("(", ")")
+                    # @Produces(MediaType.TEXT_HTML), produces = "text/html": what the method returns is the page
+                    if found[-1].endswith(("Mapping", "Produces")) and any(
+                            t[1] == "TEXT_HTML" or t[1].startswith('"text/html') for t in self.t[start:self.i]):
+                        found.append("@html")
             elif self.peek() in MODIFIERS and self.kind() == "id" and not (self.peek() == "default" and self.peek(1) in (":", "->")):
                 found.append(self.next())
                 if found[-1] == "non" and self.take("-"):
@@ -994,7 +999,7 @@ OTHER_REQUESTS = (
     ("io.vertx", re.compile(r"(?i)^(ctx|context|rc|routingContext)$"), {"pathParam", "queryParam", "queryParams", "body", "getBodyAsString"}),
     (".ServerRequest;", re.compile(r"ServerRequest|(?i:^(request|req)$)"), {"queryParam", "pathVariable", "queryParams", "bodyToMono"}),
 )
-PATH_NEW = {"File", "FileInputStream", "FileOutputStream", "FileReader", "FileWriter", "RandomAccessFile", "PrintStream", "ZipFile", "JarFile",
+PATH_NEW = {"UrlResource", "File", "FileInputStream", "FileOutputStream", "FileReader", "FileWriter", "RandomAccessFile", "PrintStream", "ZipFile", "JarFile",
             "FileSystemResource", "PathResource", "FileUrlResource"}     # Spring resources read the file they are given
 PATH_STATIC = {"Paths": {"get"}, "Path": {"of"}, "Files": {"newInputStream", "newOutputStream", "readAllBytes", "readAllLines", "readString",
                                                         "write", "writeString", "delete", "deleteIfExists", "newBufferedReader", "newBufferedWriter",
@@ -1468,6 +1473,9 @@ class Flow:
         if kind == "return":
             if node[2] is not None:
                 got = self.eval(node[2], fr)
+                if self.java and len(self.stack) == 1 and "@html" in fr.method.notes and "xss" in got.all() \
+                        and fr.method.rtype in ("String", "ResponseEntity", "Response", "Object", "CharSequence"):
+                    self.report("xss", fr, node[1])
                 fr.returns.append(got)
                 if self.java and len(self.stack) == 1:
                     self.answered(node, got, fr)
@@ -1641,7 +1649,7 @@ class Flow:
             if arg and recv is not None and recv[0] == "lit":
                 return {arg: ALL}, {}
         if name in ("contains", "indexOf") and target and args and args[0][0] == "lit" and args[0][2] in ("..", "../", "/", "\\"):
-            return {}, {target: frozenset(("path",))}
+            return {}, {target: frozenset(("path", "lpath"))}
         if name == "startsWith" and target and args and (args[0][0] != "lit" or str(args[0][2]).startswith(("/", "http"))):
             whole = self.java and args[0][0] == "lit" and HOST_WRITTEN.match(str(args[0][2]))
             return {target: frozenset(("path", "redirect")) | (NET if whole else CLEAN)}, {}
@@ -2095,7 +2103,7 @@ class Flow:
             self.report("cleartext", fr, line)
         if kind in PATH_NEW and vals and any("path" in v.taint for v in vals[:2]):
             first = vals[0]
-            if not (kind in ("PrintStream",) and first.type not in (None, "String")):
+            if not (kind in ("PrintStream",) and first.type not in (None, "String")) and node is not getattr(self, "name_only", None):
                 self.report("pathtraver", fr, line)
         # new PrintWriter(name) opens that file; new PrintWriter(stream) does not
         if self.java and kind == "PrintWriter" and vals and vals[0].type == "String" and "path" in vals[0].taint:
@@ -2221,6 +2229,8 @@ class Flow:
         else:
             if self.java and name == "getFileName" and not args and recv[0] == "call" and recv[3] in ("get", "of"):
                 self.name_only = recv     # Paths.get(x).getFileName(): the path is made only to take its last part
+            if self.java and name == "getName" and not args and recv[0] == "new" and recv[2] == "File":
+                self.name_only = recv     # new File(x).getName(), the same
             target = self.eval(recv, fr)
         if self.java and recv is not None and name == "forEach" and len(args) == 1 and args[0][0] == "lambda" and len(args[0][2]) == 1:
             # the lambda's one parameter takes each element, so a tainted collection taints it
@@ -2280,6 +2290,12 @@ class Flow:
             got = self.project_call(owner, name, vals, this, fr)
             if got is not None:
                 return V(got.taint & NUMTAGS, type=got.type, cls=got.cls) if stored and got.all() - NUMTAGS else got
+        # a record accessor, or a getter Lombok writes, of a number: no method is there to read, the field says
+        if self.java and owner is not None and not vals:
+            got = re.match(r"(?:get|is)([A-Z]\w*)$", name)
+            field = owner.fields.get(got.group(1)[0].lower() + got.group(1)[1:] if got else name)
+            if field and name not in owner.methods and NUMERIC.match(field[0]):
+                return V(type=field[0])
         if stored:
             return V()
         if name in CLEANING or (cls is not None and NUMERIC.match(cls.name)):
@@ -2310,6 +2326,12 @@ class Flow:
             for mark, holder, calls in OTHER_REQUESTS:
                 if name in calls and (holder.search(chained) or holder.search(rtype)) and mark in (self.p.read(fr.path) or ""):
                     return V(self.outside)
+        if self.java and rtype == "File" and name == "getName" and not vals:
+            return V(target.all() - {"path", "lpath"}, type="String")
+        # JAX-RS: what @Context hands in carries the request
+        if self.java and (rtype == "UriInfo" and name in ("getQueryParameters", "getPathParameters")
+                          or rtype == "HttpHeaders" and name in ("getHeaderString", "getRequestHeader", "getRequestHeaders")):
+            return V(self.outside)
         if rtype == "FilenameUtils" and name == "getName":
             return V(carried - {"path"}, type="String")
         if self.java and rtype == "StringJoiner" and name in ("add", "merge") and len(vals) == 1:
@@ -2317,7 +2339,7 @@ class Flow:
             return target
         if self.java and name == "getFileName" and not vals and recv is not None and target.cls is None:
             # Path.getFileName(): the last part of the path only, with no folder in it
-            return V(target.all() - {"path"}, type="Path")
+            return V(target.all() - {"path", "lpath"}, type="Path")
         if name in REQUEST_SOURCES and ("Request" in rtype or recv_name.lower() in ("request", "req", "httprequest", "servletrequest")):
             return V(self.outside, type="String" if name == "getParameter" else None)
         if name in ("getParameter", "getQueryString", "getCookies", "getParameterValues") and recv is not None and target.cls is None and not rtype:
@@ -2639,6 +2661,13 @@ class Flow:
                 # WebClient / RestClient: client.get().uri(url); OkHttp: new Request.Builder().url(url)
                 or name == "uri" and recv[0] == "call" and recv_name in ("get", "post", "put", "patch", "delete", "head", "options", "method")
                 or name == "url" and re.search(r"(?:^|\.)Builder$", rtype) and recv[0] in ("new", "name", "call"))):
+            self.report("ssrf", fr, line)
+        if self.java and name in ("setHeader", "addHeader") and len(vals) == 2 and str(vals[0].const).lower() == "location" \
+                and "redirect" in vals[1].all() and re.search(r"(?i)^res|response", rtype + recv_name) \
+                and not (args_of and local_start(args_of[-1])):
+            self.report("redirect", fr, line)
+        # JAX-RS client: client.target(url)
+        if self.java and name == "target" and "net" in first and re.search(r"(?i)client", rtype + recv_name):
             self.report("ssrf", fr, line)
         if name == "sendRedirect" and "redirect" in first:
             self.report("redirect", fr, line)
