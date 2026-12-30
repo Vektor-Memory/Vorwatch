@@ -69,4 +69,48 @@ weak = "tests/test_weak.py"
 assert second.scored_lines(weak, ['api_key = "abc-12"']).get(1, -99) < second.SAMPLE_SCORE
 got = tiers({weak: 'api_key = "abc-12"\n'})
 assert all(extra for _, extra in got.get(weak, ())), got
+# a .md or .rst manual: only a key block that is visibly cut moves to the extra tier. Built here from made-up bytes
+def pem(body, kind="RSA "):
+    return "-----BEGIN %sPRIVATE " % kind + "KEY-----\n" + body + "\n-----END %sPRIVATE " % kind + "KEY-----\n"
+
+
+def wrap(data):
+    b = base64.b64encode(data).decode()
+    return "\n".join(b[i:i + 64] for i in range(0, len(b), 64))
+
+
+whole = b"\x30\x82\x02\x00" + bytes(range(256)) * 2
+short_ed = b"\x30\x2e" + bytes(range(46))           # a whole ed25519 key is this small
+docs = {"a.md": pem(wrap(whole)), "b.md": pem(wrap(short_ed), ""), "c.rst": pem("\n".join("   " + x for x in wrap(whole).split("\n"))),
+        "d.md": pem("Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00\n\n" + wrap(bytes(range(64, 192)))),
+        "e.md": pem(wrap(whole[:96]) + "\n..."), "f.rst": pem(wrap(whole[:120])), "g.txt": pem(wrap(whole[:120]))}
+got = tiers(docs)
+for name in ("a.md", "b.md", "c.rst", "d.md", "g.txt"):
+    assert any(not extra for _, extra in got[name]), (name, got)
+for name in ("e.md", "f.rst"):
+    assert got[name] == {("LOW", True)}, (name, got)
+
+# a stock word as the password for a host with no domain is a sample setting; anything else stays listed
+url = lambda pw, host: "url: http://svc:" + pw + "@" + host + "/x\n"
+got = tiers({"a.yaml": url("changeme", "db:5432"), "b.yaml": url("changeme", "db.corp.net"), "c.yaml": url(RAND, "db"),
+             "d.yaml": url("changeme", "10.0.0.5"), "e.yaml": url("changeme", "db").rstrip() + " " + url(RAND, "db")})
+assert got["a.yaml"] == {("LOW", True)}, got
+for name in ("b.yaml", "c.yaml", "d.yaml", "e.yaml"):
+    assert any(not extra for _, extra in got[name]), (name, got)
+# what a demotion must not hide
+def listed(files):
+    got = tiers(files)
+    for name in files:
+        assert any(not extra for _, extra in got.get(name, ())), (name, got)
+
+
+akia = "AKIA" + "Z7Q2M9X4K1P8R3T6"
+whole_pem = pem(wrap(whole))
+cut = pem(wrap(whole[:60]) + "...").replace("\n", "\\n")
+listed({"diff.md": "".join("+" + x + "\n" for x in whole_pem.split("\n") if x),
+        "a.env": "A=redis://:" + RAND + "@prod.corp.net B=" + url("changeme", "db"),
+        "c.env": "DB=" + url("changeme", "db").strip()[5:] + ' api_key="' + RAND + '"\n',
+        "h.env": url("changeme", "x#" + RAND + "@db.corp.net"),
+        "k.md": '{"k":"' + cut + '","id":"' + akia + '"}\n'})
+
 print("ok: secret tiers in test files, Basic sign-ins and account SQL")

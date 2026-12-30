@@ -36,15 +36,15 @@ It is not designed to survive an attacker who already has root. Such an attacker
 - The dashboard uses plain http on loopback. Cookies are shared between ports on one host name, so do not run untrusted local web servers on the computer you browse from.
 - Syslog over udp or tcp is not encrypted.
 - Cross-file following of request input covers Python, Java, C, C++, C#, Go, PHP, Ruby, Kotlin, Rust, Swift and Scala, and JavaScript in part. Object types come from declarations and constructor calls, not from a compiler. In Kotlin, Rust, Swift and Scala a call into another folder is followed only when an import, a module, or a type written in the calling file says which function it is; an object reached through another one (`state.users.find()`) usually is not. It has limits and can miss flows.
-- Detection of real vulnerabilities is low. On 218 real JavaScript and TypeScript CVEs the default tier flagged the exact line for 0.9% (17.0% with `--extra-tier`). Ranking scores are judgements.
+- Detection of real vulnerabilities is low. On 218 real JavaScript and TypeScript CVEs the default tier flagged the exact line for 14.2% (38.5% with `--extra-tier`), a set later rules were partly tuned on; on 219 CVEs nobody had studied, in six languages, 5.5% (14.2%). See [BENCHMARKS.md](BENCHMARKS.md). Ranking scores are judgements.
 - A system package with no advisory listed is not proven safe. OSV.dev had nothing for Debian 11's glibc on CVE-2026-136270, although the flaw reaches back to glibc 2.2. Older releases may get no advisory or no fix.
 
 ## Not verified for 0.17.0
 
 - Installed on one server (aarch64), where it runs from cron. Upgrade from 0.16.0 and rollback were run in a sandbox there and in WSL; 0.16.0 is not in git history, so that run cannot be repeated from this repository. New-user runs were also made in Ubuntu 24.04 and Debian 12 containers (x86_64).
 - The dashboard runs on Linux: a static aarch64 build is installed on one server.
-- Tried live: Kubernetes checks on a local kind cluster, the Cloudflare posture check on a real zone, a connection to the Google Cloud API (results not checked), and pull request line notes posted from a PC to a private test repository (not from inside GitHub Actions).
-- Tried live in part: the AWS API check (identity, IAM summary and users, bucket list) and the Azure API check (empty subscription, no errors). Their other rules are untested on real resources. One real Slack message and one real test email were sent with the helpers. Not tried: Hetzner, DigitalOcean, Telegram, EPSS, the Bitbucket, Azure, Jenkins and CircleCI templates, an editor, the Trivy database merge and the Checkov install. Registry pull was tried on one public image only.
+- Tried live: Kubernetes checks on a local kind cluster, the Cloudflare posture check on a real zone, a connection to the Google Cloud API (the project at hand refused all four reads on 2026-12-30), and pull request line notes posted from a PC to a private test repository (not from inside GitHub Actions).
+- Tried live in part: the AWS API check (account reads, and the regional reads in one region), the DigitalOcean check (an account with nothing to judge) and the Azure API check (empty subscription, no errors). Their other rules are untested on real resources. One real Slack message and one real test email were sent with the helpers. Not tried: Hetzner (the token was refused), Telegram, EPSS, the Bitbucket, Azure, Jenkins and CircleCI templates, VS Code on Linux and macOS, the Trivy database merge and the Checkov install. Registry pull was tried on one public image only.
 - TLS and local-socket syslog are untested.
 
 ## Reporting a problem

@@ -170,7 +170,7 @@ It finds common signs and known problems. It will miss things, so a clean result
 
 - tickets: created and closed on live GitHub Issues (test repository) and Jira Cloud (made-up scan data). Jira Data Center not tried
 - Slack: one real test message only; alerts raised by `vorwatch check` itself were not sent there. Telegram and the other chat services not tried. Gotify, Mattermost, Matrix, Zulip, Healthchecks and Uptime Kuma: local stand-in servers only
-- AWS has connected to one new, nearly empty account; several services were refused without a named region. Azure ran on an empty subscription only. Google Cloud accepted the token and the project refused all four checks. DigitalOcean: an empty account only. Hetzner: the token was rejected, so its checks have not run
+- AWS has read one new, nearly empty account; regional services were read in one region and refused by an organisation policy in the others. Azure ran on an empty subscription only. Google Cloud accepted the token and the project refused all four checks. DigitalOcean: an empty account only. Hetzner: the token was rejected, so its checks have not run
 - databases and panels open to the internet: not run on a server with a public address. Rules were compared in containers, nftables with real `nft` output and firewalld with real connections (IPv4, one port)
 - programs needing a restart: tried with real library updates in containers, systemd services included, not on a real server
 - backup checks: restic and borg run for real, Tarsnap only with a stand-in

@@ -46,7 +46,7 @@ class Records(unittest.TestCase):
         if r.returncode:
             raise unittest.SkipTest("could not clone: " + r.stderr[-200:])
         # the clone gets this work tree's uncommitted changes, so the code under test is the one here
-        diff = git(ROOT, "diff", "HEAD").stdout
+        diff = git(ROOT, "diff", "--binary", "HEAD").stdout
         if diff:
             subprocess.run(["git", "-C", cls.repo, "apply"], input=diff, text=True, check=True, timeout=120)
             git(cls.repo, "commit", "-qam", "work tree")

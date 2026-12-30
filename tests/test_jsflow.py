@@ -117,6 +117,14 @@ class Flows(unittest.TestCase):
             got = [(r, os.path.basename(w), jf.is_extra(r, x)) for r, x, _, w in jf.check_project(ctl, code)]
         self.assertIn(("sqli", "s.service.ts", False), got)
 
+    def test_space_before_require_bracket(self):
+        text = ('const HTTP = require ("http");\nconst fs = require ("fs");\nclass Server {\n  constructor() {\n'
+                '    this.server = HTTP.createServer ((Request, Response) => {\n'
+                '      fs.readFile ("." + Request.url, (e, d) => Response.end (d));\n    });\n  }\n}\n')
+        self.assertEqual([r for r, _, _ in jf.check_file("server.js", text)], ["pathtraver"])
+        self.assertEqual(jf.IMPORT.search("const F = require ('fs');").group("path"), "fs")
+        self.assertEqual(jf.BOUND.search("const F = require ('fs');").group(2), "fs")
+
     def test_self_test(self):
         self.assertIsNone(jf.self_test())
 

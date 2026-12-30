@@ -256,7 +256,7 @@ also set `VORWATCH_JOB_CHECKS=true`. No job is started, stopped or changed, and 
 | `vorwatch cloud domain` | Check your domains: end of registration (switch `domain-rdap`); aliases and name servers that lead nowhere, CAA, DNSSEC (switch `domain-dns`). Optional: end dates over WHOIS where the registry has no RDAP (`domain-whois`); one HTTP request to your own names that lead to GitHub Pages or S3, to see whether the service says nothing is set up there, and, with `VORWATCH_SITE_PROOF`, whether an answering site at a hosting service is yours (`domain-web`) |
 | `vorwatch cloud firewall hetzner\|digitalocean` | Read your cloud firewall rules |
 | `vorwatch cloud aws\|azure\|gcp` | Read-only checks through your own cloud CLI |
-| `vorwatch cloud api aws\|azure\|gcp\|hetzner\|digitalocean` | Read-only account checks over the provider's API with your read-only key (switches `aws-api`, `azure-api`, `gcp-api`, `hetzner-account`, `do-account`; off by default). The AWS, Azure and Google Cloud APIs have connected live (see the docs page on what has not been tried); Hetzner and DigitalOcean have not been tried |
+| `vorwatch cloud api aws\|azure\|gcp\|hetzner\|digitalocean` | Read-only account checks over the provider's API with your read-only key (switches `aws-api`, `azure-api`, `gcp-api`, `hetzner-account`, `do-account`; off by default). The AWS, Azure, Google Cloud and DigitalOcean APIs have connected live; Hetzner refused the token tried ([what has not been tried](README.md#not-tried-live)) |
 | `vorwatch cloud explain FINDINGS [--number N] [--dry-run]` | Ask your own model about one finding, redacted |
 
 ## Line notes and active checks

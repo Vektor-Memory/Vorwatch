@@ -114,4 +114,4 @@ Whether a finding in reachable code is ranked above one in dormant code, on smal
 
 ## Not measured
 
-Accuracy on your own code, other scanners, library advisory accuracy, timing on a small server, cloud checks against real accounts. No other tool's scores are published here.
+Accuracy on your own code, other scanners, library advisory accuracy, timing on a small server, cloud checks against real accounts. The only other tool's score on this page is Semgrep's, for the 2026 CVE set above.

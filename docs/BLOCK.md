@@ -5,8 +5,8 @@
 - Off by default. Without `VORWATCH_BLOCK=true` it only prints rules. Nothing in Vorwatch runs it for you.
 - **A block is a stopgap.** The finding stays open until the code is fixed.
 - nginx: Vorwatch can put the rule in and take it out. fail2ban and Cloudflare: the text is printed, and you use it yourself.
-- Tested in a private nginx 1.24 with made-up requests, never on a live server. The fail2ban and Cloudflare texts were
-  checked by our own tests only, not by those products.
+- Tested in a private nginx 1.24 with made-up requests, never on a live server. fail2ban 1.0.2 read and matched the printed
+  filter and jail with made-up requests (its ban action was a stand-in); Cloudflare has not read its rules.
 
 ## Print a rule
 
