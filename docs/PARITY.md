@@ -31,7 +31,7 @@ green: shipped and tested. basic: works, but narrower. partial: not fully run fo
 | G24 | Triage and ignore | green |  |
 | G25 | Many servers | basic | Collected over real SSH on 2026-12-30 (parity/records) from two local WSL2 sandbox servers, one of them the collecting machine itself, not internet servers. Application findings, posture findings and an attack path were collected. With an SSH key locked to the export command use `fleet pull`: the live `fleet` page only says that the key allows just the export. A fixed finding stays until the next daily scan or `check --now` |
 | G26 | MCP server, read only | green |  |
-| G27 | Findings probed in web logs | basic | a run on a live server. Off by default, read only. Tested on made-up apps in seven frameworks and planted nginx, Apache and Caddy logs. Rewritten or proxied paths may not match, request bodies are not seen, and a probe is not a breach |
+| G27 | Findings probed in web logs | green | Run by hand on 2026-12-30 on a live internet server: its real nginx logs were read (59,064 requests, no probe of the made-up app), and a probe written into a separate test log was found. Off by default, read only. Rewritten or proxied paths may not match, request bodies are not seen, and a probe is not a breach |
 | 1 | Secrets in git history | green |  |
 | 2 | Secrets in image layers | green |  |
 | 3 | Reachability | basic | the affected functions: most advisories list none (Ruby, Java and all GHSA records never do), and reading them from the fix commit is off by default and often finds none (a commit named only by the advisory's CVE or PYSEC record is now read too, and can show a path but not rule one out) |
