@@ -1,4 +1,4 @@
-"""Round 14 (gate): real holes that vorwatch ci --fail-on HIGH passed at ca795a2, each with a safe twin that must stay
+"""Round 14 (gate): real holes that vorwatch ci --fail-on HIGH passed at 2ed8523, each with a safe twin that must stay
 quiet, and the "calls not followed:" line for Java. Every case runs vorwatch ci --fail-on HIGH."""
 import json
 import os

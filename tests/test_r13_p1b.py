@@ -1,4 +1,4 @@
-"""Round 13 (part 1b): traced holes the HIGH gate passed at 0def6ee, a Java file that hid its whole content from the
+"""Round 13 (part 1b): traced holes the HIGH gate passed at 2c4574a, a Java file that hid its whole content from the
 Java reader without a word, and the safe twin of each case. Every case runs vorwatch ci --fail-on HIGH."""
 import json
 import os

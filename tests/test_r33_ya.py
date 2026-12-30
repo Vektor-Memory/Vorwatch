@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""review of 8505cec, part ya: a chain gone to with -g that ends goes back to the caller's caller, not to the next rule, so a
+"""review of 787aa27, part ya: a chain gone to with -g that ends goes back to the caller's caller, not to the next rule, so a
 later DROP must not read as blocked; chains that jump to the same chain many times are worked out once (no hang); chains
 deeper than are read are not taken as blocked. Made-up iptables -S text only, nothing is run."""
 import os

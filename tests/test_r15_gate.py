@@ -1,4 +1,4 @@
-"""Round 15 (gate): holes and false alarms of vorwatch ci --fail-on HIGH at 42f083b, each as a pair."""
+"""Round 15 (gate): holes and false alarms of vorwatch ci --fail-on HIGH at b65fa8f, each as a pair."""
 import os
 import sys
 

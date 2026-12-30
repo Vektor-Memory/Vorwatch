@@ -5,9 +5,9 @@ One server: Ubuntu 26.04, made-up application folder, library folders as found, 
 
 | Date | Code | What | Time (ms) |
 |---|---|---|---|
-| 2026-12-30 | 35649f2 | full check | not finished after 270,000 in the CVE history step |
-| 2026-12-30 | 35649f2 + history fix | full check | 77,077 |
-| 2026-12-30 | 35649f2 + history fix | `cloud domain`, one domain | 1,090 |
+| 2026-12-30 | 898c72d | full check | not finished after 270,000 in the CVE history step |
+| 2026-12-30 | 898c72d + history fix | full check | 77,077 |
+| 2026-12-30 | 898c72d + history fix | `cloud domain`, one domain | 1,090 |
 | 2026-12-30 | plus log and crawler speed-ups | full check | 62,273 |
 
 Speed-ups, same server, same output:

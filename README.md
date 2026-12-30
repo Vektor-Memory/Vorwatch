@@ -187,7 +187,7 @@ The package behaviour checks read text signs. They are not proof, and hidden var
 
 **The high scores below do not carry over to real code.** Vörwatch's rules were tuned on these five suites. On real vulnerabilities it had not been tuned on, the default tier finds very little.
 
-Tests on real or third-party code, with our own line-matching scorers, OpenSSF and CASTLE measured on 2026-12-30 (commit cf5a879); CrossVul on 2026-12-29 and unchanged since. **The OpenSSF and CrossVul rows are no longer independent:** later on that day rules were added after studying one half of their CVEs, split by CVE number. The figures for the other half, which was not studied, are given below the table.
+Tests on real or third-party code, with our own line-matching scorers, OpenSSF and CASTLE measured on 2026-12-30 (commit b55bd1e); CrossVul on 2026-12-29 and unchanged since. **The OpenSSF and CrossVul rows are no longer independent:** later on that day rules were added after studying one half of their CVEs, split by CVE number. The figures for the other half, which was not studied, are given below the table.
 
 | Real-world or third-party test | Default | With `--extra-tier` |
 |---|--:|--:|
@@ -205,7 +205,7 @@ Tests on real or third-party code, with our own line-matching scorers, OpenSSF a
 | CrossVul Ruby (43) | 4.7% | 16.3% |
 | CrossVul JavaScript and TypeScript (25) | 8.0% | 12.0% |
 
-Within 5 lines, OpenSSF is 15.1% (45.0% with `--extra-tier`), and 15.2% (40.2%) on the half not studied. Before the new rules (commit 4728a29, also 2026-12-29) the exact-line figures were 10.1% (20.2%) over all and 12.5% (22.3%) on that half; the CrossVul found figures were the same as now. The same scorer gave 7.8% (18.3%) over all for commit c16aa80 of 2026-12-26. Repositories and rule authors are shared between the halves, so the unstudied half is a weaker test than data nobody had looked at.
+Within 5 lines, OpenSSF is 15.1% (45.0% with `--extra-tier`), and 15.2% (40.2%) on the half not studied. Before the new rules (commit f9db095, also 2026-12-29) the exact-line figures were 10.1% (20.2%) over all and 12.5% (22.3%) on that half; the CrossVul found figures were the same as now. The same scorer gave 7.8% (18.3%) over all for commit f7e85ac of 2026-12-26. Repositories and rule authors are shared between the halves, so the unstudied half is a weaker test than data nobody had looked at.
 
 **The test nobody had studied finds much less.** 219 CVEs published in 2026 in JavaScript/TypeScript, Python, PHP, Ruby, Java and Go, picked by a fixed rule and scanned one file at a time on 2026-12-30: a finding of the right kind within 3 lines of a changed line for 5.5% (14.2% with `--extra-tier`). Semgrep 1.190.0 on the same files: 6.4% with `p/default`, 7.3% with its full rules for these languages. These differences are within the margin of error. Of the fixed files, 7.8% were still flagged by Vörwatch (26.9% with `--extra-tier`), against 29.7% and 48.4% for Semgrep. A changed line only stands in for the flaw; no case was checked by hand.
 
