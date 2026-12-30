@@ -101,6 +101,14 @@ report("a split token is reported where it starts",
        [n for n, _ in s2.find("a.py", "x = 1\nNPM_TOKEN = (\n    \"%s\"\n    \"%s\"\n)\n" % (TOKEN[:20], TOKEN[20:]))] == [3])
 check("ordinary split text is not a secret", "a.py", "message = (\n    \"the request could not be \"\n    \"completed, try again\"\n)\n", False)
 
+# minified scripts are read for fixed formats and long random strings only
+R = "q7Rf+Lm2x9Tz/Ab4Cd8Ef1Gh6Jk3Mn5Pq0St2UvW"
+check("a token in a minified script", "a.min.js", "var c={k:\"%s\"};\n" % TOKEN)
+firm = set()
+report("a long random string in a minified script is extra tier",
+       bool(s2.find("a.min.js", "var c={k:\"%s\"};\n" % R, firm)) and not firm)
+check("a guess by name is not made in a minified script", "a.min.js", "var password=\"%s\";\n" % V, False)
+
 # schedules, units and logs that every account can read
 root = tempfile.mkdtemp(prefix="vwsys-")
 for name, text in (("etc/cron.d/job", "* * * * * root sshpass -p %s ssh x\n" % V),
