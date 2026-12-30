@@ -26,7 +26,7 @@ type _account_flush >/dev/null 2>&1 && _account_flush
 ok "useradd gives one account alert" '[ "$(grep -c . "$LOG")" = 2 ] && grep -q "ACCOUNT-WATCH.*bob" "$LOG"'
 ok "other file alert kept" 'grep -q "ALERT: FILE-WATCH: added /etc/cron.d/x" "$LOG"'
 
-EXPOSURE_CHECKS=true; FW=""
+EXPOSURE_CHECKS=true; FW=""; SUDO_OK=1
 ss() { echo "LISTEN 0 128 0.0.0.0:8080 0.0.0.0:*"; }
 sudo() { shift; case "$1" in true) return 0 ;; nft) printf '%s\n' "$FW" ;; iptables) echo "-P INPUT ACCEPT" ;; *) return 127 ;; esac; }
 command() { [ "$1 $2" = "-v ufw" ] && return 1; [ "$1 $2" = "-v ss" ] && return 0; builtin command "$@"; }

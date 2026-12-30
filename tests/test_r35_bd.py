@@ -115,6 +115,7 @@ class NoRoot(unittest.TestCase):
         self.assertEqual(self.sh("_firewall_findings"), "")
         self.assertIn("firewall rules", self.skipped())
 
+    @unittest.skipUnless(hasattr(os, "geteuid") and os.geteuid() == 0, "needs root")
     def test_firewall_as_root_unchanged(self):
         out = self.sh("_firewall_findings", drop=False)
         self.assertIn("No firewall rules found", out)
@@ -129,6 +130,7 @@ class NoRoot(unittest.TestCase):
                      "SSH server settings (sshd -T)"):
             self.assertIn(what, got)
 
+    @unittest.skipUnless(hasattr(os, "geteuid") and os.geteuid() == 0, "needs root")
     def test_as_root_nothing_named(self):
         self.sh("check_restart_needed; _account_findings; _ssh_findings; _root_skips_save", drop=False)
         self.assertFalse(os.path.exists(os.path.join(self.t, "root-skipped.txt")))
