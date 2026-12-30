@@ -29,6 +29,14 @@ MAX_DISPATCH = 64                       # functions followed for one call throug
 MAX_LINKED, MAX_LINK_DEPTH = 40, 3      # imported files read for one file, and how far calls are followed between them
 IMPORT = re.compile(r"""(?m)(?:^|;)[ \t]*(?:import\s+(?:type\s+)?(?P<what>(?:[\w$,*\t ]|\{[^{}]*\})+?)\s+from\s+|(?:export\s+)?(?:const|let|var)\s+(?P<name>\{[^{}=]*\}|[\w$]+)\s*=\s*require\s*\(\s*)['"](?P<path>[^'"\n]{1,4096})['"]""")
 
+H3_READS = frozenset(("readBody", "readRawBody", "readValidatedBody", "readMultipartFormData", "getQuery", "getValidatedQuery",
+                      "getRouterParam", "getRouterParams", "getHeader", "getCookie"))
+H3_HANDLER = re.compile(r"\b(?:defineEventHandler|eventHandler|defineCachedEventHandler)\b")
+RESOLVERS = re.compile(r"\b(?:Query|Mutation|Subscription)\s{0,8}:\s{0,8}\{")
+SVELTE_SERVER = re.compile(r"(?:^|/)\+(?:server|page\.server|layout\.server)\.[jt]s$")
+REDIRECTING = ("next", "@sveltejs/kit", "@remix-run/node", "@remix-run/server-runtime", "@remix-run/cloudflare", "react-router", "react-router-dom")
+DENO_FILES = re.compile(r"(?:readFile|readTextFile|writeFile|writeTextFile|open|create|remove|mkdir|readDir|stat)(?:Sync)?$")
+
 # ---------------------------------------------------------------- tokens
 
 TOKEN = re.compile(r"""
@@ -1581,6 +1589,10 @@ class Flow:
                 return Val(REMOTE)
             if env.get("\0req:" + names[0]) and names[-2] in ("headers", "searchParams", "cookies", "nextUrl"):
                 return Val(REMOTE)
+        if len(names) == 3 and names[1] == "clone" and env.get("\0req:" + names[0]) and last in ("json", "formData", "text"):
+            return Val(REMOTE)                                                    # await request.clone().json()
+        if len(names) == 1 and last in H3_READS and last not in self.funcs and (self.has("h3") or self.says(H3_HANDLER)):
+            return Val(REMOTE)                                                    # h3 and Nuxt: readBody(event)
         if last in ("URLSearchParams", "URL") and joined.level:
             return joined
         if len(names) == 3 and names[1] == "req" and env.get("\0req:" + names[0]) and self.has("hono") \
@@ -1691,6 +1703,17 @@ class Flow:
         self.memo[key] = out
         return out
 
+    def says(self, rx):
+        """is rx anywhere in the file? asked once: a search at every call of a large file would add up"""
+        seen = self.__dict__.setdefault("_says", {})
+        if rx not in seen:
+            seen[rx] = bool(rx.search(self.text))
+        return seen[rx]
+
+    def framework_handler(self, f):
+        """a Remix loader or action, or a function of a SvelteKit server file: the platform hands it the request"""
+        return f.name in ("loader", "action") or bool(SVELTE_SERVER.search(self.path.replace("\\", "/")))
+
     def open(self, f, env):
         """the environment in which a function is read on its own"""
         inside = dict(env)
@@ -1707,6 +1730,15 @@ class Flow:
                         inside[name], inside["\0req:" + name] = NONE, True
                     else:
                         inside[name] = NONE if decor & {"ParseIntPipe", "ParseBoolPipe", "ParseUUIDPipe"} else Val(REMOTE)
+                elif destructured and k == 0 and name.key == "request" and self.framework_handler(f):
+                    inside[name], inside["\0req:" + name] = NONE, True
+                elif destructured and k == 0 and name.key == "params" and self.framework_handler(f):
+                    inside[name] = Val(REMOTE)          # Remix and SvelteKit: the parts of the address
+                elif destructured and k == 0 and name.key in ("body", "query", "params", "headers", "cookie") and self.has("elysia"):
+                    inside[name] = Val(REMOTE)
+                elif k == 1 and (name == "args" or destructured) and len(names) > 1 and names[0].lstrip("_") in ("", "parent", "root", "obj") \
+                        and self.says(RESOLVERS):
+                    inside[name] = Val(REMOTE)          # GraphQL: (parent, args), what the client asked with
                 elif not destructured and k == 0 and (f.start in self.routes or (self.typed(name, f.start) or ("", "", ""))[2] in REQ_TYPES):
                     inside[name], inside["\0req:" + name] = NONE, True
                 elif not destructured and name.lower() in REQ_NAMES and (k == 0 or name == "ctx"):
@@ -2080,6 +2112,8 @@ class Flow:
                 self.arrs[name] = [self.built(p, q) for p, q in self.split(rhs + 1, self.m[rhs])][:50]
             if first == "{":
                 self.objs[name] = (rhs, end)
+            if self.v(rhs) == "{" and rhs in self.m and new.level:
+                self.after_spread(name, rhs, env)
             self.picks.pop(name, None)
             if first in self.objs and self.v(rhs + 1) == "[" and self.m.get(rhs + 1) is not None and self.v(self.m[rhs + 1] + 1) in (";", "", "const", "let", "var"):
                 self.picks[name] = (first, self.literal_key(rhs + 1))
@@ -2093,6 +2127,19 @@ class Flow:
                     env["\0route:" + name] = made[-1] != "useSearchParams"
                 if self.v(rhs) in ("new", "await") or self.v(j) == "(":
                     self.kind[name] = ".".join(made)
+
+    def after_spread(self, name, o, env):
+        """{ ...req.body, url: 'https://...' }: a key written after the spread holds what is written, not the input"""
+        spread, after = False, []
+        for p, q in self.split(o + 1, self.m[o]):
+            if p < q and self.v(p) == "...":
+                spread, after = True, []
+            elif q > p + 2 and self.v(p + 1) == ":" and self.t[p].k in ("id", "str"):
+                after.append((self.v(p).strip("'\""), p + 2, q))
+        if spread:
+            for key, p, q in after:
+                if not self.value(p, q, env).level:
+                    env[name + "." + key] = NONE
 
     def checkable(self, names, a, b, env):
         """remember what a later check of this name would say about the value it was made from"""
@@ -2386,7 +2433,8 @@ class Flow:
                     first = self.value(x, y, env)
                     break
         if last in ("query", "execute", "raw", "$queryRawUnsafe", "$executeRawUnsafe", "unsafe") and len(names) > 1 and (
-                re.search(r"(?i)sequelize|^db$|client|pool|conn|knex|mysql|pg|database|prisma", base) or "Unsafe" in last):
+                re.search(r"(?i)sequelize|^db$|client|pool|conn|knex|mysql|pg|database|prisma", base) or "Unsafe" in last
+                or last == "unsafe" and base == "sql"):
             sql = self.SQLISH.search(self.built(x, y))
             if not tagged and (sql or first.level == REMOTE):
                 self.hit("sqli", "query", first | self.outside(x, y, env), line)
@@ -2415,7 +2463,7 @@ class Flow:
                         "query", "params", "body") and not any(self.v(k) == "(" for k in range(x, y))
                     self.hit("xss", "response", CLEAN if "xss" in first.safe else first if plain else PARAM, line)
         elif last == "redirect" and (base in ("res", "response", "ctx", "reply", "NextResponse", "Response") or
-                                     (len(names) == 1 and self.has("next")) or len(names) == 2 and (
+                                     (len(names) == 1 and self.has(*REDIRECTING)) or len(names) == 2 and (
                                          env.get("\0req:" + head) and self.has("hono") or head == "h" and self.has("@hapi/hapi", "hapi"))):
             target = args[-1] if len(args) > 1 and self.t[args[0][0]].k == "num" else args[0]
             if not re.match(r"(?:/(?![/\\\x00])|https?://[^/\x00]+/|[?#])", self.built(*target).strip("'\"")):
@@ -2454,7 +2502,7 @@ class Flow:
                 url = next(((p + 2 if q > p + 1 else p, q) for p, q in self.split(x + 1, self.m[x]) if self.v(p) in ("url", "uri", "hostname", "host", "baseURL")), None)
             if url and not re.match(r"(?:https?://[^/\x00]+/|/(?!/))", self.built(*url).strip("'\"")):
                 self.hit("ssrf", "request", self.value(url[0], url[1], env), line)
-        if ((len(names) == 1 and last in ("fetch", "got", "axios", "needle", "request")) or (base in ("axios", "got", "needle", "superagent", "http", "https")
+        if ((len(names) == 1 and last in ("fetch", "$fetch", "got", "axios", "needle", "request")) or (base in ("axios", "got", "needle", "superagent", "http", "https")
                 and last in ("get", "post", "put", "delete", "head", "patch", "request"))):
             url = (x, y)
             if self.v(x) == "{" and x in self.m:
@@ -2463,7 +2511,7 @@ class Flow:
                         url = (p + 2 if q > p + 1 else p, q)
             if not re.match(r"(?:https?://[^/\x00]+/|/(?!/))", self.built(*url).strip("'\"")):
                 v = self.value(url[0], url[1], env)
-                if v.level == REMOTE or (last != "fetch" and self.has(head if head != "request" else "request")):
+                if v.level == REMOTE or (last not in ("fetch", "$fetch") and self.has(head if head != "request" else "request")):
                     self.hit("ssrf", "request", v, line)
 
         # Nest's HttpService, injected under its usual name
@@ -2528,6 +2576,16 @@ class Flow:
             self.hit("pathtraver", "module name", first, line)
         elif last in ("sendFile", "sendfile", "download") and base in ("res", "response", "reply") and not re.search(r"\broot :", self.options(*second) if second else ""):
             self.hit("pathtraver", "file", first, line)
+
+        # Bun and Deno open and run without an import
+        if len(names) == 2 and first.level == REMOTE and (head == "Bun" and last in ("file", "write") or head == "Deno" and DENO_FILES.match(last)):
+            self.hit("pathtraver", "file", first, line)
+        if names == ["Deno", "Command"] and self.v(start - 1) == "new":
+            if first.level == REMOTE:
+                self.hit("injection", "shell", first, line)
+            elif second and re.match(r"(?:/bin/|/usr/bin/)?(?:sh|bash|zsh|cmd(?:\.exe)?|powershell(?:\.exe)?)\b", self.built(x, y).strip("'\" ")) \
+                    and re.search(r"""['"](?:-l?c|-Command|/[cC])['"]""", self.options(*second)):
+                self.hit("injection", "shell", arg(1), line)
 
         # ---- weak password hashing
         if base == "argon2" and last == "hash" and second and re.search(r"argon2 \. argon2[id]\b", self.options(*second)):
