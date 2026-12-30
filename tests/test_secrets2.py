@@ -93,6 +93,14 @@ s2.find("a.env", "STRIPE=%s\n" % ("sk_" + "test_" + V * 2), firm)
 report("a test payment key stays extra tier", not firm)
 check("setting a variable in code is still a rule", "a.py", "os.environ.setdefault(\"API_TOKEN\", \"%s\")\n" % V)
 
+# one value written as several strings
+TOKEN = "npm_" + "a1B2" * 9
+check("a token split with a plus sign", "a.js", "const t = \"%s\" + \"%s\";\n" % (TOKEN[:20], TOKEN[20:]))
+check("a token split over lines in brackets", "a.py", "NPM_TOKEN = (\n    \"%s\"\n    \"%s\"\n)\n" % (TOKEN[:20], TOKEN[20:]))
+report("a split token is reported where it starts",
+       [n for n, _ in s2.find("a.py", "x = 1\nNPM_TOKEN = (\n    \"%s\"\n    \"%s\"\n)\n" % (TOKEN[:20], TOKEN[20:]))] == [3])
+check("ordinary split text is not a secret", "a.py", "message = (\n    \"the request could not be \"\n    \"completed, try again\"\n)\n", False)
+
 # schedules, units and logs that every account can read
 root = tempfile.mkdtemp(prefix="vwsys-")
 for name, text in (("etc/cron.d/job", "* * * * * root sshpass -p %s ssh x\n" % V),
