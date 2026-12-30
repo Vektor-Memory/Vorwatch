@@ -4,7 +4,8 @@
 
 - Off by default. Without `VORWATCH_BLOCK=true` it only prints rules. Nothing in Vorwatch runs it for you.
 - **A block is a stopgap.** The finding stays open until the code is fixed.
-- nginx: Vorwatch can put the rule in and take it out. fail2ban and Cloudflare: the text is printed, and you use it yourself.
+- nginx: Vorwatch can put the rule in and take it out. fail2ban, Cloudflare, ModSecurity, Apache httpd and Caddy: the text is
+  printed, and you use it yourself. The Apache, ModSecurity and Caddy rules have not been tried on a server.
 - Tested in a private nginx 1.24 with made-up requests, never on a live server. fail2ban 1.0.2 read and matched the printed
   filter and jail with made-up requests (its ban action was a stand-in); Cloudflare has not read its rules.
 
@@ -18,6 +19,15 @@ vorwatch block --route '/shop/item/{any}' --shape sql --for cloudflare
 
 In a route, `{any}` is one part, `{number}` is digits and `{rest}` is everything below. Shapes: `traversal`, `sql`, `command`,
 `script`, `template`, `code`, `ssrf`, `redirect`, `nosql`, `ldap`, `xpath`, `object`, `xml`.
+
+## Headers and Apache
+
+`--in` says where the rule looks: the address (default), `user-agent`, `referer`, `x-forwarded-for`, `cookie`, `header:NAME` or `body`.
+A header rule in nginx has the same log-only step, end date and undo. Its log-only count needs the header in the web log (combined logs
+hold Referer and User-Agent, Caddy JSON logs all headers); otherwise `enforce` refuses. A body rule is printed for ModSecurity only.
+
+`--for apache` prints mod_rewrite lines for the `<VirtualHost>`: log-only as written, with an end date; to undo, delete them and reload.
+Give the virtual host a `CustomLog` of its own for normal requests before you add them, or those stop going to the server-wide log.
 
 ## Use it in nginx
 
@@ -49,7 +59,7 @@ Requests are refused one by one; no address is banned. The printed fail2ban jail
 
 ## Limits
 
-- Only the request line (method and address) is checked. Attacks in a request body or header pass.
+- A rule checks one place: the request line, or one header with `--in`. nginx cannot check a request body.
 - The patterns are narrower than those of `vorwatch hits`, to spare real users. Some attacks get through, and an ordinary request can still fit: look at `list` first.
 - Behind a proxy on the same machine every request comes from a trusted address, so nothing is blocked. Set nginx's `real_ip_header` first.
 - Log-only mode needs the combined, common or Caddy log format. It cannot see requests your log leaves out.
