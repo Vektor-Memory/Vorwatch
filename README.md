@@ -259,4 +259,3 @@ The npm package `@vektormemory/vorwatch` gives an earlier version until 0.17.0 i
 
 [Docs index](docs/README.md) · [Commands](docs/COMMANDS.md) · [Configuration](docs/CONFIG.md) · [Security](docs/SECURITY.md) · [Threat model](docs/THREAT-MODEL.md) · [Tracee](docs/TRACEE.md) · [Is it being hit?](docs/HITS.md) · [Block rules](docs/BLOCK.md) · [Changelog](CHANGELOG.md) · [Licence](LICENSE)
 
-The idea of checking a finding again and filing evidence comes from [Strix](https://github.com/usestrix/strix) (Apache-2.0). No Strix code is included.
