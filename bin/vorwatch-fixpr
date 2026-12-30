@@ -23,7 +23,8 @@ Changed: requirements files with exact versions, package-lock.json (version 2 an
 out in pom.xml, project files and Directory.Packages.props, versions in a Gradle version catalog (*.versions.toml) and
 exact pins in pyproject.toml and setup.cfg, versions written out in Gradle build scripts, the last four only with no lock or
 checksum file that would have to follow, and packages.config where no project file beside it names the old package folder. Also yarn.lock (yarn 1), pnpm-lock.yaml (version 9), go.mod with go.sum, Gemfile.lock and poetry.lock, only when the new
-version needs exactly what the old one needed and every range accepts it. Checksums are the ones the public registry gives.
+version needs exactly what the old one needed and every range accepts it; the same rule for Cargo.lock and uv.lock (no
+workspace), composer.lock and Pipfile.lock. Checksums are the ones the public registry gives.
 All other files are listed with the command to run yourself.
 Problems found in your own code are not changed: `vorwatch cloud explain` describes a fix.
 Exit code: 0 fine, 1 failed, 2 wrong use or something was not checked.
@@ -635,7 +636,8 @@ def edit_catalog(read, path, name, old, new, registry):
 # gives. The new version must need exactly what the old one needed, so no other entry of the file has to be worked out again.
 
 PUBLIC = {"goproxy": "https://proxy.golang.org", "gosum": "https://sum.golang.org", "rubygems": "https://rubygems.org",
-          "pypi": "https://pypi.org"}
+          "pypi": "https://pypi.org",
+          "crates": "https://index.crates.io", "packagist": "https://repo.packagist.org"}
 LOOKED = {}          # host: package names asked about in this run
 
 
@@ -1110,12 +1112,366 @@ def edit_poetry(read, path, name, old, new, registry):
     return {path: "".join(blocks)}
 
 
+# ---------------------------------------------------------------- Cargo.lock, composer.lock, uv.lock, Pipfile.lock
+
+MAX_ASKED = 40          # other locked packages that may be asked about for one change
+OWN = ": it has to be changed by its own package manager"
+
+
+def _json(text):
+    return json.loads(text)
+
+
+def _fits_all(new, old, ranges, spelling):
+    """both the old and the new version are inside every range that is put on the package"""
+    for wanted in ranges:
+        text = spelling(wanted) if isinstance(wanted, str) else None
+        if text is None or not py_fits(old, text) or not py_fits(new, text):
+            raise Refuse("it is asked for as %s, which the new version does not fit or cannot be judged" % wanted)
+
+
+def _cargo_range(wanted):
+    """a Cargo requirement in the words of py_fits: a bare number means ^"""
+    parts = [p.strip() for p in wanted.split(",")]
+    return None if "|" in wanted or not all(parts) else ",".join("^" + p if p[0].isdigit() and "*" not in p else p for p in parts)
+
+
+def _composer_range(wanted):
+    """a Composer constraint in the words of py_fits; stability flags, branches and aliases are not judged"""
+    choices = []
+    for choice in re.split(r"\|\|?", wanted.strip()):
+        choice = re.sub(r"(>=|<=|!=|==|>|<|=|\^|~)\s+", r"\1", choice.strip())
+        parts = []
+        for part in re.split(r"[\s,]+", choice):
+            m = re.fullmatch(r"(\^|~|>=|<=|!=|==|>|<|=)?v?(\d+(?:\.\d+)*)(\.\*)?|\*", part)
+            if not m:
+                return None
+            op, v = m.group(1) or "", m.group(2)
+            if v is None:
+                parts.append("*")
+            elif op == "~":
+                parts.append(("~=" if "." in v else "^") + v)
+            else:
+                parts.append(op + v + (m.group(3) or ""))
+        choices.append(",".join(parts))
+    return "|".join(choices)
+
+
+def _toml_lock(path, text):
+    try:
+        import tomllib
+    except ImportError:
+        raise Refuse("changing %s needs Python 3.11 or newer" % path.rsplit("/", 1)[-1])
+    return tomllib.loads(text)
+
+
+def _crate(path, name):
+    """{version: entry} from the sparse index of crates.io"""
+    low = name.lower()
+    where = {1: "1/", 2: "2/", 3: "3/%s/" % low[:1]}.get(len(low), "%s/%s/" % (low[:2], low[2:4])) + low
+    rows = public("crates", path=urllib.parse.quote("/" + where), name=name, raw=True)
+    return {row["vers"]: row for row in map(json.loads, rows.decode("utf-8").splitlines()) if row.get("name") == name}
+
+
+def edit_cargo(read, path, name, old, new, registry):
+    """Cargo.lock of one crate (no workspace), for a crate from crates.io whose new version needs the same crates"""
+    text, manifest = read(path), read(beside(path, "Cargo.toml"))
+    if manifest is None:
+        raise Refuse("there is no Cargo.toml beside the lockfile" + OWN)
+    lock, manifest = _toml_lock(path, text), _toml_lock(path, manifest)
+    crates = "registry+https://github.com/rust-lang/crates.io-index"
+    packages = lock.get("package") or []
+    mine = [p for p in packages if p.get("name") == name]
+    if len(mine) != 1 or mine[0].get("version") != old:
+        raise Refuse("the lockfile does not hold exactly this version once")
+    if mine[0].get("source") != crates or not mine[0].get("checksum"):
+        raise Refuse("it does not come from crates.io, or the lockfile is of an old kind")
+    if set(manifest) & {"workspace", "patch", "replace"}:
+        raise Refuse("Cargo.toml has a workspace, patch or replace table" + OWN)
+    root = (manifest.get("package") or {}).get("name")
+    if any(not p.get("source") and p.get("name") != root for p in packages):
+        raise Refuse("the lockfile holds crates that are on your disk" + OWN)
+    ranges = []
+    for table in [manifest] + list((manifest.get("target") or {}).values()):
+        for section in ("dependencies", "dev-dependencies", "build-dependencies", "dev_dependencies", "build_dependencies"):
+            for key, value in (table.get(section) or {}).items():
+                value = {"version": value} if isinstance(value, str) else value
+                if value.get("package", key) == name:
+                    if set(value) & {"git", "path", "registry", "workspace"}:
+                        raise Refuse("Cargo.toml takes it from a source of its own")
+                    ranges.append(value.get("version", "*"))
+    users = [p for p in packages if p.get("source") and any(d.split(" ")[0] == name for d in p.get("dependencies") or [])]
+    if len(users) > MAX_ASKED:
+        raise Refuse("too many crates use it to check them all" + OWN)
+    for user in users:
+        row = _crate(path, user["name"]).get(user["version"]) if user["source"] == crates else None
+        found = [d["req"] for d in (row or {}).get("deps") or [] if (d.get("package") or d["name"]) == name and d.get("kind") != "dev"]
+        if not found:
+            raise Refuse("what %s asks of it could not be checked" % user["name"])
+        ranges += found
+    _fits_all(new, old, ranges, _cargo_range)
+    index = _crate(path, name)
+    a, b = index.get(old), index.get(new)
+    if not a or not b or a.get("cksum") != mine[0]["checksum"] or not re.fullmatch(r"[0-9a-f]{64}", str(b.get("cksum"))):
+        raise Refuse("the crates.io index does not agree with the lockfile")
+    if b.get("yanked"):
+        raise Refuse("crates.io has withdrawn this version")
+
+    def needs(row):
+        deps = sorted(json.dumps(d, sort_keys=True) for d in row.get("deps") or [] if d.get("kind") != "dev")
+        return deps, row.get("features"), row.get("features2"), row.get("links"), row.get("rust_version")
+    if needs(a) != needs(b):
+        raise Refuse("the new version needs other crates, features or another Rust than the old one: cargo has to work that out")
+    blocks = re.split(r"(?m)^(?=\[\[package\]\])", text)
+    for i, block in enumerate(blocks):
+        if not re.search(r'(?m)^name = "%s"\r?$' % re.escape(name), block) or not block.startswith("[[package]]"):
+            continue
+        block, x = re.subn(r'(?m)^version = "%s"' % re.escape(old), 'version = "%s"' % new, block)
+        block, y = re.subn(r'(?m)^checksum = "%s"' % a["cksum"], 'checksum = "%s"' % b["cksum"], block)
+        if x != 1 or y != 1:
+            raise Refuse("the lockfile is not laid out the way cargo writes it")
+        blocks[i] = block
+    return {path: "".join(blocks)}
+
+
+def _rewritten(text, data, **style):
+    """the whole file as JSON again, only where writing the old data gives the old file byte for byte"""
+    eol = "\r\n" if "\r\n" in text else "\n"
+
+    def dump(value):
+        return (json.dumps(value, indent=4, ensure_ascii=False, **style) + "\n").replace("\n", eol)
+    if dump(_json(text)) != text:
+        raise Refuse("writing this file again would change other lines" + OWN)
+    return dump(data)
+
+
+COMPOSER_ORDER = ("name", "version", "source", "dist", "require", "conflict", "replace", "provide", "require-dev", "suggest", "bin",
+                  "type", "extra", "autoload", "notification-url", "license", "authors", "description", "homepage", "keywords",
+                  "support", "funding", "time")
+
+
+def _packagist(path, name, versions):
+    """{version: entry} of the wanted versions; the registry writes each entry as what differs from the one before"""
+    if not re.fullmatch(r"[a-z0-9_.\-]+/[a-z0-9_.\-]+", name):
+        raise Refuse("this is not a Packagist name")
+    got = public("packagist", "/p2/%s.json" % name, name)
+    entry, found = {}, {}
+    for row in got["packages"][name]:
+        entry = dict(entry, **row) if got.get("minified") else dict(row)
+        entry = {k: v for k, v in entry.items() if v != "__unset"}
+        plain = str(entry.get("version")).lstrip("v")
+        if plain in versions:
+            found[plain] = entry
+    return found
+
+
+def edit_composer(read, path, name, old, new, registry):
+    """composer.lock, for a package from packagist.org whose new version needs the same packages"""
+    text, project = read(path), read(beside(path, "composer.json"))
+    if project is None:
+        raise Refuse("there is no composer.json beside the lockfile" + OWN)
+    lock, project = _json(text), _json(project)
+    spots = [(s, i) for s in ("packages", "packages-dev") for i, p in enumerate(lock.get(s) or []) if p.get("name") == name]
+    if len(spots) != 1:
+        raise Refuse("the lockfile does not hold this package once")
+    section, at = spots[0]
+    entry = lock[section][at]
+    if str(entry.get("version")).lstrip("v") != old:
+        raise Refuse("the lockfile does not hold exactly this version once")
+    if "packagist.org" not in str(entry.get("notification-url")):
+        raise Refuse("it does not come from packagist.org")
+    everyone = lock["packages"] + (lock.get("packages-dev") or []) + [project]
+    _fits_all(new, old, [p[k][name] for p in everyone for k in ("require", "require-dev")
+                         if (p is project or k == "require") and name in (p.get(k) or {})], _composer_range)
+    for p in everyone:
+        wanted = (p.get("conflict") or {}).get(name)
+        if wanted is not None and py_fits(new, _composer_range(wanted)) is not False:
+            raise Refuse("another package conflicts with it at %s" % wanted)
+    found = _packagist(path, name, (old, new))
+    if set(found) != {old, new}:
+        raise Refuse("packagist.org does not list both versions")
+    a, b = found[old], found[new]
+    if (a.get("dist") or {}).get("reference") != (entry.get("dist") or {}).get("reference"):
+        raise Refuse("packagist.org does not agree with the lockfile")
+    if any((a.get(k) or None) != (b.get(k) or None) for k in ("require", "conflict", "replace", "provide", "bin", "type", "extra")) \
+            or str(b.get("type")).startswith("composer"):
+        raise Refuse("the new version needs other things than the old one: composer has to work that out")
+    dist, source = b.get("dist") or {}, b.get("source") or {}
+    if not str(dist.get("url")).startswith("https://") or not re.fullmatch(r"[0-9a-f]{40}", str(dist.get("reference"))) \
+            or source.get("reference") != dist.get("reference") or b.get("abandoned"):
+        raise Refuse("packagist.org gives no usable download for this version, or calls it abandoned")
+    made = dict(b, name=name)
+    made["notification-url"] = entry["notification-url"]
+    lock[section][at] = {k: made[k] for k in COMPOSER_ORDER if made.get(k) not in (None, [], {})}
+    return {path: _rewritten(text, lock)}
+
+
+def _pypi(path, name, version):
+    """(the release's answer from pypi.org, what it needs)"""
+    m = public("pypi", "/pypi/%s/%s/json" % (urllib.parse.quote(name, safe=""), urllib.parse.quote(version, safe="")), name)
+    info = m["info"]
+    if not fp.same_name("PyPI", info["name"], name) or info["version"] != version:
+        raise Refuse("pypi.org gave another package")
+    return m, (sorted(map(_requirement, info.get("requires_dist") or [])), info.get("requires_python") or "")
+
+
+def _asked_by(path, name, users):
+    """every range that these locked (name, version) pairs put on the package, as pypi.org tells it"""
+    if len(users) > MAX_ASKED:
+        raise Refuse("too many packages would have to be checked" + OWN)
+    out = []
+    for user, version in users:
+        for need, _ in _pypi(path, user, version)[1][0]:
+            m = re.match(r"([A-Za-z0-9_.\-]+)(?:\[[^\]]*\])?(.*)", need)
+            if m and fp.same_name("PyPI", m.group(1), name):
+                out.append(m.group(2) or "*")
+    return out
+
+
+def _pypi_pair(path, name, old, new):
+    """(files of the old release, files of the new one) when the new one needs the same"""
+    (a, need_a), (b, need_b) = _pypi(path, name, old), _pypi(path, name, new)
+    if need_a != need_b:
+        raise Refuse("the new version needs other packages or another Python than the old one: the package manager has to work that out")
+    files = [f for f in b.get("urls") or [] if not f.get("yanked")]
+    if b["info"].get("yanked") or not files:
+        raise Refuse("pypi.org has withdrawn this version or lists no files for it")
+    for f in files:
+        if not re.fullmatch(r"[0-9a-f]{64}", str(f["digests"]["sha256"])) or not re.fullmatch(r"[\w.+\-]+", str(f["filename"])) \
+                or not re.fullmatch(r"https://files\.pythonhosted\.org/[\w.+/\-]+", str(f["url"])):
+            raise Refuse("pypi.org gave an answer that could not be read")
+    return a.get("urls") or [], sorted(files, key=lambda f: f["filename"])
+
+
+def _uv_file(f, timed):
+    row = '{ url = "%s", hash = "sha256:%s", size = %d' % (f["url"], f["digests"]["sha256"], int(f["size"]))
+    if timed:
+        m = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?Z", str(f.get("upload_time_iso_8601")))
+        if not m:
+            raise Refuse("pypi.org gave no upload time")
+        ms = (m.group(2) or "")[:3].ljust(3, "0")
+        row += ', upload-time = "%s%sZ"' % (m.group(1), "" if ms == "000" else "." + ms)
+    return row + " }"
+
+
+def edit_uv(read, path, name, old, new, registry):
+    """uv.lock of one project (no workspace), for a package from pypi.org whose new version needs the same packages"""
+    text, project = read(path), read(beside(path, "pyproject.toml"))
+    if project is None:
+        raise Refuse("there is no pyproject.toml beside the lockfile" + OWN)
+    lock, project = _toml_lock(path, text), _toml_lock(path, project)
+    uv = (project.get("tool") or {}).get("uv") or {}
+    if set(uv) & {"workspace", "sources", "constraint-dependencies", "override-dependencies", "build-constraint-dependencies"}:
+        raise Refuse("pyproject.toml has uv settings that choose versions" + OWN)
+    packages = lock.get("package") or []
+    mine = [p for p in packages if fp.same_name("PyPI", str(p.get("name")), name)]
+    if len(mine) != 1 or mine[0].get("version") != old:
+        raise Refuse("the lockfile does not hold exactly this version once")
+    if mine[0].get("source") != {"registry": "https://pypi.org/simple"}:
+        raise Refuse("it does not come from pypi.org")
+
+    def uses(p):
+        rows = list(p.get("dependencies") or [])
+        for group in ("optional-dependencies", "dev-dependencies"):
+            for more in (p.get(group) or {}).values():
+                rows += more
+        return any(fp.same_name("PyPI", str(d.get("name")), name) for d in rows)
+    users = []
+    for p in packages:
+        if p is mine[0] or not uses(p):
+            continue
+        source = p.get("source") or {}
+        if source == {"registry": "https://pypi.org/simple"}:
+            users.append((p["name"], p["version"]))
+        elif not (source.get("virtual") == "." or source.get("editable") == "."):
+            raise Refuse("what %s asks of it could not be checked" % p.get("name"))
+    ranges = list(_ranges_for({}, project, name)) + _asked_by(path, name, users)
+    for rows in [project.get("build-system", {}).get("requires")]:
+        if any(fp.same_name("PyPI", re.match(r"\s*([\w.\-]*)", str(r)).group(1), name) for r in rows or []):
+            raise Refuse("the build needs it too")
+    _fits_all(new, old, ranges, str)
+    old_files, files = _pypi_pair(path, name, old, new)
+    known = {"sha256:" + str(f["digests"]["sha256"]) for f in old_files}
+    held = ([mine[0]["sdist"]] if "sdist" in mine[0] else []) + list(mine[0].get("wheels") or [])
+    if not held or any(f.get("hash") not in known for f in held):
+        raise Refuse("pypi.org does not agree with the lockfile")
+    timed = any("upload-time" in f for f in held)
+    sdist = [f for f in files if f.get("packagetype") == "sdist"]
+    wheels = [f for f in files if f.get("packagetype") == "bdist_wheel"]
+    if ("sdist" in mine[0] and len(sdist) != 1) or (mine[0].get("wheels") and not wheels):
+        raise Refuse("the new version does not come in the same kinds of file")
+    eol = "\r\n" if "\r\n" in text else "\n"
+    blocks = re.split(r"(?m)^(?=\[\[package\]\])", text)
+    for i, block in enumerate(blocks):
+        who = re.search(r'(?m)^name = "([^"]+)"', block)
+        if not block.startswith("[[package]]") or not who or not fp.same_name("PyPI", who.group(1), name):
+            continue
+        block, x = re.subn(r'(?m)^version = "%s"' % re.escape(old), 'version = "%s"' % new, block)
+        y = z = 1
+        if "sdist" in mine[0]:
+            block, y = re.subn(r"(?m)^sdist = \{[^\r\n]*\}", lambda m: "sdist = " + _uv_file(sdist[0], timed), block)
+        if mine[0].get("wheels"):
+            rows = ["    %s," % _uv_file(f, timed) for f in wheels]
+            block, z = re.subn(r"(?m)^wheels = \[[ \t]*\r?\n(?:[ \t][^\r\n]*\r?\n)*\]",
+                               lambda m: eol.join(["wheels = ["] + rows + ["]"]), block)
+        if (x, y, z) != (1, 1, 1):
+            raise Refuse("the lockfile is not laid out the way uv writes it")
+        blocks[i] = block
+    return {path: "".join(blocks)}
+
+
+def edit_pipfile(read, path, name, old, new, registry):
+    """Pipfile.lock, for a package from pypi.org whose new version needs the same packages"""
+    text, project = read(path), read(beside(path, "Pipfile"))
+    if project is None:
+        raise Refuse("there is no Pipfile beside the lockfile" + OWN)
+    lock, project = _json(text), _toml_lock(path, project)
+    sources = {s.get("name"): str(s.get("url")).rstrip("/") for s in lock["_meta"].get("sources") or []}
+    spots, others = [], {}
+    for section in ("default", "develop"):
+        for key, entry in (lock.get(section) or {}).items():
+            if fp.same_name("PyPI", key, name):
+                if entry.get("version") != "==" + old:
+                    raise Refuse("the lockfile does not hold exactly this version")
+                if sources.get(entry.get("index", next(iter(sources), None))) != "https://pypi.org/simple" \
+                        or set(entry) & {"git", "path", "file", "editable"}:
+                    raise Refuse("it does not come from pypi.org")
+                spots.append(entry)
+            elif str(entry.get("version")).startswith("==") and not set(entry) & {"git", "path", "file", "editable"}:
+                others[key, entry["version"][2:]] = True
+            else:
+                raise Refuse("what %s asks of it could not be checked" % key)
+    if not spots:
+        raise Refuse("the lockfile does not hold exactly this version")
+    ranges = []
+    for section in ("packages", "dev-packages"):
+        for key, value in (project.get(section) or {}).items():
+            if fp.same_name("PyPI", key, name):
+                if isinstance(value, dict):
+                    if set(value) & {"git", "path", "file", "editable"}:
+                        raise Refuse("the Pipfile takes it from a source of its own")
+                    value = value.get("version", "*")
+                ranges.append(value)
+    ranges += _asked_by(path, name, sorted(others))
+    _fits_all(new, old, ranges, str)
+    old_files, files = _pypi_pair(path, name, old, new)
+    known = {"sha256:" + str(f["digests"]["sha256"]) for f in old_files}
+    if any(not e.get("hashes") or not set(e["hashes"]) <= known for e in spots):
+        raise Refuse("pypi.org does not agree with the lockfile")
+    for entry in spots:
+        entry["version"] = "==" + new
+        entry["hashes"] = sorted("sha256:" + f["digests"]["sha256"] for f in files)
+    return {path: _rewritten(text, lock, sort_keys=True)}
+
+
 def editor(eco, path):
     base = path.rsplit("/", 1)[-1]
     if eco == "npm" and base in ("package-lock.json", "npm-shrinkwrap.json"):
         return edit_npm
     for wanted, file, edit in (("npm", "yarn.lock", edit_yarn), ("npm", "pnpm-lock.yaml", edit_pnpm), ("Go", "go.mod", edit_gomod),
-                               ("RubyGems", "Gemfile.lock", edit_gemfile), ("PyPI", "poetry.lock", edit_poetry)):
+                               ("RubyGems", "Gemfile.lock", edit_gemfile), ("PyPI", "poetry.lock", edit_poetry),
+                               ("PyPI", "uv.lock", edit_uv), ("PyPI", "Pipfile.lock", edit_pipfile),
+                               ("crates.io", "Cargo.lock", edit_cargo), ("Packagist", "composer.lock", edit_composer)):
         if (eco, base) == (wanted, file):
             return edit
     if eco == "PyPI" and base.endswith(".txt"):
@@ -1408,8 +1764,55 @@ def _poetry_same(before, after, name, old, new):
     return want == got
 
 
+def _toml_same(before, after, name, old, new, keys):
+    import tomllib
+    want, got = tomllib.loads(before), tomllib.loads(after)
+    if len(want["package"]) != len(got["package"]):
+        return False
+    for entry, other in zip(want["package"], got["package"]):
+        if fp.same_name("PyPI", str(entry.get("name")), name) and entry.get("version") == old:
+            if other.get("version") != new:
+                return False
+            _take(entry, other, keys)
+    return want == got
+
+
+def _cargo_same(before, after, name, old, new):
+    return _toml_same(before, after, name, old, new, ("version", "checksum"))
+
+
+def _uv_same(before, after, name, old, new):
+    return _toml_same(before, after, name, old, new, ("version", "sdist", "wheels"))
+
+
+def _composer_same(before, after, name, old, new):
+    want, got = json.loads(before), json.loads(after)
+    for section in ("packages", "packages-dev"):
+        a, b = want.get(section) or [], got.get(section) or []
+        if len(a) != len(b):
+            return False
+        for i, entry in enumerate(a):
+            if entry.get("name") == name and str(entry.get("version")).lstrip("v") == old:
+                if b[i].get("name") != name or str(b[i].get("version")).lstrip("v") != new:
+                    return False
+                a[i] = b[i]
+    return want == got
+
+
+def _pipfile_same(before, after, name, old, new):
+    want, got = json.loads(before), json.loads(after)
+    for section in ("default", "develop"):
+        for key, entry in (want.get(section) or {}).items():
+            if fp.same_name("PyPI", key, name) and entry.get("version") == "==" + old:
+                if got[section][key].get("version") != "==" + new:
+                    return False
+                _take(entry, got[section][key], ("version", "hashes"))
+    return want == got
+
+
 LOCKS = {"package-lock.json": _npm_same, "npm-shrinkwrap.json": _npm_same, "yarn.lock": _yarn_same, "pnpm-lock.yaml": _pnpm_same,
-         "go.sum": _gosum_same, "Gemfile.lock": _gems_same, "poetry.lock": _poetry_same}
+         "go.sum": _gosum_same, "Gemfile.lock": _gems_same, "poetry.lock": _poetry_same,
+         "Cargo.lock": _cargo_same, "uv.lock": _uv_same, "composer.lock": _composer_same, "Pipfile.lock": _pipfile_same}
 
 
 def only_this(path, before, after, name, old, new):
