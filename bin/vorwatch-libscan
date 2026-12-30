@@ -29,6 +29,7 @@ import stat
 import urllib.parse
 import importlib.util
 import importlib.machinery
+import glob
 import json
 import math
 import os
@@ -1652,6 +1653,113 @@ def sbom_packages(path):
     return pk
 
 
+DRIFT_NPM = ("package-lock.json", "npm-shrinkwrap.json")
+DRIFT_NODE = ("yarn.lock", "pnpm-lock.yaml", "bun.lock")
+DRIFT_PY = ("poetry.lock", "uv.lock", "Pipfile.lock", "pdm.lock", "pylock.toml")
+DRIFT_VENVS = (".venv", "venv", "env")
+MAX_DRIFT = 10         # lines a lock file; the rest is counted
+
+
+def _pyname(name):
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _installed_npm(folder, rel):
+    """the version that node_modules really holds at this lock path, or None when nothing is there"""
+    try:
+        with open(os.path.join(folder, rel, "package.json"), encoding="utf-8") as f:
+            meta = json.load(f)
+        ver = meta.get("version") if isinstance(meta, dict) else None
+        return ver if isinstance(ver, str) and ver else None
+    except Exception:
+        return None
+
+
+def _installed_python(folder):
+    """{normalised name: version} of the virtualenvs right next to a lock file"""
+    out = {}
+    for venv in DRIFT_VENVS:
+        for sp in glob.glob(os.path.join(folder, venv, "lib", "python*", "site-packages")) + \
+                  glob.glob(os.path.join(folder, venv, "Lib", "site-packages")):
+            for info in glob.glob(os.path.join(sp, "*.dist-info")):
+                name = ver = None
+                try:
+                    with open(os.path.join(info, "METADATA"), encoding="utf-8", errors="replace") as f:
+                        for line in f:
+                            if line.startswith("Name: "):
+                                name = line[6:].strip()
+                            elif line.startswith("Version: "):
+                                ver = line[9:].strip()
+                            if name and ver or not line.strip():
+                                break
+                except Exception:
+                    continue
+                if name and ver:
+                    out.setdefault(_pyname(name), set()).add(ver)
+    return out
+
+
+def lock_drift(path, found):
+    """lock files that no longer say what is installed next to them. Said, never used to change a result:
+    a lock entry is still what is matched, so this tells you that the matched version may not be the one running"""
+    folder, base = os.path.dirname(path), os.path.basename(path)
+    pairs = []      # (name, locked, installed)
+    if base in DRIFT_NPM + DRIFT_NODE and os.path.isdir(os.path.join(folder, "node_modules")):
+        if base in DRIFT_NPM:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                data = {}
+            pkgs = data.get("packages") if isinstance(data, dict) else None
+            if isinstance(pkgs, dict):
+                where = [(k, m) for k, m in pkgs.items() if k.startswith("node_modules/") and isinstance(m, dict)
+                         and not m.get("link") and isinstance(m.get("version"), str) and ".." not in k.split("/")]
+            else:
+                deps = data.get("dependencies") if isinstance(data, dict) else None
+                where = [("node_modules/" + n, m) for n, m in (deps if isinstance(deps, dict) else {}).items()
+                         if isinstance(m, dict) and isinstance(m.get("version"), str) and "/.." not in "/" + n]
+            for rel, meta in where:
+                name = meta.get("name") or rel.split("node_modules/")[-1]
+                have = _installed_npm(folder, rel)
+                if have and have != meta["version"] and not meta["version"].startswith(("file:", "git", "http", "npm:")):
+                    pairs.append((name, meta["version"], have))
+        else:
+            versions = {}
+            for (eco, name, ver) in found:
+                if eco == "npm":
+                    versions.setdefault(name, set()).add(ver)
+            for name, vers in versions.items():
+                if len(vers) == 1 and "/.." not in "/" + name:     # several copies: which is the top one is not known
+                    have = _installed_npm(folder, "node_modules/" + name)
+                    if have and have not in vers:
+                        pairs.append((name, next(iter(vers)), have))
+    elif base in DRIFT_PY or REQUIREMENTS.match(base):
+        installed = _installed_python(folder)
+        if installed:
+            locked = {}
+            for (eco, name, ver) in found:
+                if eco == "PyPI":
+                    locked.setdefault(_pyname(name), (name, set()))[1].add(ver)
+            for key, (name, vers) in locked.items():
+                have = installed.get(key)
+                if have and len(vers) == 1 and not (have & vers):
+                    pairs.append((name, next(iter(vers)), ", ".join(sorted(have))))
+    for name, locked, have in sorted(pairs)[:MAX_DRIFT]:
+        try:
+            older = all(order(locked) < order(h.strip()) for h in have.split(","))
+        except Exception:
+            older = False
+        print("NOTE\t%s: lock file says %s %s but %s is installed (%s); results are from the lock%s" % (
+            field(path), field(name), field(locked), field(have),
+            "the lock is older than what is installed" if older else "what is installed differs from the lock",
+            ", and the installed copy is checked too" if base in DRIFT_PY or REQUIREMENTS.match(base) else
+            ", the installed copy was not checked"))
+    if len(pairs) > MAX_DRIFT:
+        print("NOTE\t%s: %d more package(s) are installed at another version than the lock file says" % (
+            field(path), len(pairs) - MAX_DRIFT))
+
+
 def main():
     sbom = None
     if "--sbom" in sys.argv[1:]:
@@ -1680,7 +1788,12 @@ def main():
     for note in notes:
         print("GAP\t%s" % note)
     for p in locks:
-        pk.update(parse_file(p))
+        found = parse_file(p)
+        pk.update(found)
+        try:
+            lock_drift(p, found)
+        except Exception as e:      # a note that cannot be worked out never ends the scan
+            print("NOTE\t%s: could not compare the lock file with what is installed (%s)" % (field(p), type(e).__name__))
     if not sbom:
         if not os.environ.get("VORWATCH_PAR_NO_PIP"):   # this machine's own packages
             pk.update(npm_global())

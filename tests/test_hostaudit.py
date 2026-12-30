@@ -146,8 +146,9 @@ class Fake(unittest.TestCase):
         brute = "".join((S + "sshd[1]: Failed password for bob from 2001:db8::%x port 1 ssh2\n" % n) * 20 for n in range(1, 60))
         self.put("var/log/auth.log", brute + S + "sshd[1]: Accepted password for root from 198.51.100.7 port 1 ssh2\n")
         out = h.logs(self.root)
-        self.assertEqual(len(out), 50)
+        self.assertEqual(len(out), 51)   # 49 listed and one line that counts the 10 left out
         self.assertIn("root signed in", out[0])
+        self.assertEqual(out[-1], "Log: 10 more log findings not listed")
 
     def test_flood_after_sign_in(self):
         flood = S + "sshd[1]: Connection closed by 10.0.0.1 port 22 [preauth]\n"

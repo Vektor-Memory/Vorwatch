@@ -74,10 +74,10 @@ class Dns:
             name, kind = ".".join(labels), NUMBER[struct.unpack(">H", q[pos + 1:pos + 3])[0]]
             self.asked.append((name, kind))
             forged = self.bend and self.bend(q, kind)
-            for data in forged if forged else [self.answer(q[:2], q[12:pos + 5], name, kind)]:
+            for data in forged if forged else [self.answer(q[:2], q[12:pos + 5], name, kind, q[pos + 5:])]:
                 self.sock.sendto(data, who)
 
-    def answer(self, qid, question, name, kind):
+    def answer(self, qid, question, name, kind, extra=b""):
         rows, rcode = [], 0
         while True:
             here = self.zone.get(name)
@@ -93,7 +93,11 @@ class Dns:
                 rows += [rr(name, kind, v) for v in here.get(kind, [])]
             break
         soa = [rr(self.soa, "SOA", None)] if rcode == 3 and self.soa else []
-        return qid + struct.pack(">HHHHH", 0x8180 | rcode, 1, len(rows), len(soa), 0) + question + b"".join(rows + soa)
+        if rcode == 0 and not rows:      # no data: a real server proves it with the zone's SOA record
+            soa = [rr(name, "SOA", None)]
+        # EDNS: the DO bit of the question is given back, as RFC 3225 asks
+        opt = [b"\0" + struct.pack(">HHIH", 41, 1232, struct.unpack(">I", extra[5:9])[0] & 0x8000, 0)] if extra[1:3] == b"\0\x29" else []
+        return qid + struct.pack(">HHHHH", 0x8180 | rcode, 1, len(rows), len(soa), len(opt)) + question + b"".join(rows + soa + opt)
 
 
 class Rdap(http.server.BaseHTTPRequestHandler):

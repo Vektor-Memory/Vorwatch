@@ -15,6 +15,8 @@ File: `/etc/vorwatch/vorwatch.conf` (another path: `VORWATCH_CONFIG`). It is run
 | `VORWATCH_NGINX_LOG` | `/var/log/nginx/access.log` | Web log |
 | `VORWATCH_NGINX_REQ_THRESHOLD`, `VORWATCH_NGINX_404_THRESHOLD` | `200`, `20` | Alert thresholds |
 | `VORWATCH_DNS_LOG` | unset | Resolver log for new-domain tracking |
+| `VORWATCH_DROPPER_PATHS` | `/tmp /dev/shm /var/tmp` | Folders watched for new executable files. git's own `<hook>.sample` files in a repository's `hooks` folder are passed over only when byte for byte the same as the samples this machine's git ships |
+| `VORWATCH_GIT_TEMPLATES` | git's own template `hooks` folder | Where those samples are read; one outside the watched folders |
 
 ## Turn checks off (all on by default, set `false`)
 
@@ -36,7 +38,7 @@ File: `/etc/vorwatch/vorwatch.conf` (another path: `VORWATCH_CONFIG`). It is run
 | `VORWATCH_SEMGREP_CONFIG` | unset | Your local rules; semgrep and opengrep do not run without them |
 | `VORWATCH_APP_TIMEOUT` | `300` | Seconds |
 | `VORWATCH_TAINT` | `true` | Follow request input across files |
-| `VORWATCH_LIB_ROOTS` | `/home /opt /srv /var/www` | Folders searched for lockfiles |
+| `VORWATCH_LIB_ROOTS` | `/home /opt /srv /var/www` | Folders searched for lockfiles . When `node_modules` or a `.venv` next to a lock file holds another version, `vorwatch libs` says `NOTE: ... lock file says X 1.0 but 1.2 is installed`; results are from the lock |
 | `VORWATCH_LIB_MIN_SEVERITY` | `HIGH` | Lowest library severity that alerts |
 | `VORWATCH_PROBE_URLS` | unset | Your sites on this machine, for `posture`: one GET each plus TLS handshakes; headers, cookies, certificate and page content are checked |
 | `VORWATCH_PROBE_OWN_HOSTS` | unset | Host names you own, e.g. `example.com`, that `VORWATCH_PROBE_URLS` may also name. Exact match, https with a verified certificate, one GET each, no redirects followed; no old TLS test and no active checks. Names that lead to private addresses are refused |

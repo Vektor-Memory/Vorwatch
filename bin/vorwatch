@@ -122,11 +122,31 @@ fi
 
 # Never wait at a password prompt (it is hidden when errors are discarded, and cron has no terminal).
 # Root runs the command directly. Others use sudo only if it needs no password, else run it as themselves.
+SUDO_OK=""   # set when sudo works without a password; the sudo function below always succeeds, so ask this instead
 if [ "$(id -u)" != 0 ] && command sudo -n true >/dev/null 2>&1; then
+  SUDO_OK=1
   sudo() { [ "${1:-}" = "-n" ] && shift; command sudo -n "$@"; }
 else
   sudo() { [ "${1:-}" = "-n" ] && shift; "$@"; }
 fi
+# checks that need root and run without it note what they skipped (vorwatch check writes the list, status and
+# report show it). Each check decides with $(id -u) or $SUDO_OK: the sudo function always succeeds.
+ROOT_SKIP_NEW=""
+_no_root() {   # <what was skipped>
+  [ -n "$ROOT_SKIP_NEW" ] && printf '%s\n' "$*" >> "$ROOT_SKIP_NEW" 2>/dev/null
+  return 0
+}
+_root_skips_save() {   # end of a check: keep what it skipped without root; a check as root skips nothing and leaves no list
+  if [ -n "$ROOT_SKIP_NEW" ]; then
+    if [ -s "$ROOT_SKIP_NEW" ]; then LC_ALL=C sort -u "$ROOT_SKIP_NEW" > "$DIR/root-skipped.txt" 2>/dev/null; else rm -f "$DIR/root-skipped.txt"; fi
+    rm -f "$ROOT_SKIP_NEW"
+  fi
+  ROOT_SKIP_NEW=""
+}
+_root_skipped() {   # one line naming what the last check skipped without root, or nothing
+  [ -s "$DIR/root-skipped.txt" ] || return 0
+  printf 'skipped without root: %s (run: sudo vorwatch check)\n' "$(LC_ALL=C sort -u "$DIR/root-skipped.txt" | head -n 20 | tr -d '\000-\011\013-\037' | awk 'NF { printf "%s%s", (n++ ? "; " : ""), $0 }')"
+}
 BASELINE="$DIR/baseline.txt"
 SEEN_IPS="$DIR/seen-outbound-ips.txt"
 EPHEMERAL_PORT_PROCS="${VORWATCH_EPHEMERAL_PORT_PROCS:-docker-proxy|containerd|kubelet}"
@@ -824,6 +844,7 @@ EOF2
 }
 
 check_account_files() {
+  if [ -f "$PASSWD_SNAPSHOT" ] && [ ! -f "$SHADOW_SNAPSHOT" ] && ! { [ "$(id -u)" = 0 ] || [ -n "${SUDO_OK:-}" ]; }; then _no_root "account and password changes (/etc/shadow)" 2>/dev/null; fi
   [ -f "$PASSWD_SNAPSHOT" ] && [ -f "$SHADOW_SNAPSHOT" ] || return
   local cur_p cur_s result_p status_p reason_p routine_users result_s status_s reason_s
   cur_p=$(mktemp); cur_s=$(mktemp)
@@ -831,7 +852,7 @@ check_account_files() {
   sudo cat /etc/shadow > "$cur_s" 2>/dev/null
   chmod 600 "$cur_p" "$cur_s" 2>/dev/null
   # not readable this time: nothing to compare, which is not the same as every line removed
-  [ -s "$cur_p" ] && [ -s "$cur_s" ] || { rm -f "$cur_p" "$cur_s"; return; }
+  [ -s "$cur_p" ] && [ -s "$cur_s" ] || { rm -f "$cur_p" "$cur_s"; { [ "$(id -u)" = 0 ] || [ -n "${SUDO_OK:-}" ]; } || _no_root "account and password changes (/etc/shadow)" 2>/dev/null; return; }
 
   result_p=$(classify_passwd_diff "$PASSWD_SNAPSHOT" "$cur_p")
   status_p=$(echo "$result_p" | cut -d'|' -f1)
@@ -1008,6 +1029,7 @@ check_exploit_foundry() {
     [ "$user" = "root" ] && continue
     local cwd
     cwd=$(sudo readlink -f "/proc/$pid/cwd" 2>/dev/null)
+    [ -n "$cwd" ] || { [ "$(id -u)" = 0 ] || [ -n "${SUDO_OK:-}" ]; } || _no_root "working folders of other accounts' build tools" 2>/dev/null
     if [ -n "$cwd" ] && echo "$cwd" | grep -qE "$BUILD_TOOL_EXCLUDE_PATHS"; then
       continue
     fi
@@ -1104,6 +1126,7 @@ check_cis_benchmarks() {
 # the filesystem every 15 minutes.
 check_rootkit() {
   [ "$ROOTKIT_SCAN" = "true" ] || return
+  if { command -v chkrootkit || command -v rkhunter; } >/dev/null 2>&1 && ! { [ "$(id -u)" = 0 ] || [ -n "${SUDO_OK:-}" ]; }; then _no_root "rootkit scan (chkrootkit or rkhunter)" 2>/dev/null; fi
   touch "$ROOTKIT_STATE"
   local now last_run age_h
   now=$(date +%s)
@@ -1140,14 +1163,54 @@ check_rootkit() {
   _save_state "$ROOTKIT_STATE" "$now"
 }
 
+# git copies its sample hooks, executable, into every repository it makes: a clone in /tmp is not a dropped file.
+# Passed over only when all of these hold: named <known hook>.sample, in a hooks folder of a git folder (HEAD and
+# objects/) or of a template folder (description and info/), and byte for byte the same as the sample of that name
+# that this machine's git ships, read from a folder outside the watched ones. A payload under that name, a sample
+# with a line added, a .sample anywhere else and a hook renamed to run (pre-commit) are all still said.
+GIT_SAMPLE_HOOKS=" applypatch-msg commit-msg fsmonitor-watchman post-update pre-applypatch pre-commit pre-merge-commit pre-push pre-rebase pre-receive prepare-commit-msg push-to-checkout sendemail-validate update "
+_git_template_hooks() {
+  local d e
+  if [ -n "${VORWATCH_GIT_TEMPLATES:-}" ]; then echo "$VORWATCH_GIT_TEMPLATES"; return; fi
+  e=$(git --exec-path 2>/dev/null) && [ -n "$e" ] && echo "$e/../../share/git-core/templates/hooks"
+  for d in /usr/share/git-core/templates/hooks /usr/local/share/git-core/templates/hooks; do echo "$d"; done
+}
+_is_git_sample() {   # <file>: 0 only for an unchanged sample hook of this machine's git
+  local f="$1" name dir top t real w size
+  name=${f##*/}; dir=${f%/*}; top=${dir%/*}
+  [ "${dir##*/}" = hooks ] && [ "${name%.sample}" != "$name" ] || return 1
+  case "$GIT_SAMPLE_HOOKS" in *" ${name%.sample} "*) ;; *) return 1 ;; esac
+  { [ -f "$top/HEAD" ] && [ -d "$top/objects" ]; } || { [ -f "$top/description" ] && [ -d "$top/info" ]; } || return 1
+  size=$(stat -c %s -- "$f" 2>/dev/null) && [ "$size" -le 65536 ] || return 1
+  while IFS= read -r t; do
+    [ -n "$t" ] && [ -f "$t/$name" ] && [ ! -L "$t/$name" ] || continue
+    real=$(readlink -f -- "$t/$name" 2>/dev/null) || continue
+    for w in $DROPPER_PATHS; do     # a "sample" kept in a watched folder proves nothing
+      w=$(readlink -f -- "$w" 2>/dev/null) || continue
+      case "$real/" in "$w"/*) continue 2 ;; esac
+    done
+    if command -v cmp >/dev/null 2>&1; then cmp -s -- "$f" "$real" && return 0
+    elif command -v sha256sum >/dev/null 2>&1; then
+      [ "$(sha256sum < "$f")" = "$(sha256sum < "$real")" ] && return 0
+    fi
+  done < <(_git_template_hooks)
+  return 1
+}
+
 check_dropper_files() {
   [ "$DROPPER_SCAN" = "true" ] || return
-  local found=""
+  local found="" f kept=""
   for d in $DROPPER_PATHS; do
     [ -d "$d" ] || continue
     found="${found}$(find "$d" -xdev -type f -perm /111 -mtime -1 2>/dev/null)\n"
   done
   found=$(echo -e "$found" | grep -v '^$' | sort -u)
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    case "$f" in */hooks/*.sample) _is_git_sample "$f" && continue ;; esac
+    kept="${kept}${f}"$'\n'
+  done <<< "$found"
+  found=$(printf '%s' "$kept")
   # only files not reported before; a file that ages out or is deleted does not repeat the others
   local list="$DROPPER_STATE.list" new n
   new=$(comm -13 <(sort -u "$list" 2>/dev/null) <(printf '%s\n' "$found" | grep -v '^$'))
@@ -1546,6 +1609,7 @@ cert_days_left() {
 # 127.0.0.1:443). Alerts start with CERT-WATCH: and are emailed as urgent.
 check_cert_expiry() {
   local f name end days entry host addr u hosts
+  if [ -d "$CERT_LIVE_DIR" ] && { [ ! -r "$CERT_LIVE_DIR" ] || [ ! -x "$CERT_LIVE_DIR" ]; } && ! { [ "$(id -u)" = 0 ] || [ -n "${SUDO_OK:-}" ]; }; then _no_root "certificate expiry in $CERT_LIVE_DIR" 2>/dev/null; fi
   for f in $(sudo -n find "$CERT_LIVE_DIR" -mindepth 2 -maxdepth 2 -name cert.pem 2>/dev/null); do
     name=$(basename "$(dirname "$f")")
     end=$(sudo -n openssl x509 -noout -enddate -in "$f" 2>/dev/null | cut -d= -f2) || true
@@ -1700,6 +1764,7 @@ check_persistence() {
 SUID_FULL_HOURS="${VORWATCH_SUID_FULL_HOURS:-24}"
 check_suid() {
   local now r roots="" slow="" keep="" stamp="$DIR/suid-stamp"
+  { [ "$(id -u)" = 0 ] || [ -n "${SUDO_OK:-}" ]; } || _no_root "new setuid programs in folders only root can read" 2>/dev/null
   if [ -f "$stamp" ] && [ -f "$SUID_STATE" ] && [ -z "$(find "$stamp" -mmin +$((SUID_FULL_HOURS * 60 - 1)) 2>/dev/null)" ]; then
     for r in $SUID_ROOTS; do
       case "$r" in /home|/home/*) slow="$slow $r" ;; *) roots="$roots $r" ;; esac
@@ -1872,6 +1937,7 @@ check_libraries() {
     : > "$LIB_ERRSTATE"
   fi
   printf '%s\n' "$out" | awk -F'\t' '$1=="GAP"{print "not checked: "$2}' > "$DIR/libs-gaps.txt"
+  printf '%s\n' "$out" | awk -F'\t' '$1=="NOTE"{print "note: "$2}' > "$DIR/libs-notes.txt"
   printf '%s\n' "$out" | awk -F'\t' '$1=="STAT"{print $2": "$3" packages from "$4}' > "$LIB_STATS"
   printf '%s\n' "$out" | awk -F'\t' '$1=="FIND"' > "$LIB_FINDINGS"
   if [ -n "$err" ]; then printf '%s\n' "$out" | _cve_history libs --partial
@@ -1907,6 +1973,7 @@ report_libraries_text() {
   [ -s "$LIB_ERRSTATE" ] && sed 's/^/  ERROR: /' "$LIB_ERRSTATE"
   [ -f "$LIB_STATS" ] && sed 's/^/  scanned - /' "$LIB_STATS"
   [ -s "$DIR/libs-gaps.txt" ] && sed 's/^/  /' "$DIR/libs-gaps.txt"
+  [ -s "$DIR/libs-notes.txt" ] && sed 's/^/  /' "$DIR/libs-notes.txt"
   if [ -s "$LIB_FINDINGS" ]; then
     awk -F'\t' '{c[$6]++} END{for(k in c) printf "  %s: %d\n", k, c[k]}' "$LIB_FINDINGS" | sort
     if [ "$KEV_SCAN" = "true" ]; then
@@ -1948,7 +2015,7 @@ cmd_libs() {
     grep -qx $'OK\tcomplete' <<< "$out" || { [ "$bad" = 1 ] || echo "NOT CHECKED: this is not a clean result"; return "$bad"; }
     partial=1; echo "Some things were not checked (above). The rest is listed below."
   fi
-  printf '%s\n' "$out" | awk -F'\t' '$1=="STAT"{print "scanned "$2": "$3" packages from "$4} $1=="GAP"{print "NOT CHECKED: "$2}'
+  printf '%s\n' "$out" | awk -F'\t' '$1=="STAT"{print "scanned "$2": "$3" packages from "$4} $1=="GAP"{print "NOT CHECKED: "$2} $1=="NOTE"{print "NOTE: "$2}'
   printf '%s\n' "$out" | awk -F'\t' '$1=="FIND"{r=($6=="CRITICAL"?1:($6=="HIGH"?2:($6=="MODERATE"||$6=="MEDIUM"?4:($6=="LOW"?5:3)))); print r"\t"$0}' | sort -s -t$'\t' -k1,1n \
     | awk -F'\t' '{printf "%-9s %s %s %s  %s  fix: %s  (%s)\n", $7, $3, $4, $5, $6, $8, $9}'
   printf '%s\n' "$out" | awk -F'\t' '$1=="FIND"{c[$6]++} END{for(k in c) printf "total %s: %d\n", k, c[k]}'
@@ -2617,6 +2684,7 @@ _rootkit_findings() {
   find "$SYS_ROOT/dev" "$SYS_ROOT/usr" "$SYS_ROOT/lib" "$SYS_ROOT/bin" "$SYS_ROOT/sbin" "$SYS_ROOT/etc" "$SYS_ROOT/var" "$SYS_ROOT/opt" "$SYS_ROOT/root" "$SYS_ROOT/boot" \
     -xdev -type d \( -name '...' -o -name '.. *' -o -name '. *' \) -not -path '*/docker/*' -not -path '*/containerd/*' 2>/dev/null | sed "s|^$SYS_ROOT|Folder with a hiding-place name: |"
   # programs started with a forced library, from root's point of view
+  { [ "$(id -u)" = 0 ] || [ -n "${SUDO_OK:-}" ]; } || _no_root "forced libraries (LD_PRELOAD) in other accounts' programs" 2>/dev/null
   { sudo -n grep -sla 'LD_PRELOAD=' /proc/[0-9]*/environ 2>/dev/null || true; } | while read -r f; do
     # programs inside containers are left to the Docker audit (some apps preload a memory allocator such as jemalloc on purpose)
     case "$(sudo -n head -n1 "${f%/environ}/cgroup" 2>/dev/null)" in *docker-*|*containerd*|*kubepods*|*libpod*) continue ;; esac
@@ -2644,6 +2712,7 @@ PERMS_SKIP="${VORWATCH_PERMS_SKIP:-/proc /sys /dev /run /tmp /var/tmp /var/lib/d
 check_perms() {
   [ "$PERMS_CHECKS" = "true" ] || return 0
   local stamp="$DIR/perms-stamp" now skip=() d
+  { [ "$(id -u)" = 0 ] || [ -n "${SUDO_OK:-}" ]; } || _no_root "world-writable and ownerless files in folders only root can read" 2>/dev/null
   if [ -f "$stamp" ] && [ -z "$(find "$stamp" -mmin +$((PERMS_HOURS * 60)) 2>/dev/null)" ]; then return 0; fi
   touch "$stamp"
   for d in $PERMS_SKIP; do skip+=( -path "$d" -o ); done
@@ -2772,7 +2841,11 @@ LOAD_WARN_PER_CPU="${VORWATCH_LOAD_WARN_PER_CPU:-2}"
 
 _ssh_findings() {
   local conf
-  conf=$(sudo -n sshd -T 2>/dev/null || sshd -T 2>/dev/null) || return 0
+  if ! conf=$(sudo -n sshd -T 2>/dev/null || sshd -T 2>/dev/null); then
+    # sshd -T reads the host keys, which only root may read
+    command -v sshd >/dev/null 2>&1 && ! { [ "$(id -u)" = 0 ] || [ -n "${SUDO_OK:-}" ]; } && _no_root "SSH server settings (sshd -T)" 2>/dev/null
+    return 0
+  fi
   awk '{k=tolower($1); v=tolower($2)}
     k=="permitemptypasswords" && v=="yes" {print "SSH allows empty passwords (set PermitEmptyPasswords no)"}
     k=="permitrootlogin" && v=="yes" {print "SSH allows root login with a password (set PermitRootLogin no)"}
@@ -2826,8 +2899,9 @@ _firewall_findings() {
   local ufw_out nft_out ipt_out
   ufw_out=$(sudo -n ufw status 2>/dev/null || true)
   case "$ufw_out" in *"Status: active"*) return 0 ;; esac
-  # without root the rule list cannot be read: say nothing rather than guess
-  sudo -n true 2>/dev/null || [ "$(id -u)" = "0" ] || return 0
+  # without root the rule list cannot be read: no finding, but the summary names it as skipped.
+  # Not "sudo -n true": the sudo function runs "true" as this account when sudo cannot be used (SUDO_OK says).
+  { [ "$(id -u)" = 0 ] || [ -n "${SUDO_OK:-}" ]; } || { _no_root "firewall rules (nft, iptables, ufw)" 2>/dev/null; return 0; }
   nft_out=$(sudo -n nft list ruleset 2>/dev/null || true)
   ipt_out=$(sudo -n iptables -S 2>/dev/null || true)
   _nft_blocks_input <<< "$nft_out" && return 0
@@ -2843,6 +2917,7 @@ _update_findings() {
 _account_findings() {
   awk -F: '$3==0 && $1!="root" {print "Extra account with root rights (UID 0): " $1}' "$SYS_ROOT/etc/passwd" 2>/dev/null
   { cat "$SYS_ROOT/etc/shadow" 2>/dev/null || sudo -n cat "$SYS_ROOT/etc/shadow" 2>/dev/null; } | awk -F: '$2=="" {print "Account with an empty password: " $1}'
+  if [ -e "$SYS_ROOT/etc/shadow" ] && [ ! -r "$SYS_ROOT/etc/shadow" ] && ! { [ "$(id -u)" = 0 ] || [ -n "${SUDO_OK:-}" ]; }; then _no_root "accounts with an empty password (/etc/shadow)" 2>/dev/null; fi
   { sudo -n find "$SYS_ROOT/etc/sudoers.d" -type f -exec sha256sum {} + 2>/dev/null || find "$SYS_ROOT/etc/sudoers.d" -type f -exec sha256sum {} + 2>/dev/null; } | awk '{print "Sudo rule file added or changed: " $2 " (" substr($1,1,8) ")"}'
 }
 
@@ -3091,6 +3166,7 @@ check_host_logs() {
     # nothing was read (log moved or unreadable, journal timed out, python3 being upgraded): what was reported
     # stays reported, or the next check that can read the log would raise it all again.
     # No text log and no journal, or a log only root may read (3): said once, not every run.
+    [ "$rc" = 3 ] && ! { [ "$(id -u)" = 0 ] || [ -n "${SUDO_OK:-}" ]; } && _no_root "sign-in log rules (auth log or journal)" 2>/dev/null
     if [ "$rc" = 3 ] && [ ! -f "$unread" ]; then
       alert "LOG-WATCH: no sign-in log could be read (/var/log/auth.log, /var/log/secure or the journal), so SSH, sudo and account log rules are not running. Run the checks as root, or give this account read access to the log"
       _save_state "$unread" "unread"
@@ -3222,6 +3298,7 @@ check_agents() {
 check_process_files() {
   [ "$PROC_WATCH" = "true" ] || return 0
   local link exe now=""
+  { [ "$(id -u)" = 0 ] || [ -n "${SUDO_OK:-}" ]; } || _no_root "other accounts' programs running from deleted or temporary files" 2>/dev/null
   for link in "$SYS_ROOT"/proc/[0-9]*/exe; do
     exe=$(readlink "$link" 2>/dev/null || sudo -n readlink "$link" 2>/dev/null) || continue
     case "$exe" in
@@ -3239,7 +3316,9 @@ check_process_files() {
 check_restart_needed() {
   [ "$PROC_WATCH" = "true" ] || return 0
   local state="$DIR/restart-state.txt" d out rc unit root="" seen=0 unread=0 pairs="" now=""
-  { [ "$(id -u)" = 0 ] || sudo -n true 2>/dev/null; } && root=1
+  # not "sudo -n true": the sudo function runs "true" as this account when sudo cannot be used
+  { [ "$(id -u)" = 0 ] || [ -n "${SUDO_OK:-}" ]; } && root=1
+  [ -n "$root" ] || _no_root "libraries still in use after updates (/proc/*/maps)" 2>/dev/null
   if [ -n "$root" ]; then
     for d in "$SYS_ROOT"/proc/[0-9]*; do
       [ -e "$d/maps" ] || continue
@@ -3316,6 +3395,8 @@ cmd_check() {
   refresh_trusted_cidrs
   ACCT_GROUP=1; ACCT_BUF=""
   trap _account_flush EXIT   # a check that is stopped part way still says what it collected
+  ROOT_SKIP_NEW="$DIR/root-skipped.txt.new"
+  : > "$ROOT_SKIP_NEW" 2>/dev/null || ROOT_SKIP_NEW=""
   check_listening_ports
   check_file_integrity
   check_account_files
@@ -3372,6 +3453,7 @@ cmd_check() {
   check_file_tree
   _account_flush
   prune_seen_ips
+  _root_skips_save
   # the log may be on the full disk too: this still reaches the webhook, chat and urgent email of this run
   [ -n "$STATE_WRITE_FAILED" ] && alert "DATA-WATCH: the data folder $DIR could not be written (full disk?), so these checks kept their last state and may miss changes: $STATE_WRITE_FAILED"
   notify_webhook
@@ -3390,6 +3472,8 @@ cmd_check() {
     local after=0
     [ -f "$LOG" ] && after=$(wc -l < "$LOG")
     ok "Check finished: $(( after - before )) new alert(s). Read the results: sudo vorwatch report"
+    local skipped; skipped=$(_root_skipped)
+    [ -n "$skipped" ] && warn "S${skipped#s}"
   fi
   return 0
 }
@@ -3881,6 +3965,7 @@ _blind() {
   command -v ss >/dev/null 2>&1 || echo "outbound connections and listening ports"
   if command -v ss >/dev/null 2>&1 && ! _ports_recorded; then echo "new listening ports"; fi
   if ! _kev_looked; then echo "exploited CVEs (KEV)"; fi
+  [ -s "$DIR/root-skipped.txt" ] && echo "checks that need root (see Not Checked)"
   if [ "$ROOTKIT_SCAN" = "true" ] && [ -s "$ROOTKIT_ERRSTATE" ]; then echo "rootkit scan"; fi
 }
 _kev_looked() {
@@ -3914,6 +3999,7 @@ _gaps() {   # one line for each lookup that failed or has not run
   local bin; bin=$(_helper_bin vorwatch-gcommon)
   [ -n "$bin" ] || { echo "the vorwatch-gcommon helper is missing"; return; }
   _with_conf python3 -I "$bin" gaps "$DIR" 2>/dev/null || echo "the list of checks that did not run could not be made"
+  _root_skipped
   _ports_recorded || echo "the baseline holds no listening ports, so new ports are not checked (run 'vorwatch baseline' once ss works)"
   if [ "$ROOTKIT_SCAN" = "true" ] && [ -s "$ROOTKIT_ERRSTATE" ]; then sed 's/^/rootkit scan: /' "$ROOTKIT_ERRSTATE"; fi
   command -v ss >/dev/null 2>&1 || echo "ss is not installed (package iproute2), so listening ports and outbound connections are not checked"
@@ -4114,6 +4200,7 @@ cmd_report() {
       f="$DIR/${pair#*:}"
       if [ ! -f "$f" ]; then case "$pair" in Add-on*) ;; *) echo "  ${pair%%:*}: not checked yet" ;; esac
       elif grep -qv "^Sudo rule file" "$f" && grep -q . "$f"; then echo "  ${pair%%:*}:"; grep -v "^Sudo rule file" "$f" | sed "s/^/    /"
+      elif [ -s "$DIR/root-skipped.txt" ]; then echo "  ${pair%%:*}: nothing found in what could be read without root (see Not Checked)"
       else echo "  ${pair%%:*}: nothing found"; fi
     done
     local state_line count
@@ -4121,7 +4208,11 @@ cmd_report() {
       f="$DIR/${pair#*:}"
       [ -f "$f" ] || continue
       count=$(grep -c . "$f")
-      if [ "$count" -eq 0 ]; then echo "  ${pair%%:*}: nothing found"; continue; fi
+      if [ "$count" -eq 0 ]; then
+        if [ "${pair%%:*}" = Files ] && grep -q "folders only root can read" "$DIR/root-skipped.txt" 2>/dev/null; then echo "  Files: nothing found in what could be read without root (see Not Checked)"
+        else echo "  ${pair%%:*}: nothing found"; fi
+        continue
+      fi
       echo "  ${pair%%:*}:"
       while IFS= read -r state_line; do
         case "$pair" in
@@ -4416,7 +4507,7 @@ _purge_data() {   # <folder>
   for f in "$d"/*-state.txt "$d"/*-state.txt.list "$d"/fim-held.txt "$d"/fim-more.txt "$d"/urgent-pending.txt "$d"/signin-{events,seen,day,more}.txt "$d"/*-stamp "$d"/*-stats.txt "$d"/*-alerted.txt "$d"/*-findings.txt "$d"/*-raw.txt "$d"/*-cache.txt \
       "$d"/once-*.txt "$d"/probe-*-*.txt "$d"/cron.log "$d"/cron.log.[0-9]* "$d"/alerts.log "$d"/alerts.log.[0-9]* \
       "$d"/{.vorwatch-data,.token-cf-last,allow.txt,allowed.log,app-extra-tier.txt,app-fixed.txt,app-snapshot.txt,baseline.txt,check.lock} \
-      "$d"/{daily-alert-keys.txt,rootkit-last-scan.txt,extra-failed.txt,extra-version,imported-strix.txt,last-check,libs-gaps.txt,newthings-error,agent-state.txt,runtime-in.txt} \
+      "$d"/{daily-alert-keys.txt,rootkit-last-scan.txt,extra-failed.txt,extra-version,imported-strix.txt,last-check,libs-gaps.txt,libs-notes.txt,newthings-error,agent-state.txt,runtime-in.txt} \
       "$d"/{seen-domains.txt,seen-outbound-ips.txt,snapshot_passwd,snapshot_shadow,system-advisories.txt,token-age.txt,tracee-error,backup-error,backup-status.json} \
       "$d"/{trusted-cidrs.txt,checks-disabled.txt,ai-cache.json,ai-findings.json,app-ledger.json,app-scan.json,code-cache.json} \
       "$d"/{confirm.json,cve-history.json,decisions.json,epss-cache.json,file-cache.json,newthings.json,osv-detail-cache.json} \

@@ -24,11 +24,18 @@ class Refused(OSError):
 
 
 class Answer:
-    def __init__(self, missing, chain, records, zone):
+    def __init__(self, missing, chain, records, zone, do=None, signatures=0):
         self.missing = missing      # True: the server says that this name does not exist
         self.chain = chain          # the names the question was led through by CNAME records
         self.records = records      # values of the kind that was asked for
         self.zone = zone            # the zone that said "no", from the SOA record beside it, or ""
+        self.do = do                # DS and DNSKEY questions ask for DNSSEC data (DO bit): True when the answer
+                                    # says it was given, False when its EDNS record says not, None with no EDNS record
+        self.signatures = signatures    # RRSIG records in the answer section
+
+
+def wants_dnssec(kind):
+    return kind in ("DS", "DNSKEY")
 
 
 def host_name(text):
@@ -101,7 +108,7 @@ def parse(data, qid, question, name, kind):
     rcode = flags & 15
     if rcode not in (0, 3):
         raise Refused("the DNS server answered with error %d" % rcode)
-    rows, zone, pos = [], "", 12 + len(question)
+    rows, zone, pos, signatures = [], "", 12 + len(question), 0
     for n in range(an + ns):
         owner, pos = _name(data, pos)
         number, klass, _, size = struct.unpack(">HHIH", data[pos:pos + 10])
@@ -111,9 +118,22 @@ def parse(data, qid, question, name, kind):
         if klass == 1:
             if n < an and number in (KINDS[kind], KINDS["CNAME"]):
                 rows.append((owner, "CNAME" if number == 5 else kind, pos, size))
+            elif n < an and number == 46:
+                signatures += 1
             elif n >= an and number == KINDS["SOA"]:
                 zone = owner
         pos += size
+    do = None
+    try:        # the additional section only tells whether DNSSEC data was passed on; a bad one is not used
+        for _n in range(struct.unpack(">H", data[10:12])[0]):
+            owner, pos = _name(data, pos)
+            number, _, ttl, size = struct.unpack(">HHIH", data[pos:pos + 10])
+            pos += 10 + size
+            if number == 41 and not owner and pos <= len(data):
+                do = bool(ttl & 0x8000)
+                break
+    except (IndexError, ValueError, struct.error):
+        do = None
     alias = {}
     for owner, k, at, size in rows:
         if k == "CNAME":
@@ -123,7 +143,7 @@ def parse(data, qid, question, name, kind):
         end = alias[end]
         chain.append(end)
     records = [_value(data, kind, at, size) for owner, k, at, size in rows if k == kind and owner == end]
-    return Answer(rcode == 3, chain, records, zone)
+    return Answer(rcode == 3, chain, records, zone, do, signatures)
 
 
 def _read(sock, count, end):
@@ -166,7 +186,9 @@ def ask(server, name, kind):
     qid = random.SystemRandom().randrange(65536)
     question = b"".join(bytes([len(p)]) + p for p in labels) + b"\0" + struct.pack(">HH", KINDS[kind], 1)
     packet = struct.pack(">HHHHHH", qid, 0x0100, 1, 0, 0, 1) + question
-    packet += b"\0" + struct.pack(">HHIH", 41, 1232, 0, 0)      # EDNS: allow a larger answer
+    # EDNS: allow a larger answer; for DS and DNSKEY also ask for DNSSEC data (DO bit), so that a resolver that
+    # strips it can be told apart from a domain without DNSSEC
+    packet += b"\0" + struct.pack(">HHIH", 41, 1232, 0x8000 if wants_dnssec(kind) else 0, 0)
     family = socket.AF_INET6 if ":" in server[0] else socket.AF_INET
     end = time.monotonic() + LIMIT
     try:
