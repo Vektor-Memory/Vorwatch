@@ -164,6 +164,28 @@ def symfony_routes(text):
     return {k: v | whole for k, v in out.items()}
 
 
+RAW_BODY = re.compile(r"""\b(?:file_get_contents|stream_get_contents\(\s*fopen)\(\s*(['"])php://input\1\s*(?:,\s*['"]r\w*['"]\s*\))?\)""")
+# escapes that leave a value safe in SQL only between quotes: what they do not touch ends a number or a name
+QUOTED_ONLY = re.compile(r"(?:\b(?:mysqli_real_escape_string|addslashes|esc_sql|mysql_real_escape_string|mysql_escape_string|sqlite_escape_string|pg_escape_string)\(|->(?:real_escape_string|escapeString)\()")
+NUMBER_MAP = re.compile(r"""(?<![\w>:$])array_map\(\s*(['"])(intval|floatval|boolval|absint)\1\s*,""")
+# a request the program builds itself to send out: new Request('GET', $url)
+BUILT_REQUEST = re.compile(r"""(\$(?:request|req))\s*=\s*(?:new\s+\\?(?:\w+\\)*\w*Request\(\s*(?:['"]|\$(?:this->)?\w*[mM]ethod\b)|"""
+                           r"""\$\w+(?:->\w+)*->(?:createRequest\(\s*[^)\s]|request\(\s*['"](?:GET|POST|PUT|PATCH|DELETE|HEAD)['"]))""")
+
+
+def built_requests(text):
+    """from there to the next function, that variable is not the request that came in: it is read under another name"""
+    at = 0
+    while True:
+        m = BUILT_REQUEST.search(text, at)
+        if not m:
+            return text
+        stop = re.compile(r"\bfunction\b").search(text, m.end())
+        end = stop.start() if stop else len(text)
+        part = re.sub(r"%s\b" % re.escape(m.group(1)), "$vwsent", text[m.start():end])
+        text, at = text[:m.start()] + part + text[end:], m.start() + len(part)
+
+
 REQUEST_TYPED = re.compile(r"(?<![\w\\])\\?(?:[\w\\]*\\)?(?:Request|ServerRequestInterface|ServerRequest)\s+\$(\w+)\b")
 
 
@@ -218,8 +240,28 @@ class Php(fc.Lang):
                         r"\bYii::\$app->request->(?:get|post|getQueryParams?|getBodyParams?|getRawBody|getQueryString|getHeaders|getCookies)\(|"
                         r"\bInput::(?:get|all)\(|\bRequest::(?:get|input|all)\(|\brequest\(\s*[\"']|"
                         r"\$request->(?!(?:session|user)\b)\w+\b(?!\()|"
+                        # a request object's getter named for what the visitor sends: getQueryParams(), getParsedBody(),
+                        # getQuery('x'), getPost('x'), getCookieParams(), getHeaderLine('x'), getContent()
+                        r"(?:\$request|\$req|\$this->request)->get(?:Query(?:Params?|String)?|Get|Post(?:Params?)?|ParsedBody(?:Param)?|"
+                        r"Body(?:Params?)?|Raw(?:Body|Content|Input)|Content|Json|Input|Var|Data|Args?|Params?|Cookies?|CookieParams|"
+                        r"Headers?|HeaderLine|UploadedFiles?)\s*\(|"
                         r"(?:\$this->request|\bget(?:Current|Main)?Request\(\))->headers->get\(|"
                         r"\bfilter_input\(\s*INPUT_(?:GET|POST|COOKIE),\s*[^,()]*\)")
+    def enter(self, flow, unit, indent, code, masked):
+        """"if ($f = input) {" followed at once by "$f = safe($f);": every run of the block replaces the value, so it
+        is not joined with the one the condition gave, as a later or nested assignment would be"""
+        held = unit.__dict__.pop("entered", None)
+        if not unit.at:
+            return
+        if held:        # for that one statement only: a later assignment in another block is still joined
+            unit.depth[held[0]] = held[1]
+        _, outer, _, head = unit.body[unit.at - 1]
+        tested = re.match(r"\s*if\s*\(\s*(\$\w+)\s*=(?![=>])", head)
+        if tested and indent > outer and re.match(r"\s*%s\s*=(?![=>])" % re.escape(tested.group(1)), masked):
+            name = tested.group(1)
+            unit.entered = name, unit.depth.get(name, outer)
+            unit.depth[name] = indent
+
     # $_SERVER entries the server itself sets
     not_source = re.compile(r"\$_SERVER\[\s*[^\]\n]*\](?<!\])(?!x)x")
     unknown = re.compile(r"\b(?:get_option|get_user_meta|get_post_meta|get_transient)\(")
@@ -261,6 +303,7 @@ include require include_once require_once exit die list unset function fn catch 
         (re.compile(r"\b(?:escapeshellarg|escapeshellcmd)\("), _r("command")),
         (re.compile(r"\b(?:basename)\("), _r("file", "include", "ssrf", "redirect")),
         (re.compile(r"(?:\b(?:mysqli_real_escape_string|addslashes|esc_sql|mysql_real_escape_string)\(|->(?:quote|quoteValue|real_escape_string|prepare)\()"), _r("sql")),
+        (re.compile(r"\b(?:mysql_escape_string|sqlite_escape_string|pg_escape_string)\(|->escapeString\("), _r("sql")),
         # a database layer's own escape(); $this->escape() is judged in rewrites()
         (re.compile(r"(?:(?:\$|->)(?:db|dbh|pdo|driver|conn|connection|database|mysqli|wpdb))->escape\(|"
                     r"->(?:escape|quote)_?(?i:identifier|column|table)(?:Name)?\("), _r("sql")),
@@ -270,6 +313,28 @@ include require include_once require_once exit die list unset function fn catch 
         (re.compile(r"(?<![\w>:$])http_build_query\("), _r("xss")),     # encodes every key and value
         (re.compile(r"(?<![\w>:$])(?:route|url|asset|action|admin_url|site_url|home_url)\("), _r("redirect", "xss")),
     )
+
+    quoted_only = QUOTED_ONLY
+
+    def quotes(self, reader, unit, code, masked, v):
+        """a value escaped only for quoted SQL text, once it is put into text: unsafe outside quotes, safe inside them"""
+        key, start = reader.__dict__.get("sql_start", (None, None))
+        start = start if key == code.strip() else None
+        pieces = _sql_pieces(code, start)
+        if pieces is None:
+            return v
+        if start is None and not pieces.sql and pieces.open is None:
+            # "'" . $x . "'" or "'$x'": the text brings its own quotes, so it is safe wherever it is put
+            if all(quoted for piece, quoted in pieces if fc.QUOTED_MARK in reader.value(unit, piece, fc.mask(piece, "php")).user):
+                return fc.Value(v.user - {fc.QUOTED_MARK}, v.dyn, v.built, v.arg, v.own, v.parts)
+            return v
+        bare = False
+        for piece, quoted in pieces:
+            if not quoted and fc.QUOTED_MARK in reader.value(unit, piece, fc.mask(piece, "php")).user:
+                bare = True
+                break
+        user = v.user - {fc.QUOTED_MARK}
+        return fc.Value(user | {"sql"} if bare else user, v.dyn, v.built, v.arg, v.own, v.parts)
 
     first_piece = re.compile(r"""\s*"\{?(\$\w+(?:->\w+)*)\}?/|\s*(\$\w+(?:->\w+)*|[A-Z][A-Z0-9_]+|(?:self|static)::\$?\w+)\s*\.\s*["']/""")
 
@@ -427,6 +492,11 @@ include require include_once require_once exit die list unset function fn catch 
                     and re.match(r"(?:\s*\.\s*['\"]|\})\s*(?:=|<>|!=|[<>]=?)\s*(?:\?|:\w)", after))
 
     def rewrite(self, text):
+        # every item goes through a number cast: read as the cast of the array
+        text = NUMBER_MAP.sub(r"\2(", text)
+        text = built_requests(text)
+        # the raw request body read as a stream is request input, not a file: read as one of $_POST's values
+        text = RAW_BODY.sub("$_POST['php://input']", text)
         for name in {m.group(1) for m in ESCAPER.finditer(text)}:   # read its calls as the function it wraps
             text = re.sub(r"(?<![\w$>:\\])(?<!function )%s\(" % name, "htmlspecialchars(", text)
         return request_names(text)
@@ -521,7 +591,42 @@ include require include_once require_once exit die list unset function fn catch 
             if any(name in held and not NUMBER_KEY.search(fields) for name, fields in _written(code[m.end():stop], masked[m.end():stop])):
                 reader.found.add(("xss-maybe", line + masked.count("\n", 0, m.start())))
 
+    def begin(self, reader, unit):
+        """a closure handed to array_map, array_walk, array_filter, usort or preg_replace_callback is called with the
+        items of the array handed beside it: its first parameter holds what they hold"""
+        if unit.name != "{closure}" or not unit.body or not unit.params or unit.outer is None:
+            return
+        given = reader.__dict__.setdefault("callback_items", {})
+        if id(unit) not in given:
+            given[id(unit)] = None
+            given[id(unit)] = _callback_items(reader, unit)
+        v = given[id(unit)]
+        if v is not None and v.user:
+            first = unit.params[0][0]
+            unit.env[first] = unit.env.get(first, fc.FIXED_VALUE) | v
+
+    def quote_state(self, reader, unit, code, masked):
+        """whether SQL quotes are left open in each variable's text, so that ".=" goes on from there"""
+        got = self.assignment(code, masked)
+        reader.sql_start = (None, None)
+        if not got:
+            return
+        names, (value, _), adds = got
+        held = unit.__dict__.setdefault("sql_open", {})
+        start = held.get(names[0]) if adds else None
+        pieces = _sql_pieces(value, start)
+        if pieces is None:
+            if not adds:
+                held.pop(names[0], None)
+            return
+        reader.sql_start = (value.strip(), start)
+        if pieces.open or pieces.sql or start is not None:
+            held[names[0]] = (pieces.open, pieces.comment)
+        else:
+            held.pop(names[0], None)
+
     def extra(self, reader, unit, line, indent, code, masked):
+        self.quote_state(reader, unit, code, masked)
         self.stored(reader, unit, line, code, masked)
         # also after "if (...)" or "for (...)" on the same line: the statement ends with the head
         m = re.search(r"(?<![\w$>:])foreach\s*\(\s*(.+?)\s+as\s+(?:(\$\w+)\s*=>\s*)?&?(\$\w+)", masked, re.S)
@@ -530,11 +635,117 @@ include require include_once require_once exit die list unset function fn catch 
             for name in (m.group(2), m.group(3)):
                 if name:
                     unit.env[name] = v
+        # parse_str($text, $out) fills $out with the names and values written in the text
+        for m in re.finditer(r"(?<![\w>:$])(?:mb_)?parse_str\(", masked):
+            parts = fc._args(code, masked, m, bare=False)
+            if len(parts) == 2 and re.fullmatch(r"&?\$\w+", parts[1][1]):
+                unit.env[parts[1][1].lstrip("&")] = reader.value(unit, *parts[0])
         # extract() of request data creates variables the visitor names
         for m in re.finditer(r"(?<![\w>:$])extract\(", masked):
             parts = fc._args(code, masked, m, bare=False)
             if parts and self.source.search(parts[0][1]) or parts and "code" in reader.value(unit, *parts[0]).user:
                 reader.found.add(("code", line))
+
+
+INTERPOLATED = re.compile(r"\{(\$[^{}]*)\}|(\$\w+(?:\[[^\]\n]*\]|->\w+)*)")
+
+
+# text that reads as SQL, or a part of a statement
+SQL_TEXT = re.compile(r"(?i)\b(?:select|insert\s+into|replace\s+into|delete\s+from|where|values|order\s+by|group\s+by|limit|having|"
+                      r"join|from|like|update\s+\S+\s+set)\b|\bin\s*\(|[=<>]")
+
+
+class Pieces(list):
+    open = comment = None
+    sql = False
+
+
+def _sql_pieces(code, start=None):
+    """[(the code of each part of a text that is not written in it, whether SQL quotes are open around it)] for text
+    put together with "." or written into a double-quoted string; None when no part of it is written as text"""
+    if len(code) > 3000:
+        return None
+    out, piece, depth, i, n, literal = Pieces(), [], 0, 0, len(code), False
+    open_quote, comment = start or (None, None)
+    written = []
+
+    def sql(text):
+        nonlocal open_quote, comment
+        written.append(text)
+        k = 0
+        while k < len(text):
+            c = text[k]
+            if comment:                  # a quote inside an SQL comment opens nothing
+                if comment == "/*" and text[k:k + 2] == "*/":
+                    comment, k = None, k + 1
+                elif comment == "--" and (c == "\n" or text[k:k + 2] == "\\n"):
+                    comment = None
+                k += 1
+                continue
+            if open_quote is None and (text[k:k + 2] == "/*" or c == "#" or text[k:k + 2] == "--" and text[k + 2:k + 3] in ("", " ", "\t")):
+                comment = "/*" if c == "/" else "--"
+                k += 2 if c != "#" else 1
+                continue
+            if c == "\\":
+                k += 2
+                continue
+            if open_quote is None and c in "'\"":
+                open_quote = c
+            elif c == open_quote:
+                if text[k + 1:k + 2] == c:      # '' inside a quoted SQL text
+                    k += 2
+                    continue
+                open_quote = None
+            k += 1
+
+    def flush():
+        text = "".join(piece).strip()
+        if text:
+            out.append((text, open_quote is not None))
+        piece.clear()
+
+    while i < n:
+        c = code[i]
+        if depth == 0 and c in "'\"":
+            j, body = i + 1, []
+            while j < n and code[j] != c:
+                if code[j] == "\\" and j + 1 < n:
+                    body.append(code[j:j + 2] if c == '"' else (code[j + 1] if code[j + 1] in "\\'" else code[j:j + 2]))
+                    j += 2
+                    continue
+                body.append(code[j])
+                j += 1
+            if j >= n:
+                return None
+            literal = True
+            flush()
+            text = "".join(body)
+            if c == '"':
+                at = 0
+                for m in INTERPOLATED.finditer(text):
+                    sql(text[at:m.start()])
+                    out.append((m.group(1) or m.group(2), open_quote is not None))
+                    at = m.end()
+                sql(text[at:])
+            else:
+                sql(text)
+            i = j + 1
+            continue
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+        if depth == 0 and c == "." and not (i + 1 < n and code[i + 1].isdigit() and i and code[i - 1].isdigit()):
+            flush()
+        elif depth == 0 and c in "=;,?:" and not literal:
+            piece.clear()
+        else:
+            piece.append(c)
+        i += 1
+    flush()
+    out.open, out.comment = open_quote, comment
+    out.sql = bool(SQL_TEXT.search(re.sub(r"</?\w[^<>]*>", " ", " ".join(written))))
+    return out if literal else None
 
 
 def _echo(reader, unit, code, masked, m):
@@ -676,7 +887,9 @@ def _header(reader, unit, code, masked, m):
 def _callable(position):
     def pick(reader, unit, code, masked, m):
         parts = fc._args(code, masked, m, bare=False)
-        return parts[position:position + 1] if position >= 0 else parts[-1:]
+        picked = parts[position:position + 1] if position >= 0 else parts[-1:]
+        # a closure written in place is code of the program; what it is called with is not part of it
+        return [p for p in picked if not re.match(r"\s*(?:static\s+)?(?:function|fn)\s*&?\s*\(", p[1])]
     return pick
 
 
@@ -718,6 +931,57 @@ def _smarty_string(reader, unit, code, masked, m):
     return parts[:1] if parts and re.match(r"\s*[\"'](?:string|eval):", parts[0][0]) else []
 
 
+# callback position, position of the array whose items it is called with
+CALLBACKS = {"array_map": (0, 1), "array_walk": (1, 0), "array_walk_recursive": (1, 0), "array_filter": (1, 0), "usort": (1, 0),
+             "uasort": (1, 0), "uksort": (1, 0), "array_reduce": (1, 0), "preg_replace_callback": (1, 2)}
+CALLBACK_CALL = re.compile(r"(?<![\w>:$])(%s)\s*\(" % "|".join(CALLBACKS))
+
+
+def _callback_items(reader, unit):
+    """the value of the array a closure is handed beside, when the closure is written inside such a call"""
+    line = unit.body[0][0]
+    text = reader.__dict__.get("callback_text")
+    if text is None:
+        text = reader.callback_text = fc.uncomment(reader.text, LANG)
+        reader.callback_masked = fc.mask(text, "php")
+        reader.callback_lines = [0] + [m.end() for m in re.finditer("\n", text)]
+    masked = reader.callback_masked
+    if line - 1 >= len(reader.callback_lines):
+        return None
+    begin = reader.callback_lines[line - 1]
+    head = re.compile(r"\bfunction\s*&?\s*\(").search(masked, begin, begin + 2000)
+    if not head:
+        return None
+    for m in CALLBACK_CALL.finditer(masked, max(0, begin - 400), head.start()):
+        end = fc.closing(masked, m.end() - 1)
+        if end <= head.start() or end - m.end() > 20000:
+            continue
+        parts = fc.split_args(text[m.end():end], masked[m.end():end])
+        fn, items = CALLBACKS[m.group(1)]
+        if len(parts) <= max(fn, items) or not re.match(r"\s*(?:static\s+)?function\b", parts[fn][1]):
+            continue
+        at = masked.find(parts[fn][1], m.end(), end)
+        if not 0 <= at <= head.start() < at + len(parts[fn][1]):
+            continue
+        outer = unit.outer
+        return reader.value(outer, parts[items][0], parts[items][1])
+    return None
+
+
+def _named_call(reader, unit, code, masked, m):
+    """$f(...): the variable names the function that is called"""
+    closures = unit.__dict__.get("closure_names")
+    if closures is None:        # a variable that only ever holds a function written here names no other one
+        made, other = set(), set()
+        for statement in unit.body:
+            for name, fn in re.findall(r"(\$\w+)\s*=(?![=>])\s*((?:static\s+)?(?:function|fn)\b)?", statement[3]):
+                (made if fn else other).add(name)
+        closures = unit.closure_names = made - other
+    if code[m.start():m.end()].rstrip("( \t") in closures:
+        return []
+    return [(code[m.start():m.end()].rstrip("( \t"), masked[m.start():m.end()].rstrip("( \t"))]
+
+
 def _ignore(reader, unit, code, masked, m):
     return fc._args(code, masked, m, bare=False) if "Rule::" in masked else []
 
@@ -743,6 +1007,8 @@ Php.sinks = (
     ("code", re.compile(r"(?<![\w>:$])(?:call_user_func|call_user_func_array|array_map|forward_static_call)\s*\("), _callable(0), "user"),
     ("code", re.compile(r"(?<![\w>:$])(?:usort|uasort|uksort|array_filter|array_walk|preg_replace_callback)\s*\("), _callable(1), "user"),
     ("code", re.compile(r"(?<![\w>:$])mb_ereg_replace\s*\("), _callable(3), "audit"),
+    # a call through a variable: whoever sets it picks which function of the program runs
+    ("code", re.compile(r"(?<![\w>:$\\{])\$(?!this\b)\w+(?=\s*\()"), _named_call, "user"),
     ("unsafe-load", re.compile(r"(?<![\w>:$])(?:unserialize|yaml_parse)\s*\("), _unserialize, "audit"),
     ("include", re.compile(r"(?<![\w>$:])(?:include|require)(?:_once)?\b"), _include, "user"),
     ("file", re.compile(r"(?<![\w>:$])(?:file_get_contents|file_put_contents|fopen|readfile|unlink|rmdir|opendir|scandir|file|copy|rename|highlight_file|show_source|parse_ini_file|simplexml_load_file)\s*\("), _remote, "user"),
@@ -760,6 +1026,38 @@ Php.sinks = (
     ("xss", re.compile(r"\bnew\s+Response\s*\("), _remote, "user"),
     ("ssrf", re.compile(r"(?<![\w>:$])curl_setopt\s*\("), _setopt, "user"),
     ("ssrf", re.compile(r"(?<![\w>:$])(?:wp_remote_\w+|wp_safe_remote_\w+|wp_oembed_get|vip_safe_wp_remote_get|curl_init)\s*\("), _remote, "audit"),
+)
+
+def _symfony_copy(reader, unit, code, masked, m):
+    """Symfony's Filesystem::copy($originFile, $targetFile) opens the origin, a path or a URL"""
+    known = reader.__dict__.get("symfony_fs")
+    if known is None:       # once a file, not once a call
+        known = reader.symfony_fs = bool(re.search(r"\bSymfony\\Component\\Filesystem\\Filesystem\b", reader.php_text))
+    if not known:
+        return []
+    return _remote(reader, unit, code, masked, m)
+
+
+def _embed(reader, unit, code, masked, m):
+    """embed/embed: (new Embed())->get($url) fetches the address. One built with its own crawler or HTTP client
+    (new Embed($crawler)) may check where it connects, so only the plain constructor counts"""
+    known = reader.__dict__.get("embed_made")
+    if known is None:       # once a file, not once a call
+        head = re.search(r"\buse\s+\\?Embed\\Embed(?:\s+as\s+(\w+))?\s*;", reader.php_text)
+        names = [r"\\?Embed\\Embed"] + ([head.group(1) or "Embed"] if head else [])
+        made = r"new\s+(?:%s)(?![\w\\])\s*(?:\(\s*\))?" % "|".join(names)
+        known = reader.embed_made = (re.compile(made + r"\s*\)\s*->get\s*\($"),
+                                     set(re.findall(r"(\$\w+)\s*=\s*" + made + r"\s*;", reader.php_text)))
+    var = m.group(1)
+    if not (var in known[1] if var else known[0].search(masked, max(0, m.end() - 200), m.end())):
+        return []
+    return _remote(reader, unit, code, masked, m)
+
+
+Php.sinks += (
+    ("file", re.compile(r"\bnew\s+\\?(?:Symfony\\Component\\HttpFoundation\\)?BinaryFileResponse\s*\("), _remote, "user"),
+    ("ssrf", re.compile(r"\$(?:this->)?(?:filesystem|fileSystem|fs)->copy\s*\("), _symfony_copy, "user"),
+    ("ssrf", re.compile(r"(?:(\$\w+)|\))->get\s*\("), _embed, "user"),
 )
 
 LANG = Php()

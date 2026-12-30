@@ -12,6 +12,9 @@ Exit 2 when the library scan this reads says something was not checked (an ERR l
 Go advisories that name affected packages and functions are checked at that level.
 Rust advisories that list functions (RustSec) are compared by function name when the crate's source is not here; a Rust
 crate with no import found is 'unknown', never 'not seen'.
+An advisory that lists no function is read for names written as code in its summary and details (`Foo.bar()`,
+`pkg.func`); these are a guess, marked "guessed from the advisory text, not listed by it". A guessed name found in your
+code, or a call path into it, is reported; a guessed name not found leaves the answer "unknown", never "not seen".
 Python and JavaScript advisories that list functions add one of these to an 'imported' detail:
   affected function seen / affected functions not seen (in your code, not inside libraries)
   affected functions unknown (none listed, or the use cannot be followed)
@@ -94,6 +97,89 @@ def listed_functions(advisory, name):
         complete = complete and bool(mine)
         found.update(mine)
     return found, complete
+
+
+# ---------------------------------------------------------------- names guessed from the advisory's own words
+# Most advisories list no function. Names written in their summary and details as code (`Foo.bar()`, `parse()`,
+# `pkg.module.func`) are taken as a guess. A guess can only add evidence: a guessed name used in your code, or a call
+# path into it, is reported with "guessed from the advisory text"; a guessed name not found changes nothing.
+
+GUESS_TEXT = 20000          # characters of summary and details read
+GUESS_MAX = 12              # names kept
+CODE_SPAN = re.compile(r"`{1,2}([^`\n]{1,120}?)`{1,2}")
+CALL_WORD = re.compile(r"(?<![\w$.`/:#-])((?:[A-Za-z_$][\w$]*(?:\.|::|#))*[A-Za-z_$][\w$]*)\(\s*\)")
+DOTTED_WORD = re.compile(r"(?<![\w$.`/:#-])([A-Za-z_$][\w$]*(?:(?:\.|::|#)[A-Za-z_$][\w$]*){1,5})(?![\w$(/-]|\.[A-Za-z])")
+NOT_FUNCTIONS = {"e.g", "i.e", "etc", "vs", "a.k.a", "function", "method", "class", "module", "package", "the", "and", "or",
+                 "true", "false", "null", "none", "nil", "undefined", "this", "self", "return", "new", "import", "require",
+                 "if", "for", "while", "eval", "exec", "print", "console.log", "main", "init", "__init__", "toString",
+                 "http", "https", "www", "github.com", "node.js", "vue.js", "next.js", "nuxt.js", "asp.net", "readme",
+                 "javascript", "python", "java", "ruby", "rust", "golang", "go", "php", "json", "yaml", "xml", "html"}
+FILE_ENDS = re.compile(r"\.(?:py|js|mjs|cjs|ts|tsx|jsx|rb|go|rs|java|kt|php|json|ya?ml|xml|html?|md|txt|cfg|toml|lock|ini|"
+                       r"conf|sh|c|h|cpp|cs|gradle|properties|gemspec|com|org|net|io|dev)$", re.I)
+
+
+def _guess_ok(word, package):
+    word = word.strip().rstrip("();").strip()
+    word = re.sub(r"\(.*$", "", word)
+    if not re.fullmatch(r"[A-Za-z_$][\w$]*(?:(?:\.|::|#)[A-Za-z_$][\w$]*){0,6}", word):
+        return None
+    if word.lower() in NOT_FUNCTIONS or FILE_ENDS.search(word) or re.fullmatch(r"[A-Z0-9_]{2,}", word):
+        return None
+    last = last_name(word)
+    if len(last) < 3 or last.lower() in NOT_FUNCTIONS or last.lower() == re.sub(r"[-_.]", "", package.lower()):
+        return None
+    if re.fullmatch(r"v?\d[\w.]*", last):
+        return None
+    return word
+
+
+# a name the text tells the reader to use instead, or calls safe, is not the affected one
+_NAMED = r"`{0,2}([A-Za-z_$][\w$.:#]*)(?:\([^()`\n]{0,40}\))?`{0,2}"
+ADVISED = re.compile(r"(?i:(?:^|[.;,:]\s+|\bplease\s+|\bshould\s+|\binstead,?\s+)(?:use|prefer|switch\s+to|replace\s+(?:it\s+)?with|"
+                     r"migrate\s+to)\s+(?:the\s+)?(?:safer?\s+)?)" + _NAMED, re.M)
+CLEARED = re.compile(r"(?<![\w$.:#])" + _NAMED + r"(?i:\s+(?:instead\b|(?:is|are)\s+(?:safe\b|not\s+(?:affected|vulnerable))))")
+SAFE_NAME = re.compile(r"^safe(?:_|[A-Z])|(?:_safe|Safe)$")
+# method names that too many libraries share to be matched without the type they belong to
+GENERIC = frozenset("open read write get set load loads dump call run exec execute parse new send close add put post create update "
+                    "delete remove find value values format apply start stop process handle build render copy move join split "
+                    "replace match each map toString valueOf of from init".split())
+
+
+def guessed_functions(advisory, name):
+    """names the advisory's summary and details write as code; a guess, never a list of what is affected"""
+    text = ""
+    for key in ("summary", "details"):
+        value = (advisory or {}).get(key)
+        if isinstance(value, str):
+            text += "\n" + value
+    text = re.sub(r"https?://\S+", " ", text[:GUESS_TEXT])
+    found = []
+    for m in CODE_SPAN.finditer(text):
+        span = m.group(1).strip()
+        # a code span: one name, a call, or a short expression whose first call is taken
+        call = re.match(r"(?:new\s+)?([A-Za-z_$][\w$.:#]*)\s*\(", span)
+        word = _guess_ok(call.group(1) if call else span, name)
+        if word:
+            found.append(word)
+    bare = CODE_SPAN.sub(" ", text)
+    for m in CALL_WORD.finditer(bare):
+        word = _guess_ok(m.group(1), name)
+        if word:
+            found.append(word)
+    for m in DOTTED_WORD.finditer(bare):
+        word = m.group(1)
+        # a dotted word in prose is kept only when it starts with the package's own name (pkg.module.func)
+        head = re.split(r"\.|::|#", word)[0].lower()
+        if head in {name.lower(), name.lower().replace("-", "_"), name.lower().split("/")[-1].replace("-", "_")}:
+            word = _guess_ok(word, name)
+            if word:
+                found.append(word)
+    safe = {last_name(m.group(1)) for pattern in (ADVISED, CLEARED) for m in pattern.finditer(text)}
+    found = [w for w in dict.fromkeys(found) if last_name(w) not in safe and not SAFE_NAME.search(last_name(w))]
+    return found[:GUESS_MAX]
+
+
+GUESSED = " (guessed from the advisory text, not listed by it)"
 
 
 def last_name(symbol):
@@ -218,9 +304,22 @@ def functions(eco, name, roots, code, advisory):
         return ""
     symbols, complete = listed_functions(advisory, name)
     unknown = "affected functions unknown: "
-    if not symbols:
-        return unknown + "none listed" + fix_hint(advisory)
     used, opaque = set(), False
+    if not symbols:
+        guesses = guessed_functions(advisory, name)
+        if guesses:
+            for text in code.texts:
+                try:
+                    used |= (py_uses(text, roots) if eco == "PyPI" else js_uses(text, name))[0]
+                except (SyntaxError, ValueError, RecursionError):
+                    pass
+            hit = [g for g in guesses if last_name(g) in used]
+            if hit:
+                return "affected function seen: " + ", ".join(hit[:5]) + GUESSED
+            # not found proves nothing: the guess may be wrong or incomplete
+            return unknown + "none listed; names in the advisory text not used directly: " + ", ".join(guesses[:5]) + \
+                fix_hint(advisory)
+        return unknown + "none listed" + fix_hint(advisory)
     for text in code.texts:
         try:
             u, o = py_uses(text, roots) if eco == "PyPI" else js_uses(text, name)
@@ -277,6 +376,10 @@ class Code:
             self.texts.append(re.sub(r"(?m)//.*$", "", text))
         if eco in ("PyPI", "npm"):
             self.texts.append(text)
+        if eco == "RubyGems":                 # kept for names guessed from an advisory's text; comments dropped
+            self.texts.append(re.sub(r"(?m)^[ \t]*#.*$", "", text))
+        if eco == "Maven":
+            self.texts.append(re.sub(r"(?m)^[ \t]*(?://|\*|/\*).*$", "", text))
         if eco == "PyPI":
             for node in ast.walk(ast.parse(text)):
                 if isinstance(node, ast.Import):
@@ -344,6 +447,25 @@ def go_symbols(code, path, symbols):
     return sorted(hit)
 
 
+def by_name_guess(code, guesses):
+    """guessed names called in the code, by their last part; a method only when its type is written there too"""
+    hit = []
+    for g in guesses:
+        parts = [p for p in re.split(r"\.|::|#", g) if p]
+        last = re.escape(parts[-1])
+        call = r"(?<![\w$])(?<!fn )(?<!def )(?<!function )%s\s*(?:\(|::<)" % last
+        if not any(re.search(call, t) for t in code.texts):
+            continue
+        typed = len(parts) >= 2 and parts[-2][:1].isupper()
+        if parts[-1] in GENERIC and not (typed and any(re.search(
+                r"\b%s\s*(?:\.|::|#)\s*%s\b" % (re.escape(parts[-2]), last), t) for t in code.texts)):
+            continue
+        if typed and not any(re.search(r"\b%s\b" % re.escape(parts[-2]), t) for t in code.texts):
+            continue
+        hit.append(g)
+    return hit
+
+
 def rust_judge(name, code, advisory):
     """(label, detail) for a crate; matched by written names, so a missing import proves nothing"""
     crate = re.escape(name.replace("-", "_"))
@@ -352,11 +474,14 @@ def rust_judge(name, code, advisory):
         return "unknown", code.why or "no use of the crate name found; its library name may differ"
     symbols, complete = listed_functions(advisory, name)
     unknown = "affected functions unknown: "
-    if not symbols:
-        return "imported", unknown + "none listed" + fix_hint(advisory)
 
     def anywhere(pattern):
         return any(re.search(pattern, t) for t in code.texts)
+    if not symbols:
+        hit = by_name_guess(code, guessed_functions(advisory, name))
+        if hit:
+            return "imported", "affected function seen: " + ", ".join(hit[:5]) + " (by name)" + GUESSED
+        return "imported", unknown + "none listed" + fix_hint(advisory)
     hit, named = [], False
     for symbol in sorted(symbols):
         parts = [p for p in re.sub(r"<[^<>]*>", "", symbol).split("::") if p]
@@ -426,6 +551,10 @@ def judge(eco, name, code, advisory):
             return "unknown", "the advisory names no package"
         else:
             seen = under(code.names, name, "/")
+    if seen and eco in ("RubyGems", "Maven") and advisory and not listed_functions(advisory, name)[0]:
+        hit = by_name_guess(code, guessed_functions(advisory, name))
+        if hit:
+            detail = "affected function seen: " + ", ".join(hit[:5]) + " (by name)" + GUESSED
     if seen:
         return "imported", detail
     if code.why:
@@ -469,6 +598,16 @@ def follow(graphs, eco, name, version, folder, advisory, result):
         state, text = "unknown", "the call graph failed: %s" % type(e).__name__
     if state == "called":
         return "called", text
+    listed = listed_functions(advisory, name)[0]
+    guesses = [] if listed else guessed_functions(advisory, name)
+    if guesses:
+        # names guessed from the text: only a path found counts; no path, or a possible one, changes nothing
+        try:
+            g_state, g_text = graphs.answer(eco, folder, name, version, advisory, guesses)
+        except Exception:
+            g_state, g_text = "unknown", ""
+        if g_state == "called":
+            return "called", g_text + GUESSED
     if detail.startswith("affected function seen"):
         return result
     if state == "possible":

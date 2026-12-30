@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """vorwatch-block: a rule for one route and one kind of attack, as a stopgap until the code is fixed. Off by default.
 
-  vorwatch block --route ROUTE --shape SHAPE [--method GET] [--for nginx|fail2ban|cloudflare] [--allow ADDRESS]
+  vorwatch block --route ROUTE --shape SHAPE [--method GET] [--in PLACE] [--for SERVER] [--allow ADDRESS]
                                          print the rule. Nothing is changed
+                                         SERVER: nginx (default), fail2ban, cloudflare, modsecurity, apache, caddy
   vorwatch block --finding FILE:LINE     the route and shape of a code finding, and the command for each
-  vorwatch block apply --route ROUTE --shape SHAPE [--method GET] [--days 7] [--allow ADDRESS] [--yes]
+  vorwatch block apply --route ROUTE --shape SHAPE [--method GET] [--in PLACE] [--days 7] [--allow ADDRESS] [--yes]
                                          start in log-only mode: requests that fit are counted in your logs, none is blocked
   vorwatch block list [--log FILE]       the rules, and what each has matched so far
   vorwatch block enforce ID [--allow ADDRESS|none] [--yes]
@@ -13,10 +14,17 @@
 
 ROUTE   /shop/item/{any}   {any}: one part, {number}: digits, {rest}: everything below. :name is read as {any}
 SHAPE   traversal sql command script template code ssrf redirect nosql ldap xpath object xml (or several: sql,script)
+PLACE   address (default: the request line), user-agent, referer, x-forwarded-for, cookie, header:NAME, or body.
+        A header rule is put into nginx the same way (one route, log-only first, end date, undo). Its log-only
+        counts need the header in the web log: combined logs hold Referer and User-Agent, Caddy JSON logs all
+        headers; otherwise enforce refuses. nginx cannot read a body: a body rule is printed for ModSecurity only.
 
 apply and enforce need VORWATCH_BLOCK=true, and change nothing without --yes. A rule stops by itself after --days.
-Your own address and trusted ranges are never blocked. Cloudflare and fail2ban rules are only printed.
-Request bodies and headers are not seen. The finding stays open until the code is fixed.
+Your own address and trusted ranges are never blocked. Cloudflare, fail2ban (address only), ModSecurity, Apache httpd
+and Caddy rules are only printed, never installed or tried on a live server. The finding stays open until the code is fixed.
+Not seen: bodies (but by the printed ModSecurity rule), other encodings than %-codes (once or twice) and upper or lower
+case: HTML entities, backslash-u escapes, base64, overlong UTF-8, and words split across parameters. On nginx older than 1.23
+only the first of repeated headers is looked at.
 
 Settings: VORWATCH_BLOCK, VORWATCH_BLOCK_ALLOW, VORWATCH_BLOCK_WATCH_HOURS (24), VORWATCH_BLOCK_DIR (/etc/nginx/vorwatch), VORWATCH_NGINX.
 """
@@ -73,8 +81,10 @@ def one(c, twice=True, logged=False):
     return "(?:%s|%%%s%02x)" % (plain, again, ord(c))
 
 
-def shapes(logged=False):
-    """{shape: [patterns]} for the raw text of a request. Narrower than the shapes vorwatch-hits counts: blocking needs more care"""
+def shapes(logged=False, head=False):
+    """{shape: [patterns]} for the raw text of a request. Narrower than the shapes vorwatch-hits counts: blocking needs more care.
+    head: for the value of one header, where a value starts the text instead of following "="."""
+    eq = "(?:^|=)" if head else "="
     def t(text):
         return "".join(one(c, logged=logged) for c in text)
 
@@ -91,11 +101,11 @@ def shapes(logged=False):
     split = "(?:%s|%%(?:25)?0[ad]|%%(?:25)?26|%s)" % (chars(";|`"), t("$("))
     compare = "(?:%s|%s)" % (chars("=<>"), t("like"))
     folder = "(?:%s(?:%s)?%s)?" % (t("/"), t("usr/"), t("bin/"))
-    value = "=" + w0
+    value = eq + w0
     no_letter = "(?![A-Za-z0-9_])"
     argument = w1 + "(?:%s|[0-9])" % chars("-/.$'\"*")
     return {
-        "traversal": [chars("/\\=") + t("..") + chars("/\\"), r"%(?:25)?00", value + "(?:%s)%s" % ("|".join(t(x) for x in ("php", "file", "zip", "phar", "expect")), t("://")),
+        "traversal": [("(?:^|%s)" % chars("/\\=") if head else chars("/\\=")) + t("..") + chars("/\\"), r"%(?:25)?00", value + "(?:%s)%s" % ("|".join(t(x) for x in ("php", "file", "zip", "phar", "expect")), t("://")),
                       value + t("/") + any_of("etc proc root") + t("/"), t("web-inf")],
         "sql": [quote + t(")") + "?" + w0 + any_of("or and having") + w1 + r"[^&#\s]{0,30}?" + compare,
                 t("union") + "(?:%s|%s)+(?:%s(?:%s|%s)+)?" % (blank, t("("), any_of("all distinct"), blank, t("(")) + t("select") + no_letter,
@@ -117,17 +127,18 @@ def shapes(logged=False):
                  value + "(?:%s%s?%s)?" % (t("http"), t("s"), t(":")) + t("//") + r"(?:[^/&\s]{0,100}" + t("@") + ")?(?:" + "|".join(t(x) for x in (
                      "localhost", "127.", "0.0.0.0", "0x7f", "2130706433", "10.", "192.168.", "169.254.", "[::", "metadata.")) + "|" + t("172.")
                  + "(?:%s[6-9]|%s[0-9]|%s[01])" % (t("1"), t("2"), t("3")) + t(".") + ")"],
-        "redirect": ["=" + "(?:%s|%s%s|%s)" % (t("//"), t("/"), t("\\"), t("\\")) + r"[^/\x5c%&\s]"],
+        "redirect": [eq + "(?:%s|%s%s|%s)" % (t("//"), t("/"), t("\\"), t("\\")) + r"[^/\x5c%&\s]"],
         "nosql": [chars("[\"'{") + t("$") + any_of("where ne gt lt gte lte regex exists in nin or") + chars("]\"':")],
         "ldap": [t("*)") + w0 + t("("), t(")") + w0 + t("(") + chars("|&!"), t("(") + w0 + chars("|&") + w0 + t("(")],
         "xpath": [quote + w0 + any_of("or and") + w1 + r"[^&#\s]{0,30}?" + compare, t("count") + w0 + t("(") + w0 + t("/")],
-        "object": ["[=/](?:%s|%s|%s)" % (t("ro0ab"), t("gasv"), t("aaeaaad")), "=" + chars("oa") + t(":") + digit + "{1,6}" + t(":") + chars("\"{"), t("!!python/"), t("\"$type\"")],
+        "object": [("(?:^|[=/])" if head else "[=/]") + "(?:%s|%s|%s)" % (t("ro0ab"), t("gasv"), t("aaeaaad")), eq + chars("oa") + t(":") + digit + "{1,6}" + t(":") + chars("\"{"), t("!!python/"), t("\"$type\"")],
         "xml": [t("<!") + any_of("doctype entity") + no_letter],
     }
 
 
 SHAPES = shapes()
 LOGGED = shapes(True)
+HEADER = shapes(head=True)          # for the value of one request header
 # the names vorwatch-hits gives to the kinds of attempt
 NAMES = {"traversal": "path traversal", "sql": "SQL injection", "command": "command injection", "script": "script injection", "template": "template injection",
          "code": "code injection", "ssrf": "server-side request", "redirect": "redirect", "nosql": "NoSQL injection", "ldap": "LDAP injection",
@@ -148,6 +159,26 @@ CLOUDFLARE = {
     "object": ["=ro0ab", "=gasv", "=aaeaaad", "!!python/", "\"$type\""],
     "xml": ["<!doctype", "<!entity"],
 }
+
+
+# where in a request a rule looks. "address": the request line, as before. A header: its value. "body": printed for
+# ModSecurity only, since nginx itself cannot read a request body
+HEADERS = {"user-agent": "User-Agent", "referer": "Referer", "x-forwarded-for": "X-Forwarded-For", "cookie": "Cookie"}
+
+
+def parse_place(text):
+    """the place as written in the state file: address, body or header:Name (letters, digits and -, at most 40)"""
+    text = text if isinstance(text, str) else ""
+    if text in ("address", "body"):
+        return text
+    name = text[7:] if text.lower().startswith("header:") else text
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{0,39}", name, re.A) or name.lower() in ("host", "content-length", "transfer-encoding"):
+        raise Stop("--in is address, body, user-agent, referer, x-forwarded-for, cookie or header:NAME (letters, digits and -)")
+    return "header:" + HEADERS.get(name.lower(), "-".join(w[:1].upper() + w[1:].lower() for w in name.split("-")))
+
+
+def place_label(place):
+    return {"address": "the address", "body": "the request body"}.get(place) or "the %s header" % place[7:]
 
 
 def parse_route(text):
@@ -194,8 +225,9 @@ def route_pattern(parts, rest):
 class Rule:
     """one route, one or more shapes. Built from checked values only, also when read back from the state file"""
 
-    def __init__(self, route, wanted, methods=(), allow=(), expires="", mode="log", since=0, days=7):
+    def __init__(self, route, wanted, methods=(), allow=(), expires="", mode="log", since=0, days=7, place="address"):
         self.parts, self.rest = parse_route(route)
+        self.place = parse_place(place)
         self.route = route_text(self.parts, self.rest)
         self.shapes = sorted(set(wanted))
         if not self.shapes or not set(self.shapes) <= set(SHAPES):
@@ -215,12 +247,17 @@ class Rule:
         if mode not in ("log", "deny", "undone") or type(since) is not int:
             raise Stop("the state file holds something that is not a rule")
         self.mode, self.since = mode, since
-        self.id = "b" + hashlib.sha256("\n".join([self.route, ",".join(self.shapes), ",".join(self.methods)]).encode()).hexdigest()[:8]
+        key = [self.route, ",".join(self.shapes), ",".join(self.methods)] + ([self.place.lower()] if self.place != "address" else [])
+        self.id = "b" + hashlib.sha256("\n".join(key).encode()).hexdigest()[:8]
         verbs = sorted(set(self.methods) | ({"HEAD"} if "GET" in self.methods else set()))
         self.verb = "(?:%s)" % "|".join(verbs) if verbs else "[A-Z]+"
         self.path = route_pattern(self.parts, self.rest)
         self.line = re.compile(r"(?i:%s\x20%s(?=[?#\s]|$))" % (self.verb, self.path))
-        self.kinds = {s: [re.compile("(?i:%s)" % p) for p in SHAPES[s]] for s in self.shapes}
+        self.table = SHAPES if self.place in ("address", "body") else HEADER
+        if self.place.lower() in ("header:referer", "header:origin"):
+            # these hold the address of a page as a whole: a site on localhost or 10.x sends that, and it is no attack
+            self.table = dict(HEADER, ssrf=SHAPES["ssrf"])
+        self.kinds = {s: [re.compile("(?i:%s)" % p) for p in self.table[s]] for s in self.shapes}
         if len(self.path) + 60 > MAX_PIECE:
             raise Stop("this route is too long for one rule")
 
@@ -228,10 +265,14 @@ class Rule:
         return datetime.date.today() > self.last
 
     def saved(self):
-        return {"route": self.route, "shapes": self.shapes, "methods": self.methods, "allow": self.allow, "expires": self.expires, "mode": self.mode, "since": self.since, "days": self.days}
+        out = {"route": self.route, "shapes": self.shapes, "methods": self.methods, "allow": self.allow, "expires": self.expires, "mode": self.mode, "since": self.since, "days": self.days}
+        if self.place != "address":
+            out["place"] = self.place
+        return out
 
     def about(self):
-        return "%s on %s%s" % (", ".join(NAMES[s] for s in self.shapes), ("/".join(self.methods) + " ") if self.methods else "", self.route)
+        return "%s on %s%s%s" % (", ".join(NAMES[s] for s in self.shapes), ("/".join(self.methods) + " ") if self.methods else "", self.route,
+                                 "" if self.place == "address" else ", in " + place_label(self.place))
 
     def reaches(self, method, target):
         """does the request go to the route? target as sent; also tried as nginx tidies it up ($uri)"""
@@ -244,7 +285,10 @@ class Rule:
 
     def nginx(self):
         """(text for the http part, text for the server part)"""
+        if self.place == "body":
+            raise Stop("nginx itself cannot read a request body. Print the rule for ModSecurity with --for modsecurity and put it in yourself")
         v = "$vw_" + self.id
+        source = "$request_uri" if self.place == "address" else "$http_" + self.place[7:].lower().replace("-", "_")
         today = datetime.date.today() - datetime.timedelta(1)      # nginx may keep another time zone
         dates = [(today + datetime.timedelta(n)).isoformat() for n in range((self.last - today).days + 1)]
         head = ["# Vorwatch rule %s: %s" % (self.id, self.about()), "# A stopgap: the weakness stays until the code is fixed. Stops by itself after %s." % self.expires,
@@ -253,7 +297,7 @@ class Rule:
             "map $time_iso8601 %s_d { default 0; \"~^(?:%s)T\" 1; }" % (v, "|".join(dates) or "never"),
             "map \"$request_method $request_uri\" %s_r { default 0; \"~*^%s\\x20%s(?=[?#\\s]|$)\" 1; }" % (v, self.verb, self.path),
             "map \"$request_method $uri\" %s_u { default 0; \"~*^%s\\x20%s(?=[?#\\s]|$)\" 1; }" % (v, self.verb, self.path),
-            "map $request_uri %s_s {" % v, "    default 0;"] + ["    \"~*%s\" 1;" % p for s in self.shapes for p in SHAPES[s]] + ["}",
+            "map %s %s_s {" % (source, v), "    default 0;"] + ["    \"~*%s\" 1;" % p for s in self.shapes for p in self.table[s]] + ["}",
             "map \"%s\" %s { default 0; \"~^01(?:10|01|11)1$\" 1; }" % ("".join("${vw_%s_%s}" % (self.id, x) for x in "tdrus"), v)]
         return "\n".join(http) + "\n", "\n".join(head + ["if (%s) { return 403; }" % v]) + "\n"
 
@@ -261,6 +305,8 @@ class Rule:
 
     def fail2ban(self):
         """(filter, jail). Python patterns; % is doubled for the ini format, and no character that starts a tag or a comment is used"""
+        if self.place != "address":
+            raise Stop("fail2ban and Cloudflare rules are written for the address only")
         lines = [r'^<HOST> \S+ \S+ (?:\[[^\]]*\] )?"%s (?=(?i:%s)[?#\s])(?=\S*(?i:%s))' % (self.verb, self.path, p) for s in self.shapes for p in LOGGED[s]]
         filt = ["# Vorwatch rule %s: %s" % (self.id, self.about()), "# /etc/fail2ban/filter.d/vorwatch-%s.conf (combined or common log format)" % self.id,
                 "[Definition]", "failregex = " + "\n            ".join(x.replace("%", "%%") for x in lines), "ignoreregex ="]
@@ -273,6 +319,9 @@ class Rule:
     # -------- Cloudflare
 
     def cloudflare(self):
+        if self.place != "address":
+            raise Stop("fail2ban and Cloudflare rules are written for the address only")
+
         def text(s):
             return '"%s"' % s.replace("\\", "\\\\").replace('"', '\\"')
         if any(k == "p" and v == "number" for p in self.parts for k, v in p):
@@ -298,6 +347,119 @@ class Rule:
         if len(out) > 4000:
             raise Stop("the Cloudflare rule would be longer than 4,000 characters. Use one shape, or fewer trusted ranges")
         return out + "\n"
+
+
+    # -------- other servers: printed only. Nothing is installed; you put the text in yourself
+
+    def _ends(self):
+        """(last day as text, the first second after it as Unix time, UTC)"""
+        nxt = self.last + datetime.timedelta(1)
+        return self.expires, int(datetime.datetime(nxt.year, nxt.month, nxt.day, tzinfo=datetime.timezone.utc).timestamp())
+
+    def _verbs(self):
+        return sorted(set(self.methods) | ({"HEAD"} if "GET" in self.methods else set()))
+
+    def modsecurity(self):
+        """ModSecurity v2/v3 rules (PCRE), one chain per pattern, log-only ("pass,log"). The only way here to look at a body"""
+        if not self.allow:
+            raise Stop("no trusted address is known for this rule")
+        verbs, (last, stop) = self._verbs(), self._ends()
+        subject = {"address": "REQUEST_LINE", "body": "REQUEST_BODY"}.get(self.place) or "REQUEST_HEADERS:" + self.place[7:]
+        base = 10000 + int(self.id[1:], 16) % 80000 // 100 * 100        # 1-99,999 is for your own rules; 100 ids per rule
+        head = ["# Vorwatch rule %s: %s" % (self.id, self.about()), "# ModSecurity (PCRE). Not installed by Vorwatch, and not tried on a live server.",
+                "# Log-only as written (pass,log). After you have read the audit log, change pass,log to deny,status:403,log.",
+                "# The chains stop matching after %s (TIME_EPOCH, UTC). Delete them then, or when the code is fixed." % last]
+        if self.place == "body":
+            head.append("# Needs SecRequestBodyAccess On. REQUEST_BODY holds url-encoded and JSON bodies; for other bodies add ctl:forceRequestBodyVariable=On.")
+        out = []
+        for n, p in enumerate(p for s in self.shapes for p in self.table[s]):
+            p = portable(p)
+            out += ['SecRule REQUEST_METHOD "@rx ^%s$" "id:%d,phase:2,pass,log,t:none,msg:\'Vorwatch %s\',tag:\'vorwatch\',chain"' % (
+                        self.verb if verbs else "[A-Z]+", base + n, self.id),
+                    '    SecRule TIME_EPOCH "@lt %d" "t:none,chain"' % stop,
+                    '    SecRule REMOTE_ADDR "!@ipMatch %s" "t:none,chain"' % ",".join(self.allow),
+                    '    SecRule REQUEST_LINE|REQUEST_FILENAME "@rx (?i)%s" "t:none,chain"' % portable("^(?:[A-Z]+\\x20)?%s(?=[?#\\s]|$)" % self.path),
+                    '    SecRule %s "@rx (?i)%s" "t:none"' % (subject, p)]
+        if n >= 99:
+            raise Stop("this rule has too many patterns for ModSecurity. Use fewer shapes")
+        too_long(out, 7900)
+        return "\n".join(head + out) + "\n"
+
+    def apache(self):
+        """Apache httpd 2.4 mod_rewrite, for the <VirtualHost> of the site: log-only first (an environment mark and a log of its own)"""
+        if self.place == "body":
+            raise Stop("Apache httpd itself cannot read a request body. Print the rule for ModSecurity with --for modsecurity")
+        verbs, (last, _) = self._verbs(), self._ends()
+        mark = "VORWATCH_" + self.id
+        nxt = (self.last + datetime.timedelta(1)).strftime("%Y%m%d")
+        subject = "%{THE_REQUEST}" if self.place == "address" else "%%{HTTP:%s}" % self.place[7:]
+        verb = self.verb if verbs else "[A-Z]+"
+        lines = ["# Vorwatch rule %s: %s" % (self.id, self.about()),
+                 "# Apache httpd 2.4, inside the <VirtualHost> of the site; needs mod_rewrite. Not installed by Vorwatch, and not tried on a live server.",
+                 "# Log-only as written: requests that fit get the mark %s and are written to logs/vorwatch-%s.log." % (mark, self.id),
+                 "# It stops matching after %s (the server's own time). Delete these lines then, or when the code is fixed." % last,
+                 "RewriteEngine On",
+                 "RewriteCond %%{TIME} <%s000000" % nxt]
+        lines += ["RewriteCond expr \"! -R '%s'\"" % n for n in self.allow]
+        lines += ["RewriteCond %%{THE_REQUEST} %s [NC,OR]" % portable("^%s\\x20%s(?=[?#\\s]|$)" % (verb, self.path)),
+                  "RewriteCond %%{REQUEST_METHOD}:%%{REQUEST_URI} ^%s:%s$ [NC]" % (verb, portable(self.path))]
+        pats = [portable(p) for s in self.shapes for p in self.table[s]]
+        lines += ["RewriteCond %s %s [NC%s]" % (subject, p, ",OR" if i < len(pats) - 1 else "") for i, p in enumerate(pats)]
+        lines += ["RewriteRule ^ - [E=%s:1]" % mark, "CustomLog logs/vorwatch-%s.log combined env=%s" % (self.id, mark),
+                  "# To block, after you have read that log: replace the RewriteRule line above with",
+                  "#   RewriteRule ^ - [F]", "# then run apachectl configtest, and reload."]
+        if any(" " in x or "\t" in x for x in pats + [self.path]):
+            raise Stop("a pattern holds a space, which Apache cannot take here")
+        too_long(lines, 7900)
+        return "\n".join(lines) + "\n"
+
+    def caddy(self):
+        """Caddy 2 (Go RE2: no lookahead or lookbehind, so each pattern is rewritten without them and checked to be the same)"""
+        if self.place == "body":
+            raise Stop("Caddy itself cannot read a request body. Print the rule for ModSecurity with --for modsecurity")
+        verbs, (last, _) = self._verbs(), self._ends()
+        name = "@vorwatch_" + self.id
+        subject = "{http.request.uri}" if self.place == "address" else "{http.request.header.%s}" % self.place[7:]
+        pats = [without_looking(p) for s in self.shapes for p in self.table[s]]
+        if any("'" in p or "`" in p for p in pats):
+            raise Stop("a pattern holds a quote, which this Caddy rule cannot take")
+        tests = " || ".join("%s.matches(r'(?i)%s')" % (subject, p) for p in pats)
+        route = "{http.request.uri}.matches(r'(?i)^%s') || {http.request.uri.path}.matches(r'(?i)^%s$')" % (
+            without_looking(self.path + "(?=[?#\\s]|$)"), without_looking(self.path))
+        lines = ["# Vorwatch rule %s: %s" % (self.id, self.about()),
+                 "# Caddy 2, inside the site block. Not installed by Vorwatch, and not tried on a live server. log_append needs Caddy 2.8 or newer.",
+                 "# Caddy has no end date here: delete these lines after %s, or when the code is fixed." % last,
+                 "%s {" % name] + (["    method %s" % " ".join(verbs)] if verbs else []) + [
+                 ] + (["    not remote_ip %s" % " ".join(self.allow)] if self.allow else []) + [
+                 "    expression `%s`" % route, "}", "%s_s {" % name, "    expression `%s`" % tests, "}",
+                 "# Log-only as written: the access log gets the field vorwatch_rule.",
+                 "route %s {" % name, "    log_append %s_s vorwatch_rule %s" % (name, self.id),
+                 "    # To block, after you have read the access log, add the next line:", "    # respond %s_s 403" % name, "}"]
+        return "\n".join(lines) + "\n"
+
+
+def portable(p):
+    """the pattern with the two characters that some config files read as their own written as codes"""
+    return p.replace("#", r"\x23").replace("`", r"\x60")
+
+
+LOOKS = [("(?<![A-Za-z0-9_])", "(?:^|[^A-Za-z0-9_])"), ("(?![A-Za-z0-9_])", "(?:[^A-Za-z0-9_]|$)"), ("(?![0-9])", "(?:[^0-9]|$)"), ("(?=", "(?:")]
+
+
+def without_looking(p):
+    """for Go's RE2: every look-around in these tables stands at the end (or the start) of a pattern, so it can take the
+    character it looks at instead. A pattern found otherwise is refused, not guessed"""
+    p = portable(p)
+    for a, b in LOOKS:
+        p = p.replace(a, b)
+    if re.search(r"\(\?<?[=!]", p):
+        raise Stop("a pattern could not be written without a look-around")
+    return p
+
+
+def too_long(lines, most):
+    if any(len(x) > most for x in lines):
+        raise Stop("a line of this rule would be longer than %d characters. Use one shape" % most)
 
 
 def tidy(target):
@@ -462,7 +624,7 @@ class Place:
         out = {}
         try:
             for d in data["rules"]:
-                r = Rule(d["route"], d["shapes"], d["methods"], d["allow"], d["expires"], d["mode"], d["since"], d["days"])
+                r = Rule(d["route"], d["shapes"], d["methods"], d["allow"], d["expires"], d["mode"], d["since"], d["days"], d.get("place", "address"))
                 out[r.id] = r
         except (KeyError, TypeError, AttributeError):
             raise Stop("%s holds something that is not a rule, so nothing was done" % self.state)
@@ -522,7 +684,8 @@ def made(o):
     if not re.fullmatch(r"[1-9][0-9]?", days, re.A):
         raise Stop("--days is 1 to %d" % MAX_DAYS)
     allow, admin = trusted(o["allow"])
-    return Rule(o["route"], [x for x in o["shape"].split(",") if x], [x for x in o.get("method", "").upper().split(",") if x], allow, days=int(days)), admin
+    return Rule(o["route"], [x for x in o["shape"].split(",") if x], [x for x in o.get("method", "").upper().split(",") if x], allow, days=int(days),
+                place=o.get("in", "address")), admin
 
 
 def show(rule, kind):
@@ -531,6 +694,8 @@ def show(rule, kind):
         print("# ---- inside http { }\n%s\n# ---- inside the server { } of the site, before its locations\n%s" % (http, server))
     elif kind == "fail2ban":
         print("%s\n%s" % rule.fail2ban())
+    elif kind in ("modsecurity", "apache", "caddy"):
+        print(getattr(rule, kind)())
     else:
         print("Cloudflare, Security rules, Custom rules, Edit expression. Vorwatch makes no change there.\n"
               "Action: Log needs an Enterprise plan. On other plans look for the same requests in Security Analytics first, then use Managed Challenge.\n"
@@ -538,20 +703,23 @@ def show(rule, kind):
 
 
 def cmd_print(args):
-    o, rest = options(args, {"route", "shape", "method", "for", "allow", "finding", "days"}, 1)
+    o, rest = options(args, {"route", "shape", "method", "for", "allow", "finding", "days", "in"}, 1)
     if o.get("finding"):
         return cmd_finding(o["finding"], rest)
     if rest:
         raise Stop("unknown word (see: vorwatch block --help)")
     kind = o.get("for", "nginx")
-    if kind not in ("nginx", "fail2ban", "cloudflare"):
-        raise Stop("--for is nginx, fail2ban or cloudflare")
+    if kind not in FOR:
+        raise Stop("--for is one of: %s" % " ".join(FOR))
     rule, _ = made(o)
     show(rule, kind)
-    if "xml" in rule.shapes or "POST" in rule.methods:
-        print("note: attacks sent in a request body are not seen by any of these rules")
+    if ("xml" in rule.shapes or "POST" in rule.methods) and rule.place != "body":
+        print("note: attacks sent in a request body are not seen by this rule (a body rule is printed with --in body --for modsecurity)")
     print("Nothing was changed.")
     return 0
+
+
+FOR = ("nginx", "fail2ban", "cloudflare", "modsecurity", "apache", "caddy")
 
 
 def cmd_finding(where, files):
@@ -591,9 +759,11 @@ def allowed():
 
 
 def cmd_apply(args):
-    o, _ = options(args, {"route", "shape", "method", "days", "allow", "yes"})
+    o, _ = options(args, {"route", "shape", "method", "days", "allow", "yes", "in"})
     allowed()
     rule, _ = made(o)
+    if rule.place == "body":
+        raise Stop("nginx itself cannot read a request body, so a body rule is printed only: vorwatch block --in body --for modsecurity ...")
     if not o["yes"]:
         show(rule, "nginx")
         print("Nothing was done. With --yes this rule starts in log-only mode: nginx is not touched, matching requests are only counted.")
@@ -614,7 +784,7 @@ def cmd_apply(args):
 
 class Seen:
     def __init__(self):
-        self.route = self.fit = self.ok = self.ours = 0
+        self.route = self.fit = self.ok = self.ours = self.unseen = 0
         self.clients = set()
 
 
@@ -646,7 +816,11 @@ def look(rules, logs):
                         continue
                     s = seen[r.id]
                     s.route += 1
-                    if not r.fits(target[:8192]):
+                    subject = target if r.place == "address" else header_in(line, r.place[7:])
+                    if subject is None:
+                        s.unseen += 1
+                        continue
+                    if not r.fits(subject[:8192]):
                         continue
                     if (r.id, client) not in inside:
                         try:
@@ -667,11 +841,52 @@ def look(rules, logs):
                         s.clients.add(client)
         except (OSError, EOFError, ValueError, vwh.zlib.error):
             run.err("block", "%s could not be read to the end" % vwh.hide(path))
+    for r in rules:
+        if seen[r.id].unseen:
+            # a rule that cannot be watched in log-only mode must not be enforced: this stops enforce --yes
+            run.err("block", "%d request(s) to the route of %s were logged without %s (combined logs hold only Referer and User-Agent; "
+                    "Caddy JSON logs hold all headers), so what the rule would match was not counted" % (seen[r.id].unseen, r.id, place_label(r.place)))
     if reader.cut:
         run.err("block", "the logs are larger than one run reads, so the oldest requests were not counted")
     if unread > read:
         run.err("block", "most log lines are not in a format this check reads (combined, common or Caddy JSON)")
     return seen, [m for _, m in run.errors], read, (reader.files, quiet)
+
+
+def header_in(line, name):
+    """the value of one request header in a log line, "" when it was not sent, None when this kind of log does not hold it"""
+    if line[:1] == b"{":
+        try:
+            heads = json.loads(line.decode("utf-8", "replace"))["request"].get("headers")
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            return None
+        if not isinstance(heads, dict):
+            return None
+        for k, v in heads.items():
+            if isinstance(k, str) and k.lower() == name.lower():
+                v = v[0] if isinstance(v, list) and v else v
+                if v == "REDACTED":      # Caddy hides Cookie and Authorization unless log_credentials is on
+                    return None
+                return v if isinstance(v, str) else ""
+        return ""
+    at = {"referer": 0, "user-agent": 1}.get(name.lower())
+    if at is None:
+        return None
+    m, start = None, -1
+    for _ in range(4):
+        start = line.find(b"[", start + 1)
+        if start < 0:
+            return None
+        m = vwh.ENTRY.match(line, start)
+        if m:
+            break
+    if not m:
+        return None
+    fields = vwh.QUOTED.findall(line, m.end(), m.end() + 6000)
+    if len(fields) <= at:
+        return None                          # common log format: no such field
+    value = re.sub(rb"\\x([0-9A-Fa-f]{2})", lambda x: bytes([int(x.group(1), 16)]), fields[at]).decode("utf-8", "replace")
+    return "" if value == "-" else value
 
 
 def still_log(run, reader, path):
@@ -770,7 +985,8 @@ def cmd_enforce(args):
     if not admin and not o["allow"] and not given:
         raise Stop("your own address could not be told. Add --allow YOUR.ADDRESS so that you are never blocked, or --allow none. Nothing was done")
     today = datetime.date.today()
-    new = Rule(rule.route, rule.shapes, rule.methods, list(rule.allow) + allow, (today + datetime.timedelta(rule.days)).isoformat(), "deny", rule.since, rule.days)
+    new = Rule(rule.route, rule.shapes, rule.methods, list(rule.allow) + allow, (today + datetime.timedelta(rule.days)).isoformat(), "deny", rule.since, rule.days,
+               rule.place)
     seen, problems, read, (fresh, quiet) = look([rule], [o["log"]] if o.get("log") else [])
     print("%s: %s\n    %s" % (rule.id, rule.about(), said(rule, seen[rule.id], read)))
     for m in problems:
@@ -867,6 +1083,9 @@ def self_test():
     for text in ("\n".join(r.nginx()), r.cloudflare()):
         if "\t" in text or "//shop" in text:
             return "a rule was written wrongly"
+    h = Rule("/shop/item/{any}", ["template"], ["GET"], place="user-agent")
+    if not h.fits("${jndi:ldap://a}") or h.fits("Mozilla/5.0 (X11; Linux x86_64)") or "$http_user_agent" not in h.nginx()[0]:
+        return "a header rule was judged wrongly"
 
 
 COMMANDS = {"apply": cmd_apply, "list": cmd_list, "enforce": cmd_enforce, "undo": cmd_undo}

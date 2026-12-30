@@ -16,6 +16,7 @@ import time
 sys.dont_write_bytecode = True   # no cache folder beside the installed scripts
 
 DOLLAR = ("kotlin", "rust", "swift", "scala")     # their strings are read, or rewritten, with ${...} for what is put into them
+QUOTED_MARK = "sql-in-quotes"     # in Value.user: escaped for quoted SQL text, not yet seen in a query
 RULES = frozenset(("command", "sql", "code", "unsafe-load", "include", "file", "xss", "redirect", "ssrf", "ldapi", "xpathi"))
 NONE = frozenset()
 MAX_TEXT = 600000
@@ -205,6 +206,7 @@ class Lang:
     failed = None            # regex: "return" with this gives back an error, not a value
     named = None             # regex with group 1: the name of an argument that is given by name
     spaced = None            # a name and the space before the "(" of its call, group 1, where the language allows one
+    quoted_only = None       # regex: an escape for SQL that is safe only inside quotes (marked QUOTED_MARK in user)
     suffix_cleaners = False  # x.clean() that is safe for some rules only still carries x for the others
     now = None               # the function whose value is being read
 
@@ -639,6 +641,7 @@ class Unit:
         self.pending = {}                          # Go: structs a call may have changed, as they are after the statement
         self.owner = None                          # Go: (name, type) of a method's receiver
         self.taken = {}                            # a closure: what those names held where it was written
+        self.outer = None                          # the function it is written in
         self.declared, self.state, self.at = {}, None, 0     # types written next to names; what a language keeps for one run
 
 
@@ -675,6 +678,7 @@ class Reader:
                 outer, current = current, Unit(head[0], head[1])
                 if lang.split:
                     around.append((outer, closes))
+                current.outer = outer
                 use = lang.name == "php" and head[0] == "{closure}" and re.search(r"\)\s*use\s*\(([^()]*)\)", masked)
                 if use:
                     outer.closures.append((len(outer.body), current, re.findall(r"\$\w+", use.group(1))))
@@ -738,7 +742,13 @@ class Reader:
         whole = code, masked
         code, masked = lang.choose(code, masked)
         code, masked = self.drop_tables(unit, code, masked)
-        code, masked, called = self.follow_calls(unit, code, masked)
+        inside = []
+        if lang.name == "php":
+            # a call written inside a cleaner is followed by that cleaner's own reading of its inside, so that
+            # htmlspecialchars(own_function()) is clean of what own_function() hands back
+            inside = [(m.start(), closing(masked, m.end() - 1)) for pattern, cats in lang.cleaners for m in pattern.finditer(masked)
+                      if m.group(0).endswith("(")]
+        code, masked, called = self.follow_calls(unit, code, masked, inside)
         if lang.name in FAR:            # a stored record is not what the visitor wrote, though a value of his picked it
             for m in reversed(list(STORED.finditer(masked))):
                 end = closing(masked, m.end() - 1) + 1
@@ -771,7 +781,11 @@ class Reader:
                 if cats != RULES:     # safe for some rules only: follow the inside and take those away
                     inner = masked[a:b].find("(")
                     if inner >= 0:
-                        cleaned.append(self.value(unit, code[a + inner + 1:b - 1], masked[a + inner + 1:b - 1]).without(cats))
+                        inside = self.value(unit, code[a + inner + 1:b - 1], masked[a + inner + 1:b - 1])
+                        if "sql" in inside.user and lang.quoted_only and lang.quoted_only.match(masked, a):
+                            # an escape that is safe only between quotes: marked, and judged where it is put into text
+                            inside = inside | Value(frozenset((QUOTED_MARK,)))
+                        cleaned.append(inside.without(cats))
                 keep_c.append(code[at:a] + "0")
                 keep_m.append(masked[at:a] + "0")
                 at = b
@@ -811,6 +825,8 @@ class Reader:
                 v = v | self.units[0].env[name]
             elif name not in lang.keywords:
                 v = v | UNKNOWN
+        if QUOTED_MARK in v.user and lang.quoted_only and re.search(r"[\"']", whole[0]):
+            v = lang.quotes(self, unit, whole[0], whole[1], v)
         if v.dyn and lang.concat and lang.concat.search(masked) and re.search(r"[\"'`]", code):
             v = v | Value(built=v.dyn)
         if v.parts and not alone:
@@ -977,8 +993,9 @@ class Reader:
         return not (any(v.user for k, v in unit.env.items() if k != "vwsegment") or any(v.user for v in self.units[0].env.values())
                     or lang.source.search(code) or lang.given and lang.given.search(code))
 
-    def follow_calls(self, unit, code, masked):
-        """each call of a project function is followed; its text is replaced so that only what it returns counts"""
+    def follow_calls(self, unit, code, masked, inside=()):
+        """each call of a project function is followed; its text is replaced so that only what it returns counts.
+        Calls that start inside one of the spans in inside are left as they are"""
         total, done = FIXED_VALUE, []
         at, ruby = 0, self.lang.name == "ruby"
         calls = [(m.start(), 0, m) for m in CALL.finditer(masked)]
@@ -987,7 +1004,7 @@ class Reader:
             if m.end(1) not in simple:
                 calls.append((m.start(), 1, m))
         for start, chained, m in sorted(calls, key=lambda c: c[:2]):
-            if start < at:
+            if start < at or inside and any(a < start < b for a, b in inside):
                 continue
             if chained:
                 units = self.typed(unit, masked[object_start(masked, start):start].lstrip("!"), m.group(1))

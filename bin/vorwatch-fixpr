@@ -21,7 +21,8 @@ No project code, package manager or install script is run here. Your own CI does
 
 Changed: requirements files with exact versions, package-lock.json (version 2 and 3) with package.json, versions written
 out in pom.xml, project files and Directory.Packages.props, versions in a Gradle version catalog (*.versions.toml) and
-exact pins in pyproject.toml, the last two only with no lock or checksum file that would have to follow. Also yarn.lock (yarn 1), pnpm-lock.yaml (version 9), go.mod with go.sum, Gemfile.lock and poetry.lock, only when the new
+exact pins in pyproject.toml and setup.cfg, versions written out in Gradle build scripts, the last four only with no lock or
+checksum file that would have to follow, and packages.config where no project file beside it names the old package folder. Also yarn.lock (yarn 1), pnpm-lock.yaml (version 9), go.mod with go.sum, Gemfile.lock and poetry.lock, only when the new
 version needs exactly what the old one needed and every range accepts it. Checksums are the ones the public registry gives.
 All other files are listed with the command to run yourself.
 Problems found in your own code are not changed: `vorwatch cloud explain` describes a fix.
@@ -319,7 +320,8 @@ def _blank(text, pattern):
     return re.sub(pattern, lambda m: re.sub(r"[^\r\n]", " ", m.group()), text, flags=re.S)
 
 
-HIDDEN = r"<!--.*?-->|<!\[CDATA\[.*?\]\]>"
+# one that is never closed goes to the end of the file: else every later opening is searched to the end again
+HIDDEN = r"<!--.*?(?:-->|\Z)|<!\[CDATA\[.*?(?:\]\]>|\Z)"
 
 
 def edit_pom(read, path, name, old, new, registry):
@@ -424,6 +426,124 @@ def edit_pyproject(read, path, name, old, new, registry):
     if not hit:
         raise Refuse("no dependency table pins exactly this version")
     return {path: "".join(lines)}
+
+
+def _no_lock_above(read, path, locks, why):
+    folder = path.split("/")[:-1]
+    for depth in range(len(folder), -1, -1):
+        for lock in locks:
+            if read("/".join(folder[:depth] + [lock])) is not None:
+                raise Refuse(why % lock)
+
+
+SETUP_KEYS = ("install_requires", "setup_requires", "tests_require")
+MARKERS = r"(?:python_version|python_full_version|sys_platform|platform_\w+|implementation_\w+|os_name|extra)\b"
+
+
+def edit_setupcfg(read, path, name, old, new, registry):
+    """exact pins in setup.cfg ([options] and [options.extras_require]), only where no lock file has to follow"""
+    _no_lock_above(read, path, PY_LOCKS, "%s has to be made again by its own tool")
+    text = read(path)
+    lines, section, key, hit = text.splitlines(keepends=True), "", None, 0
+    pin = re.compile(r"([A-Za-z0-9_.\-]+)\s*(?:\[[^\]]*\])?\s*===?\s*(%s)(?=\s*(?:$|;|#))" % re.escape(old))
+    for i, line in enumerate(lines):
+        body = line.rstrip("\r\n")
+        if re.match(r"\s*[#;]", body) or not body.strip():
+            continue
+        head = re.match(r"\[([^\]]+)\]", body)         # configparser takes a header with text after it
+        if head:
+            section, key = head.group(1).strip().lower(), None
+            continue
+        if not body[:1].isspace():                    # a new key; a line that starts with a space goes on the last one
+            m = re.match(r"([^=:]+)[=:]\s*(.*)$", body)
+            if not m:
+                key = None
+                continue
+            key, value, at = m.group(1).strip().lower(), m.group(2), m.start(2)
+        else:
+            value, at = body.strip(), len(body) - len(body.lstrip())
+        if key is None or not (section == "options" and key in SETUP_KEYS or section == "options.extras_require"):
+            continue
+        value = re.sub(r"(^|\s)#.*$", "", value)
+        m = pin.match(value.strip())
+        if not m or not fp.same_name("PyPI", m.group(1), name):
+            continue
+        rest = value.strip()[m.end():]
+        if "%" in value or rest.strip().startswith(";") and not re.match(r"\s*;\s*" + MARKERS, rest):
+            raise Refuse("the line holds more than one requirement or a value filled in from elsewhere")
+        start = at + (len(value) - len(value.lstrip())) + m.start(2)
+        lines[i] = line[:start] + new + line[start + len(old):]
+        hit += 1
+    if not hit:
+        raise Refuse("no requirement in setup.cfg pins exactly this version")
+    return {path: "".join(lines)}
+
+
+GRADLE_FILES = (".gradle", ".gradle.kts")
+
+
+def edit_gradle(read, path, name, old, new, registry):
+    """versions written out as "group:artifact:version" (or group:, name:, version:) in a Gradle build script"""
+    _no_lock_above(read, path, ("gradle.lockfile", "buildscript-gradle.lockfile", "settings-gradle.lockfile"),
+                   "a %s holds the versions and has to be made again by Gradle")
+    folder = path.split("/")[:-1]
+    for depth in range(len(folder), -1, -1):
+        if read("/".join(folder[:depth] + ["gradle", "verification-metadata.xml"])) is not None:
+            raise Refuse("verification-metadata.xml holds checksums that Gradle has to make again")
+    if read(beside(path, "gradle.properties")) is not None and re.search(r"(?m)^\s*[\w.]+\s*[=:]\s*%s\s*$" % re.escape(old),
+                                                                    read(beside(path, "gradle.properties"))):
+        raise Refuse("gradle.properties holds the same version under a name: it may be meant for this library")
+    text = read(path)
+    # strings kept, comments and text over several lines blanked to the same length: only code is changed
+    seen = re.sub(r'''("""(?:\\.|[^\\])*?(?:"""|\Z)|'{3}(?:\\.|[^\\])*?(?:'{3}|\Z))|("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|//[^\n]*|/\*.*?(?:\*/|\Z)''',
+                  lambda m: m.group(2) or re.sub(r"[^\r\n]", " ", m.group()), text, flags=re.S)
+    group, artifact = name.split(":")
+    g, a, v = re.escape(group), re.escape(artifact), re.escape(old)
+    spots = []
+    for m in re.finditer(r'''(['"])%s:%s:(%s)(?::[\w.\-]+)?(?:@\w+)?\1''' % (g, a, v), seen):
+        spots.append(m.span(2))
+    for m in re.finditer(r'''\bgroup\s*[:=]\s*(['"])%s\1\s*,\s*name\s*[:=]\s*(['"])%s\2\s*,\s*version\s*[:=]\s*(['"])(%s)\3''' % (g, a, v),
+                         seen):
+        spots.append(m.span(4))
+    # a coordinate that is only printed is a message, not a dependency
+    printed = re.compile(r"\s*(?:print(?:ln|f)?|(?:project\.)?logger\.\w+)\b")
+    spots = [(x, y) for x, y in spots if not printed.match(seen, seen.rfind("\n", 0, x) + 1, x)]
+    if not spots:
+        raise Refuse("its version is not written out in this file")
+    for start, end in sorted(set(spots), reverse=True):
+        text = text[:start] + new + text[end:]
+    return {path: text}
+
+
+def edit_packages_config(read, path, name, old, new, registry):
+    """packages.config (NuGet), only where no project file or above it points into the old package's folder"""
+    text = read(path)
+    folder = path.rsplit("/", 1)[0] if "/" in path else ""
+    if read(beside(path, "packages.lock.json")) is not None:
+        raise Refuse("packages.lock.json has to be made again by its own tool")
+    seen, spots = _blank(text, HIDDEN), []
+    for tag in re.finditer(r"<package\b[^<>]*>", seen):
+        who = re.search(r"\sid\s*=\s*[\"']([^\"']*)[\"']", tag.group())
+        v = re.search(r"\sversion\s*=\s*[\"']([^\"']*)[\"']", tag.group())
+        if who and v and who.group(1).lower() == name.lower() and v.group(1) == old:
+            spots.append((tag.start() + v.start(1), tag.start() + v.end(1)))
+    if not spots:
+        raise Refuse("its version is not written out in this file")
+    # an old-style project names the package's folder (packages\\Name.1.2.3) in its HintPath or Import lines
+    # this folder and every one above it, up to the top of the project
+    project_files, parts = [], folder.split("/") if folder else []
+    for depth in range(len(parts), -1, -1):
+        listed = read.listing("/".join(parts[:depth])) if hasattr(read, "listing") else None
+        if listed is None:
+            raise Refuse("the project files could not be listed, and they may name the old package folder")
+        project_files += [p for p in listed if p.lower().endswith(("proj", ".props", ".targets"))]
+    for p in project_files:
+        body = read(p) or ""
+        if re.search(r"(?i)%s\.%s(?![\w.])" % (re.escape(name), re.escape(old)), body):
+            raise Refuse("%s names the folder of the old version: Visual Studio or nuget update has to change it" % p.rsplit("/", 1)[-1])
+    for start, end in reversed(spots):
+        text = text[:start] + new + text[end:]
+    return {path: text}
 
 
 def edit_catalog(read, path, name, old, new, registry):
@@ -998,6 +1118,12 @@ def editor(eco, path):
         return edit_pyproject
     if eco == "NuGet" and (base == "Directory.Packages.props" or base.endswith(libscan.PROJECT_FILES)):
         return edit_nuget
+    if eco == "PyPI" and base == "setup.cfg":
+        return edit_setupcfg
+    if eco == "Maven" and base.endswith(GRADLE_FILES):
+        return edit_gradle
+    if eco == "NuGet" and base == "packages.config":
+        return edit_packages_config
     return None
 
 
@@ -1303,6 +1429,14 @@ class Folder:
         with libscan.open(file, "rb") as f:
             return f.read(MAX_FILE + 1)
 
+    def names(self, folder):
+        """the names of the plain files in one folder of the copy"""
+        at = os.path.join(self.top, *[p for p in folder.split("/") if p])
+        try:
+            return sorted(n for n in os.listdir(at) if os.path.isfile(os.path.join(at, n)))     # a link is listed, and read() refuses it
+        except OSError:
+            return None
+
 
 class GitHub:
     """the default branch of one repository, over the API. No git command is run, so no hook or git setting of a
@@ -1377,6 +1511,26 @@ class GitHub:
             if e["type"] != "tree":
                 raise Refuse("it is inside a link or a submodule")
             at = self.sha(e["sha"])
+
+    def names(self, folder):
+        """the names of the plain files in one folder of the default branch"""
+        try:
+            if folder:
+                self.entry(folder + "/.")
+            at = self.root
+            for part in [p for p in folder.split("/") if p]:
+                e = self.trees[at].get(part)
+                if e is None or e["type"] != "tree":
+                    return None
+                at = self.sha(e["sha"])
+            if at not in self.trees:
+                got = self.get("/git/trees/" + at, "a request for a folder listing")
+                if got.get("truncated"):
+                    return None
+                self.trees[at] = {e["path"]: e for e in got["tree"]}
+            return sorted(n for n, e in self.trees[at].items() if e.get("type") == "blob")
+        except (Refuse, KeyError, TypeError):
+            return None
 
     def read(self, path):
         e = self.entry(path)
@@ -1493,6 +1647,12 @@ class GitLab:
             self.trees[folder] = rows
         return self.trees[folder]
 
+    def names(self, folder):
+        try:
+            return sorted(n for n, e in self.listing(folder).items() if e.get("type") == "blob")
+        except (KeyError, TypeError, AttributeError):
+            return None
+
     def read(self, path, ref=None):
         if ref is None:
             parts = path.split("/")
@@ -1589,6 +1749,11 @@ def build(plans, top, source, only, major, registry):
             except UnicodeDecodeError:
                 raise Refuse("the file is not plain UTF-8 text")
         return now[path]
+
+    def listing(folder):
+        got = source.names(folder) if hasattr(source, "names") else None
+        return None if got is None else [(folder + "/" if folder else "") + n for n in got]
+    read.listing = listing
 
     for src in sorted(plans):
         path = os.path.relpath(src, top).replace(os.sep, "/")
