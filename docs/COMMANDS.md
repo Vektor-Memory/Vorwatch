@@ -202,7 +202,7 @@ Vorwatch makes no backups. It checks the ones your own tool makes, and it never 
   temporary folder, compares them with the live files, and deletes that folder. A live file that changed since the backup is
   compared by size only. Tarsnap needs `--file`, a key that can read, and charges for the download.
 
-restic 0.20.0 was run for real on a local repository. Tarsnap and borg were tried with stand-in programs only, and remote repositories not at all.
+restic 0.20.0 was run for real on a local repository. borg 1.2.8 was run for real on local repositories, Tarsnap with stand-in programs only, and remote repositories not at all.
 
 ## Scheduled jobs (off by default)
 
