@@ -240,6 +240,22 @@ Tuned suites, held-out halves (Windows, Python 3.13), all measured on 2026-12-29
 
 The kit is in [`benchmarks/`](benchmarks). Method and how to rerun: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
+## Speed and progress
+
+**Work in progress.** These figures are a snapshot of 2026-12-30 and will keep changing while we build and improve.
+
+Time for one `check --now` on one server (Ubuntu 26.04, a made-up application folder, library folders as found, warm caches, shell tracing on):
+
+| What | Before (ms) | After (ms) |
+|---|--:|--:|
+| Full check | 77,077 | 62,273 |
+| Log audit, timed alone | 7,630 | 2,231 |
+| Sign-in audit, timed alone | 5,417 | 3,690 |
+
+Before an earlier fix, the full check had not finished after 270,000 ms in the CVE history step. `vorwatch cloud domain` took 1,090 ms for one domain. These are single runs, taken before the latest review fixes. No load test has been run. See [docs/SCAN-TIMES.md](docs/SCAN-TIMES.md).
+
+Feature parity with the two tools we compare against: 49 rows green, 16 basic, 3 partial, 2 missing, of 70. See [docs/PARITY.md](docs/PARITY.md).
+
 ## Upgrade and uninstall
 
 ```bash
