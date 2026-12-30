@@ -14,7 +14,7 @@ Settings: /etc/vorwatch/backups.json (VORWATCH_BACKUP_CONFIG), data only. Exampl
     {"name": "offsite", "tool": "tarsnap", "key_file": "/root/tarsnap-write.key", "marker": "/var/lib/backup/tarsnap.ok"},
     {"name": "database", "tool": "folder", "path": "/var/backups/db", "min_size_bytes": 1000},
     {"name": "anything else", "tool": "marker", "path": "/var/lib/backup/other.ok"}]}
-Tools: restic (also for repositories written by rustic), tarsnap, borg (age and access only), folder and marker (any other tool).
+Tools: restic (also for repositories written by rustic), tarsnap, borg and kopia (age and access only), folder and marker (any other tool).
 No command can be written there: only the installed program of that name is started, with fixed read-only arguments.
 A repository on another machine, and tarsnap, are asked only after: vorwatch cloud on backup-read
 The result is saved for the dashboard as backup-status.json in the data folder. It holds no password or key.
@@ -56,15 +56,20 @@ STATUS = "backup-status.json"
 COMMON = {"name": str, "tool": str, "max_age_hours": (int, float), "marker": str, "paths": list, "key_copy_elsewhere": bool}
 KEYS = {   # what each tool's entry may hold; anything else is refused, so a "command" is never quietly accepted
     "restic": {"repository": str, "password_file": str, "env_file": str, "host": str, "append_only": bool},
-    "borg": {"repository": str, "password_file": str, "append_only": bool},
+    "borg": {"repository": str, "password_file": str, "append_only": bool, "ssh_key_file": str, "known_hosts_file": str},
+    "kopia": {"config_file": str, "password_file": str, "host": str, "append_only": bool},
     "tarsnap": {"key_file": str},
     "folder": {"path": str, "min_size_bytes": int},
     "marker": {"path": str},
 }
 KEYS["rustic"] = KEYS["restic"]
 NEEDED = {"restic": ("repository", "password_file"), "rustic": ("repository", "password_file"), "borg": ("repository",),
+          "kopia": ("config_file", "password_file"),
           "tarsnap": ("key_file",), "folder": ("path",), "marker": ("path",)}
-FILE_KEYS = ("password_file", "env_file", "key_file", "path", "marker")
+FILE_KEYS = ("password_file", "env_file", "key_file", "path", "marker", "config_file", "ssh_key_file", "known_hosts_file")
+SSH_KEYS = ("ssh_key_file", "known_hosts_file")
+# kopia storage kinds that start no other program. rclone does, and so does sftp with externalSSH
+KOPIA_STORAGE = ("s3", "b2", "azureBlob", "gcs", "sftp", "webdav")
 # sign-in settings a restic repository may need. RESTIC_PASSWORD_COMMAND and the like would run a program: refused
 ENV_NAMES = re.compile(r"^(?:AWS_(?:ACCESS_KEY_ID|SECRET_ACCESS_KEY|SESSION_TOKEN|DEFAULT_REGION|REGION)|B2_ACCOUNT_(?:ID|KEY)|"
                        r"AZURE_(?:ACCOUNT_NAME|ACCOUNT_KEY|ACCOUNT_SAS|ENDPOINT_SUFFIX)|GOOGLE_(?:PROJECT_ID|APPLICATION_CREDENTIALS|ACCESS_TOKEN)|"
@@ -176,6 +181,9 @@ def one_entry(raw, hours):
     for k in FILE_KEYS:
         if k in raw and (not raw[k].startswith("/") or re.search(r"[\x00-\x1f]", raw[k])):
             return e, "\"%s\" must be a full path" % k
+    for k in SSH_KEYS:     # these go into the ssh command that borg starts, so no character that would split it
+        if k in raw and not re.fullmatch(r"[\w./@+\-]+", raw[k]):
+            return e, "\"%s\" may hold only letters, digits and . _ - + @ /" % k
     paths = raw.get("paths", [])
     if len(paths) > MAX_PATHS or not all(isinstance(p, str) and p.startswith("/") and not re.search(r"[\x00-\x1f]", p) for p in paths):
         return e, "\"paths\" must be at most %d full paths" % MAX_PATHS
@@ -728,6 +736,8 @@ def check_borg(rec):
         ok = key_file(rec, e["password_file"], "password file", e["repository"])
         if not ok:
             return fall_back(rec, "")
+    if e["remote"] and e.get("ssh_key_file"):
+        key_file(rec, e["ssh_key_file"], "ssh key file")
     key_copy(rec)
     repo_access(rec)
     scratch = tempfile.mkdtemp(prefix="vorwatch-borg-")    # borg keeps notes about each repository: not in the user's folder
@@ -738,6 +748,13 @@ def check_borg(rec):
             with open(e["password_file"], encoding="utf-8") as f:
                 env["BORG_PASSPHRASE"] = f.read(65536).split("\n")[0]
         borg = program("borg")
+        if e["remote"] and any(e.get(k) for k in SSH_KEYS):     # data only: the command itself is fixed here
+            rsh = ["ssh", "-oBatchMode=yes"]
+            if e.get("ssh_key_file"):
+                rsh += ["-oIdentitiesOnly=yes", "-i", e["ssh_key_file"]]
+            if e.get("known_hosts_file"):
+                rsh += ["-oStrictHostKeyChecking=yes", "-oUserKnownHostsFile=" + e["known_hosts_file"]]
+            env["BORG_RSH"] = " ".join(rsh)
         if e["remote"]:
             ask_out(e, e["remote"])
         doc = json.loads("\n".join(lines_of([borg, "list", "--bypass-lock", "--json", e["repository"]], env, seconds())))
@@ -755,6 +772,119 @@ def check_borg(rec):
     if mode == "none":
         rec.add("encryption", "problem", "the repository is not encrypted", "MEDIUM", "whoever copies it can read everything in it", "make a new repository with encryption")
     rec.unknown("paths", "which paths are in a borg backup is not checked yet", failed=False)
+
+
+# ---------------------------------------------------------------- kopia: age, size, sources, key and access
+
+def kopia_storage(path):
+    """(local folder or "", where else) from kopia's own connection file; raises Problem. Read before kopia is started."""
+    try:
+        if not trusted(path):
+            raise Problem("the kopia config file is not used: others can write it, or it belongs to another account")
+        with open(path, encoding="utf-8") as f:
+            doc = json.loads(f.read(1024 * 1024))
+    except FileNotFoundError:
+        raise Problem("the kopia config file %s was not found: connect kopia to the repository first" % path)
+    except (OSError, ValueError, RecursionError):
+        raise Problem("the kopia config file could not be read")
+    store = doc.get("storage") if isinstance(doc, dict) else None
+    kind = store.get("type") if isinstance(store, dict) else None
+    conf = store.get("config") if isinstance(store, dict) else None
+    if not isinstance(conf, dict):
+        raise Problem("this kind of kopia connection is not supported; use a marker file instead")
+    if kind == "filesystem" and str(conf.get("path", "")).startswith("/"):
+        return str(conf["path"]), ""
+    if kind not in KOPIA_STORAGE or conf.get("externalSSH") or conf.get("sshCommand"):
+        raise Problem("this kopia storage is not read, because it can start another program or is not known; use a marker file instead")
+    host = str(conf.get("host") or conf.get("endpoint") or conf.get("url") or conf.get("bucket") or conf.get("container") or "")
+    host = re.sub(r"^https?://", "", host).split("/")[0].rsplit("@", 1)[-1]
+    return "", ("%s %s" % (kind, vwp.clean(host)[:80])).strip()
+
+
+def kopia_list(e):
+    """[snapshot], newest first. kopia keeps a cache where its config file says; its logs go to a folder that is removed"""
+    kopia = program("kopia")
+    scratch = tempfile.mkdtemp(prefix="vorwatch-kopia-")
+    try:
+        with open(e["password_file"], encoding="utf-8") as f:
+            word = f.read(65536).split("\n")[0]
+        args = [kopia, "snapshot", "list", "--all", "--json", "--show-identical", "--config-file=" + e["config_file"],
+                "--log-dir=" + scratch, "--no-persist-credentials"]
+        doc = json.loads("\n".join(lines_of(args, base_env(KOPIA_PASSWORD=word, KOPIA_CHECK_FOR_UPDATES="false"), seconds()))) or []
+        out = []
+        for s in doc:
+            if s.get("incomplete"):
+                continue
+            summ = (s.get("rootEntry") or {}).get("summ") or {}
+            stats = s.get("stats") or {}
+            out.append({"time": restic_time(s["startTime"]), "host": str(s["source"].get("host", "")), "path": os.path.normpath(str(s["source"]["path"])),
+                        "size": int(summ.get("size", stats.get("totalSize", 0))), "files": summ.get("files", stats.get("fileCount")),
+                        "errors": int(summ.get("numFailed", stats.get("errorCount", 0)))})
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        raise Problem("the answer of kopia was not understood")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    return sorted(out, key=lambda s: s["time"], reverse=True)
+
+
+def check_kopia(rec):
+    e = rec.e
+    try:
+        folder, where = kopia_storage(e["config_file"])
+    except Problem as x:
+        return fall_back(rec, str(x))
+    e.update(repository=folder or where, remote=where)
+    ok = key_file(rec, e["password_file"], "password file", folder)
+    key_file(rec, e["config_file"], "kopia config file", folder)
+    key_copy(rec)
+    repo_access(rec)
+    if not ok:
+        return fall_back(rec, "")
+    try:
+        if where:
+            ask_out(e, where)
+        every = kopia_list(e)
+    except Problem as x:
+        return fall_back(rec, str(x))
+    name = (e.get("host") or socket.gethostname()).lower()
+    snaps = [s for s in every if s["host"].lower() in (name, name.split(".")[0])]
+    rec.copies = len(snaps)
+    if every and not snaps:
+        rec.add("age", "problem", "no backup of this server (%s) was found; the repository holds %d of other host names" % (name, len(every)), "HIGH",
+                "this server could not be restored", "run the backup job here, or set \"host\" if this server had another name")
+        return
+    rec.age(snaps[0]["time"] if snaps else None, "kopia snapshot")
+    if not snaps:
+        return
+    newest = snaps[0]
+    rec.size = newest["size"]
+    # each source is its own snapshot, so size is compared with the one before of the same folder
+    before = [s for s in snaps[1:] if s["path"] == newest["path"] and s["size"]][:1]
+    if newest["errors"]:
+        rec.add("errors", "problem", "the newest backup could not read %d item(s)" % newest["errors"], "MEDIUM", "they are not in it", "look at the log of your backup job")
+    if newest["files"] == 0:
+        rec.add("size", "problem", "the newest backup holds no files", "HIGH", "there is nothing in it to restore", "check the paths your backup job names")
+    elif before and newest["size"] * 2 < before[0]["size"]:
+        rec.add("size", "problem", "the backup of %s is less than half the size of the one before" % day(newest["time"]), "MEDIUM",
+                "data may be missing", "compare the two: kopia diff")
+    else:
+        rec.add("size", "ok", "%d bytes in the newest backup" % newest["size"])
+    if not e["paths"]:
+        rec.unknown("paths", "important paths are not compared: list them under \"paths\"", failed=False)
+    else:
+        good = 0
+        for p in e["paths"]:
+            held = [s for s in snaps if under(p, s["path"])]
+            if not held:
+                rec.add("paths", "problem", "%s is not in any backup" % p, "HIGH", "it could not be restored", "add it to your backup job")
+            elif time.time() - held[0]["time"] > e["max_age_hours"] * 3600:
+                rec.add("paths", "problem", "%s was last in a backup on %s, over the %g hour limit" % (p, day(held[0]["time"]), e["max_age_hours"]), "HIGH",
+                        "its newer files could not be restored", "check the backup job for this path")
+            else:
+                good += 1
+        if good:
+            rec.add("paths", "ok", "%d of %d important path(s) are under a backed-up folder; excludes were not looked at" % (good, len(e["paths"])))
+    rec.unknown("secrets", "files with secret names are not looked for in a kopia backup", failed=False)
 
 
 # ---------------------------------------------------------------- any other tool: a folder or a marker file
@@ -840,7 +970,7 @@ def check_marker(rec):
     rec.unknown("limits", "a marker file only shows that your job said it worked. Size, contents, access and restore are not known", failed=False)
 
 
-ADAPTERS = {"restic": check_restic, "rustic": check_restic, "tarsnap": check_tarsnap, "borg": check_borg, "folder": check_folder, "marker": check_marker}
+ADAPTERS = {"restic": check_restic, "rustic": check_restic, "tarsnap": check_tarsnap, "borg": check_borg, "kopia": check_kopia, "folder": check_folder, "marker": check_marker}
 
 
 # ---------------------------------------------------------------- the saved result

@@ -340,6 +340,68 @@ class Others(Box):
         self.assertEqual(self.doc["backups"][0]["copies"], 1)
         self.assertIn("--bypass-lock", self.called()[0])
 
+    def test_borg_over_ssh_with_its_own_key(self):
+        self.program("borg", "open(%r,'w').write(os.environ.get('BORG_RSH','none'))\nprint(json.dumps({'archives':[{'name':'a','start':%r}]}))" % (
+            self.at("rsh"), iso(1)[:19]))
+        e = {"name": "b", "tool": "borg", "repository": "ssh://u@h.example:2222/r", "ssh_key_file": self.at("pw"), "known_hosts_file": self.at("kh")}
+        self.check(e)
+        self.assertIn("backup-read is off", self.errors[0])
+        self.put("cloud.conf", "VORWATCH_CLOUD_BACKUP_READ=on\n")
+        self.check(e)
+        self.assertEqual(read(self.at("rsh")), "ssh -oBatchMode=yes -oIdentitiesOnly=yes -i %s -oStrictHostKeyChecking=yes -oUserKnownHostsFile=%s" % (
+            self.at("pw"), self.at("kh")))
+        self.check({"name": "b", "tool": "borg", "repository": "ssh://u@h.example/r"})
+        self.assertEqual(read(self.at("rsh")), "none")
+        for bad in ("/k -oProxyCommand=id", "/k'x", "/k;id", "/k%h"):
+            os.unlink(self.calls)  if os.path.exists(self.calls) else None
+            self.assertEqual(self.check(dict(e, ssh_key_file=bad)), "unknown")
+            self.assertEqual(self.called(), [])
+
+    # ---- kopia stand-in: the real program has not been run
+    def kopia(self, *snaps, storage=None, rc=0):
+        rows = [{"id": "x", "source": {"host": socket.gethostname().upper(), "userName": "root", "path": s.get("path", self.at("live"))},
+                 "startTime": iso(s.get("hours", 1)), "rootEntry": {"summ": {"size": s.get("size", 100), "files": s.get("files", 2),
+                 "numFailed": s.get("failed", 0)}}, **s.get("more", {})} for s in snaps]
+        self.program("kopia", "assert os.environ['KOPIA_PASSWORD']==%r\nif %d: sys.exit(%d)\nprint(%r)" % (CANARY, rc, rc, json.dumps(rows)))
+        os.makedirs(self.at("repo"), exist_ok=True)
+        self.put("kopia.config", json.dumps({"storage": storage or {"type": "filesystem", "config": {"path": self.at("repo")}}}), 0o600)
+        return {"name": "k", "tool": "kopia", "config_file": self.at("kopia.config"), "password_file": self.at("pw"),
+                "paths": [self.at("live/etc")], "key_copy_elsewhere": True}
+
+    def test_kopia(self):
+        e = self.kopia({}, {"hours": 9, "size": 900}, {"hours": 0, "more": {"incomplete": "canceled"}})
+        self.assertEqual(self.check(e), "warning")
+        self.assertIn("less than half the size", self.text)
+        self.assertEqual((self.doc["backups"][0]["copies"], self.doc["backups"][0]["last_source"]), (2, "kopia snapshot"))
+        call = self.called()[0]
+        self.assertEqual(call[1:4], ["snapshot", "list", "--all"])
+        self.assertNotIn(CANARY, repr(call))
+        self.put("other/x", "x")
+        self.check(dict(self.kopia({"failed": 3}), paths=[self.at("live/etc"), self.at("other")]))
+        self.assertIn("could not read 3 item(s)", self.text)
+        self.assertIn(("HIGH", self.at("other") + " is not in any backup"), self.finds)
+        self.assertEqual(self.check(self.kopia({"hours": 40})), "problem")
+        self.assertEqual(self.check(self.kopia({}, rc=1)), "unknown")
+        self.assertIn("exit code 1", self.errors[0])
+        self.assertEqual(self.check(dict(self.kopia({}), host="elsewhere")), "problem")
+
+    def test_kopia_storage_that_starts_programs_or_is_remote(self):
+        for storage in ({"type": "rclone", "config": {"rcloneExePath": "/tmp/x"}},
+                        {"type": "sftp", "config": {"host": "h", "externalSSH": True, "sshCommand": "/tmp/x"}}):
+            self.assertEqual(self.check(self.kopia({}, storage=storage)), "unknown")
+            self.assertEqual(self.called(), [])
+        e = self.kopia({}, storage={"type": "s3", "config": {"endpoint": "s3.example", "bucket": "b"}})
+        self.check(e)
+        self.assertIn("backup-read is off", self.errors[0])
+        self.assertEqual(self.called(), [])
+        self.put("cloud.conf", "VORWATCH_CLOUD_BACKUP_READ=on\n")
+        self.assertEqual(self.check(e), "ok")
+        self.assertIn("s3.example", read(self.at("data/outbound.jsonl")))
+        os.chmod(self.at("kopia.config"), 0o666)
+        os.unlink(self.calls)
+        self.assertEqual(self.check(e), "unknown")
+        self.assertEqual(self.called(), [])
+
     def folder(self, *files):
         for name, size, hours in files:
             p = self.put("dumps/" + name, "x" * size, 0o600)

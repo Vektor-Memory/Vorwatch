@@ -57,7 +57,7 @@ Several of these do nothing until you give a key or address.
 | `splunk` | your own Splunk HTTP Event Collector | Redacted findings and file paths as events, and your token, only with `vorwatch send splunk` |
 | `elasticsearch` | your own Elasticsearch server | Redacted findings and file paths as documents, and your API key, only with `vorwatch send elastic` |
 | `datadog` | your Datadog site | One event with redacted findings and file paths, and your API key, only with `vorwatch send datadog` |
-| `backup-read` | your backup repository, or tarsnap.com, through your own restic, borg or tarsnap | That tool's own sign-in. The list of backups is only read; `backup test-restore` also fetches the files it compares |
+| `backup-read` | your backup repository, or tarsnap.com, through your own restic, borg, kopia or tarsnap | That tool's own sign-in. The list of backups is only read; `backup test-restore` also fetches the files it compares |
 | `key-check` | the provider that issued each key | A key found in your files, to its own provider only (see below) |
 | `engine-modules` | the module sources named in your Terraform files | Requests for the remote modules, made by your own Trivy |
 | `rpm-advisories` | dl.fedoraproject.org or cdn.amazonlinux.com | Nothing about your packages, an advisory list is downloaded when you scan such an image |

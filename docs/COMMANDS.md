@@ -186,12 +186,13 @@ Vorwatch makes no backups. It checks the ones your own tool makes, and it never 
 | `restic` | Age for this host name, size drop, each path in `paths` looked up in the backup, password file, delete access, same disk, files with secret names (local repositories) |
 | `rustic` | The same, read with the `restic` program, which must be installed. Not tried on a repository rustic wrote |
 | `tarsnap` | Key file, whether the key can delete, age, paths named on the archive's command line |
-| `borg` | Age, password file, delete access, encryption off. Paths are not checked |
+| `borg` | Age, password file, delete access, encryption off. Paths are not checked. For a remote repository, `ssh_key_file` and `known_hosts_file` name the key and host list ssh uses |
+| `kopia` | Needs `config_file` (kopia already connected) and `password_file`. Age for this host name, size drop, unread files, each path against the backed-up folders (excludes not looked at), delete access. `rclone` and external-ssh storage are not read. Tried with stand-in programs only, never with kopia itself |
 | `folder` | Any other tool: age and size of the newest file, who can read it, same disk |
 | `marker` | Any other tool: age of a file your job touches after a good run |
 
 - **No commands in the file.** A setting that is not in the table's tools, such as `command`, is refused. Only the installed
-  `restic`, `borg`, `tarsnap` or `tarsnap-keymgmt` is started, with fixed read-only arguments, and only if other accounts cannot change it.
+  `restic`, `borg`, `kopia`, `tarsnap` or `tarsnap-keymgmt` is started, with fixed read-only arguments, and only if other accounts cannot change it.
   A restic `env_file` may hold sign-in values such as `AWS_SECRET_ACCESS_KEY`; names that would run a program are ignored.
 - **Another machine is asked only after** `vorwatch cloud on backup-read`. `rclone:` repositories are not supported: use a marker file.
 - **Append only is not proven.** Nothing is deleted to find out. A local folder this server can write counts as deletable; for a
@@ -203,7 +204,7 @@ Vorwatch makes no backups. It checks the ones your own tool makes, and it never 
   temporary folder, compares them with the live files, and deletes that folder. A live file that changed since the backup is
   compared by size only. Tarsnap needs `--file`, a key that can read, and charges for the download.
 
-restic 0.20.0 was run for real on a local repository. borg 1.2.8 was run for real on local repositories, Tarsnap with stand-in programs only, and remote repositories not at all.
+restic 0.20.0 was run for real on a local repository. borg 1.2.8 was run for real on local repositories and over SSH to a throwaway server on the same machine (not OpenSSH sshd, not a second machine), kopia and Tarsnap with stand-in programs only. Kopia writes to its own cache folder while it lists.
 
 ## Scheduled jobs (off by default)
 
