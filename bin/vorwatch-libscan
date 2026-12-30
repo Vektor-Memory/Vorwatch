@@ -194,8 +194,13 @@ def npm_from_lock(path):
         def rec(deps):
             for name, meta in (deps or {}).items():
                 if isinstance(meta, dict):
-                    if meta.get("version") and not str(meta["version"]).startswith(("file:", "git", "http")):
-                        pk[("npm", name, meta["version"])] = path
+                    ver = str(meta.get("version") or "")
+                    real = name
+                    alias = re.match(r"^npm:(@?[^@]+)@(.+)$", ver)     # installed under another name
+                    if alias:
+                        real, ver = alias.group(1), alias.group(2)
+                    if ver and not ver.startswith(("file:", "git", "http")):
+                        pk[("npm", real, ver)] = path
                     rec(meta.get("dependencies"))
         rec(data.get("dependencies"))
     return pk
@@ -332,7 +337,11 @@ def yarn_lock(path):
                 names = []
                 for part in line.rstrip()[:-1].split(","):
                     part = part.strip().strip('"')
-                    if part.startswith("__metadata"):
+                    if part.startswith("__metadata") or "@workspace:" in part:
+                        continue      # the project's own folders are not published packages
+                    at = part.find("@patch:", 1)
+                    if at > 0:        # a patched copy: the package is the name before the protocol
+                        names.append(part[:at])
                         continue
                     if "@" in part[1:]:
                         names.append(part.rsplit("@", 1)[0].split("@npm:")[-1])   # an alias: the real package
@@ -363,21 +372,33 @@ def pnpm_lock(path):
 
 def go_mod(path):
     pk = {}
-    inblock = False
+    block = None
+    required, replaced = [], {}
     try:
         for line in open(path, encoding="utf-8", errors="replace"):
             s = line.split("//")[0].strip()
-            if re.match(r"require\s*\($", s):
-                inblock = True
-                continue
-            if inblock and s == ")":
-                inblock = False
-                continue
-            m = re.match(r"^(?:require\s+)?(\S+)\s+v(\d\S*)$", s) if (inblock or re.match(r"require\s", s)) else None
+            m = re.match(r"(require|replace)\s*\($", s)
             if m:
-                pk[("Go", m.group(1), m.group(2))] = path
+                block = m.group(1)
+                continue
+            if block and s == ")":
+                block = None
+                continue
+            kind, rest = (block, s) if block else (s.split(None, 1) + ["", ""])[:2]
+            if kind == "require":
+                m = re.match(r"^(\S+)\s+v(\d\S*)$", rest.strip())
+                if m:
+                    required.append(m.groups())
+            elif kind == "replace":      # what is built: the right side. A folder on disk has no version
+                m = re.match(r"^(\S+)(?:\s+v(\S+))?\s*=>\s*(\S+)(?:\s+v(\d\S*))?$", rest.strip())
+                if m:
+                    replaced[(m.group(1), m.group(2))] = (m.group(3), m.group(4))
     except Exception as e:
         print("ERR\tcould not read %s: %s" % (field(path), field(e)[:60]))
+    for name, ver in required:
+        name, ver = replaced.get((name, ver)) or replaced.get((name, None)) or (name, ver)
+        if ver:
+            pk[("Go", name, ver)] = path
     return pk
 
 
@@ -418,7 +439,9 @@ def poetry_like(path):
     pk = {}
     for pkg in _toml(path).get("package", []):
         src = pkg.get("source") or {}
-        if isinstance(src, dict) and src.get("type") in ("virtual", "editable", "directory"):
+        # poetry writes type = "directory"; uv writes { virtual = "." }, { editable = "." } or { directory = "x" }
+        if isinstance(src, dict) and (src.get("type") in ("virtual", "editable", "directory")
+                                      or {"virtual", "editable", "directory"} & set(src)):
             continue
         if pkg.get("name") and pkg.get("version"):
             pk[("PyPI", pkg["name"], pkg["version"])] = path
@@ -1340,6 +1363,8 @@ def fixed_of(detail, eco, name):
         pk = a.get("package") or {}
         same = pk.get("name", "").lower() == re.sub(r"^https://", "", name.lower()) if eco in BY_REPO else pk.get("name", "").lower() == name.lower()
         for rng in a.get("ranges") or []:
+            if eco not in BY_REPO and rng.get("type") == "GIT":
+                continue      # its "fixed" is a commit hash, not a version to upgrade to
             if eco in BY_REPO and str(rng.get("repo") or "").lower() == name.lower():    # a CVE record: versions stand beside the commits
                 fixed += [ev["fixed"] for x in (rng.get("database_specific") or {}).get("extracted_events") or []
                           for ev in x.get("range") or [] if re.match(r"^v?\d+(\.\d+)+$", str(ev.get("fixed")))]
