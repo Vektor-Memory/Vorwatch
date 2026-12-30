@@ -109,6 +109,12 @@ report("a long random string in a minified script is extra tier",
        bool(s2.find("a.min.js", "var c={k:\"%s\"};\n" % R, firm)) and not firm)
 check("a guess by name is not made in a minified script", "a.min.js", "var password=\"%s\";\n" % V, False)
 
+# a capture hard-wrapped at a set width
+row = "x" * (76 - 10) + " " + TOKEN
+log = row[:76] + "\n" + row[76:] + " status=200\n"
+check("a token wrapped across two log lines", "a.log", log)
+check("source lines are not joined", "a.py", log, False)
+
 # schedules, units and logs that every account can read
 root = tempfile.mkdtemp(prefix="vwsys-")
 for name, text in (("etc/cron.d/job", "* * * * * root sshpass -p %s ssh x\n" % V),
