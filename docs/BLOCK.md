@@ -5,7 +5,8 @@
 - Off by default. Without `VORWATCH_BLOCK=true` it only prints rules. Nothing in Vorwatch runs it for you.
 - **A block is a stopgap.** The finding stays open until the code is fixed.
 - nginx: Vorwatch can put the rule in and take it out. fail2ban, Cloudflare, ModSecurity, Apache httpd and Caddy: the text is
-  printed, and you use it yourself. The Apache, ModSecurity and Caddy rules have not been tried on a server.
+  printed, and you use it yourself. The ModSecurity rule has not been tried on a server. The Apache 2.4 and Caddy 2 rules were tried
+  only in temporary Docker containers with made-up requests (2026-12-31).
 - Tested in a private nginx 1.24 with made-up requests, never on a live server. fail2ban 1.0.2 read and matched the printed
   filter and jail with made-up requests (its ban action was a stand-in); Cloudflare has not read its rules.
 
