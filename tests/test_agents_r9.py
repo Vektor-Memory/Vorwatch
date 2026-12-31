@@ -115,7 +115,10 @@ with tempfile.TemporaryDirectory() as root:
     check("long plain name kept", has("@modelcontextprotocol-server-filesystem-reader", "plain http"))
     check("loopback quiet", not has("local", ""))
     check("damaged project table skips only itself", has("proj", "administrator") and "could not be read" not in out)
-    check("empty file others can change", ".gemini/settings.json: any account can change" in out)
+    if os.name == "nt":
+        print("SKIP empty file others can change: Windows has no permission bits for other accounts")
+    else:
+        check("empty file others can change", ".gemini/settings.json: any account can change" in out)
     check("TOML inline table", has("inl", "shell"))
     check("TOML quoted name", has("sq", "administrator"))
 

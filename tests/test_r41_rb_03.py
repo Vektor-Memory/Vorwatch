@@ -16,6 +16,7 @@ VIEW = os.path.join(ROOT, "bin", "vorwatch-fleetview")
 
 
 class Names(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "Windows allows no newline in a file name")
     def test_newline_names_are_refused(self):
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)

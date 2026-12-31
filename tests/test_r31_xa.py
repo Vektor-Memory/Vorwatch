@@ -32,6 +32,7 @@ def verdict(rules, ufw):
     return "open" if finds else "unknown" if unread else "blocked"
 
 
+@unittest.skipUnless(hasattr(os, "geteuid"), "the host audit reads a Linux firewall")
 class Firewall(unittest.TestCase):
     def test_two_value_match_not_blocked(self):
         rules = "-P INPUT DROP\n-A INPUT -p tcp -m tcp --dport 6379 -m set ! --match-set badguys src -j ACCEPT\n"

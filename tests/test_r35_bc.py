@@ -204,7 +204,7 @@ class Drift(Base):
         env = dict(self.env, VORWATCH_LIB_ROOTS=self.p, VORWATCH_PAR_NO_PIP="1", VORWATCH_OSV_DB=self.t + "/osvdb",
                    http_proxy=closed, https_proxy=closed, HTTP_PROXY=closed, HTTPS_PROXY=closed)
         r = subprocess.run([sys.executable, BIN + "/vorwatch-libscan"], capture_output=True, text=True, env=env, timeout=120)
-        self.assertIn("NOTE\t%s/package-lock.json: lock file says lodash 4.17.15 but 4.17.21 is installed" % self.p, r.stdout)
+        self.assertIn("NOTE\t%s: lock file says lodash 4.17.15 but 4.17.21 is installed" % os.path.join(self.p, "package-lock.json"), r.stdout)
 
     @unittest.skipIf(os.name == "nt", "shell")
     def test_shell_shows_the_note(self):

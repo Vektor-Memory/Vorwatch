@@ -109,6 +109,7 @@ class Utf16(unittest.TestCase):
 
 
 class Fleet(unittest.TestCase):
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs named pipes")
     def test_pipe_and_device(self):
         with tempfile.TemporaryDirectory() as d:
             os.mkfifo(os.path.join(d, "s.json"))

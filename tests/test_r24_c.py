@@ -18,6 +18,7 @@ VW = os.path.join(ROOT, "bin", "vorwatch")
 PROXY = "http://127.0.0.1:9"
 
 
+@unittest.skipUnless(hasattr(os, "mkfifo"), "needs named pipes")
 class R24C(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

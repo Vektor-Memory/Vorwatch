@@ -10,6 +10,8 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CLI = os.path.join(ROOT, "bin", "vorwatch")
+# by name alone, Windows would start the WSL bash from System32, not the one on PATH
+BASH = shutil.which("bash")
 
 
 class Arguments(unittest.TestCase):
@@ -20,7 +22,7 @@ class Arguments(unittest.TestCase):
     def run_cli(self, *args):
         env = {k: v for k, v in os.environ.items() if not k.startswith("VORWATCH_")}
         env.update(HOME=self.d, VORWATCH_CONFIG=os.path.join(self.d, "none.conf"), VORWATCH_OFFLINE="true")
-        return subprocess.run(["bash", CLI, *args], cwd=self.d, env=env, stdin=subprocess.DEVNULL,
+        return subprocess.run([BASH, CLI, *args], cwd=self.d, env=env, stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=120)
 
     def refused(self, *args):

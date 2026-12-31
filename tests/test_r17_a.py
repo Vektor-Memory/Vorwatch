@@ -114,6 +114,7 @@ class Hits(unittest.TestCase):
 
 
 class Logins(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "the stand-in journalctl is a shell script; the journal is Linux only")
     def test_empty_journal_for_an_account_outside_its_groups(self):
         logins = load("vorwatch-logins")
         with tempfile.TemporaryDirectory() as d:

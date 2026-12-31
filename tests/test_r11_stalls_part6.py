@@ -25,6 +25,11 @@ def load(name):
     return m
 
 
+if "fork" not in multiprocessing.get_all_start_methods():
+    print("SKIP: the time limit needs a forked process, which this system does not have")
+    sys.exit(0)
+
+
 def report(name, ok, got=""):
     global failed
     failed += not ok

@@ -62,6 +62,7 @@ class UnreadLogs(unittest.TestCase):
         logins.collect(self.root, time.time(), notes)
         self.assertIn("auth.log could not be read", notes)
 
+    @unittest.skipIf(os.name == "nt", "the stand-in journalctl is a shell script; the journal is Linux only")
     def test_failed_journal_is_said(self):
         fake = os.path.join(self.root, "journalctl")
         with open(fake, "w") as f:

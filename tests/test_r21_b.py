@@ -130,7 +130,7 @@ class Gate(unittest.TestCase):
         self.assertEqual(gate_tree(XBAD), 1)
         self.assertEqual(gate_tree(XSAFE), 0)
 
-    @unittest.skipIf(sys.platform == "darwin", "the file system refuses names that are not UTF-8")
+    @unittest.skipIf(sys.platform in ("darwin", "win32"), "the file system refuses names that are not UTF-8")
     def test_name_not_utf8(self):
         self.assertEqual(gate_tree({}, [(b"n\xffame.py", ROUTE_PY)]), 0)
         self.assertEqual(gate_tree({}, [(b"n\xffame.py", BAD_PY)]), 1)

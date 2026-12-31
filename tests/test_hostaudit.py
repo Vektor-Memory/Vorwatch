@@ -96,6 +96,7 @@ class Fake(unittest.TestCase):
                                "Full root without a password through sudo: a5", "Full root without a password through sudo: a7",
                                "sudo asks no password at all (Defaults !authenticate): Defaults:a4"])
 
+    @unittest.skipIf(os.name == "nt", "Windows has no write bits for group and other: every file reads as writable")
     def test_dropin_and_owner(self):
         self.put("etc/systemd/system/x.service.d/override.conf", "x\n")
         os.chmod(os.path.join(self.root, "etc/systemd/system/x.service.d/override.conf"), 0o666)

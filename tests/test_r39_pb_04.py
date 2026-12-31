@@ -3,6 +3,7 @@
 and stays quiet; system() of a line built from argv, a program named by the environment and sh -c of argv are still
 reported. Made-up programs."""
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -46,7 +47,7 @@ class Test(unittest.TestCase):
         self.assertEqual(run(WRAPPER), [])
 
     def test_flaws_still_reported(self):
-        lines = {int(x.split(":")[1].split()[0]) for x in run(FLAWED)}
+        lines = {int(re.search(r":(\d+)\s", x).group(1)) for x in run(FLAWED)}
         self.assertEqual(lines, {7, 8, 9})
 
 

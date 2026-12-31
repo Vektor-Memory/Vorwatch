@@ -45,7 +45,7 @@ class PurgeBlock(unittest.TestCase):
         self.assertNotIn("UNEXPECTED", r.stdout)
         return r.stdout.splitlines()
 
-    @unittest.skipIf(os.geteuid() != 0, "needs root to give a folder to another user")
+    @unittest.skipIf(not hasattr(os, "geteuid") or os.geteuid() != 0, "needs root to give a folder to another user")
     def test_root_keeps_another_users_own_data_folder(self):
         with tempfile.TemporaryDirectory() as t:
             alice, rooted = os.path.join(t, "alice"), os.path.join(t, "sudoed")

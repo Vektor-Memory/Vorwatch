@@ -19,7 +19,7 @@ class PnpmRegistryOutsideRepo(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.mkdtemp(prefix="vw-qd01-")
         clean = {k: v for k, v in os.environ.items() if not k.lower().startswith("npm_config_")}
-        clean.update(HOME=self.home, XDG_CONFIG_HOME=os.path.join(self.home, ".config"))
+        clean.update(HOME=self.home, USERPROFILE=self.home, XDG_CONFIG_HOME=os.path.join(self.home, ".config"))
         self.env = mock.patch.dict(os.environ, clean, clear=True)
         self.env.start()
 

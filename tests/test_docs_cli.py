@@ -135,6 +135,7 @@ class Dispatch(unittest.TestCase):
 
 
 class Context(unittest.TestCase):
+    @unittest.skipIf(os.name != "posix", "the stand-in systemctl is a shell script; systemd is Linux only")
     def test_systemctl_errors_stay_out_of_the_results(self):
         with tempfile.TemporaryDirectory() as t:
             fake = os.path.join(t, "systemctl")

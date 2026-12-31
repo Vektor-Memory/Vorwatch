@@ -37,7 +37,7 @@ with tempfile.TemporaryDirectory() as d:
     try:
         with open(os.path.join(os.fsencode(d), b"s\xfe.py"), "w") as f:
             f.write('TOKEN = "ghp_%s"\n' % "abcdefghijklmnopqrstuvwxyz0123456789")
-    except OSError:
+    except (OSError, UnicodeError):
         print("ok (this file system takes no such name)")
         sys.exit(0)
     git("add", "-A")

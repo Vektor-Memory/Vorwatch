@@ -5,6 +5,7 @@ reported. Made-up programs."""
 import importlib.machinery
 import importlib.util
 import os
+import re
 import sys
 import unittest
 
@@ -44,7 +45,7 @@ def run(text):
         with open(os.path.join(d, "m.c"), "w", encoding="utf-8") as f:
             f.write(text)
         p = subprocess.run([sys.executable, os.path.join(BIN, "vorwatch-cflow"), d], capture_output=True, text=True, timeout=120)
-    return {int(x.split(":")[1].split()[0]) for x in p.stdout.splitlines() if "  command  " in x}
+    return {int(re.search(r":(\d+)\s", x).group(1)) for x in p.stdout.splitlines() if "  command  " in x}
 
 
 class Test(unittest.TestCase):
