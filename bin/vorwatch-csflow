@@ -84,9 +84,40 @@ def tokens(text):
     return out
 
 
+FETCHES = frozenset(("GetAsync", "GetStringAsync", "GetStreamAsync", "GetByteArrayAsync", "PostAsync", "PutAsync", "DeleteAsync"))
+AIMED = frozenset(("net", "redirect"))    # what lets a caller choose where to go
+
+
+class Names(list):
+    """a lambda's parameter names; .text are those that can hold text a caller chose"""
+
+    def __init__(self):
+        list.__init__(self)
+        self.text = []
+
+
+_MAPPED = re.compile(r"\.Map(?:Get|Post|Put|Delete|Patch)\(")
+_TYPE_LINE = re.compile(r"(?m)^(?:(?:public|internal|sealed|partial|static|abstract|readonly)[ \t]+)*(?:class|record|struct|interface|enum)\b")
+
+
+def top_level(text):
+    """a minimal API Program.cs is statements with no class around them: put one there, on the same lines"""
+    if not _MAPPED.search(text) or re.search(r"(?m)^[ \t]*namespace\b", text):
+        return text
+    end = _TYPE_LINE.search(text)
+    head, tail = (text[:end.start()], text[end.start():]) if end else (text, "")
+    lines = head.split("\n")
+    for k, line in enumerate(lines):
+        s = line.strip()
+        if s and not s.startswith(("using ", "//", "#", "global using ")) or s.startswith(("using var ", "using (")):
+            lines[k] = "class Program__ { void Top__() { " + line
+            return "\n".join(lines) + "}} " + tail
+    return text
+
+
 class Parser(jf.Parser):
     def __init__(self, text, path):
-        self.t, self.i, self.path, self.classes, self.imports, self.writes = tokens(text), 0, path, [], {}, None
+        self.t, self.i, self.path, self.classes, self.imports, self.writes = tokens(top_level(text)), 0, path, [], {}, None
 
     def attributes(self):
         found = []
@@ -409,20 +440,24 @@ class Parser(jf.Parser):
             k += 1
 
     def lambda_(self):
-        line, names = self.line(), []
+        line, names = self.line(), Names()
         if self.take("("):
-            last = None
+            last = kind = None
             while True:
                 s = self.next()
                 if s in (",", ")"):
                     if last:
                         names.append(last)
+                        if kind in (None, "string", "String"):
+                            names.text.append(last)
+                        last = kind = None
                     if s == ")":
                         break
                 elif self.t[self.i - 1][0] == "id":
-                    last = s
+                    kind, last = last, s
         else:
             names.append(self.next())
+            names.text.append(names[-1])
         self.need("=>")
         body = self.block() if self.peek() == "{" else ("return", line, self.expr())
         return ("lambda", line, names, body)
@@ -515,7 +550,9 @@ class Parser(jf.Parser):
             if "$" not in s[:2]:
                 return ("lit", line, s[2:-1].replace('""', '"'))
             body = s[s.index('"') + 1:-1]
-            parts = []
+            # the text before the first hole is kept: it can name the machine of an address
+            head = body.split("{", 1)[0]
+            parts = [("lit", line, head)] if head else []
             for m in re.finditer(r"\{\{|\}\}|\{((?:[^{}\"]|\"(?:\\.|[^\"\\])*\"|\{[^{}]*\})*)\}", body):
                 if m.group(1) is not None:
                     inner = re.split(r"[:,](?![^()\[\]]*[)\]])", m.group(1))[0]
@@ -633,10 +670,36 @@ class Parser(jf.Parser):
                 self.i += 1
                 self.wrote(node)
                 node = ("assign", line, "+=" if s == "++" else "-=", node, ("lit", line, 1))
+            elif s == "switch" and self.peek(1) == "{":
+                node = self.switch_value(line)
             elif s == "switch" or s == "with":
                 raise Bad("switch expression")
             else:
                 return node
+
+    def switch_value(self, line):
+        """x switch { pattern when test => value, ... } is one of the values, whichever pattern matches"""
+        self.i += 2
+        arms = []
+        while not self.take("}"):
+            depth = 0
+            while depth or self.peek() != "=>":
+                if self.kind() == "eof":
+                    raise Bad("switch expression")
+                s = self.next()
+                depth += (s in ("{", "(", "[")) - (s in ("}", ")", "]"))
+            self.i += 1
+            if self.take("throw"):
+                self.expr()
+            else:
+                arms.append(self.expr())
+            self.take(",")
+        if not arms:
+            return ("lit", line, None)
+        node = arms[-1]
+        for arm in reversed(arms[:-1]):
+            node = ("cond", line, ("value", line, V()), arm, node)
+        return node
 
     def generic_call(self):
         start = self.i
@@ -819,6 +882,9 @@ class Flow(jf.Flow):
             return (both(a, c), {}) if cond[2] != "||" else ({}, both(b, d))
         if kind == "bin" and cond[2] in ("<", ">", "<=", ">=", "==", "!="):
             op, left, right = cond[2], cond[3], cond[4]
+            for x, y in ((left, right), (right, left)):
+                if op in ("==", "!=") and x[0] == "field" and x[3] == "Host" and x[2][0] == "name" and y[0] == "lit":
+                    return ({x[2][2]: AIMED}, {}) if op == "==" else ({}, {x[2][2]: AIMED})
 
             def subject(n):
                 while n[0] == "cast":
@@ -856,12 +922,17 @@ class Flow(jf.Flow):
                 return {name: big}, {name: small}
             return {name: small}, {name: big}
         a, b = jf.Flow.guards(self, cond, fr)
+        if kind == "call" and cond[3] == "Contains" and len(cond[4]) == 1 and cond[4][0][0] == "field" and cond[4][0][3] == "Host" \
+                and cond[4][0][2][0] == "name":
+            a = {cond[4][0][2][2]: AIMED}
         if kind == "call":
             _, _, recv, name, args = cond
             if name in ("Contains", "IndexOf") and recv is not None and recv[0] == "name" and args and args[0][0] == "lit":
                 b = {recv[2]: frozenset(("path",))}
             if name in ("IsMatch", "TryParse") and args and args[-1 if name == "IsMatch" else 0][0] == "name":
                 a = {args[0][2]: ALL}
+            if name == "IsLocalUrl" and len(args) == 1 and args[0][0] == "name":
+                a = {args[0][2]: frozenset(("redirect",))}
         return a, b
 
     def cleanse(self, what, fr):
@@ -914,8 +985,11 @@ class Flow(jf.Flow):
             return V(v.taint, UNK, v.type, v.items, v.map, v.obj, v.cls, v.flags) if v.const is None else v
         if kind == "interp":
             carried = CLEAN
+            head = self.eval(node[2][0], fr).const if node[2] else None
             for p in node[2]:
                 carried |= self.eval(p, fr).all()
+            if isinstance(head, str) and jf.HOST_WRITTEN.match(head):
+                carried -= AIMED
             return V(carried, type="string")
         if kind == "init":
             _, line, new, sets, items = node
@@ -997,7 +1071,8 @@ class Flow(jf.Flow):
         if op == "+" and (a.type in ("string", "String") or b.type in ("string", "String") or (a.all() | b.all()) - NUMS or isinstance(a.const, str) or isinstance(b.const, str)):
             x, y = a.const, b.const
             const = x + str(y) if isinstance(x, str) and isinstance(y, (str, int)) and len(x) < 1000 else UNK
-            return V(a.all() | b.all(), const, "string")
+            # "https://host/..." + x: the machine is written here, what is added picks a path
+            return V(a.all() | b.all() - (AIMED if isinstance(x, str) and jf.HOST_WRITTEN.match(x) else set()), const, "string")
         out = jf.Flow.combine(self, op, a, b)
         if op in ("+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>"):
             out.type = out.type or a.type or b.type
@@ -1184,6 +1259,10 @@ class Flow(jf.Flow):
             return self.source(True, type="string")
         if name in ("Get", "GetValues") and rtype == "RequestData":
             return V(target.taint, type="string")
+        if rtype == "StringBuilder" and name in ("Append", "AppendLine", "AppendFormat", "AppendJoin", "Insert"):
+            target.taint |= carried
+            target.const = UNK
+            return target
         if name in ("Parse", "ToInt32", "ToInt16", "ToInt64", "ToByte", "ToSByte", "ToUInt32", "ToDouble", "ToSingle", "ToDecimal", "ParseInt32"):
             return self.number_of(first) if rname in ("Convert",) or NUMBER.match(rname or "-") else None
         if name in ("Next", "NextInt64") and rtype == "Random" and (not vals or any(v.const in (2147483647, 32767, 255, 127, 65535, 4294967295, 2 ** 63 - 1, 2 ** 64 - 1) for v in vals)):
@@ -1236,6 +1315,9 @@ class Flow(jf.Flow):
 
     def call(self, node, fr):
         _, line, recv, name, args = node
+        # app.MapGet("/f", (string name) => ...): the text parameters of the handler come from the request
+        if name in ("MapGet", "MapPost", "MapPut", "MapDelete", "MapPatch") and args and args[-1][0] == "lambda":
+            self.lambda_bind = {n: self.source(type="string") for n in getattr(args[-1][2], "text", ())}
         if "Decrypt" in name or name == "Unprotect":
             self.decrypts = True
         if recv is not None and recv[0] == "name" and recv[2] in fr.env:
@@ -1245,7 +1327,14 @@ class Flow(jf.Flow):
             key = "~" + recv[3]
             fr.env[key] = self.field(recv, fr)
             node = ("call", line, ("name", line, key), name, args)
-        return jf.Flow.call(self, node, fr)
+        got = jf.Flow.call(self, node, fr)
+        # xs.Select(x => int.Parse(x)): what comes out are numbers
+        if name == "Select" and len(args) == 1 and args[0][0] == "lambda":
+            body = args[0][3]
+            if body[0] == "return" and body[2] is not None and body[2][0] == "call" and body[2][2] is not None \
+                    and body[2][2][0] == "name" and NUMBER.match(body[2][2][2]) and body[2][3] == "Parse":
+                return V(type=got.type)
+        return got
 
     def sinks(self, name, recv, target, vals, fr, line):
         rtype = target.type or ""
@@ -1269,6 +1358,8 @@ class Flow(jf.Flow):
             self.report("pathtraver", fr, line)
         if recv is None and name in ("Redirect", "RedirectPermanent") and "redirect" in first:   # the controller's own
             self.report("redirect", fr, line)
+        if recv is None and name == "Content" and len(vals) > 1 and "html" in str(vals[1].const).lower() and "xss" in first:
+            self.report("xss", fr, line)
         if response:
             if name in ("Write", "WriteAsync") and any("xss" in v.all() for v in vals):
                 self.report("xss", fr, line)
@@ -1282,6 +1373,8 @@ class Flow(jf.Flow):
             self.report("header", fr, line)
         if rname == "Cookies" and name in ("Add", "Append", "Set") and vals:
             self.cookie(vals[-1], fr, line)
+        if name in FETCHES and "redirect" in first and (rtype == "HttpClient" or re.search(r"(?i)http|client$", rname or "")):
+            self.report("ssrf", fr, line)
         if name in ("SelectNodes", "SelectSingleNode", "SelectSingle") and "xpath" in first:
             self.report("xpathi", fr, line)
         if name in ("Evaluate", "Compile", "Select") and ("XPath" in rtype or re.search(r"(?i)xpath|navigator|^nav", rname or "")) and "xpath" in first:
