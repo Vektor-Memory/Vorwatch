@@ -121,6 +121,23 @@ class Pull(unittest.TestCase):
         r = subprocess.run(["bash", WEB, "fleet", "pull", os.path.join(d, "link")], env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 2)
 
+    def test_pull_remembers_report_times(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        with open(os.path.join(d, "ssh"), "w", newline="\n") as f:
+            f.write(SSH.replace('printf \'{"body": {"server": "%s"}}\' "$name"',
+                                'printf \'{"body": {"format": 1, "server": "%s", "time": %s, "sources": {}}}\' "$name" "${target%@*}"'))
+        os.chmod(os.path.join(d, "ssh"), 0o755)
+        conf, out = os.path.join(d, "fleet.conf"), os.path.join(d, "out")
+        env = dict(os.environ, PATH=d + os.pathsep + os.environ["PATH"], VORWATCH_FLEET=conf)
+        for stamp in ("200", "100"):       # the second answer is an older report put back
+            with open(conf, "w", newline="\n") as f:
+                f.write("web1 %s@up\n" % stamp)
+            r = subprocess.run(["bash", WEB, "fleet", "pull", out], env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(os.path.join(out, ".seen")) as f:
+                self.assertEqual(json.load(f), {"web1": 200})
+
     def test_silent_host_is_cut_off(self):
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)

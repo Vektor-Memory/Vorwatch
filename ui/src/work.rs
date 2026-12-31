@@ -95,7 +95,11 @@ pub fn merged(s: &Snapshot, host: &str, fleet: &[Server]) -> Vec<Item> {
     };
     s.findings.iter().for_each(|f| add(f.sev, &f.title, &f.place, host));
     for v in fleet {
-        let name = if v.notes.iter().any(|n| n.starts_with("unsigned")) { format!("{} (unsigned)", v.name) } else { v.name.clone() };
+        let mut name = if v.notes.iter().any(|n| n.starts_with("unsigned")) { format!("{} (unsigned)", v.name) } else { v.name.clone() };
+        // findings kept from before a failed pull stay listed, but not as current ones
+        if !v.problem.is_empty() {
+            name.push_str(" (not current)");
+        }
         v.findings.iter().for_each(|f| add(f.0, &f.1, &f.2, &name));
     }
     let mut out: Vec<Item> = all.into_values().collect();
@@ -133,7 +137,7 @@ pub fn page(c: &Ctx, items: &[Item], fleet: &[Server], saved: &Result<Records, S
     }
     let unread: Vec<&str> = fleet.iter().filter(|v| !v.problem.is_empty()).map(|v| v.name.as_str()).collect();
     if !unread.is_empty() {
-        let _ = write!(o, "<section class=\"notice\"><p>Not included, see Servers: {}.</p></section>", esc(&unread.join(", ")));
+        let _ = write!(o, "<section class=\"notice\"><p>Not read or not current, see Servers: {}.</p></section>", esc(&unread.join(", ")));
     }
     if !c.s.not_checked.is_empty() || fleet.iter().any(|v| !v.notes.is_empty()) {
         o.push_str("<section class=\"notice\"><p>Some reports have notes (not fully checked, old or unsigned). See Servers.</p></section>");

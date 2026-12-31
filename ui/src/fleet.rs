@@ -9,7 +9,7 @@ use std::path::Path;
 
 const LIMIT: u64 = 16 * 1024 * 1024;
 const MAX_SERVERS: usize = 200;
-const FILES: [&str; 3] = ["app-findings.txt", "libs-findings.txt", "software-findings.txt"];
+const FILES: [&str; 4] = ["app-findings.txt", "libs-findings.txt", "software-findings.txt", "extra-findings.txt"];
 const STALE: i64 = 36 * 3600;
 
 pub struct Server {
@@ -95,7 +95,8 @@ fn one(folder: &Path, file: &str, now: i64, seen: &Value) -> Server {
     }
     for n in FILES {
         let Some(s) = sources.get(n).filter(|s| !s.is_null()) else {
-            v.notes.push(format!("{n}: never written"));
+            let why = if sources.contains_key(n) { "never written" } else { "not sent (that server runs an older version)" };
+            v.notes.push(format!("{n}: {why}"));
             continue;
         };
         let age = now.saturating_sub(s["checked"].as_i64().unwrap_or(0));
@@ -133,8 +134,25 @@ pub fn load(folder: &Path, now: i64) -> Vec<Server> {
         .collect();
     files.sort();
     let mut out: Vec<Server> = files.iter().take(MAX_SERVERS).map(|f| one(folder, f, now, &seen)).collect();
+    // `fleet pull` leaves .failed-NAME: the kept report is not current, and a never-collected server is still listed
+    let mut failed: Vec<String> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok()?.file_name().into_string().ok()?.strip_prefix(".failed-").map(str::to_string))
+        .filter(|n| good_name(n))
+        .collect();
+    failed.sort();
+    for name in &failed {
+        match out.iter_mut().find(|v| v.name == *name) {
+            Some(v) if v.problem.is_empty() => v.problem = "the last pull failed, so this report is not current".into(),
+            Some(_) => {}
+            // past the report limit: it has a report, which was not read
+            None if files.iter().any(|f| f.strip_suffix(".json") == Some(name)) => {}
+            None => out.push(Server { name: name.clone(), problem: "never collected: the last pull failed".into(), notes: Vec::new(), findings: Vec::new() }),
+        }
+    }
     for name in seen.as_object().into_iter().flat_map(|m| m.keys()) {
-        if !files.iter().any(|f| f.strip_suffix(".json") == Some(name)) {
+        if !files.iter().any(|f| f.strip_suffix(".json") == Some(name)) && !failed.contains(name) {
             out.push(Server { name: clean(name), problem: "seen before but its report is gone".into(), notes: Vec::new(), findings: Vec::new() });
         }
     }
@@ -162,6 +180,31 @@ mod tests {
         std::fs::write(d.join("web1.json"), format!("{{\"body\":{},\"hmac\":\"{sig}\"}}", body.replace("HIGH", "LOW"))).unwrap();
         let v = load(&d, 200);
         assert!(v[0].problem.contains("not signed") && v[0].findings.is_empty());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn posture_failed_pulls_and_replays_show() {
+        let d = std::env::temp_dir().join(format!("vorwatch-ui-fleet-pull-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let report = "{\"body\":{\"format\":1,\"server\":\"web1\",\"time\":100,\"sources\":{\"extra-findings.txt\":{\"checked\":100,\"cut\":false,\
+\"lines\":[\"FIND\\tdocker\\tHIGH\\t/etc/x\\t<b>ports\\tw\\tf\",\"ERR\\tinfra\\tno docker\"]}}}}";
+        std::fs::write(d.join("web1.json"), report).unwrap();
+        let v = load(&d, 200);
+        assert_eq!((v[0].problem.as_str(), v[0].findings.len()), ("", 1));
+        assert_eq!((v[0].findings[0].1.as_str(), v[0].findings[0].2.as_str()), ("<b>ports", "/etc/x"));
+        assert!(v[0].notes.iter().any(|n| n.ends_with("could not check: infra no docker")));
+        std::fs::write(d.join(".seen"), "{\"web1\":101,\"new\":5}").unwrap();
+        for n in [".failed-web1", ".failed-new", ".failed-<x>"] {
+            if !n.contains('<') || cfg!(unix) {
+                std::fs::write(d.join(n), "1").unwrap();
+            }
+        }
+        let v = load(&d, 200);
+        assert_eq!(v.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["web1", "new"]);
+        assert!(v[0].problem.contains("not current") && v[0].findings.len() == 1);
+        assert!(v[0].notes.iter().any(|n| n.contains("older than one seen")));
+        assert!(v[1].problem.starts_with("never collected"));
         let _ = std::fs::remove_dir_all(d);
     }
 }
