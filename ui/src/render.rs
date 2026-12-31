@@ -463,9 +463,8 @@ fn panel(c: &Ctx, i: usize, f: &Finding) -> String {
     let triage = c.triager().map_or(String::new(), |u| format!(
         "<h3>Set aside</h3><p class=\"sub\">Takes it off the open list and alerts until it expires. Nothing on the server is changed.</p>\
 <form method=\"post\" action=\"/triage\" class=\"triage\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"id\" value=\"{}\">\
-<label>Reason<input name=\"reason\" maxlength=\"200\" required></label><label>Days<input name=\"days\" type=\"number\" min=\"1\" max=\"365\" value=\"30\" required></label>\
-<button type=\"submit\">Set aside</button></form>",
-        esc(&u.csrf), esc(&f.id)));
+{}<button type=\"submit\">Set aside</button></form>",
+        esc(&u.csrf), esc(&f.id), verdict_fields()));
     format!(
         "<div class=\"panel\" id=\"f{i}\"><a class=\"scrim\" href=\"#list\" tabindex=\"-1\" aria-label=\"Close\"></a>\
 <section role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"t{i}\"><div class=\"phead\"><div class=\"row\">{}<span class=\"tag tag-{}\">{short}</span><span class=\"tag\">OPEN</span></div>\
@@ -486,6 +485,20 @@ fn panel(c: &Ctx, i: usize, f: &Finding) -> String {
         esc(tried(f)),
         exploit = exploitation(c, f),
     )
+}
+
+/// what a set-aside asks for, in the panel and for selected rows
+fn verdict_fields() -> String {
+    let mut o = String::from("<label>Reason<input name=\"reason\" maxlength=\"200\" required></label><label>Days<input name=\"days\" type=\"number\" min=\"1\" max=\"365\" value=\"30\" required></label><label>As<select name=\"state\">");
+    for (value, name) in crate::triage::OFFERED {
+        let _ = write!(o, "<option value=\"{value}\">{name}</option>");
+    }
+    o.push_str("</select></label><label>Justification (for not affected)<select name=\"justification\"><option value=\"\">None</option>");
+    for value in crate::triage::JUSTIFY {
+        let _ = write!(o, "<option value=\"{value}\">{}</option>", value.replace('_', " "));
+    }
+    o.push_str("</select></label>");
+    o
 }
 
 fn exploitation(c: &Ctx, f: &Finding) -> String {
@@ -635,6 +648,9 @@ pub fn findings(c: &Ctx, url: &str) -> String {
             let _ = write!(o, "<p class=\"sub hint\" hidden>\"Exploitable now\" hides {unknown} findings whose reachability was not assessed.</p>");
         }
         }
+        if let Some(u) = c.triager() {
+            let _ = write!(o, "<details class=\"card\"><summary>Set aside selected rows</summary><form method=\"post\" action=\"/triage\" class=\"triage\" id=\"bulk\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">{}<button type=\"submit\">Set aside selected</button></form></details>", esc(&u.csrf), verdict_fields());
+        }
         o.push_str("<div class=\"card table findings\" id=\"list\"><table><thead><tr>");
         for (name, key) in [("Type", ""), ("Finding", ""), ("Severity", "sev"), ("Location", "loc"), ("Tried?", ""), ("Age", "age")] {
             if key.is_empty() {
@@ -665,9 +681,10 @@ pub fn findings(c: &Ctx, url: &str) -> String {
                 if x.epss.is_some() { crate::cve::percent(x.epss) } else { "unknown".into() },
                 if x.fixed.is_empty() { "none listed".into() } else { esc(&x.fixed) }));
             let days = age(c, f);
+            let pick = c.triager().map_or(String::new(), |_| format!("<input type=\"checkbox\" name=\"id\" value=\"{}\" form=\"bulk\" aria-label=\"Select {}\"> ", esc(&f.id), esc(&f.title)));
             let _ = write!(
                 o,
-                "<tr data-kev=\"{}\" data-rank=\"{}\" data-days=\"{}\" data-area=\"{key}\" data-sev=\"{}\" data-exp=\"{exp}\" data-tried=\"{}\" data-text=\"{}\"><td class=\"c-type\"><span class=\"tag\">{name}</span></td>\
+                "<tr data-kev=\"{}\" data-rank=\"{}\" data-days=\"{}\" data-area=\"{key}\" data-sev=\"{}\" data-exp=\"{exp}\" data-tried=\"{}\" data-text=\"{}\"><td class=\"c-type\">{pick}<span class=\"tag\">{name}</span></td>\
 <td class=\"c-name\"><a href=\"#f{i}\">{}</a><span class=\"impact\">{}</span>{extra}</td><td class=\"c-sev\">{}</td><td class=\"c-loc mono\">{}</td><td class=\"c-tried\" data-label=\"Tried\">{}</td><td class=\"c-age\" data-label=\"Age\">{}</td></tr>",
                 crate::cve::kev_word(kev),
                 5 - f.sev as u8,
@@ -691,7 +708,8 @@ pub fn findings(c: &Ctx, url: &str) -> String {
     if !s.aside.is_empty() {
         o.push_str("<section class=\"card\" id=\"aside\"><h2>Set aside</h2><ul class=\"list\">");
         for a in &s.aside {
-            let _ = write!(o, "<li>{} <strong>{}</strong><span class=\"sub mono\">{}</span><span class=\"sub\">{} until {}{}: {}</span></li>",
+            let undo = c.triager().map_or(String::new(), |u| format!("<form method=\"post\" action=\"/triage\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"op\" value=\"undo\"><input type=\"hidden\" name=\"id\" value=\"{}\"><button type=\"submit\">Undo</button></form>", esc(&u.csrf), esc(&a.finding.id)));
+            let _ = write!(o, "<li>{} <strong>{}</strong><span class=\"sub mono\">{}</span><span class=\"sub\">{} until {}{}: {}</span>{undo}</li>",
                 badge(a.finding.sev), esc(&a.finding.title), esc(&a.finding.place), esc(&a.state), esc(&a.until),
                 if a.by.is_empty() { String::new() } else { format!(" by {}", esc(&a.by)) }, esc(&a.reason));
         }

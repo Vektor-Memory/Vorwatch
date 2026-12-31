@@ -8,7 +8,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const ASIDE: [&str; 4] = ["not_affected", "false_positive", "resolved", "accepted"];
-const JUSTIFY: [&str; 9] = [
+pub const JUSTIFY: [&str; 9] = [
     "code_not_present", "code_not_reachable", "requires_configuration", "requires_dependency", "requires_environment",
     "protected_by_compiler", "protected_at_runtime", "protected_at_perimeter", "protected_by_mitigating_control",
 ];
@@ -143,10 +143,55 @@ pub fn apply(s: &mut Snapshot, path: &Path, now: i64) {
     }
 }
 
-/// adds one "accepted until" decision; an unusable file is never overwritten
-pub fn suppress(path: &Path, id: &str, reason: &str, days: i64, by: &str, now: i64) -> Result<(), String> {
+/// the states the dashboard offers; `resolved` needs a version and is left to `vorwatch triage`
+pub const OFFERED: [(&str, &str); 3] = [("accepted", "Accepted risk"), ("false_positive", "False positive"), ("not_affected", "Not affected")];
+
+pub struct Verdict<'a> {
+    pub state: &'a str,
+    /// empty unless one was chosen; `not_affected` needs one
+    pub justification: &'a str,
+    pub reason: &'a str,
+    /// always ends: without the anchor only `vorwatch triage` computes, a code finding is held by its line
+    pub days: i64,
+}
+
+/// one decision for each finding, in one write; nothing is written unless all of them would count
+pub fn set_aside(path: &Path, ids: &[String], v: &Verdict, by: &str, now: i64) -> Result<(), String> {
+    let mut new = Vec::new();
+    for id in ids {
+        let mut d = json!({ "id": id, "state": v.state, "detail": v.reason, "expires": date(now + v.days * 86400), "by": by });
+        if !v.justification.is_empty() {
+            d["justification"] = json!(v.justification);
+        }
+        if !OFFERED.iter().any(|s| s.0 == v.state) || !usable(&d, &date(now + 366 * 86400)) {
+            return Err("that state and justification are not accepted (not affected needs a justification)".into());
+        }
+        new.push(d);
+    }
+    append(path, new)
+}
+
+/// ends the decision in force on a finding: a later `in_triage` entry wins over it, and the record stays
+pub fn undo(path: &Path, f: &Finding, by: &str, now: i64) -> Result<(), String> {
+    let list = read(path)?;
+    let latest = date(now + 366 * 86400);
+    let Some(old) = list.iter().rev().find(|d| usable(d, &latest) && applies(d, f)) else {
+        return Err("no decision is in force on that finding".into());
+    };
+    // what decides which findings it matches is carried over, so the new entry matches the same ones
+    let mut d = json!({ "state": "in_triage", "detail": "set aside undone", "by": by });
+    for key in ["id", "package", "version", "anchor", "file", "file_sha"] {
+        if let Some(value) = old.get(key) {
+            d[key] = value.clone();
+        }
+    }
+    append(path, vec![d])
+}
+
+/// an unusable file is never overwritten
+fn append(path: &Path, new: Vec<Value>) -> Result<(), String> {
     let mut list = read(path)?;
-    list.push(json!({ "id": id, "state": "accepted", "detail": reason, "expires": date(now + days * 86400), "by": by }));
+    list.extend(new);
     let body = serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?;
     if body.len() as u64 > MAX_SIZE {
         return Err("decisions.json is full".into());
@@ -196,6 +241,44 @@ mod tests {
         assert!(!d("false_positive", json!({ "justification": "because" })));
     }
 
+    fn accepted(reason: &str, days: i64) -> Verdict<'_> {
+        Verdict { state: "accepted", justification: "", reason, days }
+    }
+
+    /// `vorwatch triage` reads what was written: it drops a set-aside line and keeps it again after an undo
+    #[test]
+    fn the_command_reads_verdicts_and_undo() {
+        let dir = std::env::temp_dir().join(format!("vorwatch-ui-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = "FIND\tfiles\tHIGH\t/var/www/a.sql\tdatabase dump in a web folder\twhy\tfix";
+        let (scan, dec) = (dir.join("scan.txt"), dir.join("decisions.json"));
+        std::fs::write(&scan, format!("{line}\n")).unwrap();
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../bin/vorwatch-triage");
+        let run = || {
+            ["python3", "python"].iter().find_map(|p| {
+                std::process::Command::new(p).arg(&script).arg("filter").arg(&scan).arg("--decisions").arg(&dec)
+                    .env("VORWATCH_DIR", &dir).output().ok().filter(|o| o.status.success())
+            }).map(|o| String::from_utf8_lossy(&o.stdout).contains("database dump"))
+        };
+        let mut f = crate::data::demo().findings[0].clone();
+        f.id = fingerprint("files", "/var/www/a.sql", "database dump in a web folder");
+        let t = crate::server::now();
+        let v = Verdict { state: "not_affected", justification: "code_not_present", reason: "gone", days: 9 };
+        set_aside(&dec, &[f.id.clone()], &v, "oli", t).unwrap();
+        let Some(listed) = run() else { return eprintln!("skipped: no python to run vorwatch triage") };
+        assert!(!listed, "set aside for the command too");
+        undo(&dec, &f, "ada", t).unwrap();
+        assert_eq!(run(), Some(true), "back after the undo");
+        let kept = read(&dec).unwrap();
+        assert_eq!((kept.len(), text(&kept[0], "state"), text(&kept[1], "state")), (2, "not_affected", "in_triage"));
+        assert!(undo(&dir.join("none.json"), &f, "ada", t).is_err());
+        let bad = Verdict { justification: "", ..v };
+        assert!(set_aside(&dec, &[f.id], &bad, "oli", t).is_err());
+        assert_eq!(read(&dec).unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn suppressions_expire_and_damage_is_kept() {
         let p = std::env::temp_dir().join(format!("vorwatch-ui-dec-{}.json", std::process::id()));
@@ -203,14 +286,14 @@ mod tests {
         let mut s = crate::data::demo();
         let (all, first) = (s.findings.len(), s.findings[0].id.clone());
         let t = 1_798_000_000;
-        suppress(&p, &first, "known, fix planned", 2, "oli", t).unwrap();
+        set_aside(&p, &[first.clone()], &accepted("known, fix planned", 2), "oli", t).unwrap();
         apply(&mut s, &p, t + 86400);
         assert_eq!((s.findings.len(), s.aside.len(), s.aside[0].by.as_str()), (all - 1, 1, "oli"));
         let mut later = crate::data::demo();
         apply(&mut later, &p, t + 5 * 86400);
         assert_eq!((later.findings.len(), later.aside.len()), (all, 0));
         std::fs::write(&p, "{broken").unwrap();
-        assert!(suppress(&p, &first, "r", 1, "oli", t).is_err());
+        assert!(set_aside(&p, &[first], &accepted("r", 1), "oli", t).is_err());
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "{broken");
         let _ = std::fs::remove_file(p);
     }

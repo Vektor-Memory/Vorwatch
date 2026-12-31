@@ -303,18 +303,41 @@ impl App {
                 Err(e) => problem(400, &e),
             };
         }
-        let id = field(r.body, "id");
+        if field(r.body, "op") == "undo" {
+            let (id, s) = (field(r.body, "id"), self.snapshot());
+            let Some(a) = s.aside.iter().find(|a| a.finding.id == id) else { return problem(404, "That finding is not set aside.") };
+            return match triage::undo(&triage::path(dir), &a.finding, &user.name, now()) {
+                Ok(()) => {
+                    println!("triage: {} undid the set-aside of {id}", user.name);
+                    see_other("/findings", None)
+                }
+                Err(e) => problem(500, &format!("Not saved: {e}")),
+            };
+        }
+        // one finding from its panel, or several selected rows
+        let ids: std::collections::BTreeSet<String> = r.body.split('&').filter(|p| p.starts_with("id=")).map(|p| field(p, "id")).collect();
+        let ids: Vec<String> = ids.into_iter().collect();
         let days = field(r.body, "days").parse::<i64>().ok().filter(|d| (1..=365).contains(d));
         let reason = crate::data::clean(field(r.body, "reason").trim());
         let (Some(days), false) = (days, reason.is_empty() || reason.chars().count() > 200) else {
             return problem(400, "A reason (up to 200 characters) and 1 to 365 days are needed.");
         };
-        if !self.snapshot().findings.iter().any(|f| f.id == id) {
-            return problem(404, "That finding is not open.");
+        let (mut state_name, justification) = (field(r.body, "state"), field(r.body, "justification"));
+        if state_name.is_empty() {
+            state_name = "accepted".into();
         }
-        match triage::suppress(&triage::path(dir), &id, &reason, days, &user.name, now()) {
+        let unknown_why = !justification.is_empty() && !triage::JUSTIFY.contains(&justification.as_str());
+        if unknown_why || !triage::OFFERED.iter().any(|s| s.0 == state_name) || (state_name == "not_affected" && justification.is_empty()) {
+            return problem(400, "Choose accepted risk, false positive or not affected; not affected needs a justification.");
+        }
+        let open = self.snapshot();
+        if ids.is_empty() || !ids.iter().all(|id| open.findings.iter().any(|f| f.id == *id)) {
+            return problem(404, "Nothing was saved: select findings that are still open.");
+        }
+        let verdict = triage::Verdict { state: &state_name, justification: &justification, reason: &reason, days };
+        match triage::set_aside(&triage::path(dir), &ids, &verdict, &user.name, now()) {
             Ok(()) => {
-                println!("triage: {} set {id} aside for {days} days", user.name);
+                println!("triage: {} marked {} {state_name} for {days} days", user.name, ids.join(" "));
                 see_other("/findings#aside", None)
             }
             Err(e) => problem(500, &format!("Not saved: {e}")),
@@ -672,6 +695,30 @@ mod team_tests {
         assert_eq!(send(&app, "POST", "/triage", &oli, &form(&oli, "5")).status, 303);
         let s = app.snapshot();
         assert_eq!((s.findings.len(), s.aside.len(), s.aside[0].reason.as_str()), (0, 1, "not served"));
+
+        let undo = |cookie: &str| format!("csrf={}&op=undo&id={id}", csrf(cookie.split_once('=').unwrap().1));
+        assert!(send(&app, "GET", "/findings", &oli, "").body.contains("value=\"undo\""));
+        assert!(!send(&app, "GET", "/findings", &vic, "").body.contains("value=\"undo\""));
+        assert_eq!(send(&app, "POST", "/triage", &vic, &undo(&vic)).status, 403);
+        assert_eq!(send(&app, "POST", "/triage", &oli, &undo(&vic)).status, 403);
+        assert_eq!(send(&app, "POST", "/triage", &oli, &undo(&oli)).status, 303);
+        assert_eq!((app.snapshot().findings.len(), app.snapshot().aside.len()), (1, 0));
+        assert_eq!(send(&app, "POST", "/triage", &oli, &undo(&oli)).status, 404);
+
+        // several at once: one unknown id and nothing is written
+        std::fs::write(dir.join("app-findings.txt"), "HIGH APP-WATCH: files - /var/www/a.sql: database dump in a web folder\nHIGH APP-WATCH: files - /var/www/c.sql: database dump in a web folder\n").unwrap();
+        let before = std::fs::read_to_string(dir.join("decisions.json")).unwrap();
+        let all: String = app.snapshot().findings.iter().map(|f| format!("&id={}", f.id)).collect();
+        assert_eq!(all.matches("&id=").count(), 2);
+        let bulk = |ids: &str, extra: &str| format!("{}{ids}&reason=test+data&days=3{extra}", format!("csrf={}", csrf(oli.split_once('=').unwrap().1)));
+        assert!(send(&app, "GET", "/findings", &oli, "").body.contains("form=\"bulk\""));
+        assert_eq!(send(&app, "POST", "/triage", &oli, &bulk(&format!("{all}&id=v00000000000"), "")).status, 404);
+        assert_eq!(send(&app, "POST", "/triage", &oli, &bulk("", "")).status, 404);
+        assert_eq!(send(&app, "POST", "/triage", &oli, &bulk(&all, "&state=not_affected")).status, 400);
+        assert_eq!(send(&app, "POST", "/triage", &oli, &bulk(&all, "&state=resolved")).status, 400);
+        assert_eq!(std::fs::read_to_string(dir.join("decisions.json")).unwrap(), before);
+        assert_eq!(send(&app, "POST", "/triage", &oli, &bulk(&all, "&state=false_positive")).status, 303);
+        assert_eq!((app.snapshot().findings.len(), app.snapshot().aside.len()), (0, 2));
 
         let fleet_item = app.merged(&app.snapshot()).1;
         assert!(fleet_item.is_empty(), "the only finding was set aside");

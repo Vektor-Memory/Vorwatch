@@ -68,6 +68,8 @@
           && (exposure !== "tried" || (reach && el.getAttribute("data-tried") === "true"));
         el.hidden = !ok;
         if (ok) count++;
+        // a row that is filtered out must not be set aside with the others
+        else { var box = el.querySelector("input[type=checkbox]"); if (box) box.checked = false; }
       });
       buttons.forEach(function (b) { b.setAttribute("aria-pressed", String(b.getAttribute("data-show") === show && !exposure)); });
       var shown = byId("shown");
@@ -222,6 +224,7 @@
     if (rows.length) sync();
     rows.forEach(function (r) {
       r.addEventListener("click", function (e) {
+        if (e.target.closest("input")) return;
         e.preventDefault();
         current = r;
         open(r.querySelector("a"));
@@ -236,7 +239,7 @@
       var typing = /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName);
       // Tab stays inside the open side panel
       if (e.key === "Tab" && isOpen) {
-        var inside = all(location.hash + " section a, " + location.hash + " section button, " + location.hash + " section input:not([type=hidden])");
+        var inside = all(location.hash + " section a, " + location.hash + " section button, " + location.hash + " section input:not([type=hidden]), " + location.hash + " section select");
         var edge = e.shiftKey ? inside[0] : inside[inside.length - 1];
         if (inside.length && (document.activeElement === edge || inside.indexOf(document.activeElement) < 0)) {
           e.preventDefault();
