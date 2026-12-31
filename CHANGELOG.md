@@ -4,6 +4,7 @@ All notable changes to Vörwatch are documented here.
 
 ## [0.17.0]
 
+- A cross-file pass that runs out of time is now reported as an error, not only in the status line, so missed findings are not silent and earlier ones are not marked fixed.
 - Fixed: the dashboard answered a campaign of several hundred rows with a blank 413; the printed Apache rule's blocking line stopped logging blocked requests; the printed nginx rule now says it blocks at once.
 - New, dashboard: exploit-likelihood columns and filter on Findings, sorting, shareable filter links, deadline targets, age and backlog over time, a comparison of two scans, a component list, bulk set-aside and undo, campaigns, and owners suggested by folder. Deadline targets and owners are off unless `VORWATCH_UI_SLA` and `VORWATCH_UI_OWNERS` are set. The pinned preview download is older than these; build from `ui` to get them.
 - Fixed: `ai-scan` and `k8s files` reported a missing folder as clean; `doctor`, `fix-plan`, `reach`, `history`, `fix` and `vex` ignored unknown options; `sbom` and `html` failed late or with a raw error on an output that cannot be written.

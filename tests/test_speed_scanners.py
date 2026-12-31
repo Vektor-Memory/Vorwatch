@@ -23,11 +23,26 @@ gc.set_threshold(50000, 20, 20)      # as the scanners set it
 cr, more = load("vorwatch-coderules"), load("vorwatch-coderules-more")
 
 
+REFERENCE = 0.3
+
+
+def speed():
+    """CPU seconds for a fixed piece of work, against the machine the limits were set on: at least 1"""
+    start = time.process_time()
+    words = {}
+    for i in range(1000000):
+        words["w%d" % (i % 50000)] = i
+    return max(1.0, (time.process_time() - start) / REFERENCE)
+
+
 def within(label, seconds, fn):
-    start = time.time()
+    """CPU time, not the clock, so that waiting for a busy machine does not count; a slower CPU raises the limit"""
+    before = speed()
+    start = time.process_time()
     result = fn()
-    took = time.time() - start
-    print("%s: %d ms" % (label, took * 1000))
+    took = time.process_time() - start
+    seconds *= max(before, speed())
+    print("%s: %d ms CPU (limit %.1fs)" % (label, took * 1000, seconds))
     assert took < seconds, "%s took %.1fs" % (label, took)
     return result
 

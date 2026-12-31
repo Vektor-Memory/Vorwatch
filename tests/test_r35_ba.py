@@ -33,7 +33,8 @@ def run_all():
                     f.write(code)
                 dirs[d] = (name, kind)
     env = dict(os.environ, VORWATCH_OFFLINE="true", VORWATCH_APP_DIRS=" ".join(dirs), VORWATCH_WEB_ROOTS="none",
-               VORWATCH_ADMIN_URLS="none", VORWATCH_SHOW_EXTRA_TIER="")
+               VORWATCH_ADMIN_URLS="none", VORWATCH_SHOW_EXTRA_TIER="",
+               VORWATCH_APP_TIMEOUT="800", VORWATCH_TAINT_SECONDS="600")   # recall, not speed: a busy machine must not cut it
     out = {}
     for tier, extra in (("default", []), ("extra", ["--extra-tier"])):
         text = subprocess.run([sys.executable, "-I", "-B", APPSCAN] + extra, env=env, capture_output=True, text=True,
@@ -63,6 +64,16 @@ class Recall(unittest.TestCase):
             with self.subTest(name=name):
                 got = self.found["default"].get((name, "good"), [])
                 self.assertEqual(bool(got), name in FLAGGED, got)
+
+    def test_cut_short_is_said(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "a.py"), "w", encoding="utf-8") as f:
+                f.write("x = 1\n")
+            env = dict(os.environ, VORWATCH_OFFLINE="true", VORWATCH_APP_DIRS=d, VORWATCH_WEB_ROOTS="none",
+                       VORWATCH_ADMIN_URLS="none", VORWATCH_TAINT_SECONDS="0")
+            out = subprocess.run([sys.executable, "-I", "-B", APPSCAN], env=env, capture_output=True, text=True,
+                                 timeout=600, cwd=d).stdout
+        self.assertIn("ERR\tcode\tthe cross-file pass stopped early: cross-file pass skipped, no time left", out)
 
 
 if __name__ == "__main__":

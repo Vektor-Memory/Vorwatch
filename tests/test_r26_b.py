@@ -46,9 +46,9 @@ class Redaction(unittest.TestCase):
     def test_fast(self):
         for t in ("password: |" + " " * 80000 + "a b", "a\u200b" * 40000, "\u200b" * 80000, "basic " * 13000,
                   "password" * 10000 + ": | "):
-            start = time.time()
+            start = time.process_time()      # CPU time: a busy machine does not count
             self.all[0](t)
-            self.assertLess(time.time() - start, 1, t[:20])
+            self.assertLess(time.process_time() - start, 1, t[:20])
 
 
 @unittest.skipIf(os.name == "nt" or not shutil.which("bash"), "needs bash")
