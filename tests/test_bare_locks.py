@@ -21,8 +21,8 @@ def scan(files):
         return [line for line in out.splitlines() if line.startswith("GAP")]
 
 
-CPAN = "requires 'perl', '5.010';\nrequires 'Plack', '== 1.0';\non 'test' => sub {\n    test_requires \"Test::More\";\n};\n# requires 'Commented';\n"
-PODS = "target 'App' do\n  pod 'AFNetworking', '2.5.1'\n  pod 'Mine', :path => '../mine'\n  # pod 'Commented'\nend\n"
+CPAN = "requires 'perl', '5.010';\nrequires 'Plack', '>= 1.0';\non 'test' => sub {\n    test_requires \"Test::More\";\n};\n# requires 'Commented';\n"
+PODS = "target 'App' do\n  pod 'AFNetworking', '~> 2.5'\n  pod 'Mine', :path => '../mine'\n  # pod 'Commented'\nend\n"
 
 got = scan({"a/cpanfile": CPAN, "b/Podfile": PODS})
 cpan = [line for line in got if "cpanfile" in line]
