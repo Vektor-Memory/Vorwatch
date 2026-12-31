@@ -23,9 +23,7 @@ FLAGGED = {                                              # safe twins still repo
     "py lxml xxe parser",                                # held: doc.tag of the parsed body returned
     "php symfony request cmd",                           # held: shell_exec output echoed into a Response
     "php class property sql",                            # held: an in_array guard in a constructor ternary is not taken
-    "php array build curl ssrf",                         # held: one array key holds input, another is fixed: keys not told apart
     "py two files sql",                                  # dev: a query result returned as HTML
-    "php array then sink",                               # dev: the same array-key gap
 }
 
 

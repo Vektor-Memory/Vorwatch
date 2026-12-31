@@ -168,6 +168,7 @@ RAW_BODY = re.compile(r"""\b(?:file_get_contents|stream_get_contents\(\s*fopen)\
 # escapes that leave a value safe in SQL only between quotes: what they do not touch ends a number or a name
 QUOTED_ONLY = re.compile(r"(?:\b(?:mysqli_real_escape_string|addslashes|esc_sql|mysql_real_escape_string|mysql_escape_string|sqlite_escape_string|pg_escape_string)\(|->(?:real_escape_string|escapeString)\()")
 NUMBER_MAP = re.compile(r"""(?<![\w>:$])array_map\(\s*(['"])(intval|floatval|boolval|absint)\1\s*,""")
+SETTYPE = re.compile(r"""(?<![\w>:$])settype\(\s*(\$\w+)\s*,\s*(['"])(?:int|integer|float|double|bool|boolean)\2\s*\)""")
 # a request the program builds itself to send out: new Request('GET', $url)
 BUILT_REQUEST = re.compile(r"""(\$(?:request|req))\s*=\s*(?:new\s+\\?(?:\w+\\)*\w*Request\(\s*(?:['"]|\$(?:this->)?\w*[mM]ethod\b)|"""
                            r"""\$\w+(?:->\w+)*->(?:createRequest\(\s*[^)\s]|request\(\s*['"](?:GET|POST|PUT|PATCH|DELETE|HEAD)['"]))""")
@@ -246,6 +247,7 @@ class Php(fc.Lang):
                         r"Body(?:Params?)?|Raw(?:Body|Content|Input)|Content|Json|Input|Var|Data|Args?|Params?|Cookies?|CookieParams|"
                         r"Headers?|HeaderLine|UploadedFiles?)\s*\(|"
                         r"(?:\$this->request|\bget(?:Current|Main)?Request\(\))->headers->get\(|"
+                        r"(?:\$request|\$req|\$this->request)->(?:request|cookies)->(?:get|all)\(|"
                         r"\bfilter_input\(\s*INPUT_(?:GET|POST|COOKIE),\s*[^,()]*\)")
     def enter(self, flow, unit, indent, code, masked):
         """"if ($f = input) {" followed at once by "$f = safe($f);": every run of the block replaces the value, so it
@@ -494,6 +496,8 @@ include require include_once require_once exit die list unset function fn catch 
     def rewrite(self, text):
         # every item goes through a number cast: read as the cast of the array
         text = NUMBER_MAP.sub(r"\2(", text)
+        # settype($n, 'int') is $n = (int) $n
+        text = SETTYPE.sub(r"\1 = (int) \1", text)
         text = built_requests(text)
         # the raw request body read as a stream is request input, not a file: read as one of $_POST's values
         text = RAW_BODY.sub("$_POST['php://input']", text)
@@ -568,11 +572,105 @@ include require include_once require_once exit die list unset function fn catch 
             out |= {p for p, n in zip(left, spare) if n != ""}
         return out
 
+    def shaped(self, reader, unit, code, masked):
+        """['a' => x, 'b' => y], $v, $v['a'], compact('a') and array_merge() of those, with each element apart"""
+        if len(code) > MAX_SHAPE:
+            return None
+        a = len(code) - len(code.lstrip())
+        b = len(code.rstrip().rstrip(";").rstrip())
+        code, masked = code[a:b], masked[a:b]
+        m = ELEMENT.fullmatch(code)
+        if m:
+            held = unit.env.get(m.group(1))
+            if held is None or not held.parts:
+                return None
+            path = _path(m.group(2))
+            return _read(held, path) if path else held
+        if code.startswith("compact("):
+            names = re.fullmatch(r"""compact\(\s*((?:['"]\w+['"]\s*,?\s*)+)\)""", code)
+            if not names:
+                return None
+            found = [(n, unit.env.get("$" + n, fc.UNKNOWN)) for n in re.findall(r"\w+", names.group(1))]
+            return _shape(found)
+        if code.startswith("array_merge(") and fc.closing(masked, 11) == len(code) - 1:
+            out = {}
+            for part, pmask in fc.split_args(code[12:-1], masked[12:-1]):
+                got = self.shaped(reader, unit, part, pmask)
+                if got is None or not got.parts or any(k.partition(".")[0].isdigit() for k in got.parts):
+                    return None
+                out.update((k, v) for k, v in got.parts.items() if k)
+            return _shape(list(out.items())) if out else None
+        items = _items(code, masked)
+        if items is None:
+            return None
+        found = []
+        for key, value, vmask in items:
+            v = reader.value(unit, value, vmask)
+            found.append((key, v))
+            inner = v.parts or {}
+            found += [(key + "." + k, x) for k, x in inner.items() if k]
+        return _shape(found)
+
+    def elements(self, unit, code, masked):
+        v, cut = fc.FIXED_VALUE, []
+        for m in READ.finditer(masked):
+            held = unit.env.get(m.group(0).rstrip(" \t["))
+            if held is None or not held.parts:
+                continue
+            keys = KEYS.match(code, m.end() - 1)
+            if not keys or len(keys.group(0)) > 200:
+                continue
+            v = v | _read(held, _path(keys.group(0))).whole()
+            cut.append((m.start(), keys.end()))
+        for a, b in reversed(cut):
+            masked = masked[:a] + "0" * (b - a) + masked[b:]
+        return v, masked
+
+    def each_value(self, value, vmask):
+        return self.pieces if self.pieces is not None else fc.split_args(value, vmask)
+
+    pieces = None
+
+    def destructured(self, code, masked):
+        """[$a, $b] = ... and list('k' => $a) = ...: each name takes its own element"""
+        head = DESTRUCTURE.match(masked)
+        if not head:
+            return None
+        lead = len(head.group(0))
+        names, keys = [], []
+        for i, part in enumerate(code[head.start(1):head.end(1)].split(",")):
+            got = re.fullmatch(r"""\s*(?:(['"])(\w+)\1\s*=>\s*)?&?(\$\w+)\s*""", part)
+            if not got:
+                return None
+            names.append(got.group(3))
+            keys.append(got.group(2) or str(i))
+        value, vmask = code[lead:], masked[lead:]
+        a, b = len(value) - len(value.lstrip()), len(value.rstrip().rstrip(";").rstrip())
+        items = _items(value[a:b], vmask[a:b]) if b <= MAX_SHAPE else None
+        if items is not None:
+            at = {k: (x, y) for k, x, y in items}
+            self.pieces = [at.get(k, ("''", "''")) for k in keys]
+        elif re.fullmatch(r"\$\w+", value[a:b]):
+            texts = ["%s['%s']" % (value[a:b], k) for k in keys]
+            self.pieces = [(t, t) for t in texts]
+        else:
+            self.pieces = [(value, vmask)] * len(names)
+        self.targets = names
+        return names, (value, vmask), False
+
     def assignment(self, code, masked):
+        self.targets, self.pieces, self.paths = (), None, {}
+        got = self.destructured(code, masked)
+        if got:
+            return got
         m = re.search(r"(\$this->\w+|\$\w+->\w+|\$\w+)((?:\[[^\]\n]*\])*)\s*(\.=|\?\?=|(?<![=!<>.+\-*/])=(?![=>]))\s*", masked)
         if not m or masked[:m.start()].count("(") > masked[:m.start()].count(")") and not re.match(r"\s*(?:if|while|elseif)\b", masked):
             return None
-        return [m.group(1)], (code[m.end():], masked[m.end():]), m.group(3) == ".=" or bool(m.group(2))
+        keys = KEYS.fullmatch(code[m.start(2):m.end(2)]) if m.group(2) else None
+        if keys:
+            self.paths = {m.group(1): _path(keys.group(0))}
+        adds = m.group(3) == ".=" or bool(m.group(2)) and not keys
+        return [m.group(1)], (code[m.end():], masked[m.end():]), adds
 
     def stored(self, reader, unit, line, code, masked):
         held = reader.stored.setdefault(id(unit), set())
@@ -633,9 +731,11 @@ include require include_once require_once exit die list unset function fn catch 
         m = re.search(r"(?<![\w$>:])foreach\s*\(\s*(.+?)\s+as\s+(?:(\$\w+)\s*=>\s*)?&?(\$\w+)", masked, re.S)
         if m:
             v = reader.value(unit, code[m.start(1):m.end(1)], m.group(1))
-            for name in (m.group(2), m.group(3)):
-                if name:
-                    unit.env[name] = v
+            if m.group(2):
+                # the keys of an array whose keys are all written in the program are the program's own
+                written = v.parts and "" in v.parts and not v.parts[""].dyn
+                unit.env[m.group(2)] = fc.FIXED_VALUE if written else v.whole()
+            unit.env[m.group(3)] = v.whole()
         # parse_str($text, $out) fills $out with the names and values written in the text
         for m in re.finditer(r"(?<![\w>:$])(?:mb_)?parse_str\(", masked):
             parts = fc._args(code, masked, m, bare=False)
@@ -646,6 +746,68 @@ include require include_once require_once exit die list unset function fn catch 
             parts = fc._args(code, masked, m, bare=False)
             if parts and self.source.search(parts[0][1]) or parts and "code" in reader.value(unit, *parts[0]).user:
                 reader.found.add(("code", line))
+
+
+MAX_SHAPE = 3000          # a longer array is taken as a whole
+MAX_PARTS = 60
+KEY = r"""\[[ \t]*(?:'[\w\- ]{1,60}'|"[\w\- ]{1,60}"|\d{1,9})[ \t]*\]"""
+KEYS = re.compile(r"(?:%s)+" % KEY)
+ELEMENT = re.compile(r"(\$this->\w+|\$\w+)((?:%s){0,8})" % KEY)
+READ = re.compile(r"(?:\$this->\w+|\$\w+)[ \t]{0,4}\[")
+DESTRUCTURE = re.compile(r"\s*(?:list\s*\(|\[)([^\[\]()\n]{1,300})[\])]\s*=(?![=>])")
+
+
+def _path(keys):
+    return ".".join(k.strip("[] \t'\"") for k in re.findall(KEY, keys))
+
+
+def _read(held, path):
+    """one element, with whatever was stored further inside it"""
+    v = held.part(path)
+    for k, inner in held.parts.items():
+        if k.startswith(path + "."):
+            v = v | inner
+    return v
+
+
+def _items(code, masked):
+    """[(key, code, masked)] of an array literal whose keys are all written, else None"""
+    if code.startswith("[") and code.endswith("]"):
+        start = 1
+    elif re.match(r"array\s*\(", code) and code.endswith(")"):
+        start = code.index("(") + 1
+    else:
+        return None
+    if fc.closing(masked, start - 1) != len(code) - 1:
+        return None
+    out = []
+    for part, pmask in fc.split_args(code[start:-1], masked[start:-1]):
+        if not part.strip():
+            continue
+        arrow = re.match(r"""\s*(?:(['"])([\w\- ]{1,60})\1|(\d{1,9}))\s*=>\s*""", part)
+        if arrow:
+            key = arrow.group(2) or arrow.group(3)
+            part, pmask = part[arrow.end():], pmask[arrow.end():]
+        else:
+            lead = part.lstrip()
+            if lead.startswith("...") or re.match(r"[^\[(]{0,200}=>", pmask) and not re.match(r"\s*(?:static\s+)?fn\b", pmask):
+                return None
+            key = str(len(out))
+        out.append((key, part.strip(), pmask[len(part) - len(part.lstrip()):][:len(part.strip())]))
+        if len(out) > MAX_PARTS:
+            return None
+    return out
+
+
+def _shape(found):
+    """the value of an array with these elements; any other element does not exist"""
+    whole = fc.FIXED_VALUE
+    for _, v in found:
+        whole = whole | v.whole()
+    out = fc.Value(whole.user, whole.dyn, whole.built, whole.arg, whole.own)
+    out.parts = {"": fc.FIXED_VALUE}
+    out.parts.update((k, v.whole()) for k, v in found[:MAX_PARTS * 2])
+    return out
 
 
 INTERPOLATED = re.compile(r"\{(\$[^{}]*)\}|(\$\w+(?:\[[^\]\n]*\]|->\w+)*)")
@@ -1034,6 +1196,8 @@ Php.sinks = (
     ("file", re.compile(r"(?<![\w>:$])move_uploaded_file\s*\("), _callable(1), "user"),
     ("xss", re.compile(r"(?<![\w>:$])(?:echo|print)\b|<\?="), _echo, "user"),
     ("xss", re.compile(r"(?<![\w>:$])(?:printf|vprintf|trigger_error|print_r)\s*\("), _printed, "user"),
+    ("xss", re.compile(r"(?<![\w>:$])(?:die|exit)\s*\("), _remote, "user"),
+    ("redirect", re.compile(r"(?<![\w>:$])redirect\(\s*\)\s*->\s*to\s*\("), _remote, "audit"),
     ("redirect", re.compile(r"(?<![\w>:$])header\s*\("), _header, "audit"),
     ("redirect", re.compile(r"(?:(?<![\w>:$])(?:wp_redirect|redirect)|(?:->|::)(?:redirect|away)|\bnew\s+RedirectResponse)\s*\("), _remote, "audit"),
     ("ssrf", re.compile(r"(?<![\w>:$])(?:curl_init|fsockopen|wp_remote_get|wp_remote_post|wp_remote_head|wp_remote_request|"
