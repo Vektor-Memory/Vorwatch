@@ -52,6 +52,13 @@ def port_find(run, where, names, all_ports):
                  "limit the source to your own addresses or a VPN")
 
 
+def combined_find(run, where, rules):
+    """several narrow source ranges that add up to the whole internet on the same ports"""
+    spans = [s for found in cloud.combined_open(rules).values() for s in found]
+    names = sorted({n for lo, hi in spans for n in exposed(lo, hi)})
+    port_find(run, where, names, any(lo <= 1 and hi >= 65535 for lo, hi in spans))
+
+
 class Cli:
     def __init__(self, provider, run):
         self.provider, self.run = provider, run
@@ -180,16 +187,23 @@ def check_aws(cli, run):
         at, label = (["--region", region] if region else []), (region or "default region")
         for g in listed(cli, run, "ec2 describe-security-groups", "SecurityGroups", at, "security groups, " + label):
             where = "security group %s (%s)" % (g.get("GroupId"), label)
+            parts = []
             for p in g.get("IpPermissions") or []:
-                if not cloud.whole_internet([x.get("CidrIp") for x in p.get("IpRanges") or []] +
-                                            [x.get("CidrIpv6") for x in p.get("Ipv6Ranges") or []]):
-                    continue
+                sources = [x.get("CidrIp") for x in p.get("IpRanges") or []] + \
+                    [x.get("CidrIpv6") for x in p.get("Ipv6Ranges") or []]
                 proto = p.get("IpProtocol")
+                kinds = {"-1": ("tcp", "udp"), "tcp": ("tcp",), "6": ("tcp",), "udp": ("udp",), "17": ("udp",)}.get(proto, ())
+                every = proto == "-1"
+                parts.append((sources, [(k, 0 if every else p.get("FromPort", 0), 65535 if every else p.get("ToPort", 65535))
+                                        for k in kinds]))
+                if not cloud.whole_internet(sources):
+                    continue
                 if proto == "-1":
                     port_find(run, where, [], True)
                 elif proto in ("tcp", "6", "udp", "17"):
                     lo, hi = p.get("FromPort", 0), p.get("ToPort", 65535)
                     port_find(run, where, exposed(lo, hi), lo <= 1 and hi >= 65535)
+            combined_find(run, where + " rules together", parts)
         for d in listed(cli, run, "rds describe-db-instances", "DBInstances", at, "databases, " + label):
             if d.get("PubliclyAccessible"):
                 run.find("cloud", "MEDIUM", "database %s (%s)" % (d.get("DBInstanceIdentifier"), label), "it has a public address",
@@ -211,20 +225,33 @@ def check_azure(cli, run):
     sub = ["--subscription", value] if value else []
     groups = listed(cli, run, "network nsg list", "", sub, "network security groups")
     for g in groups or []:
+        parts = {}   # by destination
         for r in g.get("securityRules") or []:
             if str(r.get("direction")).lower() != "inbound" or str(r.get("access")).lower() != "allow":
                 continue
             sources = [r.get("sourceAddressPrefix")] + list(r.get("sourceAddressPrefixes") or [])
+            ranges = [r.get("destinationPortRange")] + list(r.get("destinationPortRanges") or [])
+            proto = str(r.get("protocol") or "*").lower()
+            spans = []
+            for rng in ranges:
+                m = re.match(r"^(\*)$|^(\d+)(?:-(\d+))?$", str(rng))
+                if m:
+                    lo, hi = (0, 65535) if m.group(1) else (int(m.group(2)), int(m.group(3) or m.group(2)))
+                    spans += [(k, lo, hi) for k in ("tcp", "udp") if proto in (k, "*")]
+            to = str([r.get("destinationAddressPrefix"), r.get("destinationAddressPrefixes")])
+            parts.setdefault(to, []).append((sources, spans))
             if not cloud.whole_internet(sources):
                 continue
             names, everything = set(), False
-            for rng in [r.get("destinationPortRange")] + list(r.get("destinationPortRanges") or []):
+            for rng in ranges:
                 if rng == "*":
                     everything = True
                 m = re.match(r"^(\d+)(?:-(\d+))?$", str(rng))
                 if m:
                     names.update(exposed(int(m.group(1)), int(m.group(2) or m.group(1))))
             port_find(run, "nsg %s rule %s" % (g.get("name"), r.get("name")), sorted(names), everything)
+        for together in parts.values():
+            combined_find(run, "nsg %s rules together" % g.get("name"), together)
     accounts = listed(cli, run, "storage account list", "", sub, "storage accounts")
     for a in accounts or []:
         where = "storage account %s" % a.get("name")
@@ -251,9 +278,21 @@ def check_gcp(cli, run):
         return
     at = ["--project", project]
     rules = listed(cli, run, "compute firewall-rules list", "", at, "firewall rules")
+    parts = {}   # by network and target
     for r in rules or []:
-        if r.get("disabled") or r.get("direction", "INGRESS") != "INGRESS" or \
-                not cloud.whole_internet(r.get("sourceRanges")):
+        if r.get("disabled") or r.get("direction", "INGRESS") != "INGRESS":
+            continue
+        spans = []
+        for a in r.get("allowed") or []:
+            proto = a.get("IPProtocol")
+            for rng in a.get("ports") or (["0-65535"] if proto in ("all", "tcp", "udp") else []):
+                m = re.match(r"^(\d+)(?:-(\d+))?$", str(rng))
+                if m:
+                    spans += [(k, int(m.group(1)), int(m.group(2) or m.group(1))) for k in ("tcp", "udp") if proto in (k, "all")]
+        network = str(r.get("network") or "").rsplit("/", 1)[-1]
+        target = str([network] + [r.get(k) for k in ("targetTags", "targetServiceAccounts", "destinationRanges")])
+        parts.setdefault(target, (network, []))[1].append((r.get("sourceRanges") or [], spans))
+        if not cloud.whole_internet(r.get("sourceRanges")):
             continue
         names, everything = set(), False
         for a in r.get("allowed") or []:
@@ -265,6 +304,8 @@ def check_gcp(cli, run):
                 if m and proto in ("tcp", "udp"):
                     names.update(exposed(int(m.group(1)), int(m.group(2) or m.group(1))))
         port_find(run, "firewall rule %s" % r.get("name"), sorted(names), everything)
+    for network, together in parts.values():
+        combined_find(run, "firewall rules together on network %s" % network, together)
     buckets = listed(cli, run, "storage buckets list", "", at, "storage buckets")
     for b in buckets or []:
         if b.get("public_access_prevention") != "enforced":
