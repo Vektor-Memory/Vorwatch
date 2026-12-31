@@ -90,7 +90,7 @@
     var sortBy = "", sortDir = "";
     var heads = all(".findings th[data-sort]");
     function save() {
-      if (!area) return;
+      if (!area || !kev) return; // Team work has a status list in #area but keeps nothing in the address
       var p = new URLSearchParams(location.search);
       [["q", q.value.trim()], ["area", area.value], ["sev", sev.value], ["kev", kev.value], ["sla", sla ? sla.value : ""],
         ["show", exposure || (show === "now" ? "now" : "")], ["sort", sortBy], ["dir", sortDir]].forEach(function (x) {
@@ -202,10 +202,12 @@
     });
 
     // the side panel is opened by the address (#f3); this adds focus handling and the keyboard
-    var rows = all("tbody tr");
+    // only rows that open a panel: History and Compare have plain tables
+    var rows = all("tbody tr").filter(function (r) { return r.querySelector("a[href^='#']"); });
     var shell = document.querySelector(".shell");
     var current = null;
-    function visibleRows() { return all("tbody tr").filter(function (r) { return !r.hidden; }); }
+    // asked again each time: sorting moves the rows
+    function visibleRows() { return all("tbody tr").filter(function (r) { return !r.hidden && rows.indexOf(r) >= 0; }); }
     function open(link) { location.replace(link.getAttribute("href")); }
     function close() { location.replace("#list"); }
     function sync() {

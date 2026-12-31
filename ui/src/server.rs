@@ -786,3 +786,14 @@ mod team_tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+#[cfg(test)]
+mod script_tests {
+    /// app.js has no test runner; these keep two guards that a browser showed were needed
+    #[test]
+    fn filters_and_rows_are_guarded() {
+        let js = include_str!("../assets/app.js");
+        assert!(js.contains("if (!area || !kev) return;"), "Team work filters must not reach the findings address code");
+        assert!(js.contains(r#"all("tbody tr").filter(function (r) { return r.querySelector("a[href^='#']"); })"#), "plain tables have no panel to open");
+    }
+}
