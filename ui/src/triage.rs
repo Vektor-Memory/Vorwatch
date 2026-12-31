@@ -8,6 +8,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const ASIDE: [&str; 4] = ["not_affected", "false_positive", "resolved", "accepted"];
+const JUSTIFY: [&str; 9] = [
+    "code_not_present", "code_not_reachable", "requires_configuration", "requires_dependency", "requires_environment",
+    "protected_by_compiler", "protected_at_runtime", "protected_at_perimeter", "protected_by_mitigating_control",
+];
 const MAX_SIZE: u64 = 1024 * 1024;
 
 pub fn path(dir: &Path) -> PathBuf {
@@ -97,14 +101,16 @@ fn applies(d: &Value, f: &Finding) -> bool {
 }
 
 /// the same rules as triage for which decisions count at all
-fn usable(d: &Value) -> bool {
+fn usable(d: &Value, latest: &str) -> bool {
     let (state, until) = (text(d, "state"), text(d, "expires"));
     let dated = until.is_empty() || (until.len() == 10 && until.bytes().enumerate().all(|(i, c)| if i == 4 || i == 7 { c == b'-' } else { c.is_ascii_digit() }));
     !text(d, "id").is_empty()
         && dated
         && (ASIDE.contains(&state) || state == "in_triage" || state == "exploitable")
         && (!ASIDE.contains(&state) || !text(d, "detail").trim().is_empty())
-        && (state != "accepted" || !until.is_empty())
+        && (state != "accepted" || (!until.is_empty() && until <= latest))
+        && (text(d, "justification").is_empty() || JUSTIFY.contains(&text(d, "justification")))
+        && (state != "not_affected" || !text(d, "justification").is_empty())
         && (state != "resolved" || !text(d, "version").is_empty())
 }
 
@@ -115,7 +121,8 @@ pub fn apply(s: &mut Snapshot, path: &Path, now: i64) {
         Err(e) => return s.not_checked.push(format!("{e}, so nothing was set aside")),
     };
     let today = date(now);
-    let list: Vec<&Value> = list.iter().filter(|d| usable(d)).collect();
+    let latest = date(now + 366 * 86400);
+    let list: Vec<&Value> = list.iter().filter(|d| usable(d, &latest)).collect();
     if list.is_empty() {
         return;
     }
@@ -173,6 +180,20 @@ mod tests {
         std::fs::write(&file, b"abcd").unwrap();
         assert!(!applies(&d, f));
         let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn a_verdict_the_command_would_refuse_is_not_applied() {
+        let d = |state: &str, extra: Value| {
+            let mut v = json!({ "id": "x", "state": state, "detail": "why", "expires": "2030-06-01" });
+            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            usable(&v, "2030-12-31")
+        };
+        assert!(d("accepted", json!({})));
+        assert!(!d("accepted", json!({ "expires": "2032-01-01" })));
+        assert!(!d("not_affected", json!({})));
+        assert!(d("not_affected", json!({ "justification": "code_not_present" })));
+        assert!(!d("false_positive", json!({ "justification": "because" })));
     }
 
     #[test]
