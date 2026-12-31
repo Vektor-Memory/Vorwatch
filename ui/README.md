@@ -8,6 +8,7 @@ aside), `ui-work.json` (team work notes) and, for a team admin, which add-on che
 |---|---|
 | Overview | open issues, dormant, new in 7 days, fixed; then all findings, running, reachable, tried |
 | CVEs | sortable, filterable CVE rows with known exploited, EPSS, fixed version, first seen, the upgrade command to copy, running or installed only, OpenVEX and CycloneDX VEX, CSV, and the found-and-gone history as CSV or JSON |
+| Licences | the licence report `vorwatch sbom` saved in the data folder; the saved SBOM downloads from Reports (operator) |
 | Findings | search and filters, "Exploitable now / All", a side panel with why, fix, evidence, reachability, timeline |
 | Coverage | each area with counts, marked checked, partly checked, not checked or alerts only |
 | Projects | grade, merge gate and trend for each project folder |

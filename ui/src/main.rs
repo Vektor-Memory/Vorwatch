@@ -7,6 +7,7 @@ mod notify;
 mod projects;
 mod proxy;
 mod render;
+mod sbom;
 mod report;
 mod server;
 mod team;

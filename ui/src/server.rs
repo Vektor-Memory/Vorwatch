@@ -427,7 +427,7 @@ impl App {
             ("GET", "/app.js") => reply(200, "text/javascript", include_str!("../assets/app.js")),
             ("POST", "/login") => self.login(r),
             ("POST", "/logout" | "/triage" | "/work" | "/checks") => self.action(r, path),
-            ("GET", "/" | "/findings" | "/cves" | "/cves.csv" | "/cve-history.csv" | "/cve-history.json" | "/openvex.json" | "/cyclonedx-vex.json" | "/projects" | "/paths" | "/coverage" | "/checks" | "/history" | "/reports" | "/alerts" | "/servers" | "/work" | "/work.csv" | "/report.txt" | "/report.md" | "/report.html" | "/export.csv" | "/export.json") => {
+            ("GET", "/" | "/findings" | "/cves" | "/licences" | "/sbom.cdx.json" | "/cves.csv" | "/cve-history.csv" | "/cve-history.json" | "/openvex.json" | "/cyclonedx-vex.json" | "/projects" | "/paths" | "/coverage" | "/checks" | "/history" | "/reports" | "/alerts" | "/servers" | "/work" | "/work.csv" | "/report.txt" | "/report.md" | "/report.html" | "/export.csv" | "/export.json") => {
                 let team = self.team();
                 // once there is a team the shared token opens nothing
                 let user = if team.on() {
@@ -453,6 +453,13 @@ impl App {
                     "/" => render::overview(&c),
                     "/findings" => render::findings(&c, r.url),
                     "/coverage" => render::coverage(&c),
+                    "/licences" => crate::sbom::page(&c, self.dir.as_deref()),
+                    "/sbom.cdx.json" => {
+                        return match crate::sbom::cyclonedx(self.dir.as_deref()) {
+                            Some(t) => download("application/json", "sbom.cdx.json", t),
+                            None => problem(404, crate::sbom::NO_SBOM),
+                        };
+                    }
                     "/checks" => crate::checks::page(&c, self.dir.as_deref()),
                     "/projects" => crate::projects::page(&c),
                     "/paths" => crate::projects::path_page(&c),

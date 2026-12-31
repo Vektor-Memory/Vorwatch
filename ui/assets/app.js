@@ -83,17 +83,68 @@
       var table = document.querySelector(".table, .matches");
       if (table) table.hidden = count === 0;
     }
+    // the findings filters are kept in the address, so a view can be bookmarked
+    var sortBy = "", sortDir = "";
+    var heads = all(".findings th[data-sort]");
+    function save() {
+      if (!area) return;
+      var p = new URLSearchParams(location.search);
+      [["q", q.value.trim()], ["area", area.value], ["sev", sev.value], ["kev", kev.value],
+        ["show", exposure || (show === "now" ? "now" : "")], ["sort", sortBy], ["dir", sortDir]].forEach(function (x) {
+        if (x[1]) p.set(x[0], x[1]); else p.delete(x[0]);
+      });
+      var s = p.toString();
+      history.replaceState(null, "", location.pathname + (s ? "?" + s : "") + location.hash);
+    }
+    function changed() { apply(); save(); }
+    // missing dates stay last in both directions
+    function sortRows() {
+      var up = sortDir === "asc";
+      heads.forEach(function (th) {
+        th.setAttribute("aria-sort", th.getAttribute("data-sort") === sortBy ? (up ? "ascending" : "descending") : "none");
+      });
+      if (!sortBy) return;
+      var body = document.querySelector(".findings tbody");
+      function value(r) {
+        return sortBy === "sev" ? r.getAttribute("data-rank") : sortBy === "age" ? r.getAttribute("data-days") : r.querySelector(".c-loc").textContent;
+      }
+      all(".findings tbody tr").sort(function (a, b) {
+        var x = value(a), y = value(b);
+        if (!x || !y) return x ? -1 : y ? 1 : 0;
+        return (up ? 1 : -1) * x.localeCompare(y, undefined, { numeric: true });
+      }).forEach(function (r) { body.appendChild(r); });
+    }
+    heads.forEach(function (th) {
+      th.querySelector("button").addEventListener("click", function () {
+        var key = th.getAttribute("data-sort"), now = th.getAttribute("aria-sort");
+        sortDir = now === "descending" || (now === "none" && key === "loc") ? "asc" : "desc";
+        sortBy = key;
+        sortRows(); save();
+      });
+    });
+    function restore() {
+      if (!area || !location.search) return;
+      var p = new URLSearchParams(location.search);
+      q.value = p.get("q") || "";
+      [[area, "area"], [sev, "sev"], [kev, "kev"]].forEach(function (x) { x[0].value = p.get(x[1]) || ""; });
+      var s = p.get("show");
+      show = s === "now" ? "now" : "all";
+      exposure = /^(dormant|running|tried)$/.test(s) ? s : "";
+      sortBy = /^(sev|loc|age)$/.test(p.get("sort")) ? p.get("sort") : "";
+      sortDir = sortBy ? (p.get("dir") === "asc" ? "asc" : "desc") : "";
+      sortRows(); apply();
+    }
     function reset() {
       show = "all"; exposure = "";
       [q, area, sev, srv, who, kev, fix, use].forEach(function (c) { if (c) c.value = ""; });
       apply();
     }
-    if (q) q.addEventListener("input", apply);
-    [area, sev, srv, who, kev, fix, use].forEach(function (c) { if (c) c.addEventListener("change", apply); });
+    if (q) q.addEventListener("input", changed);
+    [area, sev, srv, who, kev, fix, use].forEach(function (c) { if (c) c.addEventListener("change", changed); });
     buttons.forEach(function (b) {
-      b.addEventListener("click", function () { show = b.getAttribute("data-show"); exposure = ""; apply(); });
+      b.addEventListener("click", function () { show = b.getAttribute("data-show"); exposure = ""; changed(); });
     });
-    if (byId("reset")) byId("reset").addEventListener("click", reset);
+    if (byId("reset")) byId("reset").addEventListener("click", function () { reset(); save(); });
 
     // links from other pages arrive as #exploitable, #area=code or #exposure=dormant
     function fromAddress() {
@@ -105,10 +156,15 @@
         if (ask) location.replace("/findings?" + ask);
         return;
       }
-      if (h === "exploitable") { reset(); show = "now"; apply(); }
-      else if ((m = /^area=([a-z]+)$/.exec(h)) && area) { reset(); area.value = m[1]; apply(); }
-      else if ((m = /^exposure=(dormant|running|tried)$/.exec(h))) { reset(); exposure = m[1]; apply(); }
+      if (h === "exploitable") { reset(); show = "now"; }
+      else if ((m = /^area=([a-z]+)$/.exec(h)) && area) { reset(); area.value = m[1]; }
+      else if ((m = /^exposure=(dormant|running|tried)$/.exec(h))) { reset(); exposure = m[1]; }
+      else return;
+      apply();
+      // once it is in the query the old hash would undo later choices on reload
+      if (area) { history.replaceState(null, "", location.pathname + location.search); save(); }
     }
+    restore();
     fromAddress();
 
     // column sorting; empty values stay last in both directions

@@ -1,7 +1,7 @@
 //! The CVE page: one row per id, package, version and place, built from what Vorwatch already saved.
 //! Unknown is shown as unknown: a missing or old list never reads as "not exploited".
 
-use crate::data::{clean, Sev, Snapshot};
+use crate::data::{clean, Finding, Sev, Snapshot};
 use crate::render::{self, badge, cell, esc, Ctx};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
@@ -201,6 +201,41 @@ pub fn read_os_cache(d: &mut Data, text: &str) {
     }
 }
 
+fn kev_fresh(d: &Data, now: i64) -> bool {
+    d.kev_at > 0 && now - d.kev_at < KEV_MAX_AGE && !d.kev.is_empty()
+}
+
+/// what the CVE page knows about one library finding
+pub struct Facts {
+    /// (CVE id, on the known exploited list, EPSS)
+    pub cves: Vec<(String, Option<bool>, Option<f64>)>,
+    /// yes if any id is listed; no only if every id is known not to be; else unknown
+    pub kev: Option<bool>,
+    /// the highest saved score
+    pub epss: Option<f64>,
+    /// empty: none is listed
+    pub fixed: String,
+}
+
+/// None for findings that are not libraries
+pub fn facts(s: &Snapshot, now: i64, f: &Finding) -> Option<Facts> {
+    if f.source != "library" {
+        return None;
+    }
+    let d = &s.cve;
+    let fresh = kev_fresh(d, now);
+    let ids: BTreeSet<String> = f.advisories.iter().map(|a| clean(cve_of(a))).filter(|a| a.starts_with("CVE-")).collect();
+    let cves: Vec<_> = ids.into_iter().map(|id| { let (k, e) = (fresh.then(|| d.kev.contains(&id)), d.epss.get(&id).copied()); (id, k, e) }).collect();
+    let kev = if cves.iter().any(|c| c.1 == Some(true)) {
+        Some(true)
+    } else {
+        (!cves.is_empty() && cves.iter().all(|c| c.1 == Some(false))).then_some(false)
+    };
+    let epss = cves.iter().filter_map(|c| c.2).max_by(f64::total_cmp);
+    let fixed = d.fixed.get(&f.key()).map_or(String::new(), |v| clean(&v.0));
+    Some(Facts { cves, kev, epss, fixed })
+}
+
 /// most urgent first
 pub fn rows(s: &Snapshot, now: i64) -> Vec<Row> {
     let d = &s.cve;
@@ -216,7 +251,7 @@ pub fn rows(s: &Snapshot, now: i64) -> Vec<Row> {
             all.push(r);
         }
     }
-    let fresh = d.kev_at > 0 && now - d.kev_at < KEV_MAX_AGE && !d.kev.is_empty();
+    let fresh = kev_fresh(d, now);
     let mut seen = HashSet::new();
     all.retain(|r| seen.insert((r.id.clone(), r.package.clone(), r.version.clone(), r.place.clone())));
     let firsts: HashMap<(&str, &str, &str, &str), (&str, &str)> = d.history.iter().flat_map(|h| &h.entries).filter(|e| e.status != "gone")
@@ -240,7 +275,7 @@ pub fn rows(s: &Snapshot, now: i64) -> Vec<Row> {
     all
 }
 
-fn kev_word(k: Option<bool>) -> &'static str {
+pub(crate) fn kev_word(k: Option<bool>) -> &'static str {
     match k {
         Some(true) => "yes",
         Some(false) => "no",
@@ -248,7 +283,7 @@ fn kev_word(k: Option<bool>) -> &'static str {
     }
 }
 
-fn percent(e: Option<f64>) -> String {
+pub(crate) fn percent(e: Option<f64>) -> String {
     e.map_or(String::new(), |e| format!("{:.1}%", e * 100.0))
 }
 
@@ -262,7 +297,7 @@ fn or_dash(s: &str) -> String {
     }
 }
 
-fn kev_cell(k: Option<bool>) -> &'static str {
+pub(crate) fn kev_cell(k: Option<bool>) -> &'static str {
     match k {
         Some(true) => "<span class=\"tag tag-exposed\">\u{25B2} EXPLOITED</span>",
         Some(false) => "<span>Not listed</span>",
