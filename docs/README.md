@@ -2,7 +2,7 @@
 
 Status: 0.17.0 is not yet released. These pages describe the 0.17.0 source tree.
 
-Vorwatch watches a Linux server and tells you what looks wrong. It is free and open source (Apache 2.0). It is alert only: it never bans, blocks, fixes or deletes anything it watches. The one exception is off by default: a [block rule](BLOCK.md) you put into nginx yourself with `vorwatch block`. Such a rule checks the request line only, not headers or the body. One extra, off by default, can open a pull request with safer library versions when you tell it to (`vorwatch fix-pr`). It has no telemetry.
+Vorwatch watches a Linux server and tells you what looks wrong. It is free and open source (Apache 2.0). It is alert only: it never bans, blocks, fixes or deletes anything it watches. The one exception is off by default: a [block rule](BLOCK.md) you put into nginx yourself with `vorwatch block`. Such a rule checks one place, the request line (default) or one header, never the body. One extra, off by default, can open a pull request with safer library versions when you tell it to (`vorwatch fix-pr`). It has no telemetry.
 
 It runs from cron as a bash script with helper programs. It looks at files, ports, processes, logs, installed software, libraries, your application folders and server configuration.
 

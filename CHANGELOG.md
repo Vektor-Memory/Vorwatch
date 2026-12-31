@@ -12,7 +12,6 @@ All notable changes to Vörwatch are documented here.
 - Fixed: `ai-scan` and `k8s files` reported a missing folder as clean; `doctor`, `fix-plan`, `reach`, `history`, `fix` and `vex` ignored unknown options; `sbom` and `html` failed late or with a raw error on an output that cannot be written.
 - Fixed, code checks: false alarms after a check ending in `abort()` or `sys.exit()`, some guarded or fixed values in JavaScript, `File(x).getName()`, Swift `\(bind:)`, Rust `file_name()` and HTML encoding, and a C copy into room sized for it.
 - Fixed, code checks: false alarms on JavaScript query marks built for a list, Java enum values in ORDER BY, a PHP host check, a C `strlen` test before `strcpy`, and `execlp` of a fixed program with no shell.
-- New, dashboard: exploit-likelihood columns and filter on Findings, sorting, shareable filter links, deadline targets, age and backlog over time, a comparison of two scans, a component list, bulk set-aside and undo, campaigns, and owners suggested by folder.
 - Fixed: app and software findings from other servers' reports did not show in the dashboard.
 - Fixed: the dashboard left out other servers' posture findings and showed an old report as current after a failed pull.
 - Dashboard: known exploited, EPSS and fixed version on Findings with a filter; sorting; filters kept in the address; grouping by package or file; recommended next actions; severity counts that open the matching findings; a licence page and SBOM download from the files `vorwatch sbom` saved.

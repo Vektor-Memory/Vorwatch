@@ -20,12 +20,9 @@ Alert only. Nothing here is published, uploaded or hosted. Test: `python tests/t
 | Discord, Teams, ntfy, PagerDuty, Gotify, Mattermost, Matrix, Zulip, Healthchecks, Uptime Kuma | `notify/vorwatch-notify-chat` | local fake server: off by default, offline, redaction, ledger, no redirects | real services |
 | systemd units, logrotate | `systemd/`, `logrotate/` | `systemd-analyze verify`, forced rotation (WSL) | a running timer |
 
-## Wiring needed in shared files
+## Monitoring tools
 
-2. Last check time: at the end of `cmd_check`, add `touch "$DIR/last-check"`. Without it, cron installs rely on state-file times.
-3. Monitoring tools: install `vorwatch-check`, `vorwatch-exporter` and `vorwatch_state.py` in one folder (`/usr/local/bin`). They need read access to the data folder (`--dir`, else `VORWATCH_DIR`, else the config file's `VORWATCH_DIR`, else `~/.vorwatch`, else `/var/lib/vorwatch`; a monitoring user usually needs `--dir`). Exporter schedule: run it after each check with `--out`.
-4. `build-deb.sh` / `build-rpm.sh` do not include notify or monitoring until step 1 and 3 put them in `bin`.
-
+`vorwatch-check`, `vorwatch-exporter`, `vorwatch_state.py` and `vorwatch-notify-chat` are also in `bin`, and `build-deb.sh` / `build-rpm.sh` package them. `vorwatch check` touches `last-check` in the data folder. The monitoring tools need read access to that folder (`--dir`, else `VORWATCH_DIR`, else the config file's `VORWATCH_DIR`, else `~/.vorwatch`, else `/var/lib/vorwatch`; a monitoring user usually needs `--dir`). Run the exporter after each check with `--out`.
 
 ## Before anyone publishes
 
