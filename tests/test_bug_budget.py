@@ -46,5 +46,32 @@ class Budget(unittest.TestCase):
         self.assertIn("ERR\t", out.getvalue())
 
 
+    def test_project_too_large_to_index_is_an_error(self):
+        scan = app.Scan.__new__(app.Scan)
+        scan.errors = []
+        app.report_gaps(scan, [load("vorwatch-flowcore").PARTIAL % ("php", 3000)])
+        self.assertEqual(len(scan.errors), 1, scan.errors)
+
+    def test_js_class_list_cut_is_said(self):
+        js = load("vorwatch-jsflow")
+        with tempfile.TemporaryDirectory() as d:
+            for name in ("a.js", "b.js"):
+                with open(os.path.join(d, name), "w") as f:
+                    f.write("class X extends Y {}\n")
+            root = os.path.realpath(d)
+            js.heirs_in(root)
+            self.assertNotIn(root, js.UNLISTED)
+            js.HEIRS.clear()
+            js.MAX_INDEXED = 1
+            js.heirs_in(root)
+            self.assertIn(root, js.UNLISTED)
+
+    def test_ci_counts_unfetched_advisory_detail_as_not_checked(self):
+        ci = load("vorwatch-ci")
+        out, _ = ci.lib_gaps("GAP\tdetail of 3 advisories was not fetched (limit), so ...\nOK\tcomplete", "")
+        self.assertTrue(out.startswith("ERR\tlibs\t"), out)
+        self.assertEqual(ci.lib_gaps("OK\tcomplete", "")[0], "OK\tcomplete")
+
+
 if __name__ == "__main__":
     unittest.main()
