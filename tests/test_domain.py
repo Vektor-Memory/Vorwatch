@@ -494,7 +494,9 @@ class Web(Base):
         crt, key = self.file("s.crt"), self.file("s.key")
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-keyout", key, "-out", crt,
                         "-subj", "/CN=live.mine.example", "-addext", "subjectAltName=DNS:live.mine.example"],
-                       check=True, capture_output=True)
+                       check=True, capture_output=True,
+                       # an OPENSSL_CONF that names no file (a removed Python distribution leaves one) stops openssl
+                       env={k: v for k, v in os.environ.items() if k != "OPENSSL_CONF" or os.path.isfile(v)})
 
         class Secure(http.server.BaseHTTPRequestHandler):
             def do_GET(self):

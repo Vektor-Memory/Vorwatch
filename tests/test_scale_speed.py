@@ -40,8 +40,11 @@ check("triage: each finding gets its own decision", all(d["id"] == "GHSA-x-%d" %
 check("triage: the last decision wins", got[7]["state"] == "false_positive")
 
 # the same checks with a state file that already holds 4000 of 4001 findings
-with tempfile.TemporaryDirectory() as tmp:
-    script = r'''
+if os.name != "posix":
+    print("SKIP libraries: check_libraries is part of a Linux shell script")
+else:
+    with tempfile.TemporaryDirectory() as tmp:
+        script = r'''
 set +u
 eval "$(sed '/^case "${1:-help}" in$/,$d' "$0")"
 set -u
@@ -54,13 +57,13 @@ for i in $(seq 1 4000); do echo "npm p$i 1.0 G-$i"; done > "$LIB_STATE"
 for i in $(seq 1 4001); do printf 'FIND\tnpm\tp%s\t1.0\tG-%s\tHIGH\t2.0\t/srv/a\t\n' "$i" "$i"; done > "$DIR/scan"
 check_libraries
 '''
-    start = time.time()
-    subprocess.run(["bash", "-c", script, os.path.join(BIN, "vorwatch"), tmp], check=True, env=dict(os.environ, HOME=tmp, VORWATCH_DIR=tmp))
-    took = time.time() - start
-    with open(os.path.join(tmp, "alerts")) as f:
-        alerts = f.read().splitlines()
-    check("libraries: 4001 findings against a full state file are fast", took < 8, "%d ms" % (took * 1000))
-    check("libraries: only the new one alerts", len(alerts) == 1 and "p4001 1.0 has G-4001" in alerts[0], str(alerts[:3]))
+        start = time.time()
+        subprocess.run(["bash", "-c", script, os.path.join(BIN, "vorwatch"), tmp], check=True, env=dict(os.environ, HOME=tmp, VORWATCH_DIR=tmp))
+        took = time.time() - start
+        with open(os.path.join(tmp, "alerts")) as f:
+            alerts = f.read().splitlines()
+        check("libraries: 4001 findings against a full state file are fast", took < 8, "%d ms" % (took * 1000))
+        check("libraries: only the new one alerts", len(alerts) == 1 and "p4001 1.0 has G-4001" in alerts[0], str(alerts[:3]))
 
 print("%d failed" % len(fails))
 sys.exit(1 if fails else 0)

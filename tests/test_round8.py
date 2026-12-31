@@ -96,6 +96,7 @@ class Round8(unittest.TestCase):
         found = [w for _, w, _, _ in wp.judge([("Strict-Transport-Security", "max-age=000000000000031536000")], True)]
         self.assertFalse([w for w in found if "Strict" in w])
 
+    @unittest.skipIf(os.name != "posix", "the vorwatch command is a shell script for Linux")
     def test_html_is_offline_and_drops_controls(self):
         data = os.path.join(self.d, "data")
         os.makedirs(data)

@@ -39,6 +39,7 @@ def env_for(home, **more):
 
 
 class StatusGaps(unittest.TestCase):
+    @unittest.skipIf(os.name != "posix", "the vorwatch command is a shell script for Linux")
     def test_status_masks_error_state(self):
         with tempfile.TemporaryDirectory() as d:
             data = os.path.join(d, "data")

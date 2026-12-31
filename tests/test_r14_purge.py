@@ -29,7 +29,7 @@ def run(folder):
 
 
 def test_users_files_with_patterned_names_are_kept():
-    if not shutil.which("bash"):
+    if os.name != "posix" or not shutil.which("bash"):   # _purge_data is part of a Linux shell script
         return
     with tempfile.TemporaryDirectory() as t:
         d = os.path.join(t, "vorwatch")
@@ -46,7 +46,7 @@ def test_users_files_with_patterned_names_are_kept():
 
 
 def test_a_folder_of_only_vorwatch_files_is_removed():
-    if not shutil.which("bash"):
+    if os.name != "posix" or not shutil.which("bash"):   # _purge_data is part of a Linux shell script
         return
     with tempfile.TemporaryDirectory() as t:
         d = os.path.join(t, "vorwatch")
@@ -62,4 +62,4 @@ if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
             fn()
-    print("test_r14_purge: passed")
+    print("test_r14_purge: " + ("passed" if os.name == "posix" else "skipped, needs Linux"))

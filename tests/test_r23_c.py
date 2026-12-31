@@ -140,6 +140,7 @@ class Deep(unittest.TestCase):
             self.assertTrue(first)
             self.assertIn("could not be read", problem)
 
+    @unittest.skipIf(os.name != "posix", "the vorwatch command is a shell script for Linux")
     def test_evidence_state(self):
         with tempfile.TemporaryDirectory() as home:
             data = os.path.join(home, "data")

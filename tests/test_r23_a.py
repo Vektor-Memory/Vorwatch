@@ -109,6 +109,7 @@ class Outputs(unittest.TestCase):
             self.assertNotIn(SHORT[2].rstrip("="), text)
             self.assertNotIn(SHORT[4], text)
 
+    @unittest.skipIf(os.name != "posix", "the vorwatch command is a shell script for Linux")
     def test_status_short_basic(self):
         with tempfile.TemporaryDirectory() as d:
             data = os.path.join(d, "data")
