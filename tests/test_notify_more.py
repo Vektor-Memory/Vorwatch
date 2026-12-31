@@ -35,7 +35,7 @@ class Mock(http.server.BaseHTTPRequestHandler):
         data = {}
         labels = json.loads(body) if body else {}
         if "search" in u.path:
-            label = urllib.parse.parse_qs(u.query)["jql"][0].split('labels = "')[1].rstrip('"')
+            label = urllib.parse.parse_qs(u.query)["jql"][0].split('labels = "')[1].split('"')[0]
             data = {"issues": [{"key": issues[label]}] if label in issues else []}
         elif u.path == "/rest/api/2/issue":
             data = {"key": "OPS-%d" % (len(issues) + 1)}

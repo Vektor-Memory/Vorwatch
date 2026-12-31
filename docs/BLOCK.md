@@ -6,7 +6,7 @@
 - **A block is a stopgap.** The finding stays open until the code is fixed.
 - nginx, Apache httpd 2.4 and Caddy 2: Vorwatch can put the rule in and take it out. fail2ban, Cloudflare and ModSecurity: the text
   is printed, and you use it yourself. The ModSecurity rule has not been tried on a server.
-- Putting rules into Apache and Caddy has been tested against stand-in programs only, never a real server. The printed Apache 2.4
+- Putting rules into nginx, Apache 2.4 and Caddy 2 (log-only, block, undo) passed on real servers in a temporary container on 2027-01-01, not on a production server. The printed Apache 2.4
   and Caddy 2 rules were tried in temporary Docker containers with made-up requests (2026-12-31); the end date in the Caddy blocking
   rule was not part of that. `sudo bash tests/live-block.sh` checks your own test server.
 - Tested in a private nginx 1.24 with made-up requests, never on a live server. fail2ban 1.0.2 read and matched the printed
