@@ -6,7 +6,8 @@ Vorwatch can match code findings with your web access logs and tell you which we
 - Off until you set `VORWATCH_HIT_LOGS`, or name a log with `--log`.
 - Read only and alert only: nothing is blocked, changed or repaired.
 - Nothing leaves the machine. Queries, addresses and names from the log are never printed, only counts, dates and status codes.
-- Tested on made-up apps and planted logs only. It has not been run on a live server.
+- Tested on made-up apps and planted logs. Run by hand once on a live internet server (2026-12-30): its real nginx logs were read, and the
+  probe found had been written into a separate test log.
 
 **A probe is not a breach.** It means someone sent a request that looks like an attack on that kind of weakness.
 **No probe is not a clean bill.** Rewritten or proxied paths may not match, and most logs do not hold request bodies.

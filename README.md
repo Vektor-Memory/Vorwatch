@@ -86,6 +86,8 @@ There are two kinds of code check.
 | Data flow, basic | JavaScript, TypeScript, Go, PHP, Ruby, Kotlin, Rust, Swift, Scala | same idea, thinner coverage. Expect missed problems |
 | Pattern rules | shell, Dart, PowerShell, Windows batch, Perl, Lua, R, Julia, Tcl, Groovy, Visual Basic .NET, VBScript and VBA, classic ASP, Objective-C, Elixir, Erlang, Clojure, SQL dialects, F#, OCaml, Haskell, Nim, Crystal, Apex, Solidity, ColdFusion, Pascal, GDScript, Zig | one line at a time. Does not show that outside input reaches it |
 
+"Basic" in this table compares languages with each other. The code scan as a whole is also graded basic in [docs/PARITY.md](docs/PARITY.md) (row G10): the gap is recall on unseen code.
+
 Most pattern languages have only a handful of rules, and for most of them false alarms have not been measured on real code.
 
 Results come in two tiers. The default shows the higher-precision ones. `--extra-tier` shows more, with more false alarms.
@@ -174,7 +176,8 @@ It finds common signs and known problems. It will miss things, so a clean result
 - databases and panels open to the internet: not run on a server with a public address. Rules were compared in containers, nftables with real `nft` output and firewalld with real connections (IPv4, one port)
 - programs needing a restart: tried with real library updates in containers, systemd services included, not on a real server
 - backup checks: restic and borg run for real, Tarsnap and kopia only with stand-ins
-- the block rule and probed-route matching: never on a live server
+- the block rule: never on a live server
+- probed-route matching: run by hand once on a live internet server (2026-12-30): its real logs were read, and the probe it found had been written into a separate test log
 - Kubernetes: a local test cluster only
 - certificate and model endpoint checks
 - domain and mail record checks: one healthy domain only; problems were found on stand-in servers
