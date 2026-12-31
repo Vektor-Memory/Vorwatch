@@ -1615,8 +1615,19 @@ def check_rows(rows):
     return problems
 
 
+USAGE = "usage: python3 parity/scoreboard.py [--only ID,ID | --write-doc | --help]"
+
+
 def main():
-    if sys.argv[1:] == ["--write-doc"]:
+    args = sys.argv[1:]
+    if args in (["--help"], ["-h"]):
+        print(USAGE + "\n\n" + __doc__.split("\n\n", 1)[1].rstrip())
+        return 0
+    # anything not listed stops here: a full run starts containers and uses sudo
+    if not (args in ([], ["--write-doc"]) or (len(args) == 2 and args[0] == "--only" and not args[1].startswith("-"))):
+        print("unknown arguments: %s\n%s" % (" ".join(args), USAGE), file=sys.stderr)
+        return 2
+    if args == ["--write-doc"]:
         with open(os.path.join(ROOT, "docs", "PARITY.md"), "w", encoding="utf-8", newline="\n") as f:
             f.write(parity_table())
         return 0
