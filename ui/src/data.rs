@@ -463,6 +463,21 @@ pub fn demo() -> Snapshot {
     })
 }
 
+/// "does any line added so far end with this?" without reading every line: kept back to front and sorted
+#[derive(Default)]
+struct Endings(std::collections::BTreeSet<String>);
+
+impl Endings {
+    fn add(&mut self, line: &str) {
+        self.0.insert(line.chars().rev().collect());
+    }
+
+    fn has(&self, end: &str) -> bool {
+        let back: String = end.chars().rev().collect();
+        self.0.range(back.clone()..).next().is_some_and(|x| x.starts_with(&back))
+    }
+}
+
 fn from_reader(read: impl Fn(&str) -> Result<Option<String>, String>) -> Snapshot {
     let mut s = Snapshot::default();
     let mut unreadable = Vec::new();
@@ -526,12 +541,16 @@ fn from_reader(read: impl Fn(&str) -> Result<Option<String>, String>) -> Snapsho
     if let Some(t) = get("software-findings.txt", &mut s.sources) {
         software(&mut s, &t);
     }
+    let mut said = Endings::default();
+    s.not_checked.iter().for_each(|x| said.add(x));
     for (file, what) in [("libs-error-state.txt", "libraries"), ("software-error-state.txt", "software"), ("app-error-state.txt", "applications")] {
         if let Some(t) = get(file, &mut s.sources) {
             for l in t.lines().filter(|l| !l.trim().is_empty()) {
                 let l = clean(l);
-                if !s.not_checked.iter().any(|x| x.ends_with(&l)) {
-                    s.not_checked.push(format!("{what}: {l}"));
+                if !said.has(&l) {
+                    let line = format!("{what}: {l}");
+                    said.add(&line);
+                    s.not_checked.push(line);
                 }
             }
         }
@@ -776,6 +795,16 @@ fn alert(line: &str) -> Option<Alert> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn endings_answer_like_reading_every_line() {
+        let lines = ["libraries: npm: timed out", "a: \u{e9} x", "x"];
+        let mut e = Endings::default();
+        lines.iter().for_each(|l| e.add(l));
+        for q in ["timed out", "npm: timed out", "\u{e9} x", "x", "libraries: npm: timed out", "out ", "y", "zlibraries: npm: timed out"] {
+            assert_eq!(e.has(q), lines.iter().any(|l| l.ends_with(q)), "{q}");
+        }
+    }
 
     #[test]
     fn demo_loads_every_source() {

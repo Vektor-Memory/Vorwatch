@@ -4,6 +4,7 @@
 use crate::data::{Aside, Finding, Snapshot};
 use ring::digest;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -114,6 +115,15 @@ fn usable(d: &Value, latest: &str) -> bool {
         && (state != "resolved" || !text(d, "version").is_empty())
 }
 
+/// the last decision in `list` that applies to the finding
+fn deciding<'a>(list: &[&'a Value], named: &HashMap<&str, Vec<usize>>, f: &Finding) -> Option<&'a Value> {
+    let advisories = f.advisories.iter().filter(|_| !f.package.is_empty()).map(String::as_str);
+    std::iter::once(f.id.as_str()).chain(advisories)
+        .filter_map(|key| named.get(key)?.iter().rev().copied().find(|&i| applies(list[i], f)))
+        .max()
+        .map(|i| list[i])
+}
+
 /// moves findings with a decision in force to `aside`; the last matching one wins, an expired one does not count
 pub fn apply(s: &mut Snapshot, path: &Path, now: i64) {
     let list = match read(path) {
@@ -126,8 +136,13 @@ pub fn apply(s: &mut Snapshot, path: &Path, now: i64) {
     if list.is_empty() {
         return;
     }
+    // a decision can only apply to a finding whose id or advisory it names: look those up, not the whole list
+    let mut named: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, d) in list.iter().enumerate() {
+        named.entry(text(d, "id")).or_default().push(i);
+    }
     for f in std::mem::take(&mut s.findings) {
-        match list.iter().rev().find(|d| applies(d, &f)) {
+        match deciding(&list, &named, &f) {
             Some(d) if ASIDE.contains(&text(d, "state")) && (text(d, "expires").is_empty() || text(d, "expires") >= today.as_str()) => {
                 let until = text(d, "expires");
                 s.aside.push(Aside {
@@ -277,6 +292,25 @@ mod tests {
         assert!(set_aside(&dec, &[f.id], &bad, "oli", t).is_err());
         assert_eq!(read(&dec).unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_index_picks_the_same_decision_as_reading_the_whole_list() {
+        let mut f = crate::data::demo().findings[0].clone();
+        (f.id, f.package, f.version, f.advisories) = ("v1".into(), "npm:a".into(), "1".into(), vec!["GHSA-1".into(), "CVE-1".into()]);
+        let all = [
+            json!({ "id": "v1" }), json!({ "id": "CVE-1", "package": "npm:a" }), json!({ "id": "GHSA-1", "package": "npm:a", "version": "2" }),
+            json!({ "id": "v1", "anchor": "a" }), json!({ "id": "other" }), json!({ "id": "GHSA-1", "package": "NPM:A" }),
+        ];
+        // every order of every prefix length, by rotation
+        for turn in 0..all.len() {
+            for len in 0..=all.len() {
+                let list: Vec<&Value> = all.iter().cycle().skip(turn).take(len).collect();
+                let mut named: HashMap<&str, Vec<usize>> = HashMap::new();
+                list.iter().enumerate().for_each(|(i, d)| named.entry(text(d, "id")).or_default().push(i));
+                assert_eq!(deciding(&list, &named, &f), list.iter().rev().find(|d| applies(d, &f)).copied());
+            }
+        }
     }
 
     #[test]

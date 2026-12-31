@@ -6,7 +6,7 @@ use crate::fleet::Server;
 use crate::render::{self, esc, Ctx};
 use ring::digest;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -218,35 +218,63 @@ fn lib_parts(what: &str) -> Option<(&str, &str)> {
     Some((name, rest.split(' ').next().unwrap_or("")))
 }
 
-/// fixed only when every server it was on was read and none reports it any more
-pub fn state(id: &str, m: &Member, items: &[Item], own: &Snapshot, host: &str, fleet: &[Server]) -> State {
-    let same = |what: &str, place: &str| place == m.place && (what == m.what || stem(&m.what).is_some_and(|s| what.starts_with(s))
-        || lib_parts(&m.what).is_some_and(|x| lib_parts(what) == Some(x)));
-    if items.iter().any(|i| i.id == id || same(&i.what, &i.place)) {
-        return State::Open;
-    }
-    if own.aside.iter().any(|a| same(&a.finding.title, &a.finding.place)) {
-        return State::Aside;
-    }
-    let read = |server: &String| {
-        if server == host {
-            let files: &[&str] = match m.source.as_str() {
-                "application" => &["app-scan.json", "app-findings.txt"],
-                "library" => &["libs-findings.txt"],
-                "software" => &["software-findings.txt"],
-                "posture" => &["extra-findings.txt"],
-                _ => &[],
-            };
-            own.not_checked.is_empty() && files.iter().any(|f| own.sources.contains(f))
-        } else {
-            let name = server.strip_suffix(" (unsigned)").unwrap_or(server);
-            fleet.iter().any(|v| v.name == name && v.problem.is_empty() && v.notes.iter().all(|n| n.starts_with("unsigned")))
+#[cfg(test)]
+fn state(id: &str, m: &Member, items: &[Item], own: &Snapshot, host: &str, fleet: &[Server]) -> State {
+    Index::new(items, own).state(id, m, own, host, fleet)
+}
+
+/// open and set-aside findings by id and place, built once for all members of all campaigns
+struct Index<'a> {
+    ids: HashSet<&'a str>,
+    open: HashMap<&'a str, Vec<&'a str>>,
+    aside: HashMap<&'a str, Vec<&'a str>>,
+}
+
+impl<'a> Index<'a> {
+    fn new(items: &'a [Item], own: &'a Snapshot) -> Self {
+        let mut x = Index { ids: HashSet::new(), open: HashMap::new(), aside: HashMap::new() };
+        for i in items {
+            x.ids.insert(&i.id);
+            x.open.entry(&i.place).or_default().push(&i.what);
         }
-    };
-    if !m.servers.is_empty() && m.servers.iter().all(read) {
-        State::Fixed
-    } else {
-        State::Unknown
+        for a in &own.aside {
+            x.aside.entry(&a.finding.place).or_default().push(&a.finding.title);
+        }
+        x
+    }
+
+    /// fixed only when every server it was on was read and none reports it any more
+    fn state(&self, id: &str, m: &Member, own: &Snapshot, host: &str, fleet: &[Server]) -> State {
+        let (stem, parts) = (stem(&m.what), lib_parts(&m.what));
+        let same = |list: &HashMap<&str, Vec<&str>>| list.get(m.place.as_str()).is_some_and(|l| l.iter().any(|what| {
+            *what == m.what || stem.is_some_and(|s| what.starts_with(s)) || parts.is_some_and(|x| lib_parts(what) == Some(x))
+        }));
+        if self.ids.contains(id) || same(&self.open) {
+            return State::Open;
+        }
+        if same(&self.aside) {
+            return State::Aside;
+        }
+        let read = |server: &String| {
+            if server == host {
+                let files: &[&str] = match m.source.as_str() {
+                    "application" => &["app-scan.json", "app-findings.txt"],
+                    "library" => &["libs-findings.txt"],
+                    "software" => &["software-findings.txt"],
+                    "posture" => &["extra-findings.txt"],
+                    _ => &[],
+                };
+                own.not_checked.is_empty() && files.iter().any(|f| own.sources.contains(f))
+            } else {
+                let name = server.strip_suffix(" (unsigned)").unwrap_or(server);
+                fleet.iter().any(|v| v.name == name && v.problem.is_empty() && v.notes.iter().all(|n| n.starts_with("unsigned")))
+            }
+        };
+        if !m.servers.is_empty() && m.servers.iter().all(read) {
+            State::Fixed
+        } else {
+            State::Unknown
+        }
     }
 }
 
@@ -256,8 +284,9 @@ fn campaigns(o: &mut String, c: &Ctx, file: &File, items: &[Item], fleet: &[Serv
     }
     let today = render::when(c.now);
     o.push_str("<section class=\"card\" id=\"campaigns\"><h2>Campaigns</h2><p class=\"sub\">Fixed means a readable scan no longer reports it. Set aside and not checked do not count.</p><ul class=\"list\">");
+    let index = Index::new(items, c.s);
     for (id, x) in &file.campaigns {
-        let states: Vec<(State, &Member)> = x.items.iter().map(|(i, m)| (state(i, m, items, c.s, c.host, fleet), m)).collect();
+        let states: Vec<(State, &Member)> = x.items.iter().map(|(i, m)| (index.state(i, m, c.s, c.host, fleet), m)).collect();
         let count = |s: State| states.iter().filter(|x| x.0 == s).count();
         let (fixed, total) = (count(State::Fixed), states.len());
         let late = fixed < total && today.get(..10).is_some_and(|t| x.due.as_str() < t);
