@@ -385,6 +385,12 @@ class Others(Box):
         self.assertIn("exit code 1", self.errors[0])
         self.assertEqual(self.check(dict(self.kopia({}), host="elsewhere")), "problem")
 
+    def test_kopia_stale_source_is_not_hidden(self):
+        e = self.kopia({}, {"hours": 90 * 24, "failed": 3, "path": self.at("live/app")})
+        self.assertEqual(self.check(e), "problem")
+        self.assertIn(self.at("live/app") + " was last backed up on", self.text)
+        self.assertIn("could not read 3 item(s)", self.text)
+
     def test_kopia_storage_that_starts_programs_or_is_remote(self):
         for storage in ({"type": "rclone", "config": {"rcloneExePath": "/tmp/x"}},
                         {"type": "sftp", "config": {"host": "h", "externalSSH": True, "sshCommand": "/tmp/x"}}):
