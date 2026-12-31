@@ -185,7 +185,7 @@ JAVA = [
 PY += [
  ("builder to sqlmodel exec", "sqli", fa("s.exec(text('select ' + q))", "from sqlmodel import text\n"), fa("query = select(T).where(T.n == q)\ns.exec(query)", "from sqlmodel import select\n")),
  ("builder to databases", "sqli", fa("await database.fetch_all('select ' + q)", "import databases\n"), fa("await database.fetch_all(T.select().where(T.c.n == q))", "import databases\n")),
- ("uploaded zip is content", "pathtraver", fl("zipfile.ZipFile(f'/d/{request.args["f"]}')", "import zipfile\n"), fl("zipfile.ZipFile(request.files['f'])", "import zipfile\n")),
+ ("uploaded zip is content", "pathtraver", fl("zipfile.ZipFile(f'/d/{request.args[\"f\"]}')", "import zipfile\n"), fl("zipfile.ZipFile(request.files['f'])", "import zipfile\n")),
 ]
 JAVA += [
  ("mapped to a fixed text", "sql", sp('Optional.of(p).map(s -> s).ifPresent(q -> jdbc.execute(q));', fields=J), sp('Optional.of(p).map(s -> "x").ifPresent(q -> jdbc.execute(q));', fields=J)),
