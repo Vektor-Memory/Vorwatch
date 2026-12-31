@@ -29,6 +29,10 @@ def kotlin(body, top=""):
     return found("ktflow", "a.kt", 'fun Route.r() {\n%s  get("/f") {\n    val name = call.parameters["name"]!!\n%s\n    File("/srv/" + n).readText()\n  }\n}\n' % (top, body))
 
 
+java = ('@RestController class A {\n  @GetMapping("/x") public String g(@RequestParam String name) throws Exception {\n%s\n    return "";\n  }\n}\n')
+ruby = "class AController < ApplicationController\n  def qp\n    params.permit(:name)\n  end\n  def i\n    %s\n  end\nend\n"
+
+
 class Unhide(unittest.TestCase):
     def test_bare_check_statement(self):
         for line in ("check(&name);", "validate_length(&name)?;", "ensure_dir(&name)?;"):
@@ -66,6 +70,12 @@ class Unhide(unittest.TestCase):
         self.assertTrue(found("taint", "a.py", "from flask import request\nfrom pathlib import Path\n@app.route('/f')\ndef f():\n"
                               "    n = Path(request.args['n']).name\n    open('/srv/d/' + n + '/passwd')\n"))
 
+    def test_java_getname_keeps_dotdot(self):
+        self.assertTrue(found("javaflow", "A.java", java % '    new FileInputStream("/srv/" + new File(name).getName() + "/passwd");'))
+
+    def test_ruby_permit_from_a_method(self):
+        self.assertTrue(found("rbflow", "a_controller.rb", ruby % "User.where(qp)"))
+
 
 class Known(unittest.TestCase):
     """safe, and flagged all the same"""
@@ -77,6 +87,14 @@ class Known(unittest.TestCase):
     def test_pathlib_name_alone(self):
         self.assertFalse(found("taint", "a.py", "from flask import request\nfrom pathlib import Path\n@app.route('/f')\ndef f():\n"
                                "    open('/srv/d/' + Path(request.args['n']).name)\n"))
+
+    @unittest.expectedFailure
+    def test_java_getname_alone(self):
+        self.assertFalse(found("javaflow", "A.java", java % '    new FileInputStream("/srv/" + new File(name).getName());'))
+
+    @unittest.expectedFailure
+    def test_ruby_permitted_conditions(self):
+        self.assertFalse(found("rbflow", "a_controller.rb", ruby % "User.where(qp)"))
 
 
 if __name__ == "__main__":
