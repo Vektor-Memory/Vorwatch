@@ -28,16 +28,16 @@ class Rules(unittest.TestCase):
                   {"state": "not_affected", "detail": "x"},
                   {"state": "not_affected", "detail": "x", "justification": "trust_me"},
                   {"state": "false_positive", "detail": ["x"]}):
-            self.assertIsNone(c.decision(E, [dict(d, id="CVE-2024-0001")], TODAY), d)
+            self.assertIsNone(c.decision(E, [dict(d, id="CVE-2024-0001", package="openssl")], TODAY), d)
 
     def test_number_in_expires_does_not_stop_it(self):
         d = {"id": "CVE-2024-0001", "state": "false_positive", "detail": "x", "expires": 20991231}
-        self.assertIsNone(c.decision(E, [d], TODAY))
+        self.assertIsNone(c.decision(E, [dict(d, package="openssl")], TODAY))
 
     def test_usable_ones_still_count(self):
         for d in ({"state": "accepted", "detail": "x", "expires": "2027-06-01"},
                   {"state": "not_affected", "detail": "x", "justification": "code_not_present"}):
-            self.assertIsNotNone(c.decision(E, [dict(d, id="CVE-2024-0001")], TODAY), d)
+            self.assertIsNotNone(c.decision(E, [dict(d, id="CVE-2024-0001", package="openssl")], TODAY), d)
 
 
 if __name__ == "__main__":

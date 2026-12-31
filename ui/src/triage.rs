@@ -105,7 +105,10 @@ fn applies(d: &Value, f: &Finding) -> bool {
 fn usable(d: &Value, latest: &str) -> bool {
     let (state, until) = (text(d, "state"), text(d, "expires"));
     let dated = until.is_empty() || (until.len() == 10 && until.bytes().enumerate().all(|(i, c)| if i == 4 || i == 7 { c == b'-' } else { c.is_ascii_digit() }));
+    // a number here read as "no end date" or "any version"; `vorwatch triage` refuses it
+    let texts = ["expires", "version"].iter().all(|k| d.get(*k).is_none_or(|v| v.is_string() || v.is_null()));
     !text(d, "id").is_empty()
+        && texts
         && dated
         && (ASIDE.contains(&state) || state == "in_triage" || state == "exploitable")
         && (!ASIDE.contains(&state) || !text(d, "detail").trim().is_empty())
@@ -254,6 +257,8 @@ mod tests {
         assert!(!d("not_affected", json!({})));
         assert!(d("not_affected", json!({ "justification": "code_not_present" })));
         assert!(!d("false_positive", json!({ "justification": "because" })));
+        assert!(!d("false_positive", json!({ "expires": 20200101 })));
+        assert!(!d("false_positive", json!({ "version": 1 })));
     }
 
     fn accepted(reason: &str, days: i64) -> Verdict<'_> {
