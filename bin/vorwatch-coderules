@@ -131,7 +131,8 @@ BOUNDARY = re.compile(r"\b")
 # programs that run what their arguments say: input in an argument of one of these can still be a command
 RUNS_ARGS = frozenset("""sh bash dash zsh ksh csh tcsh fish ash cmd command powershell pwsh python python2 python3 perl ruby node
 php lua tclsh awk gawk sed env xargs find sudo su doas busybox nice nohup timeout setsid stdbuf flock chroot watch ssh scp rsync git tar make
-docker podman kubectl wscript cscript mshta rundll32 start""".split())
+docker podman kubectl wscript cscript mshta rundll32 start nodejs deno bun npx npm pnpm yarn pypy rscript julia osascript tclsh wish expect
+mksh rbash yash time strace ltrace gdb nsenter unshare runuser pkexec script tmux screen xterm ionice taskset chrt""".split())
 
 
 def fixed_program(name):
@@ -181,7 +182,7 @@ def strlen_guarded(text, line, dst, src):
         cond, rest = before[found.end():end - 1], before[end:]
         if depth or not re.search(r"strlen\s*\(\s*%s\s*\)" % re.escape(src), cond):
             continue
-        left = re.match(r"\s*(?:\{[^{}]*\b(?:return|exit|abort|goto|continue|break)\b[^{}]*\}|(?:return|exit|abort|goto|continue|break)\b[^;{}]*;)(?!\s*else\b)", rest)
+        left = re.match(r"\s*(?:\{(?:[^{}]*;)?\s*(?:return|exit|abort|goto|continue|break)\b[^;{}]*;\s*\}|(?:return|exit|abort|goto|continue|break)\b[^;{}]*;)(?!\s*else\b)", rest)
         if left:
             body, floor, good = rest[left.end():], 0, fits(cond, "||", "&&", (">", ">="))
         else:
@@ -2002,12 +2003,11 @@ def js_clean_calls(text):
     return "".join(out) + text[at:]
 
 
-def rebound(n, since):
+def rebound(n, since, depth=0):
     """the block that gave the name its value has closed, or the name was added to or unpacked into again"""
     code = re.sub(r"""'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|`(?:[^`\\]|\\.)*`""", "''", since)
     if re.search(r"(?<![\w$.])%s\s*\+=|\b(?:const|let|var)\s*[\[{][^=;]*(?<![\w$])%s(?![\w$])" % (n, n), code):
         return True
-    depth = 0
     for c in re.findall(r"[{}]", code):
         depth += 1 if c == "{" else -1
         if depth < 0:
@@ -2015,50 +2015,72 @@ def rebound(n, since):
     return False
 
 
-def _rebound_from(n, since):
-    """(where rebound() first holds in all of `since`, the strings in it, the length of `since` without them)"""
+def _code_index(text):
+    """the whole text once with its strings blanked out, and where each kind of rebinding happens in it"""
     strings, parts, last, size = [], [], 0, 0
-    for m in _JS_STRING.finditer(since):
-        parts += [since[last:m.start()], "''"]
+    for m in _JS_STRING.finditer(text):
+        parts += [text[last:m.start()], "''"]
         size += m.start() - last
         strings.append((m.start(), m.end(), size))
         size, last = size + 2, m.end()
-    code = "".join(parts) + since[last:]
-    first = [len(code) + 1]
-    m = re.search(r"(?<![\w$.])%s\s*\+=" % n, code)
-    if m:
-        first.append(m.end())
-    word = re.compile(r"(?<![\w$])%s(?![\w$])" % n)
-    for part in re.finditer(r"[^=;]+", code):      # one pass over each stretch an unpacking can cover
-        m = _JS_UNPACK.search(code, part.start(), part.end())
-        m = m and word.search(code, m.end(), part.end())
-        if m:
-            first.append(m.end())
-            break
-    depth = 0
+    code = "".join(parts) + text[last:]
+    added, unpacked, closes, depth, level = {}, {}, {}, 0, [0]
+    for m in re.finditer(r"(?<![\w$.])([A-Za-z_$][\w$]*)\s*\+=", code):
+        added.setdefault(m.group(1), []).append((m.start(), m.end()))
+    for part in re.finditer(r"[^=;]+", code):      # each name after an unpacking, with the nearest unpacking before it
+        us = list(_JS_UNPACK.finditer(code, part.start(), part.end()))
+        for u, v in zip(us, us[1:] + [None]):
+            for w in re.finditer(r"[\w$]+", code[u.end():v.start() if v else part.end()]):
+                unpacked.setdefault(w.group(), []).append((u.start(), u.end() + w.end()))
+    brace = []
     for m in re.finditer(r"[{}]", code):
         depth += 1 if m.group() == "{" else -1
-        if depth < 0:
-            first.append(m.end())
-            break
-    return min(first), strings, [s for s, _, _ in strings], code
+        brace.append(m.start())
+        level.append(depth)
+        closes.setdefault(depth, []).append(m.end())
+    return {"strings": strings, "begins": [s for s, _, _ in strings], "code": code, "added": added,
+            "unpacked": unpacked, "closes": closes, "brace": brace, "level": level}
+
+
+def _code_at(ix, at):
+    """(where `at` falls in the blanked text, the string `at` is inside or None)"""
+    k = bisect.bisect_right(ix["begins"], at) - 1
+    if k < 0:
+        return at, None
+    s, e, c = ix["strings"][k]
+    if at < e and at > s:
+        return c, ix["strings"][k]
+    return (c + 2 + at - e if at >= e else c), None
+
+
+def _rebound_code(n, ix, a, b):
+    """rebound() holds for the blanked text from a up to b (a rebinding that ends by b)"""
+    for key in ("added", "unpacked"):
+        found = ix[key].get(n, ())
+        g = bisect.bisect_left(found, (a,))
+        if g < len(found) and found[g][1] <= b:
+            return True
+    start = ix["level"][bisect.bisect_left(ix["brace"], a)]       # depth before a
+    shut = ix["closes"].get(start - 1, ())
+    g = bisect.bisect_right(shut, a)
+    return g < len(shut) and shut[g] <= b
 
 
 def _rebound_at(n, text, start, end, at, cache):
-    """rebound(n, text[start:at]), reading text[start:end] only once for all the calls in it"""
-    if start not in cache:
-        cache[start] = _rebound_from(n, text[start:end])
-    first, strings, begins, code = cache[start]
-    cut = at - start
-    k = bisect.bisect_left(begins, cut) - 1
-    if k >= 0:
-        s, e, c = strings[k]
-        if cut < e:      # `at` is inside a string: cut off, its quote reads differently
-            return rebound(n, text[start:at])
-        cut = c + 2 + cut - e
-    if re.match(r"[\w$]{2}", code[max(cut - 1, 0):cut + 1]):      # `at` splits a word
-        return rebound(n, text[start:at])
-    return first <= cut
+    """rebound(n, text[start:at]), from one reading of the whole text: reading from every name's value took quadratic time"""
+    seen = _js_index(text)
+    if "code" not in seen:
+        seen["code"] = _code_index(text)
+    ix, plain = seen["code"], re.sub(r"\\(.)", r"\1", n)
+    a, inside = _code_at(ix, start)
+    b, there = _code_at(ix, at)
+    if inside or re.match(r"[\w$]{2}", ix["code"][max(b - 1, 0):b + 1]):
+        return rebound(n, text[start:at])      # the value starts inside a string, or `at` splits a word: read it as written
+    if there:       # `at` is inside a string: what came before it is read already, only the string itself is new
+        if _rebound_code(plain, ix, a, b):
+            return True
+        return rebound(n, text[there[0]:at], ix["level"][bisect.bisect_left(ix["brace"], b)] - ix["level"][bisect.bisect_left(ix["brace"], a)])
+    return _rebound_code(plain, ix, a, b)
 
 
 _JS_WORDS = r"\[\s*(?:(?:'[\w.-]*'|\"[\w.-]*\")\s*,?\s*)+\]"
@@ -2082,7 +2104,35 @@ def _js_index(text):
                 any_ = m.end()
             consts[m.group(1)] = (plain, any_)
         guards = [(m.start(), m.end(), m.group(1)) for m in _JS_GUARD.finditer(text)]
-        _JS_SEEN[:] = text, {"consts": consts, "guards": guards, "made": {}, "sep": {}}
+        assigned = {}       # every name = value in the text, found once: a search for each name took quadratic time
+        for m in re.finditer(r"(?<![\w$.])(?=([A-Za-z_$][\w$]*)\s*=(?![=>])\s*([^\n;]*))", text):
+            assigned.setdefault(m.group(1), []).append((m.start(2), m.end(2), m.end(2)))
+        # where the block holding each check closes: a check inside another function or an if holds only up to there
+        plain = _JS_STRING.sub(lambda m: " " * len(m.group()), text)
+        shut, stack, k = [len(text)] * len(guards), [], 0
+        holders = {}
+        for m in re.finditer(r"[{}]", plain):
+            while k < len(guards) and guards[k][0] < m.start():
+                if stack:
+                    holders.setdefault(stack[-1], []).append(k)
+                k += 1
+            if m.group() == "{":
+                stack.append(m.start())
+            elif stack:
+                for g in holders.pop(stack.pop(), ()):
+                    shut[g] = m.start()
+        # where each name is added to, given another host or unpacked into, found once: a search per name took quadratic time
+        changed = {}
+        for m in re.finditer(r"(?<![\w$.])([A-Za-z_$][\w$]*)(?:\s*\+|\.(?:host|hostname|href)\s*)=(?!=)", plain):
+            changed.setdefault(m.group(1), []).append(m.end())
+        for m in re.finditer(r"\b(?:const|let|var)\s*[\[{]([^=;]*)", plain):
+            last = {}
+            for w in re.finditer(r"(?<![\w$])[A-Za-z_$][\w$]*(?![\w$])", m.group(1)):
+                last[w.group()] = m.start(1) + w.end()
+            for w, e in last.items():
+                changed.setdefault(w, []).append(e)
+        _JS_SEEN[:] = text, {"consts": consts, "guards": guards, "made": {}, "sep": {}, "shut": shut, "plain": plain,
+                             "assigned": assigned, "changed": changed}
     return _JS_SEEN[1]
 
 
@@ -2099,24 +2149,32 @@ def js_checked(text, at, names):
     for name in names:
         n = re.escape(name)
         if name not in seen["made"]:
-            made = [(m.start(1), m.end(1), m.end()) for m in re.finditer(r"(?<![\w$.])%s\s*=(?![=>])\s*([^\n;]*)" % n, text)]
+            made = []
+            for v in seen["assigned"].get(name, ()):     # as one search for the name would find them: not inside the last one
+                if not made or v[0] >= made[-1][2]:
+                    made.append(v)
             ways = {}           # rule -> (starts of the checks that make the name safe, from each on: the earliest place it holds)
-            for a, b, test in seen["guards"]:
+            for gi, (a, b, test) in enumerate(seen["guards"]):
                 if name not in test or "&&" in test:
                     continue
                 host = re.search(r"(?:^|\|\|)\s*!\s*([\w$]+)\.(?:has|includes)\(\s*%s\.(?:hostname|host|origin)\s*\)" % n, test)
                 if host and seen["consts"].get(host.group(1), (None, None))[1] is not None:
-                    ways.setdefault("ssrf", []).append((a, max(b, seen["consts"][host.group(1)][1])))
+                    ways.setdefault("ssrf", []).append((a, max(b, seen["consts"][host.group(1)][1]), seen["shut"][gi]))
                 if re.search(r"(?:^|\|\|)\s*!\s*%s\.startsWith\(\s*(['\"])/\1\s*\)" % n, test) and \
                         re.search(r"\|\|\s*%s\.startsWith\(\s*(['\"])//\1\s*\)" % n, test):
-                    ways.setdefault("redirect", []).append((a, b))
+                    ways.setdefault("redirect", []).append((a, b, seen["shut"][gi]))
             for rule, found in ways.items():
-                need = [e for _, e in found]
+                need = [e for _, e, _ in found]
                 for i in range(len(need) - 2, -1, -1):
                     need[i] = min(need[i], need[i + 1])
-                ways[rule] = [a for a, _ in found], need
-            seen["made"][name] = made, [v for v, _, _ in made], ways, {}
-        made, made_at, ways, gone = seen["made"][name]
+                ways[rule] = [a for a, _, _ in found], need, [(e, c) for _, e, c in found]
+            # the name added to, unpacked into, or given another host after a check
+            if re.fullmatch(r"[A-Za-z_$][\w$]*", name):
+                changed = sorted(seen["changed"].get(name, ()))
+            else:
+                changed = sorted(m.end() for m in re.finditer(r"(?<![\w$.])%s(?:\s*\+|\.(?:host|hostname|href)\s*)=(?!=)|\b(?:const|let|var)\s*[\[{][^=;]*(?<![\w$])%s(?![\w$])" % (n, n), seen["plain"]))
+            seen["made"][name] = made, [v for v, _, _ in made], ways, {}, changed
+        made, made_at, ways, gone, changed = seen["made"][name]
         k = bisect.bisect_right(made_at, at) - 1
         if k < 0:
             continue
@@ -2138,10 +2196,15 @@ def js_checked(text, at, names):
             g = bisect.bisect_left(sep, (start,))
             if g < len(sep) and sep[g][1] <= at:      # the checks do not overlap, so the first one ends first
                 out.add(("pathtraver", name))
-        for rule, (starts, need) in ways.items():
+        for rule, (starts, need, ends) in ways.items():
             g = bisect.bisect_left(starts, start)
             if g < len(starts) and need[g] <= at:
-                out.add((rule, name))
+                # the check must still hold at `at`: not inside a block (another function, an if) that has closed
+                h = bisect.bisect_right(starts, at) - 1
+                for i in range(h, g - 1, -1):
+                    if ends[i][0] <= at < ends[i][1] and bisect.bisect_left(changed, starts[i]) == bisect.bisect_left(changed, at):
+                        out.add((rule, name))
+                        break
     return out
 
 
@@ -2169,7 +2232,7 @@ def js_flows(text):
         # only the names written in this argument can matter: checking every name before every call took quadratic time
         here = {n for n in names if n in target}
         done = js_checked(text, at, here) if here else ()
-        return {n for n in names if (rule, n) not in done}
+        return {n for n in here if (rule, n) not in done}       # a name not written in the argument cannot match it
 
     for m, args in calls(r"\b(?:sequelize|db|connection|conn|pool|client|knex|mysql|pg)\.(?:query|execute|raw)\("):
         if uses_input(first_argument(args), left("sqli", m.start(), first_argument(args)), False):

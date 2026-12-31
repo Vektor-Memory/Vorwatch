@@ -13,6 +13,7 @@ import collections
 import functools
 import importlib.machinery
 import importlib.util
+import itertools
 import os
 import re
 import sys
@@ -623,16 +624,29 @@ def express(app):
             elif len(args) > 1:
                 found += [(s, known, verb, p, args[1:], m.start(), m.start(), s.close(m.end() - 1)) for p in paths]
 
+    memo, cuts = {}, [0, 0]     # (router, depth) -> prefixes: routers mounted on many others made the walk exponential
+
     def prefixes(key, seen=()):
         """the addresses a router answers under; [None] when that is not visible"""
-        if key in seen or len(seen) > 6:
+        if key in seen:
+            cuts[0] += 1        # a walk that met a loop depends on the path taken, so it is not kept
             return []
+        if len(seen) > 6:
+            return []
+        if (key, len(seen)) in memo:
+            return memo[key, len(seen)]
+        cuts[1] += 1
+        if cuts[1] > 20000:
+            return [None]       # mounts in loops: give up on the address rather than walk every path
+        before = cuts[0]
         if key not in mounts:
             declared = routers.get(key[0], {}).get(key[1])
             return [""] if declared == "app" or declared is None and key[1] in ("app", "server") else [None]
         out = []
         for parent, prefix in sorted(mounts[key], key=str)[:20]:
             out += [None if up is None or prefix is None else up + "/" + prefix.strip("/") for up in prefixes(parent, seen + (key,))]
+        if cuts[0] == before:
+            memo[key, len(seen)] = out[:50]
         return out[:50]
 
     for s, known, verb, path, args, pos, start, end in found:
@@ -774,9 +788,20 @@ def flask(app):
                             verbs = flask_methods(d, None) if d.func.attr == "route" else [d.func.attr]
                             found.append((path, who, text_of(rule), verbs, (path, Func(n.name, "", min(x.lineno for x in n.decorator_list), n.end_lineno))))
 
+    memo, cuts = {}, [0, 0]     # (blueprint, depth) -> prefixes: blueprints registered on many others made the walk exponential
+
     def prefixes(key, seen=()):
-        if key in seen or len(seen) > 6:
+        if key in seen:
+            cuts[0] += 1        # a walk that met a loop depends on the path taken, so it is not kept
             return []
+        if len(seen) > 6:
+            return []
+        if (key, len(seen)) in memo:
+            return memo[key, len(seen)]
+        cuts[1] += 1
+        if cuts[1] > 20000:
+            return [None]       # mounts in loops: give up on the address rather than walk every path
+        before = cuts[0]
         kind, own = prints.get(key, ("Flask", ""))
         if kind == "Flask":
             return [""]
@@ -784,7 +809,10 @@ def flask(app):
         for parent, given in mounts.get(key, [])[:20]:
             mine = own if given is False else given
             out += [None if up is None or mine is None else up + mine for up in prefixes(parent, seen + (key,))]
-        return out[:50] or [None]
+        out = out[:50] or [None]
+        if cuts[0] == before:
+            memo[key, len(seen)] = out
+        return out
 
     for path, who, rule, methods, hit in found:
         for prefix in prefixes(who):
@@ -1252,9 +1280,13 @@ def golang(app):
             args = s.args(m.end() - 1)
             groups.setdefault(m.group(1), []).append((m.start(), m.group(2), s.string(args[0]) if args else None))
 
+        held = {}       # line -> its function: asked for every group of a name, for every route
+
         def around(pos):
             line = s.line(pos)
-            return next((f for f in reversed(funcs) if f.start <= line <= f.end), None)
+            if line not in held:
+                held[line] = next((f for f in reversed(funcs) if f.start <= line <= f.end), None)
+            return held[line]
 
         def prefix(name, pos, depth=0):
             """the address a router variable answers under, or None"""
@@ -1286,6 +1318,7 @@ def golang(app):
                     return ""
             return None
 
+        muxed = bool(re.search(r"\"github\.com/(?:gorilla/mux|go-chi/chi)", s.code))      # once per file, not once per route
         for m in GO_ROUTE.finditer(s.bare):
             args = s.args(m.end() - 1)
             if len(args) < 2:
@@ -1300,7 +1333,7 @@ def golang(app):
             after = re.compile(r"\s*\.\s*Methods\s*\(").match(s.bare, s.close(m.end() - 1) + 1)
             if after:
                 methods = re.findall(r"\b(GET|POST|PUT|PATCH|DELETE)\b", s.code[after.end():s.close(after.end() - 1)].upper().replace("HTTP.METHOD", " ")) or methods
-            std = verb in ("HandleFunc", "Handle") and not re.search(r"\"github\.com/(?:gorilla/mux|go-chi/chi)", s.code)
+            std = verb in ("HandleFunc", "Handle") and not muxed
             host = std and path and not path.startswith("/")
             full = None if path is None or up is None or host else joined(up, path) + ("/" if path.endswith("/") and len(joined(up, path)) > 1 else "")
             exact = full and full.endswith("{$}")
@@ -1310,9 +1343,10 @@ def golang(app):
             more = {"strict": True, "subtree": bool(std and full and full.endswith("/") and not exact)}
             app.add("Go", methods, atoms, shown, s.path, s.line(m.start()), s.line(s.close(m.end() - 1)), **more)
             for a, b in args[1:]:
+                b = min(b, a + ARG_READ)        # an unclosed call makes the argument the rest of the file, once per route
                 if atoms is None or re.search(r"\bfunc\b", s.bare[a:b]):
                     continue
-                for w in list(re.finditer(r"(?<![\w.])((?:\w+\.)*)(\w+)", s.bare[a:b]))[:8]:
+                for w in itertools.islice(re.finditer(r"(?<![\w.])((?:\w+\.)*)(\w+)", s.bare[a:b]), 8):
                     owner = w.group(1).rstrip(".")
                     found = [x for x in app.index.get(w.group(2), ()) if x[0].endswith(".go")]
                     if owner in aliases:
