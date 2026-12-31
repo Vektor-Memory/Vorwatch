@@ -984,6 +984,11 @@ class Flow:
                         env["<ends>"] = env["<ends>"] - {named.id}
         elif isinstance(st, ast.Expr):
             self.ev(st.value, env)
+            # abort() and sys.exit() end the request or the program, as raise does
+            if isinstance(st.value, ast.Call):
+                ends = renamed(self.aliases, dotted(st.value.func))
+                if ends in ("sys.exit", "os._exit", "flask.abort") or ends.startswith("werkzeug.") and ends.endswith(".abort"):
+                    return None
             # q = p.resolve(); q.relative_to(base) raises when q is outside base. relative_to alone is only text
             # matching, so the name must have been resolved
             call = st.value
@@ -1926,6 +1931,40 @@ def js_clean_calls(text):
     return "".join(out) + text[at:]
 
 
+def js_checked(text, at, names):
+    """(rule, name): names that a check with an early exit, or a fixed choice, has made safe for that rule before `at`"""
+    out = set()
+    words = r"\[\s*(?:(?:'[\w.-]*'|\"[\w.-]*\")\s*,?\s*)+\]"
+    exits = r"\s*\)\s*\{?\s*(?:return|throw)\b"
+    head = text[:at]
+    for name in names:
+        n = re.escape(name)
+        made = list(re.finditer(r"(?<![\w$.])%s\s*=(?![=>])\s*([^\n;]*)" % n, head))
+        if not made:
+            continue
+        value, since = made[-1].group(1).strip(), head[made[-1].end():]
+        choice = re.fullmatch(r"([\w$]+)\.includes\(\s*([\w$.]+)\s*\)\s*\?\s*([\w$.]+)\s*:\s*(?:'\w*'|\"\w*\")", value)
+        if choice and choice.group(2) == choice.group(3) and re.search(r"\bconst\s+%s\s*=\s*%s" % (re.escape(choice.group(1)), words), head):
+            out.add(("sqli", name))
+        if re.fullmatch(r"[\w$.]+\.map\(\s*\(\s*\)\s*=>\s*(['\"])\?\1\s*\)\.join\(\s*(['\"])\s*,\s*\2\s*\)", value):
+            out.add(("sqli", name))
+        # a resolved path that must lie under a folder, the separator included
+        if re.match(r"path\.(?:resolve|join|normalize)\(", value) and \
+                re.search(r"\bif\s*\(\s*!\s*%s\.startsWith\(\s*[\w$]+\s*\+\s*path\.sep\s*\)%s" % (n, exits), since):
+            out.add(("pathtraver", name))
+        for m in re.finditer(r"\bif\s*\(((?:[^()\n]|\((?:[^()\n]|\([^()\n]*\))*\))*)\)\s*\{?\s*(?:return|throw)\b", since):
+            test = m.group(1)
+            if "&&" in test:
+                continue
+            host = re.search(r"(?:^|\|\|)\s*!\s*([\w$]+)\.(?:has|includes)\(\s*%s\.(?:hostname|host|origin)\s*\)" % n, test)
+            if host and re.search(r"\bconst\s+%s\s*=\s*(?:new\s+Set\(\s*)?%s" % (re.escape(host.group(1)), words), head):
+                out.add(("ssrf", name))
+            if re.search(r"(?:^|\|\|)\s*!\s*%s\.startsWith\(\s*(['\"])/\1\s*\)" % n, test) and \
+                    re.search(r"\|\|\s*%s\.startsWith\(\s*(['\"])//\1\s*\)" % n, test):
+                out.add(("redirect", name))
+    return out
+
+
 def js_flows(text):
     """yield (rule, detail, line)"""
     text = js_clean_calls(text)
@@ -1946,8 +1985,12 @@ def js_flows(text):
         for m in re.finditer(rx, text):
             yield m, call_text(text, m.end() - 1)
 
+    def left(rule, at):
+        done = js_checked(text, at, names)
+        return {n for n in names if (rule, n) not in done}
+
     for m, args in calls(r"\b(?:sequelize|db|connection|conn|pool|client|knex|mysql|pg)\.(?:query|execute|raw)\("):
-        if uses_input(first_argument(args), names, False):
+        if uses_input(first_argument(args), left("sqli", m.start()), False):
             yield "sqli", "query", line_of(text, m.start())
     for m in re.finditer(r"\$where['\"]?\s*:\s*(?:`[^`]*\$\{|['\"][^'\"\n]*['\"]\s*\+)", text):
         end = text.find("\n", m.end())
@@ -1964,14 +2007,18 @@ def js_flows(text):
         fixed = r"""(?:'[^'\\\n]*'|"[^"\\\n]*")"""          # a choice between two written-out addresses
         if re.fullmatch(r"[^?]*\?\s*%s\s*:\s*%s\s*" % (fixed, fixed), target):
             continue
-        if js_input(target, names) and not re.match(r"\s*['\"`]/[^/$\\]", target):
+        if js_input(target, left("redirect", m.start())) and not re.match(r"\s*['\"`]/[^/$\\]", target):
             yield "redirect", "redirect", line_of(text, m.start())
     for m, args in calls(r"(?<![\w$.])(?:fetch|got|axios|needle|request|superagent|ky|undici)(?:\.(?:get|post|put|head|request|delete|patch))?\(|(?<![\w$.])https?\.(?:get|request)\("):
         target = first_argument(args)
-        if js_input(target, names) and not re.match(r"\s*['\"`](?:https?://[^/$'\"`]+)?/", target):
+        if js_input(target, left("ssrf", m.start())) and not re.match(r"\s*['\"`](?:https?://[^/$'\"`]+)?/", target):
             yield "ssrf", "request", line_of(text, m.start())
     for m, args in calls(r"\b(?:res\.sendFile|res\.download|(?:fs(?:\.promises)?|fsp|fsPromises|require\(\s*['\"](?:node:)?fs(?:/promises)?['\"]\s*\)(?:\.promises)?)\.(?:readFile|readFileSync|createReadStream|open|unlink|writeFile))\("):
-        if js_input(first_argument(args), names):
+        # res.sendFile(name, { root: folder }) refuses a name that leaves the folder
+        first = first_argument(args)
+        if m.group(0).startswith("res.sendFile") and re.match(r"\s*,\s*\{\s*root\s*:\s*[A-Z_a-z][\w$]*\s*[,}]", args[len(first):]):
+            continue
+        if js_input(first, left("pathtraver", m.start())):
             yield "pathtraver", "file", line_of(text, m.start())
     for rule, detail, rx in (("xxe", "noent", r"\bnoent\s*:\s*true\b"),
                              ("xss", "autoescape off", r"\bautoescape\s*:\s*false\b"),
