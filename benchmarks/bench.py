@@ -85,6 +85,11 @@ def juliet_cases(root):
     return cases
 
 
+def juliet_half(cid):
+    """0 development, 1 held-out; the flow variants (_NN) of one template, C and C++ alike, share a half"""
+    return int(hashlib.sha1(re.sub(r"_\d\d\.\w+$", "", cid).encode()).hexdigest(), 16) % 2
+
+
 def content_digest(root, cases):
     h = hashlib.sha256()
     for rel in sorted(f for files in cases.values() for f in files):
@@ -304,7 +309,7 @@ def juliet(key, a, bin_dir):
     spans = {}
     for (cwe, cid), files in sorted(cases.items()):
         want = CWECAT[cwe]
-        half = int(hashlib.sha1(cid.encode()).hexdigest(), 16) % 2
+        half = juliet_half(cid)
         got = {t: set() for t in units}
         for f in files:
             for line, cat, tier in found.get(f, ()):
@@ -405,7 +410,8 @@ def report():
             runs[key] = json.load(open(p, encoding="utf-8"))
     out = ["# Vorwatch benchmark results", "", "Written by `bench.py`. Method, limits and licences: `METHOD.md`.", "",
            "**None of the five accuracy benchmarks is independent: Vorwatch's rules were tuned on all of them.** "
-           "The held-out half shares code templates with the development half.", "",
+           "The held-out half shares code patterns with the development half (Juliet keeps the flow variants of one "
+           "template in one half).", "",
            "Score = true positive rate minus false positive rate, averaged over categories, in points.", "",
            "## Summary", "", "| benchmark | tool | development | held-out | all | all: caught | all: false alarms |",
            "|---|---|--:|--:|--:|--:|--:|"]

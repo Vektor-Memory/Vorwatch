@@ -52,9 +52,10 @@ Benchmark code is read as text. Nothing in it is built, imported or run.
 ## Held-out split
 
 - OWASP: even test number is development, odd is held-out.
-- Juliet: SHA-1 of the case id; even is development, odd is held-out.
+- Juliet: SHA-1 of the case id without its flow-variant number `_NN` and extension; even is development, odd is held-out.
+  All variants of one template therefore share a half.
 
-The split is fixed by rule, but it is **not a clean hold-out**. Both halves come from the same code templates, and the rules were built
+The split is fixed by rule, but it is **not a clean hold-out**. Both halves come from the same code patterns, and the rules were built
 while these benchmarks were in view. The Juliet rule here was also written after the tuning.
 
 ## What our rules were tuned on
