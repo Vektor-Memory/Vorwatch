@@ -519,7 +519,7 @@ impl App {
                     "/history" => render::history(&c),
                     "/compare" => crate::trend::page(&c, r.url),
                     "/compare.csv" => return download("text/csv", "vorwatch-compare.csv", crate::trend::csv(&s, r.url)),
-                    "/reports" => render::reports(&c),
+                    "/reports" => render::reports(&c, crate::sbom::cyclonedx(self.dir.as_deref()).is_some()),
                     "/alerts" => render::alerts(&c),
                     "/servers" => render::servers(&c, self.fleet.as_deref().map(|d| fleet::load(d, now())).as_deref()),
                     "/work" | "/work.csv" => {

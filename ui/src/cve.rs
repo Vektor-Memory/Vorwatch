@@ -376,7 +376,8 @@ pub fn page(c: &Ctx) -> String {
 <select id=\"fix\" aria-label=\"Fix\"><option value=\"\">Any fix state</option><option value=\"yes\">Fixed version listed</option><option value=\"no\">No fixed version</option></select>\
 <select id=\"use\" aria-label=\"In use\"><option value=\"\">Any use</option><option value=\"running\">Running</option><option value=\"installed only\">Installed only</option><option value=\"not known\">Use not known</option></select>");
         if c.may("GET", "/cves.csv") {
-            if !c.demo {
+            // VEX is made from the history; without one the link only fails
+            if !c.demo && c.s.cve.history.is_some() {
                 o.push_str("<a class=\"button\" href=\"/openvex.json\" download>OpenVEX</a><a class=\"button\" href=\"/cyclonedx-vex.json\" download>CycloneDX VEX</a>");
             }
             o.push_str("<a class=\"button\" href=\"/cves.csv\" download>Export CSV</a><a class=\"button\" href=\"/cve-history.csv\" download>History CSV</a><a class=\"button\" href=\"/cve-history.json\" download>History JSON</a>");

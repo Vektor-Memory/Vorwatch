@@ -349,11 +349,12 @@ pub fn overview(c: &Ctx) -> String {
 
     next_actions(c, &mut o);
 
-    let first: Vec<(usize, &Finding)> = s.findings.iter().enumerate().filter(|(_, f)| reachable(f)).take(5).collect();
+    let first: Vec<&Finding> = s.findings.iter().filter(|f| reachable(f)).take(5).collect();
     if !first.is_empty() {
         o.push_str("<section class=\"card\"><h2>Exploitable now</h2><ul class=\"links\">");
-        for (i, f) in first {
-            let _ = write!(o, "<li><a href=\"/findings#f{i}\">{}<span><strong>{}</strong><span class=\"sub mono\">{}</span></span></a></li>", badge(f.sev), esc(&f.title), esc(&f.place));
+        // by id: a long list is paged, so a row number would not reach it
+        for f in first {
+            let _ = write!(o, "<li><a href=\"/findings?id={}#f0\">{}<span><strong>{}</strong><span class=\"sub mono\">{}</span></span></a></li>", query_value(&f.id), badge(f.sev), esc(&f.title), esc(&f.place));
         }
         o.push_str("</ul></section>");
     }
@@ -1117,10 +1118,11 @@ pub fn alerts(c: &Ctx) -> String {
     shell(c, "/alerts", "Alerts", "What Vorwatch logged, newest first.", &o, "")
 }
 
-pub fn reports(c: &Ctx) -> String {
+/// `saved_sbom`: there is a readable SBOM to download
+pub fn reports(c: &Ctx, saved_sbom: bool) -> String {
     let mut o = String::new();
     notices(c.s, &mut o, false);
-    let sbom = if c.demo { "" } else { "<p class=\"actions\"><a class=\"button\" href=\"/sbom.cdx.json\" download>SBOM (CycloneDX)</a></p>" };
+    let sbom = if !saved_sbom { "" } else { "<p class=\"actions\"><a class=\"button\" href=\"/sbom.cdx.json\" download>SBOM (CycloneDX)</a></p>" };
     let preview = crate::report::fragment(&crate::report::model(c.s, c.host, c.now, c.demo));
     let _ = write!(o, "<section class=\"card\"><h2>Evidence report</h2><p>What was found, what to do first, what was not checked, fixes and accepted risks. It is not a certification, audit or penetration test.</p>\
 <p class=\"actions\"><a class=\"button primary\" href=\"/report.html\" download>Report (document)</a><a class=\"button\" href=\"/report.md\" download>Markdown</a><a class=\"button\" href=\"/report.txt\" download>Text</a><a class=\"button\" href=\"/export.csv\" download>Findings CSV</a><a class=\"button\" href=\"/export.json\" download>Findings JSON</a></p>\
@@ -1169,7 +1171,7 @@ mod tests {
 
     fn pages(s: &Snapshot) -> Vec<String> {
         let c = Ctx { s, now: 1_798_016_400, demo: true, host: "h<i>", channels: &[], user: None };
-        vec![overview(&c), findings(&c, "/findings"), coverage(&c), history(&c), alerts(&c), reports(&c)]
+        vec![overview(&c), findings(&c, "/findings"), coverage(&c), history(&c), alerts(&c), reports(&c, false)]
     }
 
     /// an application scan of one dormant finding, padded to about `pad` bytes
@@ -1376,6 +1378,36 @@ mod tests {
             assert!(p.contains("aria-sort=\"") && p.contains("250 of 250") && p.contains("kev=yes&amp;sort=age&amp;dir="));
         }
         assert!(findings(&c, "/findings?kev=no").contains("0 of 250"));
+    }
+
+    #[test]
+    fn every_overview_link_to_a_finding_reaches_a_panel_on_a_long_list() {
+        let mut s = demo();
+        let mut far = s.findings.iter().find(|f| reachable(f)).unwrap().clone();
+        far.id = "far-one".into();
+        let mut quiet = far.clone();
+        quiet.exposure = "dormant".into();
+        quiet.id = "q".into();
+        s.findings = vec![quiet; PAGE + 20];
+        s.findings.push(far);
+        let c = Ctx { s: &s, now: 1_798_016_400, demo: true, host: "h", channels: &[], user: None };
+        let o = overview(&c);
+        assert!(!o.contains("href=\"/findings#f0\"") && !o.contains(&format!("href=\"/findings#f{}\"", PAGE + 20)), "a row number does not reach a paged list");
+        assert!(o.contains("href=\"/findings?id=far%2Done#f0\""));
+        assert!(findings(&c, "/findings?id=far%2Done").contains("id=\"f0\""));
+    }
+
+    #[test]
+    fn a_download_is_offered_only_when_there_is_something_to_download() {
+        let s = demo();
+        let c = Ctx { s: &s, now: s.scanned_at, demo: false, host: "h", channels: &[], user: None };
+        assert!(!reports(&c, false).contains("href=\"/sbom.cdx.json\""));
+        assert!(reports(&c, true).contains("href=\"/sbom.cdx.json\""));
+        assert!(crate::cve::page(&c).contains("/openvex.json"));
+        let mut s = demo();
+        s.cve.history = None;
+        let c = Ctx { s: &s, ..c };
+        assert!(!crate::cve::page(&c).contains("/openvex.json"));
     }
 
     #[test]
