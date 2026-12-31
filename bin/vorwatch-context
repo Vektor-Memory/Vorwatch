@@ -495,6 +495,64 @@ def reaches_host(c):
     return False
 
 
+# official database images: publishing their port does not publish the app whose compose folder they sit in
+STORES = {"postgres", "mysql", "mariadb", "mongo", "redis", "valkey", "memcached", "rabbitmq"}
+# mounted here, a folder holds data or logs, not code that runs
+DATA_TARGETS = ("/var/log", "/var/lib/postgresql", "/var/lib/mysql", "/var/lib/mongodb", "/data/db")
+CODE_FILE = re.compile(r"\.(js|mjs|cjs|ts|py|rb|jar|war|php|sh)$")
+
+
+def image_name(ref):
+    """the bare name of an image with no registry or owner ("shop" for shop:v2, postgres for docker.io/library/postgres);
+    empty when it has one"""
+    ref = re.sub(r"^(docker\.io/library/|localhost/)", "", str(ref or "").split("@")[0])
+    return "" if "/" in ref or ref.startswith("sha256:") else ref.split(":")[0].lower()
+
+
+def build_context(labels):
+    """the folder a compose service is built from, when its compose file says so; otherwise None"""
+    service = labels.get("com.docker.compose.service")
+    files = [f for f in str(labels.get("com.docker.compose.project.config_files") or "").split(",") if f]
+    found = None
+    for path in files:          # a later file overrides an earlier one
+        at, inside_services, depth, build = None, False, None, False
+        for line in (read_text(path) or "").splitlines():
+            m = re.match(r"( *)([^\s#][^:]*):(?:[ \t]+(.*))?$", line.rstrip())
+            if not m:
+                continue
+            ind, key, value = len(m.group(1)), m.group(2).strip("\"'"), (m.group(3) or "").split(" #")[0].strip().strip("\"'")
+            if ind == 0:
+                inside_services, depth, at = key == "services", None, None
+                continue
+            if not inside_services:
+                continue
+            depth = ind if depth is None else depth
+            if ind == depth:
+                at, build = key, False
+            elif at == service:
+                if key == "build":
+                    build = ind
+                    if value and not value.startswith(("{", "&", "*", "|", ">")):
+                        found = value
+                elif build and ind > build and key == "context":
+                    found = value
+                elif build and ind <= build:
+                    build = False
+    if not found or "$" in found or "://" in found:
+        return None
+    folder = os.path.join(os.path.dirname(files[0]), found)
+    return folder if os.path.isdir(folder) else None
+
+
+def built_here(folder, name):
+    """the image was built from this folder, as far as names tell: docker build -t shop in /srv/shop"""
+    if os.path.basename(folder).lower() != name:
+        return False
+    recipe = read_text(os.path.join(folder, "Dockerfile"))
+    # a folder called redis with "FROM redis" says nothing about which of the two is running
+    return recipe is not None and name not in (image_name(x) for x in re.findall(r"(?im)^\s*FROM\s+(?:--\S+\s+)*(\S+)", recipe))
+
+
 class Live:
     def __init__(self, sys_root="", web=None):
         self.sys_root = sys_root
@@ -503,6 +561,7 @@ class Live:
         self.ports = {}        # pid -> [(port, open beyond loopback)]
         self.docker = []       # (folder, open beyond loopback, proxied)
         self.host_root = []    # folders mounted into a container whose root is root on this server
+        self.images = []       # (image name, open beyond loopback, proxied) of containers not started by compose
         self.forwarder = None
         self.problems = []     # reasons the picture is incomplete; then nothing is ranked down
         self.processes()
@@ -650,15 +709,27 @@ class Live:
                     (c.get("HostConfig") or {}).get("NetworkMode") == "host"
                 proxied = any(str(b.get("HostPort", "")).isdigit() and int(b["HostPort"]) in self.web.proxied for b in bound)
                 folders = [m.get("Source") for m in c.get("Mounts") or [] if m.get("Type") == "bind"]
-                project = ((c.get("Config") or {}).get("Labels") or {}).get("com.docker.compose.project.working_dir")
+                code = [m.get("Source") for m in c.get("Mounts") or [] if m.get("Type") == "bind"
+                        and not any(inside(str(m.get("Destination") or "").replace("/", os.sep), t.replace("/", os.sep))
+                                    for t in DATA_TARGETS)]
+                labels = (c.get("Config") or {}).get("Labels") or {}
+                project = labels.get("com.docker.compose.project.working_dir")
+                image = image_name((c.get("Config") or {}).get("Image"))
+                if image in STORES:
+                    public = proxied = False
                 rooted = reaches_host(c)
                 if rooted:
                     self.host_root += [norm(f) for f in folders if f and os.path.isdir(f) and os.path.dirname(norm(f)) != norm(f)]
                 if project:    # a privileged neighbour (a proxy, a database) does not make the app's own container root
                     compose[project] = compose.get(project, True) and rooted
-                folders.append(project)
-                for f in folders:
-                    if f and os.path.isdir(f) and os.path.dirname(norm(f)) != norm(f):
+                if project:
+                    code += [project, build_context(labels)]
+                elif image:
+                    self.images.append((image, public, proxied))
+                for f in code:
+                    # a single mounted file counts when it is a program, not a settings or secret file
+                    if f and (os.path.isdir(f) or os.path.isfile(f) and CODE_FILE.search(f)) \
+                            and os.path.dirname(norm(f)) != norm(f):
                         self.docker.append((norm(f), public, proxied))
             self.host_root += [norm(f) for f, rooted in compose.items() if rooted and os.path.isdir(f)]
         except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
@@ -694,6 +765,11 @@ class Live:
             if inside(here, f) or inside(f, here):
                 if public or proxied:
                     return "public", "it runs in a container with a published port"
+                found = True
+        for name, public, proxied in self.images:
+            if built_here(here, name):
+                if public or proxied:
+                    return "public", "an image named like this folder runs in a container with a published port"
                 found = True
         for pid in sorted(pids):
             for port, open_ in self.ports.get(pid, []):
