@@ -290,6 +290,9 @@ impl App {
             return see_other("/", Some(format!("{}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0", self.cookie)));
         }
         let Some(dir) = &self.dir else { return problem(403, "Sample data cannot be changed.") };
+        if path == "/work" && !field(r.body, "campaign").is_empty() {
+            return self.save_campaign(r, dir, &state, &user.name);
+        }
         if path == "/work" {
             return self.save_work(r, dir, &state, &user.name);
         }
@@ -303,18 +306,41 @@ impl App {
                 Err(e) => problem(400, &e),
             };
         }
-        let id = field(r.body, "id");
+        if field(r.body, "op") == "undo" {
+            let (id, s) = (field(r.body, "id"), self.snapshot());
+            let Some(a) = s.aside.iter().find(|a| a.finding.id == id) else { return problem(404, "That finding is not set aside.") };
+            return match triage::undo(&triage::path(dir), &a.finding, &user.name, now()) {
+                Ok(()) => {
+                    println!("triage: {} undid the set-aside of {id}", user.name);
+                    see_other("/findings", None)
+                }
+                Err(e) => problem(500, &format!("Not saved: {e}")),
+            };
+        }
+        // one finding from its panel, or several selected rows
+        let ids: std::collections::BTreeSet<String> = r.body.split('&').filter(|p| p.starts_with("id=")).map(|p| field(p, "id")).collect();
+        let ids: Vec<String> = ids.into_iter().collect();
         let days = field(r.body, "days").parse::<i64>().ok().filter(|d| (1..=365).contains(d));
         let reason = crate::data::clean(field(r.body, "reason").trim());
         let (Some(days), false) = (days, reason.is_empty() || reason.chars().count() > 200) else {
             return problem(400, "A reason (up to 200 characters) and 1 to 365 days are needed.");
         };
-        if !self.snapshot().findings.iter().any(|f| f.id == id) {
-            return problem(404, "That finding is not open.");
+        let (mut state_name, justification) = (field(r.body, "state"), field(r.body, "justification"));
+        if state_name.is_empty() {
+            state_name = "accepted".into();
         }
-        match triage::suppress(&triage::path(dir), &id, &reason, days, &user.name, now()) {
+        let unknown_why = !justification.is_empty() && !triage::JUSTIFY.contains(&justification.as_str());
+        if unknown_why || !triage::OFFERED.iter().any(|s| s.0 == state_name) || (state_name == "not_affected" && justification.is_empty()) {
+            return problem(400, "Choose accepted risk, false positive or not affected; not affected needs a justification.");
+        }
+        let open = self.snapshot();
+        if ids.is_empty() || !ids.iter().all(|id| open.findings.iter().any(|f| f.id == *id)) {
+            return problem(404, "Nothing was saved: select findings that are still open.");
+        }
+        let verdict = triage::Verdict { state: &state_name, justification: &justification, reason: &reason, days };
+        match triage::set_aside(&triage::path(dir), &ids, &verdict, &user.name, now()) {
             Ok(()) => {
-                println!("triage: {} set {id} aside for {days} days", user.name);
+                println!("triage: {} marked {} {state_name} for {days} days", user.name, ids.join(" "));
                 see_other("/findings#aside", None)
             }
             Err(e) => problem(500, &format!("Not saved: {e}")),
@@ -325,6 +351,30 @@ impl App {
         let list = self.fleet.as_deref().map(|d| fleet::load(d, now())).unwrap_or_default();
         let items = work::merged(s, &self.hostname, &list);
         (list, items)
+    }
+
+    /// create or remove a campaign; `action` has checked who is asking
+    fn save_campaign(&self, r: &Req, dir: &Path, state: &TeamState, by: &str) -> Reply {
+        let path = work::path(dir);
+        let done = match field(r.body, "campaign").as_str() {
+            "remove" => work::remove(&path, &field(r.body, "cid")),
+            "create" => {
+                let name = crate::data::clean(field(r.body, "name").trim());
+                let (owner, due) = (field(r.body, "owner"), field(r.body, "due"));
+                if name.is_empty() || name.chars().count() > work::MAX_NAME || !members(state).contains(&owner) || !work::good_date(&due) {
+                    return problem(400, "A name (up to 80 characters), an active team member as owner and a due date are needed.");
+                }
+                let ids: Vec<String> = r.body.split('&').filter(|p| p.starts_with("id=")).map(|p| field(p, "id")).collect();
+                let s = self.snapshot();
+                let items = self.merged(&s).1;
+                work::create(&path, &items, &s, &self.hostname, &ids, work::Campaign { name, owner, due, by: by.into(), at: now(), ..Default::default() })
+            }
+            _ => return problem(400, "Unknown request."),
+        };
+        match done {
+            Ok(()) => see_other("/work#campaigns", None),
+            Err(e) => problem(400, &e),
+        }
     }
 
     /// status, assignee and comment for one merged finding; `action` has checked who is asking
@@ -427,7 +477,7 @@ impl App {
             ("GET", "/app.js") => reply(200, "text/javascript", include_str!("../assets/app.js")),
             ("POST", "/login") => self.login(r),
             ("POST", "/logout" | "/triage" | "/work" | "/checks") => self.action(r, path),
-            ("GET", "/" | "/findings" | "/cves" | "/cves.csv" | "/cve-history.csv" | "/cve-history.json" | "/openvex.json" | "/cyclonedx-vex.json" | "/projects" | "/paths" | "/coverage" | "/checks" | "/history" | "/reports" | "/alerts" | "/servers" | "/work" | "/work.csv" | "/report.txt" | "/report.md" | "/report.html" | "/export.csv" | "/export.json") => {
+            ("GET", "/" | "/findings" | "/cves" | "/licences" | "/components" | "/sbom.cdx.json" | "/cves.csv" | "/cve-history.csv" | "/cve-history.json" | "/compare" | "/compare.csv" | "/openvex.json" | "/cyclonedx-vex.json" | "/projects" | "/paths" | "/coverage" | "/checks" | "/history" | "/reports" | "/alerts" | "/servers" | "/work" | "/work.csv" | "/report.txt" | "/report.md" | "/report.html" | "/export.csv" | "/export.json") => {
                 let team = self.team();
                 // once there is a team the shared token opens nothing
                 let user = if team.on() {
@@ -453,23 +503,33 @@ impl App {
                     "/" => render::overview(&c),
                     "/findings" => render::findings(&c, r.url),
                     "/coverage" => render::coverage(&c),
+                    "/licences" => crate::sbom::page(&c, self.dir.as_deref()),
+                    "/components" => crate::sbom::components(&c, self.dir.as_deref(), r.url),
+                    "/sbom.cdx.json" => {
+                        return match crate::sbom::cyclonedx(self.dir.as_deref()) {
+                            Some(t) => download("application/json", "sbom.cdx.json", t),
+                            None => problem(404, crate::sbom::NO_SBOM),
+                        };
+                    }
                     "/checks" => crate::checks::page(&c, self.dir.as_deref()),
                     "/projects" => crate::projects::page(&c),
                     "/paths" => crate::projects::path_page(&c),
                     "/cves" => crate::cve::page(&c),
                     "/cves.csv" => return download("text/csv", "vorwatch-cves.csv", crate::cve::csv(&s, c.now)),
                     "/history" => render::history(&c),
+                    "/compare" => crate::trend::page(&c, r.url),
+                    "/compare.csv" => return download("text/csv", "vorwatch-compare.csv", crate::trend::csv(&s, r.url)),
                     "/reports" => render::reports(&c),
                     "/alerts" => render::alerts(&c),
                     "/servers" => render::servers(&c, self.fleet.as_deref().map(|d| fleet::load(d, now())).as_deref()),
                     "/work" | "/work.csv" => {
                         let (list, items) = self.merged(&s);
-                        let saved = self.dir.as_ref().map_or_else(|| Ok(Default::default()), |d| work::read(&work::path(d)));
+                        let saved = self.dir.as_ref().map_or_else(|| Ok(Default::default()), |d| work::read_file(&work::path(d)));
                         if path == "/work" {
                             work::page(&c, &items, &list, &saved, &members)
                         } else {
                             return match saved {
-                                Ok(r) => download("text/csv", "vorwatch-team-work.csv", work::csv(&items, &r)),
+                                Ok(r) => download("text/csv", "vorwatch-team-work.csv", work::csv(&items, &r.records)),
                                 Err(e) => problem(500, &e),
                             };
                         }
@@ -644,11 +704,11 @@ mod team_tests {
             a.headers.iter().find(|h| h.0 == "Set-Cookie").unwrap().1.split(';').next().unwrap().to_string()
         };
         let (vic, oli) = (enter("vic"), enter("oli"));
-        for url in ["/reports", "/report.txt", "/report.md", "/report.html", "/export.csv", "/export.json", "/cves.csv", "/cve-history.csv", "/cve-history.json"] {
+        for url in ["/reports", "/report.txt", "/report.md", "/report.html", "/export.csv", "/export.json", "/cves.csv", "/cve-history.csv", "/cve-history.json", "/compare.csv"] {
             assert_eq!(send(&app, "GET", url, &vic, "").status, 403, "{url}");
             assert_eq!(send(&app, "GET", url, &oli, "").status, 200, "{url}");
         }
-        for url in ["/", "/findings", "/cves", "/servers", "/history"] {
+        for url in ["/", "/findings", "/cves", "/servers", "/history", "/compare"] {
             assert_eq!(send(&app, "GET", url, &vic, "").status, 200, "{url}");
         }
         assert!(!send(&app, "GET", "/findings", &vic, "").body.contains("action=\"/triage\""));
@@ -666,6 +726,30 @@ mod team_tests {
         let s = app.snapshot();
         assert_eq!((s.findings.len(), s.aside.len(), s.aside[0].reason.as_str()), (0, 1, "not served"));
 
+        let undo = |cookie: &str| format!("csrf={}&op=undo&id={id}", csrf(cookie.split_once('=').unwrap().1));
+        assert!(send(&app, "GET", "/findings", &oli, "").body.contains("value=\"undo\""));
+        assert!(!send(&app, "GET", "/findings", &vic, "").body.contains("value=\"undo\""));
+        assert_eq!(send(&app, "POST", "/triage", &vic, &undo(&vic)).status, 403);
+        assert_eq!(send(&app, "POST", "/triage", &oli, &undo(&vic)).status, 403);
+        assert_eq!(send(&app, "POST", "/triage", &oli, &undo(&oli)).status, 303);
+        assert_eq!((app.snapshot().findings.len(), app.snapshot().aside.len()), (1, 0));
+        assert_eq!(send(&app, "POST", "/triage", &oli, &undo(&oli)).status, 404);
+
+        // several at once: one unknown id and nothing is written
+        std::fs::write(dir.join("app-findings.txt"), "HIGH APP-WATCH: files - /var/www/a.sql: database dump in a web folder\nHIGH APP-WATCH: files - /var/www/c.sql: database dump in a web folder\n").unwrap();
+        let before = std::fs::read_to_string(dir.join("decisions.json")).unwrap();
+        let all: String = app.snapshot().findings.iter().map(|f| format!("&id={}", f.id)).collect();
+        assert_eq!(all.matches("&id=").count(), 2);
+        let bulk = |ids: &str, extra: &str| format!("{}{ids}&reason=test+data&days=3{extra}", format!("csrf={}", csrf(oli.split_once('=').unwrap().1)));
+        assert!(send(&app, "GET", "/findings", &oli, "").body.contains("form=\"bulk\""));
+        assert_eq!(send(&app, "POST", "/triage", &oli, &bulk(&format!("{all}&id=v00000000000"), "")).status, 404);
+        assert_eq!(send(&app, "POST", "/triage", &oli, &bulk("", "")).status, 404);
+        assert_eq!(send(&app, "POST", "/triage", &oli, &bulk(&all, "&state=not_affected")).status, 400);
+        assert_eq!(send(&app, "POST", "/triage", &oli, &bulk(&all, "&state=resolved")).status, 400);
+        assert_eq!(std::fs::read_to_string(dir.join("decisions.json")).unwrap(), before);
+        assert_eq!(send(&app, "POST", "/triage", &oli, &bulk(&all, "&state=false_positive")).status, 303);
+        assert_eq!((app.snapshot().findings.len(), app.snapshot().aside.len()), (0, 2));
+
         let fleet_item = app.merged(&app.snapshot()).1;
         assert!(fleet_item.is_empty(), "the only finding was set aside");
         std::fs::write(dir.join("app-findings.txt"), "HIGH APP-WATCH: files - /var/www/b.sql: database dump in a web folder\n").unwrap();
@@ -681,6 +765,14 @@ mod team_tests {
         assert!(page.contains("Assigned to ada") && page.contains("&lt;b&gt;") && !page.contains("action=\"/work\""));
         assert_eq!(send(&app, "GET", "/work.csv", &vic, "").status, 403);
         assert!(send(&app, "GET", "/work.csv", &oli, "").body.contains("\"waiting\",\"ada\""));
+        let make = |who: &str, cookie: &str| format!("csrf={}&campaign=create&name=%3Ci%3Eq&owner={who}&due=2030-01-31&id={w}", csrf(cookie.split_once('=').unwrap().1));
+        assert_eq!(send(&app, "POST", "/work", &vic, &make("ada", &vic)).status, 403);
+        assert_eq!(send(&app, "POST", "/work", &oli, &make("ada", &vic)).status, 403);
+        assert_eq!(send(&app, "POST", "/work", &oli, &make("nobody-here", &oli)).status, 400);
+        assert_eq!(send(&app, "POST", "/work", &oli, &make("ada", &oli)).status, 303);
+        let page = send(&app, "GET", "/work", &vic, "").body;
+        assert!(page.contains("&lt;i&gt;q") && page.contains("0 of 1 fixed"));
+        assert_eq!(send(&app, "GET", "/components", &vic, "").status, 200);
 
         // a role taken away applies at once, and a damaged file lets nobody in
         team.set_role("oli", Role::Viewer, 1).unwrap();
@@ -692,5 +784,16 @@ mod team_tests {
         assert_eq!(send(&app, "GET", "/", &vic, "").status, 401);
         assert_eq!(send(&app, "POST", "/login", "", &format!("token={}", "t".repeat(32))).status, 401);
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod script_tests {
+    /// app.js has no test runner; these keep two guards that a browser showed were needed
+    #[test]
+    fn filters_and_rows_are_guarded() {
+        let js = include_str!("../assets/app.js");
+        assert!(js.contains("if (!area || !kev) return;"), "Team work filters must not reach the findings address code");
+        assert!(js.contains(r#"all("tbody tr").filter(function (r) { return r.querySelector("a[href^='#']"); })"#), "plain tables have no panel to open");
     }
 }

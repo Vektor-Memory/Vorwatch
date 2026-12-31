@@ -62,6 +62,23 @@ pub fn model(s: &Snapshot, host: &str, now: i64, demo: bool) -> Vec<Block> {
     }
     o.push(Table(table));
 
+    let targets = crate::sla::targets();
+    let sla = |f: &crate::data::Finding| {
+        let t = targets.as_ref()?;
+        let today = if demo { s.scanned_at } else { now }.div_euclid(86400);
+        Some(crate::sla::state(t, f.sev, crate::render::day_number(&f.first).map(|d| (today - d).max(0))))
+    };
+    if let Some(t) = &targets {
+        o.push(H2("SLA targets"));
+        let days: Vec<String> = Sev::ALL.iter().zip(t).filter_map(|(v, d)| d.map(|d| format!("{} {d} days", v.label().to_ascii_lowercase()))).collect();
+        o.push(P(format!("Time allowed from first seen: {}. A finding with no date is not counted as within its target.", days.join(", "))));
+        let mut table = vec![row(&["State", "Open"])];
+        for (key, name) in crate::sla::OPTIONS {
+            table.push(row(&[name, &s.findings.iter().filter(|f| sla(f) == Some(key)).count().to_string()]));
+        }
+        o.push(Table(table));
+    }
+
     o.push(H2("Top actions"));
     let mut actions: Vec<String> = Vec::new();
     for f in &s.findings {
@@ -83,14 +100,18 @@ pub fn model(s: &Snapshot, host: &str, now: i64, demo: bool) -> Vec<Block> {
             let _ = write!(proof, "; access logs: {}", f.tried);
         }
         o.push(H3(format!("{}. {}: {}", i + 1, f.sev.label(), f.title)));
-        o.push(Fields(vec![
+        let mut fields = vec![
             ("Where", f.place.clone()),
             ("Check", format!("{} {}", f.source, f.check)),
             ("Why", or(&f.why, "not stated").into()),
             ("How to fix", or(&f.fix, "not stated").into()),
             ("Evidence", proof),
             ("Date", if f.first.is_empty() { format!("in the data read {}", when(now)) } else { format!("first seen {}", f.first) }),
-        ]));
+        ];
+        if let Some(x) = sla(f) {
+            fields.push(("SLA", crate::sla::word(x).into()));
+        }
+        o.push(Fields(fields));
     }
     if s.findings.is_empty() {
         o.push(P("None.".into()));
@@ -115,6 +136,15 @@ pub fn model(s: &Snapshot, host: &str, now: i64, demo: bool) -> Vec<Block> {
     } else {
         List(false, s.fixed.iter().map(|x| format!("{}: {} (verified {}, first seen {})", x.place, x.what, x.fixed, x.first)).collect())
     });
+
+    o.push(H2("Age and time to fix"));
+    let a = crate::trend::ages(s, now);
+    let mut table = vec![row(&["Severity", "CVE open age (median)", "CVE time to fix (median)", "Application open age (median)"])];
+    for ((v, open, fix), (_, app)) in a.cve.iter().zip(&a.app) {
+        table.push(row(&[v.label(), open, fix, app]));
+    }
+    o.push(Table(table));
+    o.push(P(format!("Application time to fix, all severities: {}. {}", a.app_fix, a.window.join(" "))));
 
     o.push(H2("Accepted risks and set aside"));
     if s.aside.is_empty() {

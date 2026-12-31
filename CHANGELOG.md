@@ -4,6 +4,7 @@ All notable changes to Vörwatch are documented here.
 
 ## [0.17.0]
 
+- Dashboard: known exploited, EPSS and fixed version on Findings with a filter; sorting; filters kept in the address; grouping by package or file; recommended next actions; severity counts that open the matching findings; a licence page and SBOM download from the files `vorwatch sbom` saved.
 - New: code checks for passwords hashed with a fast hash, predictable secrets, cookie flags turned off, CORS open to every site with cookies, and mass assignment. The less certain forms are in the extra tier.
 - Fixed, from an outside review: verdicts that outlived a changed parameter list or annotation; PHP script and onclick escaping that was taken as safe; firewall rules wrongly read as blocked; `fix-pr` sending private package names to public registries; a crash on a decision id that is not text; slow `filter` with many findings; and false alarms for C argv wrappers and `preg_quote` on fixed values.
 - `domain-web` now also reports an alias to an Alibaba Cloud OSS bucket that answers that the bucket does not exist. Written from its documentation, tried on a stand-in only.

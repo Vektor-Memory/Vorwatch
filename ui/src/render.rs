@@ -101,8 +101,8 @@ pub(crate) fn badge(s: Sev) -> String {
     format!("<span class=\"sev sev-{}\"><span aria-hidden=\"true\">{}</span> {}</span>", s.label().to_ascii_lowercase(), s.shape(), s.label())
 }
 
-const NAV: [(&str, &str); 12] =
-    [("/", "Overview"), ("/findings", "Findings"), ("/cves", "CVEs"), ("/projects", "Projects"), ("/paths", "Attack paths"), ("/coverage", "Coverage"), ("/checks", "Checks"), ("/history", "History"), ("/reports", "Reports"), ("/alerts", "Alerts"), ("/servers", "Servers"), ("/work", "Team work")];
+const NAV: [(&str, &str); 14] =
+    [("/", "Overview"), ("/findings", "Findings"), ("/cves", "CVEs"), ("/licences", "Licences"), ("/components", "Components"), ("/projects", "Projects"), ("/paths", "Attack paths"), ("/coverage", "Coverage"), ("/checks", "Checks"), ("/history", "History"), ("/reports", "Reports"), ("/alerts", "Alerts"), ("/servers", "Servers"), ("/work", "Team work")];
 
 fn document(title: &str, body: &str) -> String {
     format!(
@@ -235,7 +235,7 @@ fn tried_cell(f: &Finding) -> &'static str {
 }
 
 /// days since 1970 for "YYYY-MM-DD"
-fn day_number(date: &str) -> Option<i64> {
+pub(crate) fn day_number(date: &str) -> Option<i64> {
     let mut p = date.split('-').map(|x| x.parse::<i64>().ok());
     let (y, m, d) = (p.next()??, p.next()??, p.next()??);
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) || !(1970..3000).contains(&y) {
@@ -250,6 +250,11 @@ fn day_number(date: &str) -> Option<i64> {
 
 fn age(c: &Ctx, f: &Finding) -> Option<i64> {
     day_number(&f.first).map(|d| (c.now.div_euclid(86400) - d).max(0))
+}
+
+/// None when no SLA targets are configured
+fn sla_of(c: &Ctx, f: &Finding) -> Option<&'static str> {
+    crate::sla::targets().map(|t| crate::sla::state(&t, f.sev, age(c, f)))
 }
 
 /// one horizontal bar; widths are SVG attributes, so no inline styles are needed
@@ -273,14 +278,16 @@ fn count_sev<'a>(it: impl Iterator<Item = &'a Finding> + Clone) -> [usize; 5] {
 
 const SEV_FILL: [&str; 5] = ["f-critical", "f-high", "f-medium", "f-low", "f-unrated"];
 
-fn severity_bar(counts: [usize; 5]) -> String {
+/// `filter`: "" or "area=x&amp;" to make each count a link into Findings; None for plain text
+fn severity_bar(counts: [usize; 5], filter: Option<&str>) -> String {
     let parts: Vec<(&str, usize)> = SEV_FILL.iter().copied().zip(counts).collect();
     let label = Sev::ALL.iter().zip(counts).map(|(s, n)| format!("{n} {}", s.label())).collect::<Vec<_>>().join(", ");
     let mut o = bar(&parts, counts.iter().sum(), &label);
     o.push_str("<p class=\"keys\">");
     for (s, n) in Sev::ALL.iter().zip(counts) {
         if n > 0 {
-            let _ = write!(o, "<span class=\"k-{}\"><span aria-hidden=\"true\">{}</span> {n} {}</span>", s.label().to_ascii_lowercase(), s.shape(), s.label().to_ascii_lowercase());
+            let (tag, href) = filter.map_or(("span", String::new()), |x| ("a", format!(" href=\"/findings?{x}sev={}\"", s.label())));
+            let _ = write!(o, "<{tag} class=\"k-{}\"{href}><span aria-hidden=\"true\">{}</span> {n} {}</{tag}>", s.label().to_ascii_lowercase(), s.shape(), s.label().to_ascii_lowercase());
         }
     }
     o.push_str("</p>");
@@ -303,12 +310,12 @@ pub fn overview(c: &Ctx) -> String {
     let fresh = s.findings.iter().filter(|f| age(c, f).is_some_and(|d| d < 7)).count();
     let _ = write!(
         o,
-        "<div class=\"stats\"><a class=\"card stat\" href=\"/findings\"><h2>Open issues</h2><span class=\"num\">{}</span>{}</a>\
+        "<div class=\"stats\"><div class=\"card stat\"><a href=\"/findings\"><h2>Open issues</h2><span class=\"num\">{}</span></a>{}</div>\
 <a class=\"card stat\" href=\"/findings#exposure=dormant\"><h2>Dormant</h2><span class=\"num\">{}</span><p class=\"sub\">Nothing runs or serves them. Still open.{}</p></a>\
 <a class=\"card stat\" href=\"/findings\"><h2>New in 7 days</h2><span class=\"num\">{}</span><p class=\"sub\">Application findings. Other kinds carry no date.</p></a>\
 <a class=\"card stat\" href=\"/findings#fixed\"><h2>Fixed and verified</h2><span class=\"num\">{}</span><p class=\"sub\">Application findings, last 30 days.</p></a></div>",
         num(have && !(lost && total == 0), total),
-        if have { severity_bar(count_sev(s.findings.iter())) } else { String::new() },
+        if have { severity_bar(count_sev(s.findings.iter()), Some("")) } else { String::new() },
         num(dated, dormant),
         if blocked > 0 { format!(" {blocked} more blocked by the web server.") } else { String::new() },
         num(dated, fresh),
@@ -340,6 +347,8 @@ pub fn overview(c: &Ctx) -> String {
     }
     o.push_str("</section>");
 
+    next_actions(c, &mut o);
+
     let first: Vec<(usize, &Finding)> = s.findings.iter().enumerate().filter(|(_, f)| reachable(f)).take(5).collect();
     if !first.is_empty() {
         o.push_str("<section class=\"card\"><h2>Exploitable now</h2><ul class=\"links\">");
@@ -349,6 +358,99 @@ pub fn overview(c: &Ctx) -> String {
         o.push_str("</ul></section>");
     }
     shell(c, "/", "Overview", &format!("Last application scan: {}", when(s.scanned_at)), &o, "")
+}
+
+/// up to five findings, ranked by what is known: exploited, reachable, tried, severity, fix listed
+fn next_actions(c: &Ctx, o: &mut String) {
+    let mut ranked: Vec<_> = c.s.findings.iter().filter_map(|f| {
+        let facts = crate::cve::facts(c.s, c.now, f);
+        let kev = facts.as_ref().is_some_and(|x| x.kev == Some(true));
+        let fixed = facts.as_ref().map_or("", |x| x.fixed.as_str()).to_string();
+        let tried = reachable(f) && was_tried(f) == Some(true);
+        let epss = facts.as_ref().and_then(|x| x.epss).unwrap_or(-1.0);
+        (kev || reachable(f) || !fixed.is_empty()).then_some((f, kev, tried, fixed, epss))
+    }).collect();
+    ranked.sort_by(|a, b| {
+        (b.1, reachable(b.0), b.2).cmp(&(a.1, reachable(a.0), a.2))
+            .then(a.0.sev.cmp(&b.0.sev))
+            .then((!b.3.is_empty()).cmp(&!a.3.is_empty()))
+            .then(b.4.total_cmp(&a.4))
+    });
+    if ranked.is_empty() {
+        return;
+    }
+    o.push_str("<section class=\"card\" id=\"next\"><h2>Recommended next actions</h2><ul class=\"links\">");
+    for (f, kev, tried, fixed, _) in ranked.into_iter().take(5) {
+        let mut why = Vec::new();
+        if kev {
+            why.push("on CISA's known exploited list".to_string());
+        }
+        if reachable(f) {
+            why.push("reachable from outside".to_string());
+        }
+        if tried {
+            why.push("requests for it are in your logs".to_string());
+        }
+        if !fixed.is_empty() {
+            why.push(format!("fixed version listed: {}", esc(&fixed)));
+        }
+        let _ = write!(o, "<li><a href=\"/findings?id={}#f0\">{}<span><strong>{}</strong><span class=\"sub mono\">{}</span><span class=\"sub\">Why: {}</span></span></a></li>",
+            query_value(&f.id), badge(f.sev), esc(&f.title), esc(&f.place), why.join("; "));
+    }
+    o.push_str("</ul></section>");
+}
+
+/// the path without a trailing line number
+fn file_of(place: &str) -> &str {
+    match place.rsplit_once(':') {
+        Some((file, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => file,
+        _ => place,
+    }
+}
+
+fn line_of(place: &str) -> u64 {
+    place[file_of(place).len()..].trim_start_matches(':').parse().unwrap_or(0)
+}
+
+/// most groups drawn
+const GROUPS: usize = 500;
+
+/// /findings?group=package or file. There is no rule id in the results, so there is no grouping by rule.
+fn groups(c: &Ctx, by: &str) -> String {
+    let mut map: BTreeMap<&str, (usize, Sev)> = BTreeMap::new();
+    let mut none = 0;
+    for f in &c.s.findings {
+        let key = if by == "package" { f.package.as_str() } else { file_of(&f.place) };
+        if key.is_empty() {
+            none += 1;
+            continue;
+        }
+        let g = map.entry(key).or_insert((0, f.sev));
+        *g = (g.0 + 1, g.1.min(f.sev));
+    }
+    let mut list: Vec<_> = map.into_iter().collect();
+    list.sort_by(|a, b| a.1 .1.cmp(&b.1 .1).then(b.1 .0.cmp(&a.1 .0)));
+    let mut o = String::new();
+    notices(c.s, &mut o, false);
+    o.push_str("<p class=\"sub\"><a class=\"button\" href=\"/findings\">All findings</a> <a class=\"button\" href=\"/findings?group=package\">By package</a> <a class=\"button\" href=\"/findings?group=file\">By file</a></p>");
+    if none > 0 {
+        let _ = write!(o, "<p class=\"sub\">{none} findings name no {by} and are not in this list.</p>");
+    }
+    if list.len() > GROUPS {
+        let _ = write!(o, "<p class=\"sub\">Only the first {GROUPS} of {} groups are listed.</p>", list.len());
+    }
+    if list.is_empty() {
+        o.push_str(&empty("No groups", "Nothing in the data that was read can be grouped this way."));
+    } else {
+        let param = if by == "package" { "pkg" } else { "file" };
+        o.push_str("<section class=\"card\"><ul class=\"links\">");
+        for (key, (n, worst)) in list.into_iter().take(GROUPS) {
+            let _ = write!(o, "<li><a href=\"/findings?{param}={}\">{}<span><strong class=\"mono\">{}</strong><span class=\"sub\">{n} {}</span></span></a></li>",
+                query_value(key), badge(worst), esc(key), if n == 1 { "finding" } else { "findings" });
+        }
+        o.push_str("</ul></section>");
+    }
+    shell(c, "/findings", "Findings", "Grouped, worst severity first. Select a group to see its rows.", &o, "")
 }
 
 fn panel(c: &Ctx, i: usize, f: &Finding) -> String {
@@ -362,20 +464,22 @@ fn panel(c: &Ctx, i: usize, f: &Finding) -> String {
         None => "No date is recorded for this kind of finding.".into(),
     };
     let _ = write!(timeline, "<li><strong>First seen</strong><span>{seen}</span></li><li><strong>Tried</strong><span>{}</span></li>", esc(tried(f)));
+    if let Some(x) = sla_of(c, f) {
+        let _ = write!(timeline, "<li><strong>SLA</strong><span>{}</span></li>", crate::sla::word(x));
+    }
     timeline.push_str("<li class=\"pending\"><strong>Fixed</strong><span>Not yet. It is listed as fixed once a complete re-check no longer finds it.</span></li>");
     let triage = c.triager().map_or(String::new(), |u| format!(
         "<h3>Set aside</h3><p class=\"sub\">Takes it off the open list and alerts until it expires. Nothing on the server is changed.</p>\
 <form method=\"post\" action=\"/triage\" class=\"triage\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"id\" value=\"{}\">\
-<label>Reason<input name=\"reason\" maxlength=\"200\" required></label><label>Days<input name=\"days\" type=\"number\" min=\"1\" max=\"365\" value=\"30\" required></label>\
-<button type=\"submit\">Set aside</button></form>",
-        esc(&u.csrf), esc(&f.id)));
+{}<button type=\"submit\">Set aside</button></form>",
+        esc(&u.csrf), esc(&f.id), verdict_fields()));
     format!(
         "<div class=\"panel\" id=\"f{i}\"><a class=\"scrim\" href=\"#list\" tabindex=\"-1\" aria-label=\"Close\"></a>\
 <section role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"t{i}\"><div class=\"phead\"><div class=\"row\">{}<span class=\"tag tag-{}\">{short}</span><span class=\"tag\">OPEN</span></div>\
 <a class=\"button close\" href=\"#list\">Close <kbd>Esc</kbd></a></div><h2 id=\"t{i}\">{}</h2><p class=\"mono sub\">{}</p>\
 <h3>Why it matters</h3><p>{}</p><h3>How to fix</h3><p class=\"fix\">{}</p>\
 <h3>Evidence</h3><dl><dt>Area</dt><dd>{}</dd><dt>Reported by</dt><dd>{} check: {}</dd><dt>Location</dt><dd class=\"mono\">{}</dd><dt>Access logs</dt><dd>{}</dd></dl>\
-<h3>Reachability</h3><p><strong>{long}.</strong></p><p class=\"sub\">{note}</p><h3>Timeline</h3><ol class=\"timeline\">{timeline}</ol>{triage}</section></div>",
+{exploit}<h3>Reachability</h3><p><strong>{long}.</strong></p><p class=\"sub\">{note}</p><h3>Timeline</h3><ol class=\"timeline\">{timeline}</ol>{triage}</section></div>",
         badge(f.sev),
         tag_class(&f.exposure),
         esc(&f.title),
@@ -387,8 +491,39 @@ fn panel(c: &Ctx, i: usize, f: &Finding) -> String {
         esc(&f.check),
         esc(&f.place),
         esc(tried(f)),
+        exploit = exploitation(c, f),
     )
 }
+
+/// what a set-aside asks for, in the panel and for selected rows
+fn verdict_fields() -> String {
+    let mut o = String::from("<label>Reason<input name=\"reason\" maxlength=\"200\" required></label><label>Days<input name=\"days\" type=\"number\" min=\"1\" max=\"365\" value=\"30\" required></label><label>As<select name=\"state\">");
+    for (value, name) in crate::triage::OFFERED {
+        let _ = write!(o, "<option value=\"{value}\">{name}</option>");
+    }
+    o.push_str("</select></label><label>Justification (for not affected)<select name=\"justification\"><option value=\"\">None</option>");
+    for value in crate::triage::JUSTIFY {
+        let _ = write!(o, "<option value=\"{value}\">{}</option>", value.replace('_', " "));
+    }
+    o.push_str("</select></label>");
+    o
+}
+
+fn exploitation(c: &Ctx, f: &Finding) -> String {
+    let Some(x) = crate::cve::facts(c.s, c.now, f) else { return String::new() };
+    let score = |e: Option<f64>| if e.is_some() { crate::cve::percent(e) } else { "unknown".into() };
+    let mut o = String::from("<h3>Exploitation</h3><dl>");
+    if x.cves.is_empty() {
+        o.push_str("<dt>CVE</dt><dd>No CVE number, so known exploited and EPSS are unknown.</dd>");
+    }
+    for (id, kev, epss) in &x.cves {
+        let _ = write!(o, "<dt class=\"mono\">{}</dt><dd>Known exploited: {}, EPSS: {}</dd>", esc(id), crate::cve::kev_word(*kev), score(*epss));
+    }
+    let _ = write!(o, "<dt>Fixed in</dt><dd class=\"mono\">{}</dd></dl>", if x.fixed.is_empty() { "none listed".into() } else { esc(&x.fixed) });
+    o
+}
+
+const KEV_OPTIONS: [(&str, &str); 4] = [("", "Exploited or not"), ("yes", "Known exploited"), ("no", "Not listed"), ("unknown", "Unknown")];
 
 /// rows on one page; above this the filters run on the server
 const PAGE: usize = 200;
@@ -404,6 +539,11 @@ fn query_value(v: &str) -> String {
 
 pub fn findings(c: &Ctx, url: &str) -> String {
     let s = c.s;
+    let query = url.split_once('?').map_or("", |x| x.1.split('#').next().unwrap_or(""));
+    let group = crate::server::field(query, "group");
+    if group == "package" || group == "file" {
+        return groups(c, &group);
+    }
     let mut o = String::new();
     let mut panels = String::new();
     notices(s, &mut o, false);
@@ -411,15 +551,25 @@ pub fn findings(c: &Ctx, url: &str) -> String {
         o.push_str(&empty("No open findings", if s.sources.is_empty() { "There is no data yet, so this says nothing about the server." } else { "Nothing is open in the data that was read. See Coverage for what was not checked." }));
     } else {
         let unknown = s.findings.iter().filter(|f| exposure(&f.exposure).0 == "NOT ASSESSED").count();
-        let paged = s.findings.len() > PAGE;
-        let query = url.split_once('?').map_or("", |x| x.1.split('#').next().unwrap_or(""));
+        // these narrow the list on the server, however long it is
+        let (pkg, file, id) = (crate::server::field(query, "pkg"), crate::server::field(query, "file"), crate::server::field(query, "id"));
+        let base: Vec<&Finding> = s.findings.iter().filter(|f| {
+            (pkg.is_empty() || f.package == pkg) && (file.is_empty() || file_of(&f.place) == file) && (id.is_empty() || f.id == id)
+        }).collect();
+        let paged = base.len() > PAGE;
         let ask = |name: &str| if paged { crate::server::field(query, name) } else { String::new() };
-        let (q, want_area, want_sev, show) = (ask("q").to_lowercase(), ask("area"), ask("sev"), ask("show"));
-        let found: Vec<&Finding> = s.findings.iter().filter(|f| {
+        let (q, want_area, want_sev, show, want_kev) = (ask("q").to_lowercase(), ask("area"), ask("sev"), ask("show"), ask("kev"));
+        let (sort, dir) = (ask("sort"), ask("dir"));
+        let targets = crate::sla::targets();
+        let want_sla = if targets.is_some() { ask("sla") } else { String::new() };
+        let kev_of = |f: &Finding| crate::cve::kev_word(crate::cve::facts(s, c.now, f).and_then(|x| x.kev));
+        let mut found: Vec<&Finding> = base.iter().copied().filter(|f| {
             let reach = matches!(f.exposure.as_str(), "served" | "public");
             (q.is_empty() || search_text(f).contains(&q))
                 && (want_area.is_empty() || area(f).0 == want_area)
                 && (want_sev.is_empty() || f.sev.label() == want_sev)
+                && (want_kev.is_empty() || kev_of(f) == want_kev)
+                && (want_sla.is_empty() || sla_of(c, f) == Some(want_sla.as_str()))
                 && match show.as_str() {
                     "now" => reach,
                     "running" => reach || f.exposure == "local",
@@ -428,6 +578,28 @@ pub fn findings(c: &Ctx, url: &str) -> String {
                     _ => true,
                 }
         }).collect();
+        let up = dir == "asc";
+        let turn = |o: std::cmp::Ordering| if up { o } else { o.reverse() };
+        match sort.as_str() {
+            // ascending is least severe first
+            "sev" => found.sort_by(|a, b| turn(b.sev.cmp(&a.sev))),
+            "loc" => found.sort_by(|a, b| turn((file_of(&a.place).to_lowercase(), line_of(&a.place)).cmp(&(file_of(&b.place).to_lowercase(), line_of(&b.place))))),
+            // no date stays last both ways
+            "age" => found.sort_by(|a, b| match (age(c, a), age(c, b)) {
+                (Some(x), Some(y)) => turn(x.cmp(&y)),
+                (x, y) => y.is_some().cmp(&x.is_some()),
+            }),
+            _ => {}
+        }
+        if !(pkg.is_empty() && file.is_empty() && id.is_empty()) {
+            let what = if !pkg.is_empty() { format!("package {}", esc(&pkg)) } else if !file.is_empty() { format!("file {}", esc(&file)) } else { "one finding".into() };
+            let _ = write!(o, "<section class=\"notice\"><p>Showing only {what} ({} of {}). <a href=\"/findings\">Show all</a></p></section>", base.len(), s.findings.len());
+        }
+        o.push_str("<p class=\"sub\">Group by <a href=\"/findings?group=package\">package</a> or <a href=\"/findings?group=file\">file</a></p>");
+        // what every link and form of a long list has to carry
+        let keep = |names: &[(&str, &str)]| names.iter().filter(|x| !x.1.is_empty()).map(|(n, v)| format!("{n}={}", query_value(v))).collect::<Vec<_>>().join("&amp;");
+        let narrowed = [("pkg", pkg.as_str()), ("file", file.as_str()), ("id", id.as_str())];
+        let filters = [("q", q.as_str()), ("area", want_area.as_str()), ("sev", want_sev.as_str()), ("show", show.as_str()), ("kev", want_kev.as_str()), ("sla", want_sla.as_str())];
         let pages = found.len().div_ceil(PAGE).max(1);
         let page = ask("page").parse::<usize>().unwrap_or(1).clamp(1, pages);
         if paged {
@@ -445,9 +617,27 @@ pub fn findings(c: &Ctx, url: &str) -> String {
             for sev in Sev::ALL {
                 o.push_str(&option(sev.label(), &sev.label().to_ascii_lowercase(), &want_sev));
             }
-            let _ = write!(o, "</select><button type=\"submit\">Filter</button></form><p class=\"sub\">{} of {} findings, page {page} of {pages}", found.len(), s.findings.len());
-            let link = |n: usize, name: &str| format!(" <a class=\"button\" href=\"/findings?q={}&amp;area={}&amp;sev={}&amp;show={}&amp;page={n}\">{name}</a>",
-                query_value(&q), query_value(&want_area), query_value(&want_sev), query_value(&show));
+            o.push_str("</select><select name=\"kev\" aria-label=\"Known exploited\">");
+            for (v, n) in KEV_OPTIONS {
+                o.push_str(&option(v, n, &want_kev));
+            }
+            o.push_str("</select>");
+            if targets.is_some() {
+                o.push_str("<select name=\"sla\" aria-label=\"SLA\"><option value=\"\">Any SLA state</option>");
+                for (v, n) in crate::sla::OPTIONS {
+                    o.push_str(&option(v, n, &want_sla));
+                }
+                o.push_str("</select>");
+            }
+            for (name, value) in narrowed.iter().copied().chain([("sort", sort.as_str()), ("dir", dir.as_str())]).filter(|x| !x.1.is_empty()) {
+                let _ = write!(o, "<input type=\"hidden\" name=\"{name}\" value=\"{}\">", esc(value));
+            }
+            let _ = write!(o, "<button type=\"submit\">Filter</button></form><p class=\"sub\">{} of {} findings, page {page} of {pages}", found.len(), base.len());
+            let link = |n: usize, name: &str| {
+                let n_text = n.to_string();
+                let all: Vec<(&str, &str)> = filters.iter().chain(&narrowed).copied().chain([("sort", sort.as_str()), ("dir", dir.as_str()), ("page", n_text.as_str())]).collect();
+                format!(" <a class=\"button\" href=\"/findings?{}\">{name}</a>", keep(&all))
+            };
             if page > 1 {
                 o.push_str(&link(page - 1, "Previous"));
             }
@@ -466,13 +656,40 @@ pub fn findings(c: &Ctx, url: &str) -> String {
         for sev in Sev::ALL {
             let _ = write!(o, "<option value=\"{}\">{}</option>", sev.label(), sev.label().to_ascii_lowercase());
         }
+        o.push_str("</select><select id=\"kev\" aria-label=\"Known exploited\">");
+        for (v, n) in KEV_OPTIONS {
+            let _ = write!(o, "<option value=\"{v}\">{n}</option>");
+        }
+        if targets.is_some() {
+            o.push_str("</select><select id=\"sla\" aria-label=\"SLA\"><option value=\"\">Any SLA state</option>");
+            for (v, n) in crate::sla::OPTIONS {
+                let _ = write!(o, "<option value=\"{v}\">{n}</option>");
+            }
+        }
         o.push_str("</select></div>");
-        let _ = write!(o, "<p class=\"sub\" id=\"shown\" aria-live=\"polite\">{} findings</p>", s.findings.len());
+        let _ = write!(o, "<p class=\"sub\" id=\"shown\" aria-live=\"polite\">{} findings</p>", base.len());
         if unknown > 0 {
             let _ = write!(o, "<p class=\"sub hint\" hidden>\"Exploitable now\" hides {unknown} findings whose reachability was not assessed.</p>");
         }
         }
-        o.push_str("<div class=\"card table\" id=\"list\"><table><thead><tr><th>Type</th><th>Finding</th><th>Severity</th><th>Location</th><th>Tried?</th><th>Age</th></tr></thead><tbody>");
+        if let Some(u) = c.triager() {
+            let _ = write!(o, "<details class=\"card\"><summary>Set aside selected rows</summary><form method=\"post\" action=\"/triage\" class=\"triage\" id=\"bulk\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">{}<button type=\"submit\">Set aside selected</button></form></details>", esc(&u.csrf), verdict_fields());
+        }
+        o.push_str("<div class=\"card table findings\" id=\"list\"><table><thead><tr>");
+        for (name, key) in [("Type", ""), ("Finding", ""), ("Severity", "sev"), ("Location", "loc"), ("Tried?", ""), ("Age", "age")] {
+            if key.is_empty() {
+                let _ = write!(o, "<th>{name}</th>");
+            } else if paged {
+                let current = if sort == key { if up { "ascending" } else { "descending" } } else { "none" };
+                // the first choice is worst, oldest, or A to Z
+                let next = if current == "descending" || (current == "none" && key == "loc") { "asc" } else { "desc" };
+                let all: Vec<(&str, &str)> = filters.iter().chain(&narrowed).copied().chain([("sort", key), ("dir", next)]).collect();
+                let _ = write!(o, "<th aria-sort=\"{current}\"><a class=\"sort\" href=\"/findings?{}\">{name}</a></th>", keep(&all));
+            } else {
+                let _ = write!(o, "<th aria-sort=\"none\" data-sort=\"{key}\"><button type=\"button\" class=\"sort\">{name}</button></th>");
+            }
+        }
+        o.push_str("</tr></thead><tbody>");
         for (i, f) in found.iter().copied().skip((page - 1) * PAGE).take(PAGE).enumerate() {
             let (key, name) = area(f);
             let search = search_text(f);
@@ -480,10 +697,25 @@ pub fn findings(c: &Ctx, url: &str) -> String {
                 e @ ("served" | "public" | "local" | "blocked" | "dormant") => e,
                 _ => "unknown",
             };
+            let facts = crate::cve::facts(s, c.now, f);
+            let kev = facts.as_ref().and_then(|x| x.kev);
+            let extra = facts.map_or(String::new(), |x| format!(
+                "<span class=\"impact\">Known exploited: {} \u{00B7} EPSS: {} \u{00B7} Fixed in: {}</span>",
+                crate::cve::kev_cell(x.kev),
+                if x.epss.is_some() { crate::cve::percent(x.epss) } else { "unknown".into() },
+                if x.fixed.is_empty() { "none listed".into() } else { esc(&x.fixed) }));
+            let days = age(c, f);
+            let pick = c.triager().map_or(String::new(), |_| format!("<input type=\"checkbox\" name=\"id\" value=\"{}\" form=\"bulk\" aria-label=\"Select {}\"> ", esc(&f.id), esc(&f.title)));
+            let sla = sla_of(c, f);
+            let sla_data = sla.map_or(String::new(), |x| format!(" data-sla=\"{x}\""));
+            let sla_text = sla.map_or(String::new(), |x| format!("<span class=\"impact\">SLA: {}</span>", crate::sla::word(x)));
             let _ = write!(
                 o,
-                "<tr data-area=\"{key}\" data-sev=\"{}\" data-exp=\"{exp}\" data-tried=\"{}\" data-text=\"{}\"><td class=\"c-type\"><span class=\"tag\">{name}</span></td>\
-<td class=\"c-name\"><a href=\"#f{i}\">{}</a><span class=\"impact\">{}</span></td><td class=\"c-sev\">{}</td><td class=\"c-loc mono\">{}</td><td class=\"c-tried\" data-label=\"Tried\">{}</td><td class=\"c-age\" data-label=\"Age\">{}</td></tr>",
+                "<tr{sla_data} data-kev=\"{}\" data-rank=\"{}\" data-days=\"{}\" data-area=\"{key}\" data-sev=\"{}\" data-exp=\"{exp}\" data-tried=\"{}\" data-text=\"{}\"><td class=\"c-type\">{pick}<span class=\"tag\">{name}</span></td>\
+<td class=\"c-name\"><a href=\"#f{i}\">{}</a><span class=\"impact\">{}</span>{extra}{sla_text}</td><td class=\"c-sev\">{}</td><td class=\"c-loc mono\">{}</td><td class=\"c-tried\" data-label=\"Tried\">{}</td><td class=\"c-age\" data-label=\"Age\">{}</td></tr>",
+                crate::cve::kev_word(kev),
+                5 - f.sev as u8,
+                days.map_or(String::new(), |d| d.to_string()),
                 f.sev.label(),
                 was_tried(f) == Some(true),
                 esc(&search),
@@ -492,7 +724,7 @@ pub fn findings(c: &Ctx, url: &str) -> String {
                 badge(f.sev),
                 esc(&f.place),
                 tried_cell(f),
-                age(c, f).map_or("<span class=\"dim\">\u{2013}</span>".into(), |d| format!("{d}d")),
+                days.map_or("<span class=\"dim\">\u{2013}</span>".into(), |d| format!("{d}d")),
             );
             panels.push_str(&panel(c, i, f));
         }
@@ -503,7 +735,8 @@ pub fn findings(c: &Ctx, url: &str) -> String {
     if !s.aside.is_empty() {
         o.push_str("<section class=\"card\" id=\"aside\"><h2>Set aside</h2><ul class=\"list\">");
         for a in &s.aside {
-            let _ = write!(o, "<li>{} <strong>{}</strong><span class=\"sub mono\">{}</span><span class=\"sub\">{} until {}{}: {}</span></li>",
+            let undo = c.triager().map_or(String::new(), |u| format!("<form method=\"post\" action=\"/triage\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"op\" value=\"undo\"><input type=\"hidden\" name=\"id\" value=\"{}\"><button type=\"submit\">Undo</button></form>", esc(&u.csrf), esc(&a.finding.id)));
+            let _ = write!(o, "<li>{} <strong>{}</strong><span class=\"sub mono\">{}</span><span class=\"sub\">{} until {}{}: {}</span>{undo}</li>",
                 badge(a.finding.sev), esc(&a.finding.title), esc(&a.finding.place), esc(&a.state), esc(&a.until),
                 if a.by.is_empty() { String::new() } else { format!(" by {}", esc(&a.by)) }, esc(&a.reason));
         }
@@ -680,7 +913,9 @@ pub fn coverage(c: &Ctx) -> String {
         } else {
             let _ = write!(o, "<span class=\"num\">{total}</span><span class=\"unit\">{unit}</span>");
             if total > 0 {
-                o.push_str(&severity_bar(counts));
+                let filter = format!("area={key}&amp;");
+                // host counts are alerts, which have no filtered view
+                o.push_str(&severity_bar(counts, (key != "host").then_some(filter.as_str())));
             }
         }
         if !why.is_empty() {
@@ -742,7 +977,7 @@ pub fn servers(c: &Ctx, list: Option<&[Server]>) -> String {
         };
         let _ = write!(o, "<details class=\"card server\"><summary><strong>{}</strong>{state}{flag}</summary>", esc(name));
         if total > 0 {
-            o.push_str(&severity_bar(sevs));
+            o.push_str(&severity_bar(sevs, None));
         }
         if !notes.is_empty() {
             o.push_str("<ul class=\"why\">");
@@ -850,6 +1085,7 @@ pub fn history(c: &Ctx) -> String {
         let _ = write!(o, "<section class=\"card\"><h2>Change since {}</h2><dl><dt>High</dt><dd>{}</dd><dt>Medium</dt><dd>{}</dd><dt>Low</dt><dd>{}</dd></dl></section>",
             esc(&when(a.time)), change(a.high, b.high), change(a.medium, b.medium), change(a.low, b.low));
     }
+    o.push_str(&crate::trend::section(c));
     shell(c, "/history", "History", "Trends over the last 30 scans, alert days and 8 weeks.", &o, "")
 }
 
@@ -884,12 +1120,14 @@ pub fn alerts(c: &Ctx) -> String {
 pub fn reports(c: &Ctx) -> String {
     let mut o = String::new();
     notices(c.s, &mut o, false);
+    let sbom = if c.demo { "" } else { "<p class=\"actions\"><a class=\"button\" href=\"/sbom.cdx.json\" download>SBOM (CycloneDX)</a></p>" };
     let preview = crate::report::fragment(&crate::report::model(c.s, c.host, c.now, c.demo));
     let _ = write!(o, "<section class=\"card\"><h2>Evidence report</h2><p>What was found, what to do first, what was not checked, fixes and accepted risks. It is not a certification, audit or penetration test.</p>\
 <p class=\"actions\"><a class=\"button primary\" href=\"/report.html\" download>Report (document)</a><a class=\"button\" href=\"/report.md\" download>Markdown</a><a class=\"button\" href=\"/report.txt\" download>Text</a><a class=\"button\" href=\"/export.csv\" download>Findings CSV</a><a class=\"button\" href=\"/export.json\" download>Findings JSON</a></p>\
 <p class=\"sub\">The document opens in a browser (print it to save a PDF) or in Word.</p></section>\
 <section class=\"card\"><h2>Send it on a schedule</h2><p>Schedules are set on the server, so this dashboard never changes what it sends. Daily, weekly, monthly, quarterly or cron; email, Slack, Telegram, webhook or a folder.</p>\
 <pre>vorwatch schedule add weekly --day mon --time 08:00 --to you@example.com:summary\nvorwatch schedule list\nvorwatch schedule test weekly --dry-run\nvorwatch schedule --help</pre></section>\
+<section class=\"card\"><h2>SBOM</h2>{sbom}<p class=\"sub\">The list of installed components, as last saved by <code>vorwatch sbom --out DATAFOLDER/sbom.cdx.json</code>.</p></section>\
 <section class=\"card report\">{preview}</section>");
     shell(c, "/reports", "Reports", "Something you can hand to someone else.", &o, "")
 }
@@ -1105,6 +1343,39 @@ mod tests {
         let one_hit = findings(&c, "/findings?q=ITEM-321&page=9");
         assert!(one_hit.contains("1 of 450 findings, page 1 of 1") && !one_hit.contains("item-320"));
         assert!(!findings(&c, "/findings?q=%22%3E%3Cscript%3E").contains("\"><script>"));
+    }
+
+    #[test]
+    fn library_findings_show_their_cve_values_and_filter_and_sort() {
+        let mut s = demo();
+        let now = 1_798_016_400;
+        let c = Ctx { s: &s, now, demo: true, host: "h", channels: &[], user: None };
+        let f = s.findings.iter().find(|f| f.source == "library" && f.title.contains("CVE-2099-0001")).unwrap();
+        let facts = crate::cve::facts(&s, now, f).unwrap();
+        let row = crate::cve::rows(&s, now).into_iter().find(|r| r.id == "CVE-2099-0001").unwrap();
+        assert_eq!((facts.kev, facts.epss, facts.fixed.as_str()), (row.kev, row.epss, row.fixed.as_str()));
+        let page = findings(&c, "/findings");
+        assert!(page.contains("data-kev=\"yes\"") && page.contains("data-kev=\"unknown\"") && page.contains("Fixed in: 1.2.9"));
+        // an old list is unknown, not "no"
+        let old = crate::cve::facts(&s, now + 30 * 86400, f).unwrap();
+        assert_eq!(old.kev, None);
+        assert!(overview(&c).contains("Recommended next actions") && overview(&c).contains("/findings?sev=CRITICAL"));
+        assert!(coverage(&c).contains("/findings?area=library&amp;sev=CRITICAL"));
+        let groups = findings(&c, "/findings?group=package");
+        assert_eq!(groups.matches("?pkg=").count(), 2, "{groups}");
+        assert!(findings(&c, "/findings?pkg=npm%3Aexample%2Dparser").contains("Showing only package npm:example-parser (1 of"));
+
+        // a long list: filtered and sorted here, undated last both ways
+        let one = f.clone();
+        s.findings = (0..250).map(|i| { let mut f = one.clone(); f.title = format!("item-{i:03}"); f.first = String::new(); f }).collect();
+        s.findings[240].first = "2026-12-01".into();
+        let c = Ctx { s: &s, now, demo: true, host: "h", channels: &[], user: None };
+        for dir in ["asc", "desc"] {
+            let p = findings(&c, &format!("/findings?sort=age&dir={dir}&kev=yes"));
+            assert!(p.find("item-240").unwrap() < p.find("item-000").unwrap());
+            assert!(p.contains("aria-sort=\"") && p.contains("250 of 250") && p.contains("kev=yes&amp;sort=age&amp;dir="));
+        }
+        assert!(findings(&c, "/findings?kev=no").contains("0 of 250"));
     }
 
     #[test]

@@ -45,7 +45,7 @@
     var q = byId("q"), area = byId("area"), sev = byId("sev");
     var items = all("tbody tr, .alerts li");
     var srv = byId("srv"), who = byId("who");
-    var kev = byId("kev"), fix = byId("fix"), use = byId("use");
+    var sla = byId("sla"), kev = byId("kev"), fix = byId("fix"), use = byId("use");
     var show = "all", exposure = "";
     var buttons = all("[data-show]");
     function apply() {
@@ -60,6 +60,7 @@
           && (!srv || !srv.value || el.getAttribute("data-srv").indexOf("|" + srv.value + "|") >= 0)
           && (!who || !who.value || el.getAttribute("data-who") === who.value)
           && (!kev || !kev.value || el.getAttribute("data-kev") === kev.value)
+          && (!sla || !sla.value || el.getAttribute("data-sla") === sla.value)
           && (!fix || !fix.value || el.getAttribute("data-fix") === fix.value)
           && (!use || !use.value || el.getAttribute("data-use") === use.value)
           && (show !== "now" || reach)
@@ -68,6 +69,8 @@
           && (exposure !== "tried" || (reach && el.getAttribute("data-tried") === "true"));
         el.hidden = !ok;
         if (ok) count++;
+        // a row that is filtered out must not be set aside with the others
+        else { var box = el.querySelector("input[type=checkbox]"); if (box) box.checked = false; }
       });
       buttons.forEach(function (b) { b.setAttribute("aria-pressed", String(b.getAttribute("data-show") === show && !exposure)); });
       var shown = byId("shown");
@@ -83,17 +86,68 @@
       var table = document.querySelector(".table, .matches");
       if (table) table.hidden = count === 0;
     }
+    // the findings filters are kept in the address, so a view can be bookmarked
+    var sortBy = "", sortDir = "";
+    var heads = all(".findings th[data-sort]");
+    function save() {
+      if (!area || !kev) return; // Team work has a status list in #area but keeps nothing in the address
+      var p = new URLSearchParams(location.search);
+      [["q", q.value.trim()], ["area", area.value], ["sev", sev.value], ["kev", kev.value], ["sla", sla ? sla.value : ""],
+        ["show", exposure || (show === "now" ? "now" : "")], ["sort", sortBy], ["dir", sortDir]].forEach(function (x) {
+        if (x[1]) p.set(x[0], x[1]); else p.delete(x[0]);
+      });
+      var s = p.toString();
+      history.replaceState(null, "", location.pathname + (s ? "?" + s : "") + location.hash);
+    }
+    function changed() { apply(); save(); }
+    // missing dates stay last in both directions
+    function sortRows() {
+      var up = sortDir === "asc";
+      heads.forEach(function (th) {
+        th.setAttribute("aria-sort", th.getAttribute("data-sort") === sortBy ? (up ? "ascending" : "descending") : "none");
+      });
+      if (!sortBy) return;
+      var body = document.querySelector(".findings tbody");
+      function value(r) {
+        return sortBy === "sev" ? r.getAttribute("data-rank") : sortBy === "age" ? r.getAttribute("data-days") : r.querySelector(".c-loc").textContent;
+      }
+      all(".findings tbody tr").sort(function (a, b) {
+        var x = value(a), y = value(b);
+        if (!x || !y) return x ? -1 : y ? 1 : 0;
+        return (up ? 1 : -1) * x.localeCompare(y, undefined, { numeric: true });
+      }).forEach(function (r) { body.appendChild(r); });
+    }
+    heads.forEach(function (th) {
+      th.querySelector("button").addEventListener("click", function () {
+        var key = th.getAttribute("data-sort"), now = th.getAttribute("aria-sort");
+        sortDir = now === "descending" || (now === "none" && key === "loc") ? "asc" : "desc";
+        sortBy = key;
+        sortRows(); save();
+      });
+    });
+    function restore() {
+      if (!area || !location.search) return;
+      var p = new URLSearchParams(location.search);
+      q.value = p.get("q") || "";
+      [[area, "area"], [sev, "sev"], [kev, "kev"], [sla, "sla"]].forEach(function (x) { if (x[0]) x[0].value = p.get(x[1]) || ""; });
+      var s = p.get("show");
+      show = s === "now" ? "now" : "all";
+      exposure = /^(dormant|running|tried)$/.test(s) ? s : "";
+      sortBy = /^(sev|loc|age)$/.test(p.get("sort")) ? p.get("sort") : "";
+      sortDir = sortBy ? (p.get("dir") === "asc" ? "asc" : "desc") : "";
+      sortRows(); apply();
+    }
     function reset() {
       show = "all"; exposure = "";
-      [q, area, sev, srv, who, kev, fix, use].forEach(function (c) { if (c) c.value = ""; });
+      [q, area, sev, srv, who, kev, fix, use, sla].forEach(function (c) { if (c) c.value = ""; });
       apply();
     }
-    if (q) q.addEventListener("input", apply);
-    [area, sev, srv, who, kev, fix, use].forEach(function (c) { if (c) c.addEventListener("change", apply); });
+    if (q) q.addEventListener("input", changed);
+    [area, sev, srv, who, kev, fix, use, sla].forEach(function (c) { if (c) c.addEventListener("change", changed); });
     buttons.forEach(function (b) {
-      b.addEventListener("click", function () { show = b.getAttribute("data-show"); exposure = ""; apply(); });
+      b.addEventListener("click", function () { show = b.getAttribute("data-show"); exposure = ""; changed(); });
     });
-    if (byId("reset")) byId("reset").addEventListener("click", reset);
+    if (byId("reset")) byId("reset").addEventListener("click", function () { reset(); save(); });
 
     // links from other pages arrive as #exploitable, #area=code or #exposure=dormant
     function fromAddress() {
@@ -105,10 +159,15 @@
         if (ask) location.replace("/findings?" + ask);
         return;
       }
-      if (h === "exploitable") { reset(); show = "now"; apply(); }
-      else if ((m = /^area=([a-z]+)$/.exec(h)) && area) { reset(); area.value = m[1]; apply(); }
-      else if ((m = /^exposure=(dormant|running|tried)$/.exec(h))) { reset(); exposure = m[1]; apply(); }
+      if (h === "exploitable") { reset(); show = "now"; }
+      else if ((m = /^area=([a-z]+)$/.exec(h)) && area) { reset(); area.value = m[1]; }
+      else if ((m = /^exposure=(dormant|running|tried)$/.exec(h))) { reset(); exposure = m[1]; }
+      else return;
+      apply();
+      // once it is in the query the old hash would undo later choices on reload
+      if (area) { history.replaceState(null, "", location.pathname + location.search); save(); }
     }
+    restore();
     fromAddress();
 
     // column sorting; empty values stay last in both directions
@@ -143,10 +202,12 @@
     });
 
     // the side panel is opened by the address (#f3); this adds focus handling and the keyboard
-    var rows = all("tbody tr");
+    // only rows that open a panel: History and Compare have plain tables
+    var rows = all("tbody tr").filter(function (r) { return r.querySelector("a[href^='#']"); });
     var shell = document.querySelector(".shell");
     var current = null;
-    function visibleRows() { return all("tbody tr").filter(function (r) { return !r.hidden; }); }
+    // asked again each time: sorting moves the rows
+    function visibleRows() { return all("tbody tr").filter(function (r) { return !r.hidden && rows.indexOf(r) >= 0; }); }
     function open(link) { location.replace(link.getAttribute("href")); }
     function close() { location.replace("#list"); }
     function sync() {
@@ -166,6 +227,7 @@
     if (rows.length) sync();
     rows.forEach(function (r) {
       r.addEventListener("click", function (e) {
+        if (e.target.closest("input")) return;
         e.preventDefault();
         current = r;
         open(r.querySelector("a"));
@@ -180,7 +242,7 @@
       var typing = /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName);
       // Tab stays inside the open side panel
       if (e.key === "Tab" && isOpen) {
-        var inside = all(location.hash + " section a, " + location.hash + " section button, " + location.hash + " section input:not([type=hidden])");
+        var inside = all(location.hash + " section a, " + location.hash + " section button, " + location.hash + " section input:not([type=hidden]), " + location.hash + " section select");
         var edge = e.shiftKey ? inside[0] : inside[inside.length - 1];
         if (inside.length && (document.activeElement === edge || inside.indexOf(document.activeElement) < 0)) {
           e.preventDefault();

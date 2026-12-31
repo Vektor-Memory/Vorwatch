@@ -8,6 +8,7 @@ aside), `ui-work.json` (team work notes) and, for a team admin, which add-on che
 |---|---|
 | Overview | open issues, dormant, new in 7 days, fixed; then all findings, running, reachable, tried |
 | CVEs | sortable, filterable CVE rows with known exploited, EPSS, fixed version, first seen, the upgrade command to copy, running or installed only, OpenVEX and CycloneDX VEX, CSV, and the found-and-gone history as CSV or JSON |
+| Licences | the licence report `vorwatch sbom` saved in the data folder; the saved SBOM downloads from Reports (operator) |
 | Findings | search and filters, "Exploitable now / All", a side panel with why, fix, evidence, reachability, timeline |
 | Coverage | each area with counts, marked checked, partly checked, not checked or alerts only |
 | Projects | grade, merge gate and trend for each project folder |
@@ -109,3 +110,10 @@ Licence: Apache-2.0, as Vorwatch.
 
 Forwarding obeys `vorwatch cloud` (service `ui-forward`) and offline mode, and each send is recorded. It needs the
 `vorwatch-cloud` helper in /usr/local/bin (or set VORWATCH_CLOUD_BIN); without it nothing is sent.
+
+## SLA targets and path owners
+
+Both are off unless set, in the `--config` file or the environment.
+
+- `VORWATCH_UI_SLA=CRITICAL=7,HIGH=30,MEDIUM=90`: days allowed from first seen. Findings show within, at risk (last fifth of the time), breached, no date or no target, and can be filtered by it. The report counts them.
+- `VORWATCH_UI_OWNERS=/srv/app=ada,/srv/app/web=oli`: suggests an assignee on Team work by the longest matching path. A saved assignment wins.
