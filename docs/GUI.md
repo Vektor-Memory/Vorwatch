@@ -4,7 +4,7 @@ A small web page for reading Vorwatch results. It changes nothing Vorwatch watch
 
 ## Pages
 
-Overview, Findings, CVEs, Projects, Attack paths, Coverage, Checks, History, Reports, Alerts, Servers, Team work. The Checks page needs `vorwatch-checks` installed.
+Overview, Findings, CVEs, Licences, Components, Projects, Attack paths, Coverage, Checks, History, Reports, Alerts, Servers, Team work. The Checks page needs `vorwatch-checks` installed. Licences and Components, and the SBOM download on Reports, show what `vorwatch sbom --out DATAFOLDER/sbom.cdx.json` last saved. History links to a comparison of two dates. What each page holds is listed in [ui/README.md](../ui/README.md).
 
 The Coverage page also shows the last backup check (`vorwatch backup`), read only. It starts nothing. A result older than two days is shown as not current. The preview build does not have this part yet.
 
@@ -18,6 +18,8 @@ sudo vorwatch-ui --data /var/lib/vorwatch  # your data folder (VORWATCH_DIR)
 ```
 
 This downloads one file from the [dashboard-preview-0.17.0](https://github.com/Vektor-Memory/Vorwatch/releases/tag/dashboard-preview-0.17.0) pre-release on GitHub, for Linux x86_64 or aarch64. The installer holds its size and SHA-256, and installs nothing if they differ. The file is not signed. It is a preview: Vorwatch 0.17.0 is not released yet. `vorwatch uninstall` removes it. Licences of the software in it: `/usr/local/share/vorwatch/DASHBOARD-NOTICES.txt`.
+
+The preview build was pinned before the newer features (known exploited and EPSS on Findings, sorting and filter links, grouping, next actions, licences and components, SBOM download, age and compare, bulk set-aside and undo, campaigns, SLA targets and path owners) and before the latest fleet fixes; build from the `ui` folder to get them.
 
 ## Build and run
 
@@ -58,11 +60,15 @@ Add the printed key to an authenticator app. It is shown once. Signing in then n
 sudo ./target/release/vorwatch-ui user add ada --role admin --data /root/.vorwatch
 ```
 
-The password (12 or more characters) is read from the terminal. Once a team exists the shared token no longer opens pages. `viewer` reads pages. `operator` can also set findings aside (with a reason, 1 to 365 days), update team work and download reports. `admin` can also switch add-on checks on and off; users are managed with `vorwatch-ui user` on the server. A second factor for one member: `--totp-enable --user ada`.
+The password (12 or more characters) is read from the terminal. Once a team exists the shared token no longer opens pages. `viewer` reads pages. `operator` can also set findings aside (with a reason, 1 to 365 days), undo that, update team work and campaigns and download reports. `admin` can also switch add-on checks on and off; users are managed with `vorwatch-ui user` on the server. A second factor for one member: `--totp-enable --user ada`.
 
 ## Reports and servers
 
-The Reports page shows the evidence report and downloads it as HTML, Markdown or text, and findings as CSV or JSON. `--fleet FOLDER` shows the reports made by `vorwatch fleet export` under Servers.
+The Reports page shows the evidence report and downloads it as HTML, Markdown or text, and findings as CSV or JSON. `--fleet FOLDER` shows the reports made by `vorwatch fleet pull` or `fleet export` under Servers and merges them into Team work; signatures and notes are described in [ui/README.md](../ui/README.md#fleet-reports).
+
+## Deadline targets and path owners (off unless set)
+
+`VORWATCH_UI_SLA=CRITICAL=7,HIGH=30` (days from first seen) and `VORWATCH_UI_OWNERS=/srv/app=ada` (suggested assignee by path), in the environment or the `--config` file.
 
 ## Forwarding (off by default)
 
@@ -70,7 +76,7 @@ New CRITICAL and HIGH findings can be sent to a webhook, Slack or Telegram while
 
 ## Not there yet
 
-Editor and CI integration from inside the dashboard (both exist outside it), managing users from the web, undoing a set-aside early. Operating system packages are listed on the CVEs page, not on Findings.
+Editor and CI integration from inside the dashboard (both exist outside it), managing users from the web. Operating system packages are listed on the CVEs page, not on Findings.
 
 The dashboard runs on Linux: a static aarch64 build is installed on one server. The CVE, Projects and Attack paths pages have not been confirmed there. The preview builds are opened with sample data in CI.
 

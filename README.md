@@ -116,7 +116,7 @@ Common secret names and token shapes are masked before an alert is sent, and in 
 
 A local web dashboard shows findings, CVEs, projects, attack paths, coverage, history, reports, servers and team work. It listens on loopback only, so reach it over an SSH tunnel. It has optional team sign-in with three roles, a second factor, and sign-in through a reverse proxy.
 
-`sudo bash install.sh --with-dashboard` also downloads a preview build for Linux x86_64 or aarch64 and checks its SHA-256; without that option the dashboard is not installed. Or build it from the `ui` folder with Rust: see [docs/GUI.md](docs/GUI.md).
+`sudo bash install.sh --with-dashboard` also downloads a preview build for Linux x86_64 or aarch64 and checks its SHA-256; without that option the dashboard is not installed. The preview is older than the newest dashboard features ([docs/GUI.md](docs/GUI.md)). Or build it from the `ui` folder with Rust: see [docs/GUI.md](docs/GUI.md).
 
 `vorwatch-mcp` lets an AI client read your results without changing anything. With a hosted model, what it reads leaves your server: see [docs/MCP.md](docs/MCP.md).
 

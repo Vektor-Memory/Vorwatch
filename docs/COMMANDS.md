@@ -115,7 +115,7 @@ A verdict (`ignore`, `false-alarm`, or `decide` with a `v...` id) on a code or f
 | `vorwatch fleet [FILE]` | Ask each server in `/etc/vorwatch/fleet.conf` over SSH keys |
 | `vorwatch fleet pull FOLDER` | Fetch each listed server's report over SSH keys. Each server gets `VORWATCH_FLEET_TIMEOUT` seconds (300); one that fails is shown by `fleet view` as not current. To sign and limit the key, on the server use `authorized_keys`: `restrict,command="VORWATCH_FLEET_KEY_FILE=/etc/vorwatch/fleet.key vorwatch fleet export - --name web1"` |
 | `vorwatch fleet export OUTFILE [--name NAME]` | Write one server's findings (application, library, software, posture and attack paths) to a file you move yourself. A fixed finding stays in it until the next daily scan; `vorwatch check --now` scans again at once |
-| `vorwatch fleet view FOLDER [--json]` | Read the exported files; each must be named `NAME.json`, matching its `--name`. Set `VORWATCH_FLEET_KEY_FILE` to sign and verify them |
+| `vorwatch fleet view FOLDER [--json]` | Read the exported files; each must be named `NAME.json`, matching its `--name`. Set `VORWATCH_FLEET_KEY_FILE` to sign and verify them; `FOLDER/keys/NAME.key` is used instead for that server. A report older than `VORWATCH_FLEET_STALE_HOURS` (36) is noted (the dashboard always uses 36) |
 
 ## Model review of code (off until you turn it on)
 
