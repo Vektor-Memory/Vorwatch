@@ -107,7 +107,13 @@ fn one(folder: &Path, file: &str, now: i64, seen: &Value) -> Server {
             v.notes.push(format!("{n}: cut off"));
         }
         for line in s["lines"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-            let p: Vec<&str> = line.split('\t').collect();
+            let mut p: Vec<&str> = line.split('\t').collect();
+            // an older server's app rows are "FIND SEV check - where: what"
+            if p[0] == "FIND" && n == "app-findings.txt" && p.len() == 3 {
+                let (check, rest) = p[2].split_once(" - ").unwrap_or(("", p[2]));
+                let (place, what) = rest.split_once(": ").unwrap_or(("", rest));
+                p = vec!["FIND", check, p[1], place, what];
+            }
             match p[0] {
                 "FIND" if n == "libs-findings.txt" && p.len() >= 8 => {
                     // the same title data.rs writes, so the two merge
@@ -162,6 +168,21 @@ pub fn load(folder: &Path, now: i64) -> Vec<Server> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_and_software_rows_show_from_new_and_older_servers() {
+        let d = std::env::temp_dir().join(format!("vorwatch-ui-fleet-rows-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let report = "{\"body\":{\"format\":1,\"server\":\"web1\",\"time\":100,\"sources\":{\
+\"app-findings.txt\":{\"checked\":100,\"cut\":false,\"lines\":[\"FIND\\tHIGH\\tfiles - /var/www/a.sql:1: dump\",\"FIND\\tcode\\tMEDIUM\\t/srv/a.py:3\\tshell\"]},\
+\"software-findings.txt\":{\"checked\":100,\"cut\":false,\"lines\":[\"FIND\\tSOFTWARE-EOL-WATCH\\tHIGH\\tthis server\\tphp 7.4 is out of support\"]}}}}";
+        std::fs::write(d.join("web1.json"), report).unwrap();
+        let found: Vec<(String, String)> = load(&d, 200)[0].findings.iter().map(|f| (f.1.clone(), f.2.clone())).collect();
+        let want = [("dump", "/var/www/a.sql:1"), ("php 7.4 is out of support", "this server"), ("shell", "/srv/a.py:3")];
+        assert_eq!(found.len(), 3);
+        assert!(want.iter().all(|w| found.iter().any(|f| f.0 == w.0 && f.1 == w.1)), "{found:?}");
+        let _ = std::fs::remove_dir_all(d);
+    }
 
     #[test]
     fn a_changed_or_wrongly_signed_report_is_not_read() {
