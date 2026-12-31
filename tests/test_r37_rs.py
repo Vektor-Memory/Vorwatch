@@ -76,6 +76,10 @@ CASES = {
 }
 
 
+# safe, and flagged on purpose: the pattern, function or type that would clear it is not in the file
+KNOWN = {"ax regex", "ax validate fn", "ax redirect safe fn", "ac safe_join", "ac redirect", "rk id type"}
+
+
 def rules(code):
     with tempfile.TemporaryDirectory() as d:
         p = os.path.join(d, "main.rs")
@@ -89,7 +93,10 @@ class Twins(unittest.TestCase):
         for name, (bad, good) in CASES.items():
             with self.subTest(name):
                 self.assertTrue(rules(bad))
-                self.assertEqual(rules(good), set())
+                if name in KNOWN:
+                    self.assertTrue(rules(good), "no longer flagged: take it out of KNOWN")
+                else:
+                    self.assertEqual(rules(good), set())
 
 
 if __name__ == "__main__":

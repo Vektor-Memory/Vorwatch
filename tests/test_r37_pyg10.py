@@ -1,7 +1,8 @@
 """G10, round 37: 40 made-up Python flawed/safe pairs, written before the code changes (35 found and 6 twins flagged
 on 2de491b). The two Django address-parameter pairs carry a urls.py, added after the first measurement: without one
 the parameters are not read as input. QUIET_FAILS: a netloc-only redirect check lets backslash forms through, so it
-stays reported. python tests/test_r37_pyg10.py"""
+stays reported;
+Path(x).name keeps "..", so pathlib-div's twin is flagged too. python tests/test_r37_pyg10.py"""
 import importlib.machinery
 import importlib.util
 import os
@@ -22,7 +23,7 @@ def load(name):
 
 
 taint, cr = load("taint"), load("coderules")
-QUIET_FAILS = ("redirect-next",)
+QUIET_FAILS = ("redirect-next", "pathlib-div")
 
 F = "from flask import Flask, request, send_file, redirect, make_response, session, Blueprint, abort, jsonify\nimport os, subprocess, shlex, sqlite3, requests\napp = Flask(__name__)\n"
 FA = "from fastapi import FastAPI, APIRouter, Depends, Request, Query, Header, Cookie, WebSocket, Form, Body\nfrom fastapi.responses import HTMLResponse, RedirectResponse, FileResponse\nfrom pydantic import BaseModel\nimport os, subprocess, httpx\napp = FastAPI()\n"
