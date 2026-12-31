@@ -307,8 +307,8 @@ class Flow(Base):
         self.publish()
         self.write("requirements.txt", "Django==3.0.1\nlocal-only==1.0\n")
         self.git("--git-dir", self.bare, "update-ref", "-d", "refs/heads/main")
-        shutil.rmtree(self.bare)
-        shutil.rmtree(os.path.join(self.tmp, "work"))
+        shutil.rmtree(self.bare, onerror=lambda f, p, e: (os.chmod(p, 0o700), f(p)))    # git objects are read only
+        shutil.rmtree(os.path.join(self.tmp, "work"), onerror=lambda f, p, e: (os.chmod(p, 0o700), f(p)))
         self.write("requirements.txt", "Django==3.0.9\n")
         self.publish()
         self.write("requirements.txt", "Django==3.0.1\n")
