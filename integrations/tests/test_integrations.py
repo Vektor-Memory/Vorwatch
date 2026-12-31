@@ -184,6 +184,7 @@ class Notify(Tmp):
         base = "http://127.0.0.1:%d" % self.server.server_port
         env = {k: v for k, v in os.environ.items() if not k.startswith("VORWATCH_")}
         env.update(VORWATCH_CLOUD_CONF=os.path.join(self.tmp, "cloud.conf"), VORWATCH_DIR=self.tmp,
+                   VORWATCH_RETRY_WAITS="",   # no waiting between tries: a failing server is the point of one test
                    VORWATCH_CONFIG=os.path.join(self.tmp, "none.conf"), VORWATCH_BIN=BIN,
                    VORWATCH_DISCORD_WEBHOOK_URL=base + "/discord/" + self.SECRET,
                    VORWATCH_TEAMS_WEBHOOK_URL=base + "/teams/" + self.SECRET,
@@ -243,7 +244,7 @@ class Notify(Tmp):
         self.env["VORWATCH_PAGERDUTY_URL"] = "https://example.invalid/x"
         r = self.run_it()
         self.assertIn("discord failed (ValueError)", r.stderr)
-        self.assertIn("pagerduty failed (ValueError)", r.stderr)
+        self.assertIn("pagerduty failed (the routing key must be", r.stderr)
 
 
 @unittest.skipUnless(BASH, "no bash")

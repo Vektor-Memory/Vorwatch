@@ -17,7 +17,7 @@ Alert only. Nothing here is published, uploaded or hosted. Test: `python tests/t
 | Prometheus exporter | `monitoring/vorwatch-exporter` | output format | node_exporter, promtool |
 | Grafana dashboard | `monitoring/grafana-dashboard.json` | metric names match | import into Grafana |
 | Nagios / Zabbix | `monitoring/vorwatch-check`, `zabbix-vorwatch.conf` | exit codes, output | real Nagios or Zabbix |
-| Discord, Teams, ntfy, PagerDuty | `notify/vorwatch-notify-chat` | local fake server: off by default, offline, redaction, ledger, no redirects | real services |
+| Discord, Teams, ntfy, PagerDuty, Gotify, Mattermost, Matrix, Zulip, Healthchecks, Uptime Kuma | `notify/vorwatch-notify-chat` | local fake server: off by default, offline, redaction, ledger, no redirects | real services |
 | systemd units, logrotate | `systemd/`, `logrotate/` | `systemd-analyze verify`, forced rotation (WSL) | a running timer |
 
 ## Wiring needed in shared files
