@@ -12,7 +12,8 @@ from test_domain import dom
 
 NOTHING = {"gcs": ("c.storage.googleapis.com", b"<Error><Code>NoSuchBucket</Code></Error>"),
            "pan": ("live-x.pantheonsite.io", b"<title>404 - Unknown Site</title>"),
-           "az": ("x.azurewebsites.net", b"<h2>404 Web Site not found.</h2>")}
+           "az": ("x.azurewebsites.net", b"<h2>404 Web Site not found.</h2>"),
+           "oss": ("b.oss-cn-hangzhou.aliyuncs.com", b"<Error><Code>NoSuchBucket</Code></Error>")}
 
 
 class Hosting(base.Base):
@@ -44,7 +45,7 @@ class Hosting(base.Base):
 
     def test_nothing_set_up_is_reported(self):
         finds, _, errors, out = self.look(404, {k: v[1] for k, v in NOTHING.items()})
-        self.assertEqual(sorted((f[3].split(".")[0], f[2]) for f in finds), [("az", "HIGH"), ("gcs", "HIGH"), ("pan", "HIGH")], out)
+        self.assertEqual(sorted((f[3].split(".")[0], f[2]) for f in finds), [("az", "HIGH"), ("gcs", "HIGH"), ("oss", "HIGH"), ("pan", "HIGH")], out)
         self.assertEqual(errors, [], out)
 
     def test_a_working_site_is_quiet(self):

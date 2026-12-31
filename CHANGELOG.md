@@ -4,6 +4,7 @@ All notable changes to Vörwatch are documented here.
 
 ## Unreleased
 
+- `domain-web` now also reports an alias to an Alibaba Cloud OSS bucket that answers that the bucket does not exist. Written from its documentation, tried on a stand-in only.
 - Fixed: a false alarm or ignore was lost when lines were added or removed elsewhere in the file. New verdicts follow the flagged statement and its function; verdicts saved earlier work as before. The dashboard sets those aside while the file is unchanged; after an edit it lists them as open until the next `vorwatch triage`.
 - `vorwatch exposed` now follows jumps and gotos to your own nftables chains, named sets and verdict maps, and works out firewalld rich rules, where these were listed as not checked. Sets whose entries expire or are added by rules, and what is not understood, still are.
 - Fixed: a `cpanfile` or `Podfile` with no lock file was skipped without a word. Its modules or pods are now listed as not checked.
