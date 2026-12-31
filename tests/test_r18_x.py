@@ -5,17 +5,19 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "bin", "vorwatch")
+BASH = shutil.which("bash")   # by full path: on Windows a bare "bash" starts WSL, which cannot read these paths
 
 
 def run(d, cmd, **extra):
     env = dict(os.environ, VORWATCH_DIR=d, VORWATCH_OFFLINE="true", **extra)
-    return subprocess.run(["bash", BIN, cmd], env=env, capture_output=True, text=True, timeout=120).stdout
+    return subprocess.run([BASH, BIN, cmd], env=env, capture_output=True, text=True, timeout=120).stdout
 
 
 def fold(lines):
@@ -23,7 +25,7 @@ def fold(lines):
         text = f.read()
     body = text[text.index("_fold_unread() {"):]
     body = body[:body.index("\n}\n") + 3]
-    return subprocess.run(["bash", "-c", body + "_fold_unread"], input="".join(l + "\n" for l in lines),
+    return subprocess.run([BASH, "-c", body + "_fold_unread"], input="".join(l + "\n" for l in lines),
                           capture_output=True, text=True, timeout=30).stdout.splitlines()
 
 

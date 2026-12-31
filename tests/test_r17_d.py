@@ -368,7 +368,8 @@ class Deliveries(unittest.TestCase):
                 self.assertEqual(len(text.splitlines()), 4)
                 self.assertNotIn("madeupsecretpath", text)
                 self.assertNotIn("bot1", text)
-                self.assertEqual(oct(os.stat(os.path.join(d, "deliveries.jsonl")).st_mode & 0o777), "0o600")
+                if os.name != "nt":   # Windows has no owner-only mode bits
+                    self.assertEqual(oct(os.stat(os.path.join(d, "deliveries.jsonl")).st_mode & 0o777), "0o600")
             finally:
                 os.environ.pop("VORWATCH_CLOUD_LEDGER") if old is None else os.environ.__setitem__("VORWATCH_CLOUD_LEDGER", old)
 

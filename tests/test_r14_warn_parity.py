@@ -215,6 +215,9 @@ class Records(unittest.TestCase):
 
     def tearDown(self):
         self.sb.ROOT, self.sb.ROWS, self.sb.LIVE_FILES = self.saved
+        for folder, _, names in os.walk(self.dir):   # Windows: git's objects are read-only and rmtree stops on them
+            for name in names:
+                os.chmod(os.path.join(folder, name), 0o600)
         shutil.rmtree(self.dir)
 
     def git(self, *args):

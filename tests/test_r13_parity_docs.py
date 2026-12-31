@@ -45,7 +45,7 @@ for sub, name in (("a", "typing_extensions"), ("b", "typing-extensions")):
     os.makedirs(os.path.join(proj, sub))
     with open(os.path.join(proj, sub, "requirements.txt"), "w") as f:
         f.write("%s==4.16.0\n" % name)
-out = subprocess.run(["bash", os.path.join(ROOT, "bin", "vorwatch"), "ci", proj, "--out", os.path.join(tmp, "out"), "--sbom"], env=env,
+out = subprocess.run([shutil.which("bash"), os.path.join(ROOT, "bin", "vorwatch"), "ci", proj, "--out", os.path.join(tmp, "out"), "--sbom"], env=env,
                      stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
 report("ci --sbom writes sbom.cdx.json for two spellings", os.path.isfile(os.path.join(tmp, "out", "sbom.cdx.json")),
        [l for l in (out.stdout + out.stderr).splitlines() if "SBOM" in l])
