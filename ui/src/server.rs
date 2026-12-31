@@ -427,7 +427,7 @@ impl App {
             ("GET", "/app.js") => reply(200, "text/javascript", include_str!("../assets/app.js")),
             ("POST", "/login") => self.login(r),
             ("POST", "/logout" | "/triage" | "/work" | "/checks") => self.action(r, path),
-            ("GET", "/" | "/findings" | "/cves" | "/licences" | "/sbom.cdx.json" | "/cves.csv" | "/cve-history.csv" | "/cve-history.json" | "/openvex.json" | "/cyclonedx-vex.json" | "/projects" | "/paths" | "/coverage" | "/checks" | "/history" | "/reports" | "/alerts" | "/servers" | "/work" | "/work.csv" | "/report.txt" | "/report.md" | "/report.html" | "/export.csv" | "/export.json") => {
+            ("GET", "/" | "/findings" | "/cves" | "/licences" | "/sbom.cdx.json" | "/cves.csv" | "/cve-history.csv" | "/cve-history.json" | "/compare" | "/compare.csv" | "/openvex.json" | "/cyclonedx-vex.json" | "/projects" | "/paths" | "/coverage" | "/checks" | "/history" | "/reports" | "/alerts" | "/servers" | "/work" | "/work.csv" | "/report.txt" | "/report.md" | "/report.html" | "/export.csv" | "/export.json") => {
                 let team = self.team();
                 // once there is a team the shared token opens nothing
                 let user = if team.on() {
@@ -466,6 +466,8 @@ impl App {
                     "/cves" => crate::cve::page(&c),
                     "/cves.csv" => return download("text/csv", "vorwatch-cves.csv", crate::cve::csv(&s, c.now)),
                     "/history" => render::history(&c),
+                    "/compare" => crate::trend::page(&c, r.url),
+                    "/compare.csv" => return download("text/csv", "vorwatch-compare.csv", crate::trend::csv(&s, r.url)),
                     "/reports" => render::reports(&c),
                     "/alerts" => render::alerts(&c),
                     "/servers" => render::servers(&c, self.fleet.as_deref().map(|d| fleet::load(d, now())).as_deref()),
@@ -651,11 +653,11 @@ mod team_tests {
             a.headers.iter().find(|h| h.0 == "Set-Cookie").unwrap().1.split(';').next().unwrap().to_string()
         };
         let (vic, oli) = (enter("vic"), enter("oli"));
-        for url in ["/reports", "/report.txt", "/report.md", "/report.html", "/export.csv", "/export.json", "/cves.csv", "/cve-history.csv", "/cve-history.json"] {
+        for url in ["/reports", "/report.txt", "/report.md", "/report.html", "/export.csv", "/export.json", "/cves.csv", "/cve-history.csv", "/cve-history.json", "/compare.csv"] {
             assert_eq!(send(&app, "GET", url, &vic, "").status, 403, "{url}");
             assert_eq!(send(&app, "GET", url, &oli, "").status, 200, "{url}");
         }
-        for url in ["/", "/findings", "/cves", "/servers", "/history"] {
+        for url in ["/", "/findings", "/cves", "/servers", "/history", "/compare"] {
             assert_eq!(send(&app, "GET", url, &vic, "").status, 200, "{url}");
         }
         assert!(!send(&app, "GET", "/findings", &vic, "").body.contains("action=\"/triage\""));
