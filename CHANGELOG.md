@@ -2,8 +2,9 @@
 
 All notable changes to Vörwatch are documented here.
 
-## Unreleased
+## [0.17.0]
 
+- New: code checks for passwords hashed with a fast hash, predictable secrets, cookie flags turned off, CORS open to every site with cookies, and mass assignment. The less certain forms are in the extra tier.
 - Fixed, from an outside review: verdicts that outlived a changed parameter list or annotation; PHP script and onclick escaping that was taken as safe; firewall rules wrongly read as blocked; `fix-pr` sending private package names to public registries; a crash on a decision id that is not text; slow `filter` with many findings; and false alarms for C argv wrappers and `preg_quote` on fixed values.
 - `domain-web` now also reports an alias to an Alibaba Cloud OSS bucket that answers that the bucket does not exist. Written from its documentation, tried on a stand-in only.
 - Fixed: a false alarm or ignore was lost when lines were added or removed elsewhere in the file. New verdicts follow the flagged statement and its function; verdicts saved earlier work as before. The dashboard sets those aside only while the file is byte for byte the one judged; after any edit it lists them as open (`vorwatch triage` still sets them aside; record the verdict again to set it aside on the dashboard).
@@ -155,9 +156,6 @@ All notable changes to Vörwatch are documented here.
 - Fixed: a Go file using MD5, SHA-1, DES, RC4 or `math/rand` for a secret ended the code check for all remaining files.
 - Fixed: small files made of blank lines, open comments or open brackets no longer hold up a scan. `vorwatch ci` leaves the runner's own packages out of the library check.
 - Fixed: `sudo vorwatch baseline` recorded the `authorized_keys` of the person who typed `sudo`, not root's. Run it once more after the update.
-
-## [0.17.0]
-
 - New: `vorwatch fix-plan` prints a suggested upgrade per library. It runs nothing; the commands have not been run against real package managers.
 - Changed: Kubernetes and workflow checks read YAML properly; files they cannot read are said to be not fully checked.
 - Changed: `vorwatch ci` lists confident secrets in test, document and example files as LOW.
