@@ -86,3 +86,21 @@ The figure measured on 3.10 is in `../docs/BENCHMARKS.md`. `results/` holds the 
 
 - Downloading: the published runs used copies fetched earlier (checked against the pins). The download and unzip steps have not been run.
 - Linux: the accuracy figures were measured on Windows only.
+
+## Affected functions from fix commits
+
+```
+python -I fixcommits.py DATA_DIR --sample 80 --seed 1
+```
+
+How often `vorwatch reach` matches at least one function of the installed release with a fix commit, on a random sample of OSV.dev
+advisories (GHSA and PYSEC; withdrawn, malware and those that list functions left out; sampled packages with no release to unpack
+replaced). It does not say the functions are the right ones: none were checked by hand. Run of 2027-01-01:
+
+| ecosystem | advisories | name their own commit or pull request | a function found | of those with their own link |
+|---|---|---|---|---|
+| PyPI | 80 | 61 | 46 (58%) | 45 |
+| npm | 80 | 48 | 34 (43%) | 33 |
+
+Most common reasons for none: no function of the installed release matched (PyPI 18, npm 28: among the cases read, the fix was in
+another language, changed only release files, or only added code), and no function and no fix commit named (11, 15).

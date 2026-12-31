@@ -208,6 +208,25 @@ TWO = dict(JL, **{"boom.js": "module.exports = boom\nfunction boom (y) {\n  var 
 check("js the same function in another file", run("npm", {"a.js": "require('zorblib/boom')(1)\n"}, {"zorblib": TWO}, [], patch=JFIX), "called", "zorblib/boom.js:boom")
 check("js fix commit, not called", J("const z = require('zorblib')\nz.fine(1)\n", (), patch=JFIX), "imported", "no call path found")
 
+# the fix is in TypeScript and the package ships only what was built from it
+def ts(path, body):
+    return "diff --git a/%s b/%s\n--- a/%s\n+++ b/%s\n%s" % (path, path, path, path, body)
+
+
+BUILT = {"zorblib": {"index.js": "const { mergeAll } = require('./dist/pax')\nexports.load = function (a, b) { return mergeAll(a, b) }\nexports.fine = function (x) { return x }\n",
+                     "dist/pax.js": "class Pax {}\nfunction mergeAll (header, extended) {\n  const merged = Object.assign({}, header)\n"
+                                    "  for (const key of Object.keys(extended)) {\n    merged[key] = extended[key]\n  }\n  return merged\n}\nexports.mergeAll = mergeAll\n"}}
+TSFIX = ts("src/pax.ts", "@@ -40,5 +40,6 @@ export class Pax {\n   const merged: Header = Object.assign({}, header)\n"
+                         "   for (const key of Object.keys(extended)) {\n-    merged[key] = extended[key]\n+    if (safe(key)) merged[key] = extended[key]\n   }\n   return merged\n")
+B = lambda text: run("npm", {"a.js": text}, BUILT, [], patch=TSFIX)
+check("ts fix in a built file, called", B("const z = require('zorblib')\nz.load({}, {})\n"), "called", "dist/pax.js:mergeAll")
+check("ts fix in a built file, not called is not a no", B("const z = require('zorblib')\nz.fine(1)\n"), "imported",
+      "no call path found to zorblib/dist/pax.js:mergeAll", "part of the fix")
+
+# a fix that also changes a source file of another language cannot be ruled out
+CFIX = FIX + "diff --git a/src/zorb.c b/src/zorb.c\n--- a/src/zorb.c\n+++ b/src/zorb.c\n@@ -1,2 +1,2 @@\n-int a = 1;\n+int a = 2;\n int b;\n"
+check("fix commit also changes C", P("import zorblib\nzorblib.fine(1)\n", (), patch=CFIX), "imported", "no call path found", "part of the fix")
+
 # a package only the virtual environment lists belongs to the project around it
 with tempfile.TemporaryDirectory() as root:
     root = os.path.realpath(root)

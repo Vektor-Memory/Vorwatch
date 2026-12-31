@@ -10,6 +10,7 @@ All notable changes to Vörwatch are documented here.
 - New: `vorwatch block apply --for apache|caddy` adds log-only, blocking, end date and undo for Apache 2.4 and Caddy 2, off by default. Tested against stand-ins only.
 - Fixed, alerts: "High request volume" and "Path-scanning pattern" were written to the log but never reached the urgent email, webhook or chat channels.
 - Fixed, alerts: a long webhook message is no longer cut inside a character, and a long ntfy message stays a message instead of becoming an attachment.
+- `vorwatch reach` reads more from a fix commit: a fix written in TypeScript (or another file that is built into JavaScript) is matched with the built files, and method signatures with modifiers or a return type are recognised. A fix that also changes a source file in a language that is not read no longer counts as ruling a call path out. A match through a built file never does either.
 - A project too large to index in full is now reported as an error, not a note, and `vorwatch ci --online-libs` reports advisory details it could not fetch as not checked.
 - A daily check now also reports as an error a cross-file pass that stops at a size, step or file limit, a file cut at 1 MB, a Go program that could not be read and server addresses over the posture limit.
 - A cross-file pass that runs out of time is now reported as an error, not only in the status line, so missed findings are not silent and earlier ones are not marked fixed.
