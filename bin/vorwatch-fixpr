@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
-"""vorwatch-fixpr: the version bumps of the fix plan as a diff and, only when you say so, as a pull request on GitHub or a merge request on GitLab.
+"""vorwatch-fixpr: the version bumps of the fix plan as a diff and, only when you say so, as a pull request on GitHub or a merge request on GitLab, or a pull request on
+Bitbucket Cloud, Gitea or Forgejo.
 
   vorwatch fix-pr FOLDER                             show the diff for the files in FOLDER. Changes nothing; asks only OSV.dev
                                                      and, with fix-pr on, the npm registry (it says so)
   vorwatch fix-pr FOLDER --repo OWNER/NAME           the same diff, made against the default branch of that repository
   vorwatch fix-pr FOLDER --repo OWNER/NAME --open ID open the pull request that was shown with this plan id
       --host gitlab          a project on gitlab.com (NAME may hold subgroups); also VORWATCH_FIXPR_HOST. Default: github
+      --host bitbucket       a repository on bitbucket.org (NAME is WORKSPACE/SLUG; a repository access token)
+      --host gitea|forgejo   a repository on the server named in VORWATCH_GITEA_URL (https://...)
       --only NAME            only this package (may be given more than once)
       --major                also versions that may break your code (first number, or the second one of 0.x)
       --allow-public OWNER/NAME   needed for a public repository: the pull request says what is still vulnerable there
 
 FOLDER is the top of a copy of that repository on this machine. It is only read. Off until: vorwatch cloud on fix-pr
 VORWATCH_FIXPR_REPO (instead of --repo), VORWATCH_FIXPR_TOKEN (that one repository: Contents and Pull requests, write;
-on GitLab a project access token with the api scope)
+on GitLab a project access token with the api scope; on Bitbucket with repository and pull request write; on
+Gitea or Forgejo write access to the repository)
 
 --open makes one commit on a new branch named vorwatch/fix-ID and one pull request. It never writes to an existing
 branch, never merges, never forces and never deletes. If the repository or the plan changed since the diff was shown,
@@ -2118,8 +2122,283 @@ class GitLab:
                        "delete the branch" % (branch, vwc.failure(e)))
 
 
+class Gitea(GitHub):
+    """the same over the Gitea API, which Forgejo has too, on the server named in VORWATCH_GITEA_URL. One request makes
+    the new branch and its commit from the default branch. No force field is sent, so an existing branch is refused."""
+
+    WRITES = ("/contents", "/pulls")
+
+    def __init__(self, repo, public):
+        server = self.server()
+        token = os.environ.get("VORWATCH_FIXPR_TOKEN", "").strip()
+        if not token:
+            raise Stop("VORWATCH_FIXPR_TOKEN is not set")
+        self.url, self.repo = "%s/api/v1/repos/%s" % (server, repo), repo
+        self.headers = {"Authorization": "token " + token, "Accept": "application/json", "Content-Type": "application/json"}
+        self.trees = {}
+        info = self.get("", "a request for the default branch")
+        if info.get("archived"):
+            raise Stop("the repository is archived")
+        self.private = info.get("private") is True
+        if not self.private and public.lower() != repo.lower():
+            raise Stop("the repository is not private: a pull request there tells others what is vulnerable until it is "
+                       "merged (to go on anyway: --allow-public %s)" % repo)
+        self.branch = str(info["default_branch"])
+        self.base = self.head(self.branch)
+        if not self.base:
+            raise Stop("the default branch could not be read")
+        self.root = self.sha(self.get("/git/commits/" + self.base, "a request for the newest commit")["commit"]["tree"]["sha"])
+
+    @staticmethod
+    def server():
+        """the address comes from your settings only: there is no default, so the token goes to no server you did not name"""
+        url = os.environ.get("VORWATCH_GITEA_URL", "").strip().rstrip("/")
+        u = urllib.parse.urlsplit(url)
+        if not u.hostname:
+            raise Stop("VORWATCH_GITEA_URL is not set (the address of your Gitea or Forgejo server, for example https://codeberg.org)")
+        if u.username is not None or u.query or u.fragment or u.scheme != "https" and not (u.scheme == "http" and u.hostname in vwc.LOOPBACK):
+            raise Stop("VORWATCH_GITEA_URL has to be a plain https address, so the token was not sent")
+        return url
+
+    def get(self, path, sent):
+        if not path.startswith("/git/trees/"):
+            return super().get(path, sent)
+        rows = []
+        for page in range(1, 31):       # a long folder comes in pages
+            got = super().get("%s?page=%d&per_page=1000" % (path, page), sent)
+            rows += got.get("tree") or []
+            if not got.get("truncated"):
+                return {"tree": rows}
+            if not got.get("tree"):
+                break
+        return {"truncated": True, "tree": rows}
+
+    def post(self, path, sent, body):
+        if path not in self.WRITES or any(k.startswith("force") for k in body) or \
+                not str(body.get("new_branch" if path == "/contents" else "head")).startswith(BRANCH):
+            raise Stop("refused: not a change this tool may make")
+        return vwc.call(SERVICE, self.url + path, sent, self.headers, body)
+
+    def head(self, branch):
+        try:
+            got = self.get("/branches/" + urllib.parse.quote(branch), "a request for a branch")
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+            raise
+        return self.sha(got["commit"]["id"])
+
+    def waiting(self):
+        for page in range(1, 21):
+            got = self.get("/pulls?state=open&limit=50&page=%d" % page, "a request for open pull requests")
+            if not got:
+                return None
+            for p in got:
+                head = p.get("head") or {}
+                if str(head.get("ref")).startswith(BRANCH) and \
+                        str((head.get("repo") or {}).get("full_name")).lower() == self.repo.lower():
+                    return int(p["number"]), str(head["ref"])
+        raise Stop("nothing was sent: there are too many open pull requests to look through")
+
+    def holds(self, commit, files):
+        """is this commit exactly the planned change on the commit the diff was made on?"""
+        got = self.get("/git/commits/" + commit, "a request for a commit")
+        if [p["sha"] for p in got["parents"]] != [self.base] or {f["filename"] for f in got.get("files") or []} != set(files):
+            return False
+        before, root = self.root, self.sha(got["commit"]["tree"]["sha"])
+        try:
+            for path, text in files.items():
+                data = text.encode("utf-8")
+                mode = self.entry(path)[0]
+                self.root = root
+                now = self.entry(path)
+                self.root = before
+                if now != (mode, hashlib.new("sha1" if len(commit) == 40 else "sha256", b"blob %d\0" % len(data) + data).hexdigest()):
+                    return False
+        finally:
+            self.root = before
+        return True
+
+    def open(self, plan, files, title, body):
+        branch = BRANCH + plan
+        there = self.head(branch)
+        if there:            # an earlier try got this far: go on only if the branch holds exactly this change
+            if not self.holds(there, files):
+                raise Stop("the branch %s exists and holds something else; it was left alone" % branch)
+        else:
+            changes = []
+            for path, text in sorted(files.items()):
+                entry = self.entry(path)
+                if entry is None:
+                    raise Stop("a file is not in the repository")
+                changes.append({"operation": "update", "path": path, "sha": entry[1],
+                                "content": base64.b64encode(text.encode("utf-8")).decode()})
+            self.post("/contents", "1 new branch with 1 commit of changed dependency files",
+                      {"branch": self.branch, "new_branch": branch, "message": title, "files": changes})
+            made = self.head(branch)
+            if not made or not self.holds(made, files):
+                raise Stop("the branch %s does not hold exactly the shown change (the default branch may have moved), so no "
+                           "pull request was opened. Delete the branch and run again" % branch)
+        try:
+            got = self.post("/pulls", "1 pull request with package names, versions and file paths",
+                            {"title": title, "head": branch, "base": self.branch, "body": body})
+            return branch, int(got["number"])
+        except Exception as e:
+            raise Stop("the branch %s was made, but the pull request was not opened (%s). Run the same command again, or "
+                       "delete the branch" % (branch, vwc.failure(e)))
+
+
+class Bitbucket:
+    """the same over the Bitbucket Cloud API. A commit posted to src with a new branch name and the parent commit makes
+    the branch; on an existing branch with another tip Bitbucket refuses it."""
+
+    WRITES = ("/src", "/pullrequests")
+
+    def __init__(self, repo, public_name):
+        api = os.environ.get("VORWATCH_BITBUCKET_API_BASE", "").strip() or "https://api.bitbucket.org/2.0"
+        token = os.environ.get("VORWATCH_FIXPR_TOKEN", "").strip()
+        if not token:
+            raise Stop("VORWATCH_FIXPR_TOKEN is not set")
+        if urllib.parse.urlsplit(api).hostname not in vwc.LOOPBACK + ("api.bitbucket.org",):
+            raise Stop("the Bitbucket address was changed to another host, so the token was not sent")
+        self.url, self.repo = "%s/repositories/%s" % (api.rstrip("/"), repo), repo
+        self.headers = {"Authorization": "Bearer " + token, "Accept": "application/json"}
+        self.trees = {}
+        info = self.get("", "a request for the default branch")
+        self.private = info.get("is_private") is True
+        if not self.private and public_name.lower() != repo.lower():
+            raise Stop("the repository is not private: a pull request there tells everybody what is vulnerable until it is "
+                       "merged (to go on anyway: --allow-public %s)" % repo)
+        self.branch = str(info["mainbranch"]["name"])
+        self.base = self.head(self.branch)
+        if not self.base:
+            raise Stop("the default branch could not be read")
+
+    def get(self, path, sent, raw=False):
+        return vwc.call(SERVICE, self.url + path, sent, self.headers, raw=raw)
+
+    def post(self, path, sent, body):
+        """body: the JSON of a pull request, or the form fields of a commit as (name, value) pairs"""
+        headers = dict(self.headers, **{"Content-Type": "application/json"})
+        if path not in self.WRITES:
+            branch = None
+        elif path == "/src":
+            names = [k for k, _ in body]
+            branch = dict(body).get("branch")
+            # only the fields of a change: "files" would delete
+            if len(names) != len(set(names)) or any(k not in ("branch", "parents", "message") and not k.startswith("/") for k in names):
+                branch = None
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+            body = urllib.parse.urlencode(body).encode("ascii")
+        else:
+            branch = body["source"]["branch"]["name"]
+        if not str(branch).startswith(BRANCH):
+            raise Stop("refused: not a change this tool may make")
+        return vwc.call(SERVICE, self.url + path, sent, headers, body, raw=path == "/src")
+
+    def head(self, branch):
+        try:
+            got = self.get("/refs/branches/" + urllib.parse.quote(branch), "a request for a branch")
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+            raise
+        value = str(got["target"]["hash"])
+        if not SHA.fullmatch(value):
+            raise Stop("Bitbucket gave an answer that could not be read")
+        return value
+
+    def pages(self, path, sent):
+        url = path
+        for _ in range(30):
+            got = self.get(url, sent)
+            yield from got["values"]
+            url = got.get("next")
+            if not url:
+                return
+            if not str(url).startswith(self.url + "/"):      # the token goes to this repository's address only
+                raise Stop("Bitbucket gave an answer that could not be read")
+            url = url[len(self.url):]
+        raise Stop("a list from Bitbucket is too long to read")
+
+    def listing(self, folder):
+        if folder not in self.trees:
+            at = urllib.parse.quote(folder) + "/" if folder else ""
+            try:
+                rows = list(self.pages("/src/%s/%s?pagelen=100" % (self.base, at), "a request for a folder listing"))
+            except urllib.error.HTTPError as e:
+                if e.code != 404:
+                    raise
+                rows = []
+            self.trees[folder] = {e["path"].rstrip("/").rsplit("/", 1)[-1]:
+                                  {"type": "tree" if e["type"] == "commit_directory" else "blob",
+                                   "attributes": e.get("attributes") or []} for e in rows}
+        return self.trees[folder]
+
+    names = GitLab.names
+
+    def read(self, path, ref=None):
+        if ref is None:
+            parts = path.split("/")
+            for i, part in enumerate(parts):
+                e = self.listing("/".join(parts[:i])).get(part)
+                if e is None:
+                    return None
+                if i == len(parts) - 1:
+                    if e["type"] != "blob" or {"link", "subrepository", "lfs"} & set(e["attributes"]):
+                        raise Refuse("it is a link or a folder in the repository")
+                    if "executable" in e["attributes"]:
+                        raise Refuse("it is marked executable, which this upload would lose")
+                elif e["type"] != "tree":
+                    raise Refuse("it is inside a link or a submodule")
+        return self.get("/src/%s/%s" % (ref or self.base, urllib.parse.quote(path)), "a request for a dependency file", raw=True)
+
+    def waiting(self):
+        for p in self.pages("/pullrequests?state=OPEN&pagelen=50", "a request for open pull requests"):
+            source = p.get("source") or {}
+            name = str((source.get("branch") or {}).get("name"))
+            if name.startswith(BRANCH) and str((source.get("repository") or {}).get("full_name")).lower() == self.repo.lower():
+                return int(p["id"]), name
+        return None
+
+    def holds(self, commit, files):
+        """is this commit exactly the planned change on the commit the diff was made on?"""
+        got = self.get("/commit/" + commit, "a request for a commit")
+        if [p["hash"] for p in got["parents"]] != [self.base]:
+            return False
+        changed = list(self.pages("/diffstat/%s?pagelen=100" % commit, "a request for a commit"))
+        return all(c.get("status") == "modified" for c in changed) and {c["new"]["path"] for c in changed} == set(files) \
+            and all(self.read(p, commit) == text.encode("utf-8") for p, text in files.items())
+
+    def open(self, plan, files, title, body):
+        branch = BRANCH + plan
+        there = self.head(branch)
+        if there:            # an earlier try got this far: go on only if the branch holds exactly this change
+            if not self.holds(there, files):
+                raise Stop("the branch %s exists and holds something else; it was left alone" % branch)
+        else:
+            self.post("/src", "1 new branch with 1 commit of changed dependency files",
+                      [("branch", branch), ("parents", self.base), ("message", title)] +
+                      [("/" + path, text.encode("utf-8")) for path, text in sorted(files.items())])
+            made = self.head(branch)
+            if not made or not self.holds(made, files):
+                raise Stop("the branch %s does not hold exactly the shown change, so no pull request was opened. Delete the "
+                           "branch and run again" % branch)
+        try:
+            got = self.post("/pullrequests", "1 pull request with package names, versions and file paths",
+                            {"title": title, "description": body, "source": {"branch": {"name": branch}},
+                             "destination": {"branch": {"name": self.branch}}})
+            return branch, int(got["id"])
+        except Exception as e:
+            raise Stop("the branch %s was made, but the pull request was not opened (%s). Run the same command again, or "
+                       "delete the branch" % (branch, vwc.failure(e)))
+
+
 HOSTS = {"github": (GitHub, "pull request", REPO),
-         "gitlab": (GitLab, "merge request", re.compile(r"[A-Za-z0-9_][\w.\-]*(?:/(?!\.+(?:/|$))[\w.\-]+)+", re.ASCII))}
+         "gitlab": (GitLab, "merge request", re.compile(r"[A-Za-z0-9_][\w.\-]*(?:/(?!\.+(?:/|$))[\w.\-]+)+", re.ASCII)),
+         "bitbucket": (Bitbucket, "pull request", REPO),
+         "gitea": (Gitea, "pull request", re.compile(r"[A-Za-z0-9_][\w.\-]*/(?!\.+$)[\w.\-]+", re.ASCII))}
+HOSTS["forgejo"] = HOSTS["gitea"]
 
 
 ASKED = []           # (name, version) sent to the npm registry in this run: said, so "nothing was sent" stays true
@@ -2381,7 +2660,10 @@ def main(argv):
     if not repo:
         print("\n%s To make this against your repository: add --repo OWNER/NAME" % sent())
         return 2 if bad else 0
-    plan = plan_id(repo if opts["host"] == "github" else opts["host"] + ":" + repo, source.base, files)
+    where = repo if opts["host"] == "github" else opts["host"] + ":" + repo
+    if host is Gitea:           # the id also names the server, and both spellings of --host give the same one
+        where = "gitea:%s/%s" % (Gitea.server(), repo)
+    plan = plan_id(where, source.base, files)
     if not opts["open"]:
         print("\nNothing was changed. Your CI will run with the new versions when the branch arrives.")
         if len(lines) > MAX_SHOWN:

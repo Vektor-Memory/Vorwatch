@@ -108,7 +108,8 @@ Used only when the matching service is switched on. Use read-only credentials.
 | `VORWATCH_AI_PRICE_IN`, `VORWATCH_AI_PRICE_OUT` | Your model's USD price per million tokens, for the `ai-scan` estimate and limit. Both are needed to send to another machine |
 | `VORWATCH_AI_STRINGS` | `keep` lets `ai-scan` send strings to another machine; recognised secrets are still removed |
 | `VORWATCH_FIXPR_REPO`, `VORWATCH_FIXPR_TOKEN` | Repository and token for `vorwatch fix-pr` (switch `fix-pr`). This token can write: use a fine-grained one (GitLab: a project access token) for that repository only |
-| `VORWATCH_FIXPR_HOST` | `gitlab` makes `vorwatch fix-pr` use gitlab.com; the default is GitHub |
+| `VORWATCH_FIXPR_HOST` | `gitlab`, `bitbucket`, `gitea` or `forgejo` for `vorwatch fix-pr`; the default is GitHub |
+| `VORWATCH_GITEA_URL` | The https address of your Gitea or Forgejo server for `vorwatch fix-pr`; no default |
 | `VORWATCH_OFFLINE` | `true` blocks all outside calls |
 
 To silence a known item until a date, add `YYYY-MM-DD text` to `allow.txt` in the data folder. For a file change, the text must be the full path, a folder ending in `/`, or text starting `FILE-WATCH`.

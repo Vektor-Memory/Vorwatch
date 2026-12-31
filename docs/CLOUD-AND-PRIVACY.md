@@ -53,7 +53,7 @@ Several of these do nothing until you give a key or address.
 | `jira`, `github-issues` | your Jira site; api.github.com | Redacted alert text as tickets, and your token |
 | `defectdojo` | your own DefectDojo server | Redacted findings and file paths as SARIF, and your token, only with `vorwatch send defectdojo` |
 | `finding-issues` | api.github.com | Redacted findings and file paths as issues, and your token, only with `vorwatch send issues` |
-| `fix-pr` | api.github.com or gitlab.com; registry.npmjs.org, proxy.golang.org, sum.golang.org, rubygems.org, pypi.org | Your token, and a new branch and pull or merge request with raised library versions, only with `vorwatch fix-pr`; names and versions of the packages to raise, to the registry of their kind |
+| `fix-pr` | api.github.com, gitlab.com, api.bitbucket.org or your `VORWATCH_GITEA_URL`; registry.npmjs.org, proxy.golang.org, sum.golang.org, rubygems.org, pypi.org | Your token, and a new branch and pull or merge request with raised library versions, only with `vorwatch fix-pr`; names and versions of the packages to raise, to the registry of their kind |
 | `splunk` | your own Splunk HTTP Event Collector | Redacted findings and file paths as events, and your token, only with `vorwatch send splunk` |
 | `elasticsearch` | your own Elasticsearch server | Redacted findings and file paths as documents, and your API key, only with `vorwatch send elastic` |
 | `datadog` | your Datadog site | One event with redacted findings and file paths, and your API key, only with `vorwatch send datadog` |
@@ -144,6 +144,8 @@ vorwatch fix-pr /srv/app                               # diff for the local file
 vorwatch fix-pr /srv/app --repo me/app                 # diff against the default branch, and a plan id
 vorwatch fix-pr /srv/app --repo me/app --open PLAN-ID  # open the pull request
 vorwatch fix-pr /srv/app --host gitlab --repo group/app  # the same on gitlab.com: a merge request
+vorwatch fix-pr /srv/app --host bitbucket --repo workspace/app   # Bitbucket Cloud
+vorwatch fix-pr /srv/app --host forgejo --repo me/app            # or gitea; server in VORWATCH_GITEA_URL
 ```
 
 **Run for real on throwaway private repositories only:** one pull request on GitHub on 2026-12-28, and on 2026-12-30 pull requests on GitHub and merge requests on gitlab.com that changed requirements, `package-lock.json`, `pom.xml`, .NET project, Gradle catalog, `pyproject.toml`, `Gemfile.lock`, `yarn.lock`, `pnpm-lock.yaml`, `go.mod`/`go.sum` and classic-layout `poetry.lock` files ([record](../parity/records/live-runs.json)). Public repositories, branch protection and a fine-grained token were not tried. On 2026-12-29 the changed `yarn.lock`, `pnpm-lock.yaml`, `go.mod`/`go.sum`, `Gemfile.lock` and `poetry.lock` of small made-up projects with a few public packages were accepted by yarn 1.22, pnpm 9.15, Go 1.24, Bundler 2.5 and 4.1 and Poetry 2.5 (frozen or verifying install); no pull request was opened in that check.
