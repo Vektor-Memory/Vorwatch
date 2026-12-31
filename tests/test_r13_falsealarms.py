@@ -54,7 +54,7 @@ def ci(files):
     try:
         write(d, files)
         env = dict(os.environ, VORWATCH_CONFIG="/nonexistent", HOME=out)
-        subprocess.run([os.path.join(BIN, "vorwatch-ci"), d, "--out", out, "--fail-on", "NONE"], capture_output=True, text=True,
+        subprocess.run([sys.executable, "-I", os.path.join(BIN, "vorwatch-ci"), d, "--out", out, "--fail-on", "NONE"], capture_output=True, text=True,
                        timeout=600, env=env)
         with open(os.path.join(out, "vorwatch-triage.json")) as f:
             got = json.load(f)["findings"]
