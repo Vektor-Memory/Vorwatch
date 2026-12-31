@@ -5,6 +5,11 @@ All notable changes to Vörwatch are documented here.
 ## [0.17.0]
 
 - Fixed, `vorwatch cloud domain`: an unused Pantheon name was missed, and so was one behind a Vercel custom-domain target (`vercel-dns`). More WHOIS end-date forms are read.
+- Fixed, masking: comparisons, fallback values, one-line password lists and bold labels printed a secret; two kinds of input could stall every output for seconds.
+- Fixed, `vorwatch block`: the Caddy rule tested the address after rewrites, so on many sites it matched nothing while saying it was blocking.
+- Fixed, alerts: a client-chosen log field could reach the suggested `ufw` command, and Markdown links rendered on Discord.
+- Fixed, tickets: a ticket a person reopened or closed another way is no longer filed again.
+- Fixed, `reach` and `ci`: a TypeScript fix is also matched with the built files; code after a Rust test module no longer counts as test code.
 - Fixed, `vorwatch backup`: a kopia repository over SFTP was always refused as one that can start another program. Only one set to use an outside `ssh` is refused now.
 - Fixed: a finding that returns after `ticket-close` closed its ticket now gets a new ticket. A ticket a person closed is not filed again.
 - Tickets: `ticket-close` reads every page of open tickets (up to 1000), keeps a ticket open while the package has the same advisory at another version, skips Jira transitions such as "Won't Do", sets a required resolution, and carries on past a ticket the tracker refuses.
