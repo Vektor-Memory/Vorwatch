@@ -2,6 +2,7 @@
 """Host checks: an unreadable file is said, never read as clean; an ICMP allow rule opens no port."""
 import importlib.machinery
 import importlib.util
+import io
 import os
 import sys
 import tempfile
@@ -29,8 +30,12 @@ class Unread(unittest.TestCase):
                 raise PermissionError(13, "denied")
             return real(path, *a, **k)
 
-        with tempfile.TemporaryDirectory() as root, mock.patch.object(h.os, "open", deny):
-            out = list(h.sudo_rules(root))
+        with tempfile.TemporaryDirectory() as root:
+            os.mkdir(os.path.join(root, "etc"))
+            with io.open(os.path.join(root, "etc", "sudoers"), "w") as f:
+                f.write("x")
+            with mock.patch.object(h.os, "open", deny):
+                out = list(h.sudo_rules(root))
         self.assertIn("Sudo rules were not checked (run as root): /etc/sudoers", out)
 
     def test_listening_ports_not_readable(self):
