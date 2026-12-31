@@ -1002,6 +1002,14 @@ class Flow:
             return join(left) if left else None
         return env
 
+    def number_fields(self, name):
+        """the fields of a pydantic model of this project that the framework only fills with a number, date or the like"""
+        found = self.find(name if name in self.local else self.aliases.get(name, "")) if name else None
+        if not found or not isinstance(found[1], ast.ClassDef) or not any(dotted(b).rsplit(".", 1)[-1] == "BaseModel" for b in found[1].bases):
+            return ()
+        return tuple(n.target.id for n in found[1].body if isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name)
+                     and dotted(n.annotation).rsplit(".", 1)[-1] in FASTAPI_SAFE)
+
     def is_enum(self, name):
         """a class of this project whose values are a fixed list"""
         found = self.find(name if name in self.local else self.aliases.get(name, "")) if name else None
@@ -1038,6 +1046,9 @@ class Flow:
                 and "Depends" not in ann and not fixed
             kind = "request" if arg.arg == "request" or base == "Request" else None
             env[arg.arg] = Val(tainted=bool(in_url) or sent, kind=kind)
+            numbers = self.number_fields(base) if sent and kind is None else ()
+            if numbers:
+                env[arg.arg] = Val(tainted=True, kind="model", items={n: Val() for n in numbers})
             dep = self.depends(arg, defaults.get(arg.arg)) if fastapi else None
             if dep is not None:
                 env[arg.arg] = dep
@@ -1324,7 +1335,14 @@ class Flow:
                     got = self.away(value.cls[0], prop, [], {}, value)
                     if got is not None:
                         return got
-            return mix([value], kind=None if value.kind == "object" else value.kind)
+            if value.kind == "model" and node.attr in value.items:
+                return value.items[node.attr]
+            if value.kind == "request" and node.attr in ("media", "params") and "falcon" in self.imports:
+                return Val(tainted=True, kind="request")
+            out = mix([value], kind=None if value.kind in ("object", "model") else value.kind)
+            if value.kind == "path" and node.attr in ("name", "stem") and out.dirty():
+                out.inside, out.asis = True, False          # one name, as os.path.basename gives
+            return out
         if isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name) and node.func.id == "dict" and "dict" not in env and not node.args:
                 # dict(shell=True) kept for **o, as {"shell": True} is
@@ -1332,8 +1350,11 @@ class Flow:
             return self.call(node, env)
         if isinstance(node, ast.BinOp):
             a, b = self.ev(node.left, env), self.ev(node.right, env)
+            if a.kind == "markup" and not a.dirty() and isinstance(node.op, (ast.Mod, ast.Add)):
+                return mix([a, b], kind="markup", hs=True)
             return mix([a, b], kind="path" if "path" in (a.kind, b.kind) else None, const=self.fold(node.op, a.const, b.const),
-                       prefix=a.prefix or (a.const if isinstance(a.const, str) else None) or self.set_host(node.left, a, b))
+                       prefix=a.prefix or (a.const if isinstance(a.const, str) and not isinstance(node.op, ast.Mod) else
+                                          a.const.split("%", 1)[0] if isinstance(a.const, str) else None) or self.set_host(node.left, a, b))
         if isinstance(node, ast.JoinedStr):
             parts = [self.ev(v.value if isinstance(v, ast.FormattedValue) else v, env) for v in node.values]
             first = node.values[0].value if parts and isinstance(node.values[0], ast.FormattedValue) else None
@@ -1414,7 +1435,10 @@ class Flow:
                     env[sub.target.id] = inner[sub.target.id]
             return out
         if isinstance(node, (ast.Await, ast.Starred, ast.YieldFrom, ast.Yield)):
-            return self.ev(node.value, env)
+            value = self.ev(node.value, env)
+            if isinstance(node, (ast.Yield, ast.YieldFrom)) and "<returns>" in env:
+                env["<returns>"].append(value)
+            return value
         if type(node).__name__ == "NamedExpr":
             value = self.ev(node.value, env)
             self.assign(node.target, value, env, node)
@@ -1494,6 +1518,18 @@ class Flow:
             return Val(tainted=True)
         if HTTP_CLIENTS.match(name):
             return Val(kind="http")
+        if name == "urllib.request.Request" and (args or "url" in kw):
+            return (first if args else kw["url"]).copy()        # urlopen() goes where this address says
+        if name in ("markupsafe.Markup", "flask.Markup") and not any(v.dirty() for v in every):
+            return Val(kind="markup")
+        if last == "format" and receiver.kind == "markup" and not receiver.dirty():
+            return mix(every, kind="markup", hs=True)
+        if last in ("receive_text", "receive_json", "receive_bytes", "iter_text", "iter_json") and isinstance(node.func, ast.Attribute) \
+                and self.imports & {"fastapi", "starlette"}:
+            return Val(tainted=True)                            # what the other end of a websocket sent
+        if last in ("get_param", "get_param_as_list", "get_header") and "falcon" in self.imports and isinstance(node.func, ast.Attribute) \
+                and dotted(node.func.value) in ("req", "request"):
+            return Val(tainted=True)
         if last == "dumps" and name.split(".")[0] in ("json", "simplejson", "ujson", "orjson"):
             return mix(every, kind="json")
         low = last.lower()
@@ -1547,6 +1583,8 @@ class Flow:
             if box.kind != "object" and last in ("append", "add", "insert", "extend", "update", "write", "setdefault") and every:
                 if last == "append" and isinstance(box.items, list):
                     box.items.append(first)
+                    if first.dirty():           # stays escaped only while every dirty item is
+                        box.hs = first.hs and (box.hs or not any(i.dirty() for i in box.items[:-1]))
                     if str(first.const) in SHELLS:
                         box.kind = "shellargv"
                 else:
