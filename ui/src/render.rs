@@ -235,7 +235,7 @@ fn tried_cell(f: &Finding) -> &'static str {
 }
 
 /// days since 1970 for "YYYY-MM-DD"
-fn day_number(date: &str) -> Option<i64> {
+pub(crate) fn day_number(date: &str) -> Option<i64> {
     let mut p = date.split('-').map(|x| x.parse::<i64>().ok());
     let (y, m, d) = (p.next()??, p.next()??, p.next()??);
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) || !(1970..3000).contains(&y) {
@@ -250,6 +250,11 @@ fn day_number(date: &str) -> Option<i64> {
 
 fn age(c: &Ctx, f: &Finding) -> Option<i64> {
     day_number(&f.first).map(|d| (c.now.div_euclid(86400) - d).max(0))
+}
+
+/// None when no SLA targets are configured
+fn sla_of(c: &Ctx, f: &Finding) -> Option<&'static str> {
+    crate::sla::targets().map(|t| crate::sla::state(&t, f.sev, age(c, f)))
 }
 
 /// one horizontal bar; widths are SVG attributes, so no inline styles are needed
@@ -459,6 +464,9 @@ fn panel(c: &Ctx, i: usize, f: &Finding) -> String {
         None => "No date is recorded for this kind of finding.".into(),
     };
     let _ = write!(timeline, "<li><strong>First seen</strong><span>{seen}</span></li><li><strong>Tried</strong><span>{}</span></li>", esc(tried(f)));
+    if let Some(x) = sla_of(c, f) {
+        let _ = write!(timeline, "<li><strong>SLA</strong><span>{}</span></li>", crate::sla::word(x));
+    }
     timeline.push_str("<li class=\"pending\"><strong>Fixed</strong><span>Not yet. It is listed as fixed once a complete re-check no longer finds it.</span></li>");
     let triage = c.triager().map_or(String::new(), |u| format!(
         "<h3>Set aside</h3><p class=\"sub\">Takes it off the open list and alerts until it expires. Nothing on the server is changed.</p>\
@@ -539,6 +547,8 @@ pub fn findings(c: &Ctx, url: &str) -> String {
         let ask = |name: &str| if paged { crate::server::field(query, name) } else { String::new() };
         let (q, want_area, want_sev, show, want_kev) = (ask("q").to_lowercase(), ask("area"), ask("sev"), ask("show"), ask("kev"));
         let (sort, dir) = (ask("sort"), ask("dir"));
+        let targets = crate::sla::targets();
+        let want_sla = if targets.is_some() { ask("sla") } else { String::new() };
         let kev_of = |f: &Finding| crate::cve::kev_word(crate::cve::facts(s, c.now, f).and_then(|x| x.kev));
         let mut found: Vec<&Finding> = base.iter().copied().filter(|f| {
             let reach = matches!(f.exposure.as_str(), "served" | "public");
@@ -546,6 +556,7 @@ pub fn findings(c: &Ctx, url: &str) -> String {
                 && (want_area.is_empty() || area(f).0 == want_area)
                 && (want_sev.is_empty() || f.sev.label() == want_sev)
                 && (want_kev.is_empty() || kev_of(f) == want_kev)
+                && (want_sla.is_empty() || sla_of(c, f) == Some(want_sla.as_str()))
                 && match show.as_str() {
                     "now" => reach,
                     "running" => reach || f.exposure == "local",
@@ -575,7 +586,7 @@ pub fn findings(c: &Ctx, url: &str) -> String {
         // what every link and form of a long list has to carry
         let keep = |names: &[(&str, &str)]| names.iter().filter(|x| !x.1.is_empty()).map(|(n, v)| format!("{n}={}", query_value(v))).collect::<Vec<_>>().join("&amp;");
         let narrowed = [("pkg", pkg.as_str()), ("file", file.as_str()), ("id", id.as_str())];
-        let filters = [("q", q.as_str()), ("area", want_area.as_str()), ("sev", want_sev.as_str()), ("show", show.as_str()), ("kev", want_kev.as_str())];
+        let filters = [("q", q.as_str()), ("area", want_area.as_str()), ("sev", want_sev.as_str()), ("show", show.as_str()), ("kev", want_kev.as_str()), ("sla", want_sla.as_str())];
         let pages = found.len().div_ceil(PAGE).max(1);
         let page = ask("page").parse::<usize>().unwrap_or(1).clamp(1, pages);
         if paged {
@@ -598,6 +609,13 @@ pub fn findings(c: &Ctx, url: &str) -> String {
                 o.push_str(&option(v, n, &want_kev));
             }
             o.push_str("</select>");
+            if targets.is_some() {
+                o.push_str("<select name=\"sla\" aria-label=\"SLA\"><option value=\"\">Any SLA state</option>");
+                for (v, n) in crate::sla::OPTIONS {
+                    o.push_str(&option(v, n, &want_sla));
+                }
+                o.push_str("</select>");
+            }
             for (name, value) in narrowed.iter().copied().chain([("sort", sort.as_str()), ("dir", dir.as_str())]).filter(|x| !x.1.is_empty()) {
                 let _ = write!(o, "<input type=\"hidden\" name=\"{name}\" value=\"{}\">", esc(value));
             }
@@ -628,6 +646,12 @@ pub fn findings(c: &Ctx, url: &str) -> String {
         o.push_str("</select><select id=\"kev\" aria-label=\"Known exploited\">");
         for (v, n) in KEV_OPTIONS {
             let _ = write!(o, "<option value=\"{v}\">{n}</option>");
+        }
+        if targets.is_some() {
+            o.push_str("</select><select id=\"sla\" aria-label=\"SLA\"><option value=\"\">Any SLA state</option>");
+            for (v, n) in crate::sla::OPTIONS {
+                let _ = write!(o, "<option value=\"{v}\">{n}</option>");
+            }
         }
         o.push_str("</select></div>");
         let _ = write!(o, "<p class=\"sub\" id=\"shown\" aria-live=\"polite\">{} findings</p>", base.len());
@@ -665,10 +689,13 @@ pub fn findings(c: &Ctx, url: &str) -> String {
                 if x.epss.is_some() { crate::cve::percent(x.epss) } else { "unknown".into() },
                 if x.fixed.is_empty() { "none listed".into() } else { esc(&x.fixed) }));
             let days = age(c, f);
+            let sla = sla_of(c, f);
+            let sla_data = sla.map_or(String::new(), |x| format!(" data-sla=\"{x}\""));
+            let sla_text = sla.map_or(String::new(), |x| format!("<span class=\"impact\">SLA: {}</span>", crate::sla::word(x)));
             let _ = write!(
                 o,
-                "<tr data-kev=\"{}\" data-rank=\"{}\" data-days=\"{}\" data-area=\"{key}\" data-sev=\"{}\" data-exp=\"{exp}\" data-tried=\"{}\" data-text=\"{}\"><td class=\"c-type\"><span class=\"tag\">{name}</span></td>\
-<td class=\"c-name\"><a href=\"#f{i}\">{}</a><span class=\"impact\">{}</span>{extra}</td><td class=\"c-sev\">{}</td><td class=\"c-loc mono\">{}</td><td class=\"c-tried\" data-label=\"Tried\">{}</td><td class=\"c-age\" data-label=\"Age\">{}</td></tr>",
+                "<tr{sla_data} data-kev=\"{}\" data-rank=\"{}\" data-days=\"{}\" data-area=\"{key}\" data-sev=\"{}\" data-exp=\"{exp}\" data-tried=\"{}\" data-text=\"{}\"><td class=\"c-type\"><span class=\"tag\">{name}</span></td>\
+<td class=\"c-name\"><a href=\"#f{i}\">{}</a><span class=\"impact\">{}</span>{extra}{sla_text}</td><td class=\"c-sev\">{}</td><td class=\"c-loc mono\">{}</td><td class=\"c-tried\" data-label=\"Tried\">{}</td><td class=\"c-age\" data-label=\"Age\">{}</td></tr>",
                 crate::cve::kev_word(kev),
                 5 - f.sev as u8,
                 days.map_or(String::new(), |d| d.to_string()),

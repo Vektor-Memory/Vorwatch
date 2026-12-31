@@ -45,7 +45,7 @@
     var q = byId("q"), area = byId("area"), sev = byId("sev");
     var items = all("tbody tr, .alerts li");
     var srv = byId("srv"), who = byId("who");
-    var kev = byId("kev"), fix = byId("fix"), use = byId("use");
+    var sla = byId("sla"), kev = byId("kev"), fix = byId("fix"), use = byId("use");
     var show = "all", exposure = "";
     var buttons = all("[data-show]");
     function apply() {
@@ -60,6 +60,7 @@
           && (!srv || !srv.value || el.getAttribute("data-srv").indexOf("|" + srv.value + "|") >= 0)
           && (!who || !who.value || el.getAttribute("data-who") === who.value)
           && (!kev || !kev.value || el.getAttribute("data-kev") === kev.value)
+          && (!sla || !sla.value || el.getAttribute("data-sla") === sla.value)
           && (!fix || !fix.value || el.getAttribute("data-fix") === fix.value)
           && (!use || !use.value || el.getAttribute("data-use") === use.value)
           && (show !== "now" || reach)
@@ -89,7 +90,7 @@
     function save() {
       if (!area) return;
       var p = new URLSearchParams(location.search);
-      [["q", q.value.trim()], ["area", area.value], ["sev", sev.value], ["kev", kev.value],
+      [["q", q.value.trim()], ["area", area.value], ["sev", sev.value], ["kev", kev.value], ["sla", sla ? sla.value : ""],
         ["show", exposure || (show === "now" ? "now" : "")], ["sort", sortBy], ["dir", sortDir]].forEach(function (x) {
         if (x[1]) p.set(x[0], x[1]); else p.delete(x[0]);
       });
@@ -126,7 +127,7 @@
       if (!area || !location.search) return;
       var p = new URLSearchParams(location.search);
       q.value = p.get("q") || "";
-      [[area, "area"], [sev, "sev"], [kev, "kev"]].forEach(function (x) { x[0].value = p.get(x[1]) || ""; });
+      [[area, "area"], [sev, "sev"], [kev, "kev"], [sla, "sla"]].forEach(function (x) { if (x[0]) x[0].value = p.get(x[1]) || ""; });
       var s = p.get("show");
       show = s === "now" ? "now" : "all";
       exposure = /^(dormant|running|tried)$/.test(s) ? s : "";
@@ -136,11 +137,11 @@
     }
     function reset() {
       show = "all"; exposure = "";
-      [q, area, sev, srv, who, kev, fix, use].forEach(function (c) { if (c) c.value = ""; });
+      [q, area, sev, srv, who, kev, fix, use, sla].forEach(function (c) { if (c) c.value = ""; });
       apply();
     }
     if (q) q.addEventListener("input", changed);
-    [area, sev, srv, who, kev, fix, use].forEach(function (c) { if (c) c.addEventListener("change", changed); });
+    [area, sev, srv, who, kev, fix, use, sla].forEach(function (c) { if (c) c.addEventListener("change", changed); });
     buttons.forEach(function (b) {
       b.addEventListener("click", function () { show = b.getAttribute("data-show"); exposure = ""; changed(); });
     });

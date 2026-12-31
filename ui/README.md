@@ -110,3 +110,10 @@ Licence: Apache-2.0, as Vorwatch.
 
 Forwarding obeys `vorwatch cloud` (service `ui-forward`) and offline mode, and each send is recorded. It needs the
 `vorwatch-cloud` helper in /usr/local/bin (or set VORWATCH_CLOUD_BIN); without it nothing is sent.
+
+## SLA targets and path owners
+
+Both are off unless set, in the `--config` file or the environment.
+
+- `VORWATCH_UI_SLA=CRITICAL=7,HIGH=30,MEDIUM=90`: days allowed from first seen. Findings show within, at risk (last fifth of the time), breached, no date or no target, and can be filtered by it. The report counts them.
+- `VORWATCH_UI_OWNERS=/srv/app=ada,/srv/app/web=oli`: suggests an assignee on Team work by the longest matching path. A saved assignment wins.
