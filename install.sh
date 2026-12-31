@@ -307,9 +307,12 @@ if [ ! -f "$ROTATE_FILE" ] || cmp -s "$ROTATE_FILE" "$ROTATE_NEW" \
    || [ "$(sha256sum < "$ROTATE_FILE")" = "$(cat "$ROTATE_RECORD" 2>/dev/null)" ] \
    || { [ ! -e "$ROTATE_RECORD" ] && head -n 1 "$ROTATE_FILE" | grep -qx '# /etc/logrotate.d/vorwatch' \
         && [ "$(_rotate_body "$ROTATE_FILE")" = "$(_rotate_body "$ROTATE_NEW")" ]; }; then
-  install -m 644 "$ROTATE_NEW" "$ROTATE_FILE"
-  sha256sum < "$ROTATE_FILE" > "$ROTATE_RECORD"
-  echo "[OK] Installed $ROTATE_FILE -> ${LOGROTATE_DIRS[*]} (weekly rotation, 8 weeks retained)"
+  if install -m 644 "$ROTATE_NEW" "$ROTATE_FILE"; then
+    sha256sum < "$ROTATE_FILE" > "$ROTATE_RECORD"
+    echo "[OK] Installed $ROTATE_FILE -> ${LOGROTATE_DIRS[*]} (weekly rotation, 8 weeks retained)"
+  else
+    echo "[WARN] could not write $ROTATE_FILE (is logrotate installed?): the logs will not be rotated" >&2
+  fi
 else
   install -m 644 "$ROTATE_NEW" /etc/vorwatch/logrotate.suggested
   echo "[OK] Kept your changed $ROTATE_FILE (the standard one is in /etc/vorwatch/logrotate.suggested)"
@@ -317,7 +320,8 @@ fi
 rm -f "$ROTATE_NEW"
 
 # what was installed, so the file watch does not report Vorwatch's own upgrade as tampering
-OWN="$(for f in $FILES; do echo "/usr/local/bin/$f"; done) /usr/local/bin/vorwatch-jsspecs.json /etc/logrotate.d/vorwatch"
+OWN="$(for f in $FILES; do echo "/usr/local/bin/$f"; done) /usr/local/bin/vorwatch-jsspecs.json"
+[ -f "$ROTATE_FILE" ] && OWN="$OWN $ROTATE_FILE"
 for f in "$ROTATE_RECORD" /etc/vorwatch/logrotate.suggested; do
   if [ -f "$f" ]; then chmod 644 "$f"; OWN="$OWN $f"; fi
 done
