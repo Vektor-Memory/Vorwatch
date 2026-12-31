@@ -10,6 +10,7 @@ mod render;
 mod sbom;
 mod report;
 mod server;
+mod sla;
 mod trend;
 mod team;
 mod totp;
@@ -87,19 +88,22 @@ fn args(list: impl IntoIterator<Item = String>) -> Result<Option<Args>, String> 
     Ok(Some(a))
 }
 
+/// settings besides the forwarding ones
+const MORE_KEYS: [&str; 2] = ["VORWATCH_UI_SLA", "VORWATCH_UI_OWNERS"];
+
 fn settings(file: Option<&PathBuf>, env: impl Fn(&str) -> Option<String>) -> Result<BTreeMap<String, String>, String> {
     let mut m = BTreeMap::new();
     if let Some(f) = file {
         let text = std::fs::read_to_string(f).map_err(|e| format!("cannot read the config file ({})", e.kind()))?;
         for line in text.lines().map(str::trim).filter(|l| !l.starts_with('#')) {
             if let Some((k, v)) = line.split_once('=') {
-                if notify::KEYS.contains(&k.trim()) {
+                if notify::KEYS.contains(&k.trim()) || MORE_KEYS.contains(&k.trim()) {
                     m.insert(k.trim().to_string(), v.trim().trim_matches(['"', '\'']).to_string());
                 }
             }
         }
     }
-    for k in notify::KEYS {
+    for k in notify::KEYS.into_iter().chain(MORE_KEYS) {
         if let Some(v) = env(k) {
             m.insert(k.to_string(), v);
         }
@@ -168,6 +172,12 @@ fn run() -> Result<(), String> {
     hosts.extend(a.hosts.clone());
     let host = hostname();
     let cfg = settings(a.config.as_ref(), |k| std::env::var(k).ok())?;
+    if let Some(v) = cfg.get("VORWATCH_UI_SLA") {
+        sla::set(sla::parse(v)?);
+    }
+    if let Some(v) = cfg.get("VORWATCH_UI_OWNERS") {
+        work::set_owners(work::parse_owners(v)?);
+    }
     let (channels, problems) = notify::channels(&cfg);
     for p in problems {
         eprintln!("forwarding: {p}");

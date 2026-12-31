@@ -66,6 +66,38 @@ pub fn set(path: &Path, id: &str, r: Record) -> Result<(), String> {
     std::fs::rename(&tmp, path).map_err(fail)
 }
 
+/// path prefix to member, from VORWATCH_UI_OWNERS; only a suggestion, nothing is saved
+pub type Owners = Vec<(String, String)>;
+
+static OWNERS: std::sync::OnceLock<Owners> = std::sync::OnceLock::new();
+thread_local!(static TEST_OWNERS: std::cell::RefCell<Option<Owners>> = const { std::cell::RefCell::new(None) });
+
+/// "/srv/app=ada,/srv/app/web=oli"
+pub fn parse_owners(text: &str) -> Result<Owners, String> {
+    text.split(',').map(str::trim).filter(|p| !p.is_empty()).map(|part| {
+        part.rsplit_once('=')
+            .map(|(p, m)| (p.trim().to_string(), m.trim().to_string()))
+            .filter(|(p, m)| !p.is_empty() && crate::team::good_name(m))
+            .ok_or_else(|| format!("VORWATCH_UI_OWNERS: \"{part}\" is not PATH=MEMBER"))
+    }).collect()
+}
+
+pub fn set_owners(o: Owners) {
+    let _ = OWNERS.set(o);
+}
+
+/// the longest prefix that ends at a path or line boundary
+fn owner_of(owners: &Owners, place: &str) -> Option<String> {
+    owners.iter()
+        .filter(|(p, _)| place.strip_prefix(p.as_str()).is_some_and(|rest| p.ends_with('/') || rest.is_empty() || rest.starts_with(['/', ':'])))
+        .max_by_key(|x| x.0.len())
+        .map(|x| x.1.clone())
+}
+
+fn owners() -> Owners {
+    TEST_OWNERS.with(|x| x.borrow().clone()).or_else(|| OWNERS.get().cloned()).unwrap_or_default()
+}
+
 pub struct Item {
     pub id: String,
     pub sev: Sev,
@@ -156,7 +188,9 @@ pub fn page(c: &Ctx, items: &[Item], fleet: &[Server], saved: &Result<Records, S
     o.push_str("</select><select id=\"srv\" aria-label=\"Server\"><option value=\"\">All servers</option>");
     options(&mut o, servers.iter().map(|s| (s.to_string(), s.to_string())), "-");
     o.push_str("</select><select id=\"who\" aria-label=\"Assignee\"><option value=\"\">Anyone</option><option value=\"-\">Unassigned</option>");
+    let owners = owners();
     let mut who: Vec<String> = members.to_vec();
+    who.extend(items.iter().filter_map(|i| owner_of(&owners, &i.place)));
     who.extend(items.iter().map(|i| record(records, &i.id).assignee).filter(|a| !a.is_empty()));
     who.sort();
     who.dedup();
@@ -171,14 +205,16 @@ pub fn page(c: &Ctx, items: &[Item], fleet: &[Server], saved: &Result<Records, S
         let r = record(records, &i.id);
         let status = STATUSES.iter().find(|s| s.0 == r.status).map_or("New", |s| s.1);
         let on = i.servers.join(", ");
-        let text = format!("{} {} {} {} {}", i.what, i.place, on, r.assignee, r.comment).to_lowercase();
-        let assignee = if r.assignee.is_empty() { "-" } else { &r.assignee };
+        let suggested = if r.assignee.is_empty() { owner_of(&owners, &i.place).unwrap_or_default() } else { String::new() };
+        let owner = if suggested.is_empty() { &r.assignee } else { &suggested };
+        let text = format!("{} {} {} {} {}", i.what, i.place, on, owner, r.comment).to_lowercase();
+        let assignee = if owner.is_empty() { "-" } else { owner };
         let _ = write!(
             o,
             "<li id=\"{}\" data-sev=\"{}\" data-area=\"{}\" data-srv=\"|{}|\" data-who=\"{}\" data-text=\"{}\">{}<span class=\"msg\">{}</span><span class=\"tag\">{status}</span>\
 <span class=\"sub mono\">{}</span><span class=\"sub\">On {}: {}{}</span>",
             i.id, i.sev.label(), r.status, esc(&i.servers.join("|")), esc(assignee), esc(&text), render::badge(i.sev), esc(&i.what), esc(&i.place), i.servers.len(), esc(&on),
-            if r.assignee.is_empty() { String::new() } else { format!(". Assigned to {}", esc(&r.assignee)) },
+            if !suggested.is_empty() { format!(". Suggested assignee: {} (by path)", esc(&suggested)) } else if r.assignee.is_empty() { String::new() } else { format!(". Assigned to {}", esc(&r.assignee)) },
         );
         if !r.comment.is_empty() {
             let _ = write!(o, "<span class=\"sub\">{} ({}, {})</span>", esc(&r.comment), esc(&r.by), esc(&render::when(r.at)));
@@ -188,7 +224,7 @@ pub fn page(c: &Ctx, items: &[Item], fleet: &[Server], saved: &Result<Records, S
 <label>Status<select name=\"status\">", esc(&u.csrf), i.id);
             options(&mut o, statuses(), &r.status);
             o.push_str("</select></label><label>Assignee<select name=\"assignee\"><option value=\"\">Nobody</option>");
-            options(&mut o, members.iter().map(|m| (m.clone(), m.clone())), &r.assignee);
+            options(&mut o, members.iter().map(|m| (m.clone(), m.clone())), owner);
             let _ = write!(o, "</select></label><label>Comment<input name=\"comment\" maxlength=\"{MAX_COMMENT}\" value=\"{}\"></label><button type=\"submit\">Save</button></form></details>", esc(&r.comment));
         }
         o.push_str("</li>");
@@ -218,6 +254,28 @@ mod tests {
 
     fn server(name: &str, sev: Sev, what: &str, note: &str) -> Server {
         Server { name: name.into(), problem: String::new(), notes: if note.is_empty() { vec![] } else { vec![note.into()] }, findings: vec![(sev, what.into(), "/a".into())] }
+    }
+
+    #[test]
+    fn owners_suggest_and_a_manual_assignment_wins() {
+        let o = parse_owners("/srv=ada, /srv/web=oli").unwrap();
+        assert_eq!(owner_of(&o, "/srv/web/a.js:3").as_deref(), Some("oli"));
+        assert_eq!(owner_of(&o, "/srv/webx").as_deref(), Some("ada"));
+        assert_eq!(owner_of(&o, "/srvx"), None);
+        assert!(parse_owners("/a=<b>").is_err() && parse_owners("/a").is_err());
+        let s = Snapshot::default();
+        let fleet = [server("web1", Sev::parse("LOW"), "x", "")];
+        let items = merged(&s, "h", &fleet);
+        let c = Ctx { s: &s, now: 0, demo: false, host: "h", channels: &[], user: None };
+        let none = Ok(Records::new());
+        assert!(!page(&c, &items, &fleet, &none, &[]).contains("Suggested"));
+        TEST_OWNERS.with(|x| *x.borrow_mut() = Some(parse_owners("/a=ada").unwrap()));
+        let suggested = page(&c, &items, &fleet, &none, &[]);
+        let manual = Ok(Records::from([(items[0].id.clone(), Record { assignee: "oli".into(), ..Record::default() })]));
+        let assigned = page(&c, &items, &fleet, &manual, &[]);
+        TEST_OWNERS.with(|x| *x.borrow_mut() = None);
+        assert!(suggested.contains("Suggested assignee: ada") && suggested.contains("data-who=\"ada\""));
+        assert!(assigned.contains("data-who=\"oli\"") && !assigned.contains("Suggested"));
     }
 
     #[test]
