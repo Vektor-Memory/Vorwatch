@@ -1,13 +1,18 @@
 #!/bin/bash
 # every python test, from the release folder: bash tests/run_all.sh [python] [K/N]
 # K/N runs part K of N; the parts together are the whole list. LIST_ONLY=1 prints the names and runs nothing.
+# VORWATCH_TEST_JOBS=N (or auto: one per CPU) runs N files at a time; files that time themselves or take a port run
+# one at a time afterwards. Unset or 1: one at a time, in list order.
 cd "$(dirname "$0")/.." || exit 1
-PY="${1:-python3}"; fail=0; part=1; parts=1; n=0
+PY="${1:-python3}"; fail=0; part=1; parts=1; n=0; together=(); alone=()
 if [ -n "${2:-}" ]; then
   [[ "$2" =~ ^([1-9][0-9]?)/([1-9][0-9]?)$ ]] || { echo "use: run_all.sh [python] [K/N]" >&2; exit 2; }
   part=${BASH_REMATCH[1]}; parts=${BASH_REMATCH[2]}
   [ "$part" -le "$parts" ] || { echo "part $part of $parts does not exist" >&2; exit 2; }
 fi
+jobs="${VORWATCH_TEST_JOBS:-1}"
+[ "$jobs" != auto ] || jobs=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
+[[ "$jobs" =~ ^[1-9][0-9]{0,2}$ ]] || { echo "use: VORWATCH_TEST_JOBS=N or auto" >&2; exit 2; }
 # no test may call out: anything that tries meets a closed port, on this machine only
 export http_proxy=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9
 export no_proxy=localhost,127.0.0.1,::1 NO_PROXY=localhost,127.0.0.1,::1
@@ -23,13 +28,39 @@ for t in test_appscan.py test_coderules.py parity/test_parity.py parity/test_clo
   n=$((n + 1))
   [ $(((n - 1) % parts + 1)) -eq "$part" ] || continue
   [ -z "${LIST_ONLY:-}" ] || { echo "$t"; continue; }
-  s=$SECONDS
+  # a file that compares a clock with its start, or picks a port and hands it on (or needs the machine), runs alone
+  if [ "$jobs" -gt 1 ] && ! grep -qE '(time|monotonic|perf_counter|process_time)\(\) *- *(start|started|began|begun|t0?)\b' "$t" \
+     && case "$t" in tests/test_block.py|tests/test_r37_block.py|tests/test_install_box.py) false ;; esac; then
+    together+=("$t")
+  else alone+=("$t"); fi
+done
+# one file: its PASS line, or FAIL and the end of what it said
+one() {
+  local t="$1" s=$SECONDS out skipped
   if out=$("$PY" "$t" 2>&1); then
     # a skipped test is not a passed one: the number is said (unittest's own last line)
     skipped=$(printf '%s\n' "$out" | sed -nE 's/^OK \((.*, )?skipped=([0-9]+).*/, \2 skipped/p' | tail -n 1)
     echo "PASS $t ($((SECONDS - s))s$skipped)"
-  else echo "FAIL $t"; printf '%s\n' "$out" | tail -n 30; fail=1; fi
-done
+  else echo "FAIL $t"; printf '%s\n' "$out" | tail -n 30; return 1; fi
+}
+if [ "${#together[@]}" -gt 0 ]; then
+  export PY; export -f one
+  # python holds the pool: a shell's own background jobs would start the tests with Ctrl-C (SIGINT) ignored.
+  # Each file's block is printed whole, in list order.
+  "$PY" -I -c '
+import concurrent.futures, subprocess, sys
+def run(t):
+    return subprocess.run(["bash", "-c", "one \"$1\"", "_", t], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+failed = 0
+with concurrent.futures.ThreadPoolExecutor(int(sys.argv[1])) as pool:
+    for done in pool.map(run, sys.argv[2:]):
+        sys.stdout.buffer.write(done.stdout)
+        sys.stdout.flush()
+        failed |= done.returncode != 0
+sys.exit(failed)
+' "$jobs" "${together[@]}" || fail=1
+fi
+for t in ${alone[@]+"${alone[@]}"}; do one "$t" || fail=1; done
 [ -z "${LIST_ONLY:-}" ] || exit 0
 [ "$part" -eq 1 ] && command -v node >/dev/null 2>&1 && {
   for t in tests/test_vscode.js tests/test_vscode_run.js; do if node "$t"; then echo "PASS $t"; else echo "FAIL $t"; fail=1; fi; done; }
