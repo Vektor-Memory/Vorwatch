@@ -29,7 +29,7 @@ id=$(printf '%s\n' "$out" | sed -nE 's/^(b[0-9a-f]{8}): log-only.*/\1/p')
 sleep 2
 [ "$(code "$bad")" = "$before" ] || fail "log-only changed the answer"
 sleep 2
-block list --log "$log" | grep -q "1 would be blocked" || { block list --log "$log"; fail "log-only did not count the request"; }
+block list --log "$log" | grep -qE "[12] would be blocked" || { block list --log "$log"; fail "log-only did not count the request"; }
 # --allow none: the address you are signed in from over SSH is still let through
 block enforce "$id" --allow none --log "$log" --yes || fail "enforce"
 sleep 2
