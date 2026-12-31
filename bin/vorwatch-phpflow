@@ -174,6 +174,26 @@ BUILT_REQUEST = re.compile(r"""(\$(?:request|req))\s*=\s*(?:new\s+\\?(?:\w+\\)*\
                            r"""\$\w+(?:->\w+)*->(?:createRequest\(\s*[^)\s]|request\(\s*['"](?:GET|POST|PUT|PATCH|DELETE|HEAD)['"]))""")
 
 
+# json_encode printed into onclick="..." without the JSON_HEX flags: the browser decodes &#34; or &#39; in what was
+# given back into quotes before the handler runs, and a quote of the attribute's own kind ends it
+HANDLER_JSON = re.compile(r"""\son[a-z]{3,20}\s*=\s*\\?(["'])[^"'<>]{0,400}(?:<\?(?:php\s{1,20}echo\b|=))\s*\Z""")
+
+
+def handler_json(text):
+    out, last = [], 0
+    for m in re.finditer(r"(?<![\w>:$\\])json_encode(?=\()", text):
+        held = HANDLER_JSON.search(text[max(0, m.start() - 600):m.start()])
+        if not held:
+            continue
+        end = fc.closing(text[m.end():m.end() + 300], 0)
+        args = text[m.end():m.end() + end + 1]
+        if "JSON_HEX_AMP" in args and ("JSON_HEX_QUOT" if held.group(1) == '"' else "JSON_HEX_APOS") in args:
+            continue
+        out += [text[last:m.start()], "strval"]
+        last = m.end()
+    return "".join(out) + text[last:] if out else text
+
+
 def built_requests(text):
     """from there to the next function, that variable is not the request that came in: it is read under another name"""
     at = 0
@@ -232,12 +252,51 @@ def igniter4(reader, text, space):
         os.path.isfile(os.path.join(root, "spark")) or os.path.isfile(os.path.join(root, "app", "Config", "Routes.php"))))
 
 
+# an HTML escaper printed straight into script code (var n = <?= htmlspecialchars($n) ?>;) or into a `template`:
+# it changes none of the characters that matter there, so the value is read as given
+PRINTED = re.compile(r"""(?:<\?(?:php\s{1,20}echo\b|=)|(?<!\\)(['"])\s*\.)\s*\Z""")
+
+
+def script_code(text):
+    out, last = [], 0
+    for m in re.finditer(r"(?<![\w>:$\\])(?:htmlspecialchars|htmlentities|esc_html|esc_attr)(?=\()", text):
+        before = text[max(0, m.start() - 20000):m.start()]
+        printed = PRINTED.search(before)
+        if not printed:
+            continue
+        low = before.lower()
+        opened = low.rfind("<script")
+        tag = low.find(">", opened) if opened >= 0 else -1
+        if tag < 0 or low.find("</script", opened) >= 0 or "text/template" in low[opened:tag]:
+            continue
+        code = before[:printed.start()]
+        line = code[code.rfind("\n") + 1:]
+        if printed.group(1):            # joined to a PHP string: what that string printed on this line
+            opened_at = [k for k, c in enumerate(line) if c == printed.group(1) and (k == 0 or line[k - 1] != "\\")]
+            line = line[opened_at[-1] + 1:] if opened_at else line
+        if line.count("`") % 2 == 0 and (line.count("'") % 2 or line.count('"') % 2):
+            continue                    # inside a JavaScript string: script_strings judges that one
+        out += [text[last:m.start()], "strval"]
+        last = m.end()
+    return "".join(out) + text[last:] if out else text
+
+
 # an HTML escaper inside a JavaScript string. In a <script> the quote it leaves alone ends the string; in onclick="..." the
 # browser turns &#039; back into a quote before the script is read, so no flag of it helps there
 HTML_ESCAPER = re.compile(r"(?<![\w>:$\\])(?:htmlspecialchars|htmlentities|esc_html|esc_attr)(?=\()")
 # what stands before the call: the text ends inside quotes, then is joined to it, or PHP is opened to print it
 IN_QUOTES = re.compile(r"""(?:\\?'"\s*\.|\\?"'\s*\.|['"]<\?(?:php\s{1,20}echo\b|=))\s*\Z""")
 IN_HANDLER = re.compile(r"""\son[a-z]{3,20}\s*=\s*\\?(?:"[^"<>]{0,220}|'[^'<>]{0,220})\Z""")
+
+
+def in_script(text, at):
+    """inside the body of an open <script> (any case, however long the code before), not in the tag's own attributes"""
+    window = text[max(0, at - 20000):at].lower()
+    opened = window.rfind("<script")
+    if opened < 0 or window.find("</script", opened) >= 0:
+        return False
+    tag = window.find(">", opened)
+    return tag >= 0 and "text/template" not in window[opened:tag]
 
 
 def script_strings(text):
@@ -248,9 +307,8 @@ def script_strings(text):
         if not IN_QUOTES.search(before):
             continue
         tail = re.sub(r"""['"]?(?:\s*\.|<\?(?:php\s+echo|=))\s*\Z""", "", before)
-        opened = before.rfind("<script")
         if not IN_HANDLER.search(tail):
-            if opened < 0 or before.find("</script", opened) >= 0 or "text/template" in before[opened:opened + 80]:
+            if not in_script(text, m.start()):
                 continue
             end = fc.closing(text[m.end():m.end() + 300], 0)
             if "ENT_QUOTES" in text[m.end():m.end() + end + 1]:
@@ -529,12 +587,14 @@ include require include_once require_once exit die list unset function fn catch 
     def rewrite(self, text):
         # every item goes through a number cast: read as the cast of the array
         text = NUMBER_MAP.sub(r"\2(", text)
+        text = handler_json(text)
         # settype($n, 'int') is $n = (int) $n
         text = SETTYPE.sub(r"\1 = (int) \1", text)
         text = built_requests(text)
         # the raw request body read as a stream is request input, not a file: read as one of $_POST's values
         text = RAW_BODY.sub("$_POST['php://input']", text)
         text = script_strings(text)
+        text = script_code(text)
         for name in {m.group(1) for m in ESCAPER.finditer(text)}:   # read its calls as the function it wraps
             text = re.sub(r"(?<![\w$>:\\])(?<!function )%s\(" % name, "htmlspecialchars(", text)
         return request_names(text)
@@ -764,6 +824,9 @@ include require include_once require_once exit die list unset function fn catch 
     def extra(self, reader, unit, line, indent, code, masked):
         self.quote_state(reader, unit, code, masked)
         for m in OPEN_DELIMITER.finditer(code):
+            held = unit.env.get(re.search(r"preg_quote\(\s*(\$\w+)", m.group(0)).group(1))
+            if held is not None and not (held.user or held.dyn or held.arg):
+                continue                                    # a value the program wrote itself: no "/" to fear
             if masked.startswith("preg_", m.start()):       # not inside a string
                 reader.found.add(("code-maybe", line + code.count("\n", 0, m.start())))
         self.stored(reader, unit, line, code, masked)

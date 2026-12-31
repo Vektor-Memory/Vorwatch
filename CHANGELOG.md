@@ -4,8 +4,9 @@ All notable changes to Vörwatch are documented here.
 
 ## Unreleased
 
+- Fixed, from an outside review: verdicts that outlived a changed parameter list or annotation; PHP script and onclick escaping that was taken as safe; firewall rules wrongly read as blocked; `fix-pr` sending private package names to public registries; a crash on a decision id that is not text; slow `filter` with many findings; and false alarms for C argv wrappers and `preg_quote` on fixed values.
 - `domain-web` now also reports an alias to an Alibaba Cloud OSS bucket that answers that the bucket does not exist. Written from its documentation, tried on a stand-in only.
-- Fixed: a false alarm or ignore was lost when lines were added or removed elsewhere in the file. New verdicts follow the flagged statement and its function; verdicts saved earlier work as before. The dashboard sets those aside while the file is unchanged; after an edit it lists them as open until the next `vorwatch triage`.
+- Fixed: a false alarm or ignore was lost when lines were added or removed elsewhere in the file. New verdicts follow the flagged statement and its function; verdicts saved earlier work as before. The dashboard sets those aside only while the file is byte for byte the one judged; after any edit it lists them as open (`vorwatch triage` still sets them aside; record the verdict again to set it aside on the dashboard).
 - `vorwatch exposed` now follows jumps and gotos to your own nftables chains, named sets and verdict maps, and works out firewalld rich rules, where these were listed as not checked. Sets whose entries expire or are added by rules, and what is not understood, still are.
 - Fixed: a `cpanfile` or `Podfile` with no lock file was skipped without a word. Its modules or pods are now listed as not checked.
 - Fleet reports (`fleet export`, `pull`, `view`) now carry posture findings and attack paths. The live `fleet` page no longer says a server did not answer when its SSH key allows only the export.
