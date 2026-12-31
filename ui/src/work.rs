@@ -228,17 +228,22 @@ struct Index<'a> {
     ids: HashSet<&'a str>,
     open: HashMap<&'a str, Vec<&'a str>>,
     aside: HashMap<&'a str, Vec<&'a str>>,
+    /// the same by file, for a finding whose line has moved
+    open_file: HashMap<&'a str, Vec<&'a str>>,
+    aside_file: HashMap<&'a str, Vec<&'a str>>,
 }
 
 impl<'a> Index<'a> {
     fn new(items: &'a [Item], own: &'a Snapshot) -> Self {
-        let mut x = Index { ids: HashSet::new(), open: HashMap::new(), aside: HashMap::new() };
+        let mut x = Index { ids: HashSet::new(), open: HashMap::new(), aside: HashMap::new(), open_file: HashMap::new(), aside_file: HashMap::new() };
         for i in items {
             x.ids.insert(&i.id);
             x.open.entry(&i.place).or_default().push(&i.what);
+            x.open_file.entry(render::file_of(&i.place)).or_default().push(&i.what);
         }
         for a in &own.aside {
             x.aside.entry(&a.finding.place).or_default().push(&a.finding.title);
+            x.aside_file.entry(render::file_of(&a.finding.place)).or_default().push(&a.finding.title);
         }
         x
     }
@@ -246,13 +251,21 @@ impl<'a> Index<'a> {
     /// fixed only when every server it was on was read and none reports it any more
     fn state(&self, id: &str, m: &Member, own: &Snapshot, host: &str, fleet: &[Server]) -> State {
         let (stem, parts) = (stem(&m.what), lib_parts(&m.what));
-        let same = |list: &HashMap<&str, Vec<&str>>| list.get(m.place.as_str()).is_some_and(|l| l.iter().any(|what| {
+        let same = |list: &HashMap<&str, Vec<&str>>, place: &str| list.get(place).is_some_and(|l| l.iter().any(|what| {
             *what == m.what || stem.is_some_and(|s| what.starts_with(s)) || parts.is_some_and(|x| lib_parts(what) == Some(x))
         }));
-        if self.ids.contains(id) || same(&self.open) {
+        if self.ids.contains(id) || same(&self.open, &m.place) {
             return State::Open;
         }
-        if same(&self.aside) {
+        if same(&self.aside, &m.place) {
+            return State::Aside;
+        }
+        // code added or removed above a finding moves it: the same text elsewhere in its file is not a fix
+        let file = render::file_of(&m.place);
+        if same(&self.open_file, file) {
+            return State::Open;
+        }
+        if same(&self.aside_file, file) {
             return State::Aside;
         }
         let read = |server: &String| {
@@ -551,6 +564,18 @@ mod tests {
         assert_eq!(state("old-id", &m, &merged(&s, "h", &after), &s, "h", &after), State::Open);
         let gone = [server("web1", Sev::High, "lib 1.2 has GHSA-bbbb", "")];
         assert_eq!(state("old-id", &m, &merged(&s, "h", &gone), &s, "h", &gone), State::Fixed);
+    }
+
+    /// a line added above a code finding moves it; that is not a fix
+    #[test]
+    fn a_finding_that_moved_down_its_file_is_not_fixed() {
+        let s = Snapshot::default();
+        let at = |place: &str| [Server { findings: vec![(Sev::High, "shell injection".into(), place.into())], ..server("web1", Sev::High, "", "") }];
+        let m = Member { what: "shell injection".into(), place: "/srv/a.py:3".into(), source: String::new(), servers: vec!["web1".into()] };
+        let moved = at("/srv/a.py:4");
+        assert_eq!(state("old-id", &m, &merged(&s, "h", &moved), &s, "h", &moved), State::Open);
+        let other = at("/srv/b.py:3");
+        assert_eq!(state("old-id", &m, &merged(&s, "h", &other), &s, "h", &other), State::Fixed);
     }
 
     #[test]

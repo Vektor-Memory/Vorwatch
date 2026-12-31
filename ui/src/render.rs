@@ -402,7 +402,7 @@ fn next_actions(c: &Ctx, o: &mut String) {
 }
 
 /// the path without a trailing line number
-fn file_of(place: &str) -> &str {
+pub(crate) fn file_of(place: &str) -> &str {
     match place.rsplit_once(':') {
         Some((file, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => file,
         _ => place,

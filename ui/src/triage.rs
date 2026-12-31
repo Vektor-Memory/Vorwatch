@@ -214,7 +214,8 @@ fn append(path: &Path, new: Vec<Value>) -> Result<(), String> {
     if body.len() as u64 > MAX_SIZE {
         return Err("decisions.json is full".into());
     }
-    let tmp = path.with_extension("json.tmp");
+    // not `vorwatch triage`'s decisions.json.tmp: removing that while it is being written loses or damages the file
+    let tmp = path.with_extension(format!("json.ui-{}.tmp", std::process::id()));
     let fail = |e: std::io::Error| format!("cannot write decisions.json ({})", e.kind());
     let _ = std::fs::remove_file(&tmp);
     let mut o = std::fs::OpenOptions::new();
@@ -316,6 +317,18 @@ mod tests {
                 assert_eq!(deciding(&list, &named, &f), list.iter().rev().find(|d| applies(d, &f)).copied());
             }
         }
+    }
+
+    /// `vorwatch triage` writes through decisions.json.tmp: a save here must not take that file away mid-write
+    #[test]
+    fn the_commands_half_written_file_is_left_alone() {
+        let dir = std::env::temp_dir().join(format!("vorwatch-ui-tmp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (dec, theirs) = (dir.join("decisions.json"), dir.join("decisions.json.tmp"));
+        std::fs::write(&theirs, "[{").unwrap();
+        set_aside(&dec, &["v1".into()], &accepted("r", 1), "oli", 1_798_000_000).unwrap();
+        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "[{");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -140,6 +140,10 @@ pub fn load(folder: &Path, now: i64) -> Vec<Server> {
         .collect();
     files.sort();
     let mut out: Vec<Server> = files.iter().take(MAX_SERVERS).map(|f| one(folder, f, now, &seen)).collect();
+    if files.len() > MAX_SERVERS {
+        let problem = format!("{} more reports were not read (the limit is {MAX_SERVERS}), so their findings are missing here", files.len() - MAX_SERVERS);
+        out.push(Server { name: "(not read)".into(), problem, notes: Vec::new(), findings: Vec::new() });
+    }
     // `fleet pull` leaves .failed-NAME: the kept report is not current, and a never-collected server is still listed
     let mut failed: Vec<String> = std::fs::read_dir(folder)
         .into_iter()
@@ -201,6 +205,18 @@ mod tests {
         std::fs::write(d.join("web1.json"), format!("{{\"body\":{},\"hmac\":\"{sig}\"}}", body.replace("HIGH", "LOW"))).unwrap();
         let v = load(&d, 200);
         assert!(v[0].problem.contains("not signed") && v[0].findings.is_empty());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn reports_past_the_limit_are_said_to_be_unread() {
+        let d = std::env::temp_dir().join(format!("vorwatch-ui-fleet-many-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for i in 0..MAX_SERVERS + 2 {
+            std::fs::write(d.join(format!("s{i:04}.json")), "{}").unwrap();
+        }
+        let v = load(&d, 200);
+        assert!(v.iter().any(|s| s.problem.contains("2 more reports were not read")), "nothing says any were left out");
         let _ = std::fs::remove_dir_all(d);
     }
 
