@@ -152,7 +152,7 @@ class Rules(unittest.TestCase):
         for z, want in ((zone(), "blocked"), (zone(target="DROP"), "blocked"), (zone(target="ACCEPT"), "open"),
                         (zone(ports="6379/tcp"), "open"), (zone(ports="6000-7000/tcp"), "open"), (zone(ports="6379/udp"), "blocked"),
                         (zone(services="ssh redis"), "open"), (zone(services="ssh gone"), "unknown"),
-                        (zone(rich='\n\trule family="ipv4" port port="80" protocol="tcp" accept'), "unknown"),
+                        (zone(rich='\n\trule family="ipv4" port port="80" protocol="tcp" accept'), "blocked"),
                         (zone(forward_ports="\n\tport=80:proto=tcp:toport=6379:toaddr="), "unknown"), (zone(protocols="tcp"), "unknown")):
             self.assertEqual(self.look(FIREWALLD, cmd(z)), want, z)
         for key, value in (("--state", False), ("--direct --get-all-rules", "ipv4 filter INPUT 0 -j ACCEPT\n"),
@@ -185,13 +185,13 @@ class Real(unittest.TestCase):
          r'''{"nftables":[{"metainfo":{"version":"1.0.9","release_name":"Old Doc Yak #3","json_schema_version":1}},{"table":{"family":"inet","name":"filter","handle":39}},{"chain":{"family":"inet","table":"filter","name":"input","handle":1,"type":"filter","hook":"input","prio":0,"policy":"drop"}},{"rule":{"family":"inet","table":"filter","chain":"input","handle":3,"expr":[{"match":{"op":"==","left":{"meta":{"key":"l4proto"}},"right":{"set":["tcp","udp"]}}},{"match":{"op":"==","left":{"payload":{"protocol":"th","field":"dport"}},"right":6379}},{"accept":null}]}}]}'''),
         ('reject_rst', 'blocked',
          r'''{"nftables":[{"metainfo":{"version":"1.0.9","release_name":"Old Doc Yak #3","json_schema_version":1}},{"table":{"family":"inet","name":"filter","handle":66}},{"chain":{"family":"inet","table":"filter","name":"input","handle":1,"type":"filter","hook":"input","prio":0,"policy":"accept"}},{"rule":{"family":"inet","table":"filter","chain":"input","handle":2,"expr":[{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":6379}},{"reject":{"type":"tcp reset"}}]}}]}'''),
-        ('named_accept', 'unknown',
+        ('named_accept', 'open',
          r'''{"nftables":[{"metainfo":{"version":"1.0.9","release_name":"Old Doc Yak #3","json_schema_version":1}},{"table":{"family":"inet","name":"filter","handle":49}},{"set":{"family":"inet","name":"ports","table":"filter","type":"inet_service","handle":2,"flags":["interval"],"elem":[{"range":[6000,7000]}]}},{"chain":{"family":"inet","table":"filter","name":"input","handle":1,"type":"filter","hook":"input","prio":0,"policy":"drop"}},{"rule":{"family":"inet","table":"filter","chain":"input","handle":3,"expr":[{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":"@ports"}},{"accept":null}]}}]}'''),
         ('state_neg_list', 'unknown',
          r'''{"nftables":[{"metainfo":{"version":"1.0.9","release_name":"Old Doc Yak #3","json_schema_version":1}},{"table":{"family":"inet","name":"filter","handle":92}},{"chain":{"family":"inet","table":"filter","name":"input","handle":1,"type":"filter","hook":"input","prio":0,"policy":"accept"}},{"rule":{"family":"inet","table":"filter","chain":"input","handle":2,"expr":[{"match":{"op":"!","left":{"ct":{"key":"state"}},"right":["established","related"]}},{"drop":null}]}}]}'''),
         ('flags_mask', 'unknown',
          r'''{"nftables":[{"metainfo":{"version":"1.0.9","release_name":"Old Doc Yak #3","json_schema_version":1}},{"table":{"family":"inet","name":"filter","handle":14}},{"chain":{"family":"inet","table":"filter","name":"input","handle":1,"type":"filter","hook":"input","prio":0,"policy":"drop"}},{"rule":{"family":"inet","table":"filter","chain":"input","handle":2,"expr":[{"match":{"op":"==","left":{"&":[{"payload":{"protocol":"tcp","field":"flags"}},["fin","syn","rst","ack"]]},"right":"syn"}},{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":6379}},{"accept":null}]}}]}'''),
-        ('jump_acc', 'unknown',
+        ('jump_acc', 'open',
          r'''{"nftables":[{"metainfo":{"version":"1.0.9","release_name":"Old Doc Yak #3","json_schema_version":1}},{"table":{"family":"inet","name":"filter","handle":122}},{"chain":{"family":"inet","table":"filter","name":"mine","handle":1}},{"chain":{"family":"inet","table":"filter","name":"input","handle":2,"type":"filter","hook":"input","prio":0,"policy":"drop"}},{"rule":{"family":"inet","table":"filter","chain":"mine","handle":3,"expr":[{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":6379}},{"accept":null}]}},{"rule":{"family":"inet","table":"filter","chain":"input","handle":4,"expr":[{"jump":{"target":"mine"}}]}}]}'''),
     )
 
