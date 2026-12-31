@@ -1,5 +1,6 @@
 """python test_integrations.py - local fake servers and temporary folders only; no outside calls.
 Tools that are not installed (bash, WSL tools, PyYAML) make their tests skip, not pass."""
+import glob
 import hashlib
 import http.server
 import io
@@ -292,6 +293,21 @@ class Scripts(Tmp):
         good = self.get(archive, self.sha(archive).upper(), "u")
         self.assertEqual(good.returncode, 0, good.stderr)
         self.assertTrue(os.path.isfile(os.path.join(dest, "bin", "vorwatch")))
+        # everything install.sh reads must be in the package, or the install stops half way
+        with open(os.path.join(dest, "install.sh"), encoding="utf-8") as f:
+            needed = set(re.findall(r'"\$SCRIPT_DIR"?/((?!vorwatch-ui|parity|tests)[\w./*-]+)', f.read()))
+        self.assertIn("SPEC-ATTRIBUTION.txt", needed)
+        for name in needed:
+            self.assertTrue(glob.glob(os.path.join(dest, *name.split("/"))), name)
+
+    def test_shared_files_in_packages_and_ansible(self):
+        tasks = text("ansible", "roles", "vorwatch", "tasks", "main.yml")
+        stage = text("packaging", "stage.sh")
+        for name in ("ci-templates", "checks-examples", "rules", "SPEC-ATTRIBUTION.txt", "vorwatch_state.py"):
+            self.assertIn(name, tasks)
+            self.assertIn(name, stage)
+        with open(os.path.join(INTEG, "..", "bin", "vorwatch_state.py"), encoding="utf-8") as f:
+            self.assertEqual(text("monitoring", "vorwatch_state.py"), f.read())
 
     def test_installer_refuses_unsafe_archives_and_http(self):
         for label in ("path", "link"):

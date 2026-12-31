@@ -1,6 +1,6 @@
 # Integrations: wiring and status
 
-Alert only. Nothing here is published, uploaded or hosted. Test: `python tests/test_integrations.py` (18 tests).
+Alert only. Nothing here is published, uploaded or hosted. Test: `python tests/test_integrations.py` (20 tests).
 
 ## Status
 
@@ -26,10 +26,6 @@ Alert only. Nothing here is published, uploaded or hosted. Test: `python tests/t
 3. Monitoring tools: install `vorwatch-check`, `vorwatch-exporter` and `vorwatch_state.py` in one folder (`/usr/local/bin`). They need read access to the data folder (`--dir`, else `VORWATCH_DIR`, else the config file's `VORWATCH_DIR`, else `~/.vorwatch`, else `/var/lib/vorwatch`; a monitoring user usually needs `--dir`). Exporter schedule: run it after each check with `--out`.
 4. `build-deb.sh` / `build-rpm.sh` do not include notify or monitoring until step 1 and 3 put them in `bin`.
 
-## Found in shared files (not edited)
-
-- `install.sh --defaults` copies `vorwatch.conf.example` without `chmod 600`, so the file that later holds keys can be world-readable. The new installer and packages set 600.
-- `ci-templates/github-actions.yml` uses `codeql-action/upload-sarif@v3`; v4 is current.
 
 ## Before anyone publishes
 

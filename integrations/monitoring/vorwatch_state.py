@@ -27,13 +27,23 @@ def data_dir(given=None):
     return home if os.path.isdir(home) or not os.path.isdir("/var/lib/vorwatch") else "/var/lib/vorwatch"
 
 
+def _believed(config, info):
+    """not world writable, and written by root, this user, the user behind sudo (as the vorwatch program
+    accepts), or placed in a folder only root can add files to (so another account, such as a monitor, reads it)"""
+    if info.st_mode & 2:
+        return False
+    if info.st_uid in (0, os.getuid()) or str(info.st_uid) == os.environ.get("SUDO_UID"):
+        return True
+    folder = os.stat(os.path.dirname(os.path.abspath(config)))
+    return folder.st_uid == 0 and not folder.st_mode & 0o022
+
+
 def _configured(config):
     """The config's VORWATCH_DIR, or "". A file another user could have written is not believed."""
     found = ""
     try:
         info = os.stat(config)
-        if not stat.S_ISREG(info.st_mode) or (os.name != "nt" and (
-                info.st_mode & 2 or info.st_uid not in (0, os.getuid()))):
+        if not stat.S_ISREG(info.st_mode) or (os.name != "nt" and not _believed(config, info)):
             return ""
         with open(config, encoding="utf-8", errors="replace") as f:
             for line in f.read(1 << 20).split("\n"):

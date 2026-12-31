@@ -8,5 +8,5 @@ mkdir -p "$1"
 cd "$1"
 version=$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' "$root/package.json")
 name="vorwatch-$version.tgz"
-tar -C "$root" --exclude=__pycache__ --transform='s,^,package/,' -czf - bin ci-templates skills vscode install.sh package.json README.md LICENSE vorwatch.conf.example vorwatch.logrotate > "$name"
+tar -C "$root" --exclude=__pycache__ --transform='s,^,package/,' -czf - bin ci-templates checks-examples rules skills vscode SPEC-ATTRIBUTION.txt install.sh package.json README.md LICENSE vorwatch.conf.example vorwatch.logrotate > "$name"
 sha256sum "$name" | tee "$name.sha256"

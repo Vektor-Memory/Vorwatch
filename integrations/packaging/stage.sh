@@ -9,6 +9,10 @@ mkdir -p "$d/usr/bin" "$d/usr/share/vorwatch/ci-templates" "$d/usr/share/doc/vor
          "$d/etc/logrotate.d" "$d/usr/lib/systemd/system"
 for f in "$pkg"/bin/vorwatch "$pkg"/bin/vorwatch-* "$pkg"/bin/vorwatch_state.py; do install -m 755 "$f" "$d/usr/bin/"; done
 install -m 644 "$pkg"/ci-templates/*.yml "$d/usr/share/vorwatch/ci-templates/"
+mkdir -p "$d/usr/share/vorwatch/checks-examples" "$d/usr/share/vorwatch/rules"
+install -m 644 "$pkg"/checks-examples/*.json "$d/usr/share/vorwatch/checks-examples/"
+install -m 644 "$pkg"/rules/*.json "$d/usr/share/vorwatch/rules/"
+install -m 644 "$pkg/SPEC-ATTRIBUTION.txt" "$d/usr/share/vorwatch/"
 install -m 644 "$pkg/LICENSE" "$d/usr/share/doc/vorwatch/copyright"
 install -m 644 "$pkg/vorwatch.conf.example" "$d/usr/share/doc/vorwatch/"
 printf '%s\n' '# Vorwatch settings; all of them are listed in /usr/share/doc/vorwatch/vorwatch.conf.example' \
