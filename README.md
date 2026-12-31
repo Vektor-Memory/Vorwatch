@@ -37,7 +37,7 @@ Each check writes what it finds to a local log. With email or a chat channel set
 - a rootkit scan finding
 - software on the CISA known-exploited list
 
-Email also treats certificate and watched-token warnings as urgent. Everything else is in the report and the scheduled email digest. Chat channels can be set to send all alerts (`VORWATCH_NOTIFY_LEVEL=all`). It only alerts: it never blocks, bans or fixes anything it watches, unless you put a [block rule](docs/BLOCK.md) into nginx yourself (off by default). Such a rule checks one place, the request line (default) or one header: attacks elsewhere, including a request body, pass.
+Email also treats certificate and watched-token warnings as urgent. Everything else is in the report and the scheduled email digest. Chat channels can be set to send all alerts (`VORWATCH_NOTIFY_LEVEL=all`). It only alerts: it never blocks, bans or fixes anything it watches, unless you put a [block rule](docs/BLOCK.md) into nginx, Apache or Caddy yourself (off by default). Such a rule checks one place, the request line (default) or one header: attacks elsewhere, including a request body, pass.
 
 ## Why and who for
 

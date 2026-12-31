@@ -4,9 +4,11 @@
 
 - Off by default. Without `VORWATCH_BLOCK=true` it only prints rules. Nothing in Vorwatch runs it for you.
 - **A block is a stopgap.** The finding stays open until the code is fixed.
-- nginx: Vorwatch can put the rule in and take it out. fail2ban, Cloudflare, ModSecurity, Apache httpd and Caddy: the text is
-  printed, and you use it yourself. The ModSecurity rule has not been tried on a server. The Apache 2.4 and Caddy 2 rules were tried
-  only in temporary Docker containers with made-up requests (2026-12-31).
+- nginx, Apache httpd 2.4 and Caddy 2: Vorwatch can put the rule in and take it out. fail2ban, Cloudflare and ModSecurity: the text
+  is printed, and you use it yourself. The ModSecurity rule has not been tried on a server.
+- Putting rules into Apache and Caddy has been tested against stand-in programs only, never a real server. The printed Apache 2.4
+  and Caddy 2 rules were tried in temporary Docker containers with made-up requests (2026-12-31); the end date in the Caddy blocking
+  rule was not part of that. `sudo bash tests/live-block.sh` checks your own test server.
 - Tested in a private nginx 1.24 with made-up requests, never on a live server. fail2ban 1.0.2 read and matched the printed
   filter and jail with made-up requests (its ban action was a stand-in); Cloudflare has not read its rules.
 
@@ -57,6 +59,25 @@ Then, with `VORWATCH_BLOCK=true` in `vorwatch.conf`:
 Leave out `--yes` in steps 1 and 3 to see the exact rule first. A rule stops by itself after `--days` (default 7, at most 30, counted again from
 `enforce`), also when Vorwatch is gone. Its files stay until you run `undo`.
 
+## Use it in Apache or Caddy
+
+Add `--for apache` or `--for caddy` to `apply`; `list`, `enforce` and `undo` are the same. Once, add one line:
+
+```
+<VirtualHost>  IncludeOptional /etc/apache2/vorwatch/apache-*.conf     # needs mod_rewrite; /etc/httpd/... where that is used
+shop.example { import /etc/caddy/vorwatch/caddy-*.conf }
+```
+
+`enforce` writes one file, runs `apachectl -t` or `caddy validate`, checks that the server reads the file (`DUMP_INCLUDES` or
+`caddy adapt`), and reloads (`graceful` or `caddy reload`). If a step fails, the file is removed again.
+
+- Apache: put the line before your own rewrite rules, and inside each `<VirtualHost>` of the site, also the HTTPS one. Outside a
+  virtual host the file is read but does not reach the sites. Apache is not reloaded when it is not seen running.
+- Caddy: if the site uses `handle`, `reverse_proxy`, `file_server` or the like outside `route { }`, Caddy runs some of these first.
+  `enforce` then refuses: put the site's directives in `route { }`, with the `import` line first. Caddy needs its admin address on to
+  reload. Set `VORWATCH_CADDYFILE` if your file is elsewhere.
+- Log-only counts need the access log in the combined, common or Caddy JSON format.
+
 ## Who is never blocked
 
 This machine, the addresses now signed in over SSH, `--allow`, `VORWATCH_BLOCK_ALLOW` and your trusted ranges (`VORWATCH_TRUSTED_CIDRS`).
@@ -73,4 +94,4 @@ Requests are refused one by one; no address is banned. The printed fail2ban jail
 - A reload also puts in force other changes you saved in the nginx configuration.
 - A more specific route next to the one you name, such as `/item/new` next to `/item/{any}`, is covered by the same rule.
 - Cloudflare looks for fixed words, not patterns, so it catches less. It has no end date and no undo here.
-- Uninstalling Vorwatch leaves the rules in nginx until their end date. Run `undo all` first.
+- Uninstalling Vorwatch leaves the rules in the web server until their end date. Run `undo all` first.

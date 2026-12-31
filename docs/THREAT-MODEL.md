@@ -3,7 +3,7 @@
 ## What Vorwatch is
 An alert-only security checker that runs on your own server or in CI. It reads system state, application code,
 dependencies and, when you turn it on, cloud settings. It tells you what it found. It does not block traffic,
-except through a rule an administrator puts into nginx with `vorwatch block` (off by default, [BLOCK.md](BLOCK.md)).
+except through a rule an administrator puts into nginx, Apache or Caddy with `vorwatch block` (off by default, [BLOCK.md](BLOCK.md)).
 Such a rule checks one place, the request line (default) or one header, never the body. `vorwatch fix-pr`, also off by default and only
 run by hand, can add a branch and a pull or merge request to a repository you name.
 

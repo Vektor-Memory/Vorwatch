@@ -2,7 +2,7 @@
 
 Status: 0.17.0 is not yet released. These pages describe the 0.17.0 source tree.
 
-Vorwatch watches a Linux server and tells you what looks wrong. It is free and open source (Apache 2.0). It is alert only: it never bans, blocks, fixes or deletes anything it watches. The one exception is off by default: a [block rule](BLOCK.md) you put into nginx yourself with `vorwatch block`. Such a rule checks one place, the request line (default) or one header, never the body. One extra, off by default, can open a pull request with safer library versions when you tell it to (`vorwatch fix-pr`). It has no telemetry.
+Vorwatch watches a Linux server and tells you what looks wrong. It is free and open source (Apache 2.0). It is alert only: it never bans, blocks, fixes or deletes anything it watches. The one exception is off by default: a [block rule](BLOCK.md) you put into nginx, Apache or Caddy yourself with `vorwatch block`. Such a rule checks one place, the request line (default) or one header, never the body. One extra, off by default, can open a pull request with safer library versions when you tell it to (`vorwatch fix-pr`). It has no telemetry.
 
 It runs from cron as a bash script with helper programs. It looks at files, ports, processes, logs, installed software, libraries, your application folders and server configuration.
 
@@ -66,7 +66,7 @@ Releases are published at https://github.com/Vektor-Memory/Vorwatch and as the n
 
 **Opt-in.** Every other outside service is off until `sudo vorwatch cloud on NAME`: chat and paging channels, cloud accounts, Cloudflare settings, certificate, domain and mail records, EPSS, Kubernetes, registry pull, signature checks, Fedora and Amazon Linux advisories, Maven Central, pull request comments, remote syslog, the live key check and anything that uses a model.
 
-Also opt-in, without a switch of their own: matching findings with your web logs (`VORWATCH_HIT_LOGS`), block rules in nginx (`VORWATCH_BLOCK=true`), personal data search (`vorwatch data`), extra-tier results (`--extra-tier`), active site checks (`VORWATCH_PROBE_ACTIVE=true`), and dashboard team sign-in and second factor.
+Also opt-in, without a switch of their own: matching findings with your web logs (`VORWATCH_HIT_LOGS`), block rules in nginx, Apache or Caddy (`VORWATCH_BLOCK=true`), personal data search (`vorwatch data`), extra-tier results (`--extra-tier`), active site checks (`VORWATCH_PROBE_ACTIVE=true`), and dashboard team sign-in and second factor.
 
 Full list: [CLOUD-AND-PRIVACY.md](CLOUD-AND-PRIVACY.md).
 

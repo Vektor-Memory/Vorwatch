@@ -70,7 +70,7 @@ Entries that are gone are left out.
 | `vorwatch rules test FILE.json` / `vorwatch rules run FILE.json FOLDER` | [Your own code rules](RULES.md): test them, then run them |
 | `vorwatch hits [--log FILE] [--days N] [FINDINGS]` | Code findings whose route is being probed, from your own web access logs. Off until `VORWATCH_HIT_LOGS` is set ([setup and limits](HITS.md)) |
 | `vorwatch block --route ROUTE --shape SHAPE [--in PLACE] [--for nginx\|fail2ban\|cloudflare\|modsecurity\|apache\|caddy]` | Print a rule for one route and one kind of attack. Nothing is changed ([how it works](BLOCK.md)) |
-| `vorwatch block apply\|list\|enforce\|undo` | Try the rule in log-only mode, then block in nginx, and take it out. Off until `VORWATCH_BLOCK=true` |
+| `vorwatch block apply\|list\|enforce\|undo` | Try the rule in log-only mode, then block in nginx, Apache or Caddy (`--for`), and take it out. Off until `VORWATCH_BLOCK=true` |
 | `vorwatch tracee [LOG]` | Detections in the event log of Aqua Tracee, if you installed and run it ([setup](TRACEE.md)) |
 | `vorwatch runtime [SCAN...]` | Which programs listen, run as root, or run from deleted or temporary files |
 | `vorwatch rules` | Show addresses with many matching log lines |

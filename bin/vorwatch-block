@@ -8,27 +8,30 @@
                                          SERVER: nginx (default), fail2ban, cloudflare, modsecurity, apache, caddy
   vorwatch block --finding FILE:LINE     the route and shape of a code finding, and the command for each
   vorwatch block apply --route ROUTE --shape SHAPE [--method GET] [--in PLACE] [--days 7] [--allow ADDRESS] [--yes]
+                      [--for nginx|apache|caddy]
                                          start in log-only mode: requests that fit are counted in your logs, none is blocked
   vorwatch block list [--log FILE]       the rules, and what each has matched so far
   vorwatch block enforce ID [--allow ADDRESS|none] [--yes]
-                                         answer such requests with 403, in nginx only
+                                         answer such requests with 403, in nginx, Apache httpd 2.4 or Caddy 2
   vorwatch block undo ID|all             take a rule out again
 
 ROUTE   /shop/item/{any}   {any}: one part, {number}: digits, {rest}: everything below. :name is read as {any}
 SHAPE   traversal sql command script template code ssrf redirect nosql ldap xpath object xml (or several: sql,script)
 PLACE   address (default: the request line), user-agent, referer, x-forwarded-for, cookie, header:NAME, or body.
-        A header rule is put into nginx the same way (one route, log-only first, end date, undo). Its log-only
+        A header rule is put into the server the same way (one route, log-only first, end date, undo). Its log-only
         counts need the header in the web log: combined logs hold Referer and User-Agent, Caddy JSON logs all
         headers; otherwise enforce refuses. nginx cannot read a body: a body rule is printed for ModSecurity only.
 
 apply and enforce need VORWATCH_BLOCK=true, and change nothing without --yes. A rule stops by itself after --days.
-Your own address and trusted ranges are never blocked. Cloudflare, fail2ban (address only), ModSecurity, Apache httpd
-and Caddy rules are only printed, never installed or tried on a live server. The finding stays open until the code is fixed.
+Your own address and trusted ranges are never blocked. Cloudflare, fail2ban (address only) and ModSecurity rules are only
+printed. apply and enforce work with nginx, Apache httpd and Caddy; the Apache and Caddy ones have been tested against
+stand-ins only. The finding stays open until the code is fixed.
 Not seen: bodies (but by the printed ModSecurity rule), other encodings than %-codes (once or twice) and upper or lower
 case: HTML entities, backslash-u escapes, base64, overlong UTF-8, and words split across parameters. On nginx older than 1.23
 only the first of repeated headers is looked at.
 
-Settings: VORWATCH_BLOCK, VORWATCH_BLOCK_ALLOW, VORWATCH_BLOCK_WATCH_HOURS (24), VORWATCH_BLOCK_DIR (/etc/nginx/vorwatch), VORWATCH_NGINX.
+Settings: VORWATCH_BLOCK, VORWATCH_BLOCK_ALLOW, VORWATCH_BLOCK_WATCH_HOURS (24), VORWATCH_BLOCK_DIR (/etc/nginx/vorwatch; for Apache /etc/apache2/vorwatch or /etc/httpd/vorwatch; for Caddy
+/etc/caddy/vorwatch), VORWATCH_NGINX, VORWATCH_APACHECTL, VORWATCH_CADDY, VORWATCH_CADDYFILE (/etc/caddy/Caddyfile).
 """
 import datetime
 import hashlib
@@ -227,7 +230,10 @@ def route_pattern(parts, rest):
 class Rule:
     """one route, one or more shapes. Built from checked values only, also when read back from the state file"""
 
-    def __init__(self, route, wanted, methods=(), allow=(), expires="", mode="log", since=0, days=7, place="address"):
+    def __init__(self, route, wanted, methods=(), allow=(), expires="", mode="log", since=0, days=7, place="address", server="nginx"):
+        if server not in SERVERS:
+            raise Stop("apply and enforce work with: %s" % " ".join(SERVERS))
+        self.server = server
         self.parts, self.rest = parse_route(route)
         self.place = parse_place(place)
         self.route = route_text(self.parts, self.rest)
@@ -249,7 +255,7 @@ class Rule:
         if mode not in ("log", "deny", "undone") or type(since) is not int:
             raise Stop("the state file holds something that is not a rule")
         self.mode, self.since = mode, since
-        key = [self.route, ",".join(self.shapes), ",".join(self.methods)] + ([self.place.lower()] if self.place != "address" else [])
+        key = [self.route, ",".join(self.shapes), ",".join(self.methods)] + ([self.place.lower()] if self.place != "address" else []) + ([server] if server != "nginx" else [])
         self.id = "b" + hashlib.sha256("\n".join(key).encode()).hexdigest()[:8]
         verbs = sorted(set(self.methods) | ({"HEAD"} if "GET" in self.methods else set()))
         self.verb = "(?:%s)" % "|".join(verbs) if verbs else "[A-Z]+"
@@ -270,6 +276,8 @@ class Rule:
         out = {"route": self.route, "shapes": self.shapes, "methods": self.methods, "allow": self.allow, "expires": self.expires, "mode": self.mode, "since": self.since, "days": self.days}
         if self.place != "address":
             out["place"] = self.place
+        if self.server != "nginx":
+            out["server"] = self.server
         return out
 
     def about(self):
@@ -387,8 +395,9 @@ class Rule:
         too_long(out, 7900)
         return "\n".join(head + out) + "\n"
 
-    def apache(self):
-        """Apache httpd 2.4 mod_rewrite, for the <VirtualHost> of the site: log-only first (an environment mark and a log of its own)"""
+    def apache(self, deny=False):
+        """Apache httpd 2.4 mod_rewrite, for the <VirtualHost> of the site. Printed: log-only (an environment mark and a log of its own).
+        deny: the file enforce puts in, which answers 403 and leaves your logs as they are"""
         if self.place == "body":
             raise Stop("Apache httpd itself cannot read a request body. Print the rule for ModSecurity with --for modsecurity")
         verbs, (last, _) = self._verbs(), self._ends()
@@ -414,13 +423,19 @@ class Rule:
                   "# To block, after you have read that log: replace the RewriteRule line above with the next one",
                   "# (keep the CustomLog line: it goes on writing the refused requests to that log)",
                   "#   RewriteRule ^ - [F,E=%s:1]" % mark, "# then run apachectl configtest, and reload."]
+        if deny:
+            lines = ["# Vorwatch rule %s: %s" % (self.id, self.about()),
+                     "# A stopgap: the weakness stays until the code is fixed. Stops by itself after %s (the server's own time)." % last,
+                     "# Take it out with: vorwatch block undo %s" % self.id] + lines[lines.index("RewriteEngine On"):lines.index("RewriteRule ^ - [E=%s:1]" % mark)]
+            lines.append("RewriteRule ^ - [F,E=%s:1]" % mark)
         if any(" " in x or "\t" in x for x in pats + [self.path]):
             raise Stop("a pattern holds a space, which Apache cannot take here")
         too_long(lines, 7900)
         return "\n".join(lines) + "\n"
 
-    def caddy(self):
-        """Caddy 2 (Go RE2: no lookahead or lookbehind, so each pattern is rewritten without them and checked to be the same)"""
+    def caddy(self, deny=False):
+        """Caddy 2 (Go RE2: no lookahead or lookbehind, so each pattern is rewritten without them and checked to be the same).
+        deny: the file enforce puts in, which answers 403 until the end date"""
         if self.place == "body":
             raise Stop("Caddy itself cannot read a request body. Print the rule for ModSecurity with --for modsecurity")
         verbs, (last, _) = self._verbs(), self._ends()
@@ -441,6 +456,15 @@ class Rule:
                  "# Log-only as written: the access log gets the field vorwatch_rule.",
                  "route %s {" % name, "    log_append %s_s vorwatch_rule %s" % (name, self.id),
                  "    # To block, after you have read the access log, add the next line:", "    # respond %s_s 403" % name, "}"]
+        if deny:
+            # the date is part of the expression: a matcher block takes only one of them
+            stop = self._ends()[1]
+            lines = ["# Vorwatch rule %s: %s" % (self.id, self.about()),
+                     "# A stopgap: the weakness stays until the code is fixed. Stops by itself after %s (UTC)." % last,
+                     "# Take it out with: vorwatch block undo %s" % self.id] + lines[lines.index("%s {" % name):lines.index("# Log-only as written: the access log gets the field vorwatch_rule.")]
+            at = lines.index("    expression `%s`" % route)
+            lines[at] = "    expression `int({time.now.unix}) < %d && (%s)`" % (stop, route)
+            lines += ["route %s {" % name, "    vars vorwatch_rule %s" % self.id, "    respond %s_s 403" % name, "}"]
         return "\n".join(lines) + "\n"
 
 
@@ -559,13 +583,18 @@ def trusted(extra):
     return good, admin
 
 
-# ---------------------------------------------------------------- files and nginx
+# ---------------------------------------------------------------- files and web servers
+
+SERVERS = ("nginx", "apache", "caddy")
+NAMED = {"nginx": "nginx", "apache": "Apache", "caddy": "Caddy"}
 
 class Place:
     """the folder that holds our own rule files. No file outside it is ever written"""
 
-    def __init__(self):
-        self.dir = os.environ.get("VORWATCH_BLOCK_DIR") or "/etc/nginx/vorwatch"
+    def __init__(self, server="nginx"):
+        usual = {"nginx": "/etc/nginx", "caddy": "/etc/caddy",
+                 "apache": "/etc/httpd" if os.path.isdir("/etc/httpd") and not os.path.isdir("/etc/apache2") else "/etc/apache2"}[server]
+        self.dir = os.environ.get("VORWATCH_BLOCK_DIR") or usual + "/vorwatch"
         self.state = os.path.join(self.dir, "state.json")
         self.lock = None
 
@@ -607,11 +636,12 @@ class Place:
                 os.unlink(tmp)
             raise
 
-    def files(self, rule_id):
-        return [os.path.join(self.dir, "%s-%s.conf" % (kind, rule_id)) for kind in ("http", "server")]
+    def files(self, rule_id, server="nginx"):
+        kinds = ("http", "server") if server == "nginx" else (server,)
+        return [os.path.join(self.dir, "%s-%s.conf" % (kind, rule_id)) for kind in kinds]
 
-    def remove(self, rule_id):
-        for p in self.files(rule_id):
+    def remove(self, rule_id, server="nginx"):
+        for p in self.files(rule_id, server):
             if os.path.lexists(p):
                 os.unlink(p)
 
@@ -630,7 +660,7 @@ class Place:
         out = {}
         try:
             for d in data["rules"]:
-                r = Rule(d["route"], d["shapes"], d["methods"], d["allow"], d["expires"], d["mode"], d["since"], d["days"], d.get("place", "address"))
+                r = Rule(d["route"], d["shapes"], d["methods"], d["allow"], d["expires"], d["mode"], d["since"], d["days"], d.get("place", "address"), d.get("server", "nginx"))
                 out[r.id] = r
         except (KeyError, TypeError, AttributeError):
             raise Stop("%s holds something that is not a rule, so nothing was done" % self.state)
@@ -652,8 +682,134 @@ def nginx(*args):
     return r.returncode == 0, r.stdout.decode("utf-8", "replace")
 
 
+def places():
+    """one Place for each folder that may hold rules (one for all when VORWATCH_BLOCK_DIR is set)"""
+    out = {}
+    for server in SERVERS:
+        p = Place(server)
+        out.setdefault(p.dir, p)
+    return list(out.values())
+
+
+def run(server, setting, names, args):
+    """(worked, everything it printed) of the server's own program"""
+    program = os.environ.get(setting) or next(filter(None, (shutil.which(n, path=NGINX_PATH) for n in names)), None)
+    if not program:
+        raise Stop("%s was not found (set %s to its path)" % (names[0], setting))
+    try:
+        r = subprocess.run([program] + list(args), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, type(e).__name__
+    return r.returncode == 0, r.stdout.decode("utf-8", "replace")
+
+
+def apache(*args):
+    return run("apache", "VORWATCH_APACHECTL", ("apache2ctl", "apachectl"), args)
+
+
+def caddy(command):
+    conf = os.environ.get("VORWATCH_CADDYFILE") or "/etc/caddy/Caddyfile"
+    return run("caddy", "VORWATCH_CADDY", ("caddy",), [command, "--config", conf, "--adapter", "caddyfile"])
+
+
+def check(server):
+    """the server's own configuration test"""
+    return nginx("-t") if server == "nginx" else apache("-t") if server == "apache" else caddy("validate")
+
+
+def apache_running():
+    """apachectl graceful starts a server that is stopped, so it is only asked of one that is seen to run"""
+    good, out = apache("-t", "-D", "DUMP_RUN_CFG")
+    m = re.search(r'^PidFile: "(.+)"\s*$', out, re.M)
+    try:
+        with open(m.group(1)) as f:
+            pid = int(f.read(32).strip())
+        os.kill(pid, 0) if pid > 1 else int("")
+    except PermissionError:
+        return True
+    except (AttributeError, OSError, ValueError, OverflowError):
+        return False
+    return good
+
+
+def reload(server):
+    if server == "nginx":
+        return nginx("-s", "reload")
+    if server == "caddy":
+        return caddy("reload")               # Caddy keeps the old configuration when it cannot load the new one
+    if not apache_running():
+        return False, "Apache was not seen running (no live process in its PidFile), so it was not reloaded or started"
+    return apache("-k", "graceful")
+
+
+def caddy_answers_first(config, rule_id):
+    """None when the rule is not in the adapted configuration, else whether something that answers requests stands before it
+    in the same site (handle, reverse_proxy, file_server, respond, ...: Caddy sorts these by kind, not by line)"""
+    def has(node, test):
+        if isinstance(node, dict):
+            return test(node) or any(has(v, test) for v in node.values())
+        return isinstance(node, list) and any(has(v, test) for v in node)
+
+    def mine(node):
+        return node.get("handler") == "vars" and node.get("vorwatch_rule") == rule_id
+
+    def ours(node):
+        return node.get("handler") == "vars" and "vorwatch_rule" in node
+
+    def answers(node):
+        return node.get("handler") in ("reverse_proxy", "file_server", "static_response", "fastcgi", "error")
+
+    found = []
+
+    def walk(node, before, top):
+        if isinstance(node, dict):
+            for key, v in node.items():
+                walk(v, before, top or key == "servers")
+        elif isinstance(node, list):
+            earlier = False
+            for v in node:
+                if isinstance(v, dict) and v.get("handler") == "vars" and mine(v):
+                    found.append(before)
+                walk(v, before or earlier, top)
+                # sites stand side by side at the top (they match a host): one does not answer for another
+                if isinstance(v, dict) and not (top and "match" in v and any("host" in m for m in v["match"])):
+                    earlier = earlier or has(v, answers) and not has(v, ours)
+    walk(config, False, False)
+    return None if not found else any(found)
+
+
+def not_loaded(server, place, rule_id):
+    """None when the server reads the new rule files, else why not and what to add"""
+    files = place.files(rule_id, server)
+    if server == "nginx":
+        good, out = nginx("-T")                 # its output is your configuration: only file names are looked at
+        names = set(re.findall(r"^# configuration file (.+):$", out, re.M))
+        add = ("these two lines once, then run enforce again:\n  inside http { }:                   include %s/http-*.conf;\n"
+               "  inside the server { } of the site: include %s/server-*.conf;" % (place.dir, place.dir))
+    elif server == "apache":
+        good, out = apache("-t", "-D", "DUMP_INCLUDES")
+        names = set(re.findall(r"^\s*\((?:[0-9]+|\*)\) (.+?)\s*$", out, re.M))
+        add = ("this line once inside the <VirtualHost> of the site (needs mod_rewrite), then run enforce again:\n"
+               "  IncludeOptional %s/apache-*.conf" % place.dir)
+    else:
+        good, out = caddy("adapt")              # prints your configuration as JSON: only our own mark is looked for
+        add = "this line once inside the site block of your Caddyfile, then run enforce again:\n  import %s/caddy-*.conf" % place.dir
+        start = out.find('{"')
+        try:
+            first = caddy_answers_first(json.JSONDecoder().raw_decode(out[start:])[0], rule_id) if good and start >= 0 else None
+        except (ValueError, TypeError, RecursionError):
+            first = None
+        if first:
+            return ("something in the site block would answer before the rule, so it was taken out again. Put the site's directives in "
+                    "route { } with the import line first")
+        return None if first is False else "Caddy does not read the rule file yet, so it was taken out again. Add " + add
+    if good and all(p in names or os.path.realpath(p) in names for p in files):
+        return None
+    return "%s does not read the rule files yet, so they were taken out again. Add %s" % (NAMED[server], add)
+
+
 def why(text):
-    lines = [x for x in text.splitlines() if "[emerg]" in x or "[error]" in x or "[crit]" in x] or text.splitlines()[-1:]
+    lines = [x for x in text.splitlines() if "[emerg]" in x or "[error]" in x or "[crit]" in x or "Syntax error" in x or x.startswith(("Error:", "AH0"))] or text.splitlines()[-1:]
     return vwh.hide(lines[0]) if lines else "no reason given"
 
 
@@ -691,7 +847,7 @@ def made(o):
         raise Stop("--days is 1 to %d" % MAX_DAYS)
     allow, admin = trusted(o["allow"])
     return Rule(o["route"], [x for x in o["shape"].split(",") if x], [x for x in o.get("method", "").upper().split(",") if x], allow, days=int(days),
-                place=o.get("in", "address")), admin
+                place=o.get("in", "address"), server=o.get("for", "nginx") if o.get("apply") else "nginx"), admin
 
 
 def show(rule, kind):
@@ -767,26 +923,31 @@ def allowed():
 
 
 def cmd_apply(args):
-    o, _ = options(args, {"route", "shape", "method", "days", "allow", "yes", "in"})
+    o, _ = options(args, {"route", "shape", "method", "days", "allow", "yes", "in", "for"})
     allowed()
+    o["apply"] = True
     rule, _ = made(o)
+    server = NAMED[rule.server]
     if rule.place == "body":
         raise Stop("nginx itself cannot read a request body, so a body rule is printed only: vorwatch block --in body --for modsecurity ...")
     if not o["yes"]:
-        show(rule, "nginx")
-        print("Nothing was done. With --yes this rule starts in log-only mode: nginx is not touched, matching requests are only counted.")
+        if rule.server == "nginx":
+            show(rule, "nginx")
+        else:
+            print("# the file enforce would put in. THIS BLOCKS AT ONCE when %s reads it\n%s" % (server, getattr(rule, rule.server)(deny=True)))
+        print("Nothing was done. With --yes this rule starts in log-only mode: %s is not touched, matching requests are only counted." % server)
         return 0
-    place = Place()
+    place = Place(rule.server)
     place.open()
     rules = place.load()
     if rule.id in rules and rules[rule.id].mode != "undone" and not rules[rule.id].expired():
         raise Stop("%s is there already (%s). Undo it first to start again" % (rule.id, rules[rule.id].mode))
-    if rule.id in rules and rules[rule.id].mode == "undone" or any(os.path.lexists(p) for p in place.files(rule.id)):
-        raise Stop("an earlier %s is not fully out of nginx yet. Run: vorwatch block undo %s" % (rule.id, rule.id))
+    if rule.id in rules and rules[rule.id].mode == "undone" or any(os.path.lexists(p) for p in place.files(rule.id, rule.server)):
+        raise Stop("an earlier %s is not fully out of %s yet. Run: vorwatch block undo %s" % (rule.id, server, rule.id))
     rule.since = int(time.time())
     rules[rule.id] = rule
     place.save(rules)
-    print("%s: log-only until %s, %s. Nothing is blocked and nginx was not changed.\nSee what it matches: vorwatch block list" % (rule.id, rule.expires, rule.about()))
+    print("%s: log-only until %s, %s. Nothing is blocked and %s was not changed.\nSee what it matches: vorwatch block list" % (rule.id, rule.expires, rule.about(), server))
     return 0
 
 
@@ -944,20 +1105,22 @@ def cmd_list(args):
         logs.append(args[i + 1])
         del args[i:i + 2]
     options(args, set())
-    place = Place()
-    rules = place.load()
+    rules, held = {}, {}
+    for place in places():
+        for i, r in place.load().items():
+            rules[i], held[i] = r, place
     if not rules:
         print("no rules")
         return 0
     live = [r for r in rules.values() if r.mode != "undone"]
     seen, problems, read, _ = look(live, logs) if live else ({}, [], 0, (0, 0))
     for r in rules.values():
-        state = {"log": "log-only", "deny": "BLOCKING", "undone": "taken out, but nginx was not reloaded yet: run undo again"}[r.mode]
-        if r.mode == "log" and any(os.path.lexists(p) for p in place.files(r.id)):
-            state = "not finished: its files are in nginx, so it may be blocking. Run: vorwatch block undo %s" % r.id
+        state = {"log": "log-only", "deny": "BLOCKING", "undone": "taken out, but %s was not reloaded yet: run undo again" % NAMED[r.server]}[r.mode]
+        if r.mode == "log" and any(os.path.lexists(p) for p in held[r.id].files(r.id, r.server)):
+            state = "not finished: its files are in %s, so it may be blocking. Run: vorwatch block undo %s" % (NAMED[r.server], r.id)
         if r.expired() and r.mode != "undone":
             state = "expired, blocks nothing; clear it with: vorwatch block undo %s" % r.id
-        print("%s  %s until %s: %s" % (r.id, state, r.expires, r.about()))
+        print("%s  %s until %s: %s%s" % (r.id, state, r.expires, r.about(), "" if r.server == "nginx" else " (%s)" % NAMED[r.server]))
         if r.id in seen:
             print("    " + said(r, seen[r.id], read))
     for m in problems:
@@ -969,9 +1132,9 @@ def cmd_list(args):
 def cmd_enforce(args):
     o, rest = options(args, {"allow", "yes", "log"}, 1)
     allowed()
-    place = Place()
     if not rest:
         raise Stop("name the rule (see: vorwatch block list)")
+    place = next((p for p in places() if rest[0] in p.load()), None) or Place()
     place.open()
     rules = place.load()
     rule = rules.get(rest[0])
@@ -994,7 +1157,8 @@ def cmd_enforce(args):
         raise Stop("your own address could not be told. Add --allow YOUR.ADDRESS so that you are never blocked, or --allow none. Nothing was done")
     today = datetime.date.today()
     new = Rule(rule.route, rule.shapes, rule.methods, list(rule.allow) + allow, (today + datetime.timedelta(rule.days)).isoformat(), "deny", rule.since, rule.days,
-               rule.place)
+               rule.place, rule.server)
+    kind, server = new.server, NAMED[new.server]
     seen, problems, read, (fresh, quiet) = look([rule], [o["log"]] if o.get("log") else [])
     print("%s: %s\n    %s" % (rule.id, rule.about(), said(rule, seen[rule.id], read)))
     for m in problems:
@@ -1009,34 +1173,37 @@ def cmd_enforce(args):
         raise Stop("the web logs could not be read%s, so %s was not enforced and nothing was changed. Run it with sudo, or name a "
                    "readable log with --log FILE" % (" in full" if read else "", rule.id))
     if not o["yes"]:
-        show(new, "nginx")
-        print("Nothing was done. With --yes these two files go into %s, nginx -t is run, and nginx is reloaded." % place.dir)
+        if kind == "nginx":
+            show(new, "nginx")
+            print("Nothing was done. With --yes these two files go into %s, nginx -t is run, and nginx is reloaded." % place.dir)
+        else:
+            print(getattr(new, kind)(deny=True))
+            print("Nothing was done. With --yes this file goes into %s, the %s configuration is tested, and %s is reloaded." % (place.dir, server, server))
         return 0
-    good, out = nginx("-t")
+    testing = {"nginx": "nginx -t", "apache": "apachectl -t", "caddy": "caddy validate"}[kind]
+    good, out = check(kind)
     if not good:
-        raise Stop("your nginx configuration does not pass nginx -t as it is, so nothing was done: %s" % why(out))
-    http, server = new.nginx()
+        raise Stop("your %s configuration does not pass %s as it is, so nothing was done: %s" % (server, testing, why(out)))
+    texts = new.nginx() if kind == "nginx" else (getattr(new, kind)(deny=True),)
     done = False
     try:
-        place.write("http-%s.conf" % new.id, http)
-        place.write("server-%s.conf" % new.id, server)
-        good, out = nginx("-t")
+        for path, text in zip(place.files(new.id, kind), texts):
+            place.write(os.path.basename(path), text)
+        good, out = check(kind)
         if not good:
-            raise Stop("nginx -t did not accept the rule, so it was taken out again: %s" % why(out))
-        good, out = nginx("-T")                 # its output is your configuration: only file names are looked at
-        names = set(re.findall(r"^# configuration file (.+):$", out, re.M))
-        if not good or not all(p in names or os.path.realpath(p) in names for p in place.files(new.id)):
-            raise Stop("nginx does not read the rule files yet, so they were taken out again. Add these two lines once, then run enforce again:\n"
-                       "  inside http { }:                   include %s/http-*.conf;\n  inside the server { } of the site: include %s/server-*.conf;" % (place.dir, place.dir))
-        good, out = nginx("-s", "reload")
+            raise Stop("%s did not accept the rule, so it was taken out again: %s" % (testing, why(out)))
+        missing = not_loaded(kind, place, new.id)
+        if missing:
+            raise Stop(missing)
+        good, out = reload(kind)
         if not good:
-            raise Stop("nginx could not be reloaded, so the rule was taken out again: %s" % why(out))
+            raise Stop("%s could not be reloaded, so the rule was taken out again: %s" % (server, why(out)))
         done = True
         rules[new.id] = new
         place.save(rules)
     finally:
         if not done:
-            place.remove(new.id)
+            place.remove(new.id, kind)
     print("%s: BLOCKING until the end of %s. Try your site now. To take it out: vorwatch block undo %s" % (new.id, new.expires, new.id))
     return 0
 
@@ -1045,41 +1212,63 @@ def cmd_undo(args):
     _, rest = options(args, {"yes"}, 1)
     if not rest:
         raise Stop("name the rule, or all (see: vorwatch block list)")
-    place = Place()
-    if not place.check():
+    there = [p for p in places() if p.check()]
+    if not there:
         raise Stop("no rules")
+    done, failed = [], []
+    for place in there:
+        done += undo_in(place, rest[0], failed)
+    if failed:
+        raise Stop("\n".join(failed))
+    if not done:
+        raise Stop("no rule with that name (see: vorwatch block list)")
+    print("taken out: %s" % " ".join(done))
+    return 0
+
+
+def undo_in(place, which, failed):
+    """take the named rule, or all, out of one folder and reload the servers that had it; problems go to failed"""
     place.open()
     try:
         rules = place.load()
     except Stop:
-        if rest[0] != "all":
+        if which != "all":
             raise
         rules = {}                              # a broken state file must not keep a block in force
-    on_disk = {m.group(1) for m in (re.fullmatch(r"(?:http|server)-(b[0-9a-f]{8})\.conf", n) for n in os.listdir(place.dir)) if m}
-    ids = sorted(set(rules) | on_disk) if rest[0] == "all" else [rest[0]] if rest[0] in rules or rest[0] in on_disk else []
+    on_disk = {}
+    for n in os.listdir(place.dir):
+        m = re.fullmatch(r"(http|server|apache|caddy)-(b[0-9a-f]{8})\.conf", n)
+        if m:
+            on_disk[m.group(2)] = m.group(1) if m.group(1) in SERVERS else "nginx"
+    ids = sorted(set(rules) | set(on_disk)) if which == "all" else [which] if which in rules or which in on_disk else []
     if not ids:
-        raise Stop("no rule with that name (see: vorwatch block list)")
-    reload = [i for i in ids if i in on_disk or rules[i].mode != "log"]
+        return []
+    servers = {i: on_disk.get(i) or rules[i].server for i in ids}
+    reloading = [i for i in ids if i in on_disk or rules[i].mode != "log"]
     for i in ids:
-        place.remove(i)
-        if i in reload and i in rules:
+        place.remove(i, servers[i])
+        if i in reloading and i in rules:
             rules[i].mode = "undone"
         else:
             rules.pop(i, None)
     place.save(rules)
-    if reload:
+    out_of = [i for i in ids if i not in reloading]
+    for server in sorted({servers[i] for i in reloading}):
         try:
-            good, out = nginx("-t")
-            good, out = nginx("-s", "reload") if good else (good, out)
+            good, out = check(server)
+            good, out = reload(server) if good else (good, out)
         except Stop as e:
             good, out = False, str(e)
+        name = NAMED[server]
         if not good:
-            raise Stop("the rule files are gone, but nginx was not reloaded and may still block: %s\nPut that right, then run undo again or reload nginx yourself" % why(out))
-        for i in ids:
-            rules.pop(i, None)
-        place.save(rules)
-    print("taken out: %s" % " ".join(ids))
-    return 0
+            failed.append("the rule files are gone, but %s was not reloaded and may still block: %s\nPut that right, then run undo again or reload %s yourself" % (name, why(out), name))
+            continue
+        for i in reloading:
+            if servers[i] == server:
+                rules.pop(i, None)
+                out_of.append(i)
+    place.save(rules)
+    return sorted(out_of)
 
 
 def self_test():
