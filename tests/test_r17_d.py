@@ -311,10 +311,15 @@ class Cloudflare(unittest.TestCase):
                     raise self.vc.urllib.error.HTTPError(url, 403, "no", {}, None)
                 return {"success": True, "result": {"policies": [{"permission_groups": [{"name": n} for n in rights]}]}}
             if "settings/" in path:
-                return {"success": True, "result": {"value": {"ssl": "strict", "min_tls_version": "1.2", "always_use_https": "on"}[path.rsplit("/", 1)[1]]}}
+                return {"success": True, "result": {"value": {
+                    "ssl": "strict", "min_tls_version": "1.2", "always_use_https": "on", "tls_1_3": "on",
+                    "automatic_https_rewrites": "on", "browser_check": "on", "security_level": "medium", "development_mode": "off",
+                    "security_header": {"strict_transport_security": {"enabled": True, "max_age": 31536000}}}[path.rsplit("/", 1)[1]]}}
             if "rulesets" in path:
-                return {"success": True, "result": {"rules": [{"enabled": True}]}}
-            return {"success": True, "result": []}
+                return {"success": True, "result": {"rules": [{"enabled": True, "action": "execute" if "managed" in path else "block"}]}}
+            if path.endswith(("/dnssec", "/universal/settings", "/bot_management")):
+                return {"success": True, "result": {"status": "active", "enabled": True, "fight_mode": True}}
+            return {"success": True, "result": [{"type": "CAA", "name": "example.invalid"}]}
         return call
 
     def judge(self, rights):

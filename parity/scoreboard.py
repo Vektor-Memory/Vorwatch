@@ -1077,15 +1077,23 @@ def cloudflare_stand_in(b):
         if "settings/" in path:
             return {"success": True, "result": {"value": state["weak" if state["bad"] else "good"][path.rsplit("/", 1)[1]]}}
         if "rulesets" in path:
-            return {"success": True, "result": {"rules": [] if state["bad"] else [{"enabled": True}]}}
-        return {"success": True, "result": [{"type": "A", "name": "a.example.invalid", "proxiable": True, "proxied": not state["bad"]}]}
+            return {"success": True, "result": {"rules": [] if state["bad"] else [{"enabled": True, "action": "execute" if "managed" in path else "block"}]}}
+        if path.split("?")[0].endswith(("/dnssec", "/universal/settings", "/bot_management")):
+            good = not state["bad"]
+            return {"success": True, "result": {"status": "active" if good else "disabled", "enabled": good, "fight_mode": good}}
+        return {"success": True, "result": [{"type": "A", "name": "a.example.invalid", "proxiable": True, "proxied": not state["bad"]}]
+                + ([] if state["bad"] else [{"type": "CAA", "name": "example.invalid"}])}
 
-    state["weak"] = {"ssl": "flexible", "min_tls_version": "1.0", "always_use_https": "off"}
-    state["good"] = {"ssl": "strict", "min_tls_version": "1.2", "always_use_https": "on"}
+    state["weak"] = {"ssl": "flexible", "min_tls_version": "1.0", "always_use_https": "off", "tls_1_3": "off",
+                     "automatic_https_rewrites": "off", "browser_check": "off", "security_level": "off", "development_mode": "on",
+                     "security_header": {"strict_transport_security": {"enabled": False, "max_age": 0}}}
+    state["good"] = {"ssl": "strict", "min_tls_version": "1.2", "always_use_https": "on", "tls_1_3": "on",
+                     "automatic_https_rewrites": "on", "browser_check": "on", "security_level": "medium", "development_mode": "off",
+                     "security_header": {"strict_transport_security": {"enabled": True, "max_age": 31536000}}}
     b.on("cf-posture")
     with mock_api(answer) as (base, seen):
         env = {"VORWATCH_CF_API_BASE": base, "VORWATCH_CF_API_TOKEN": "t", "VORWATCH_CF_ZONE_ID": "abc123"}
-        for bad, count in ((True, 5), (False, 0)):
+        for bad, count in ((True, 17), (False, 0)):
             state["bad"] = bad
             out = b.vw("cloud", "cloudflare", ok=(0, 1, 2), env=env)[1]
             need(not re.search(r"(?m)^ERR", out) and len(re.findall(r"cloudflare zone|a\.example\.invalid", "\n".join(

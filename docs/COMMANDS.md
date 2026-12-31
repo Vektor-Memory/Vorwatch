@@ -255,7 +255,7 @@ also set `VORWATCH_JOB_CHECKS=true`. No job is started, stopped or changed, and 
 | `vorwatch cloud offline on\|off` | Block or allow all outside calls (needs write access to `/etc/vorwatch`) |
 | `vorwatch cloud ledger [--json]` | Calls that were recorded |
 | `vorwatch keycheck [--dry-run]` | Ask each found key's own provider whether it still works. Off until `cloud on key-check`; `--dry-run` sends nothing |
-| `vorwatch cloud cloudflare\|ct\|dns` | Check Cloudflare settings, certificate records, mail records |
+| `vorwatch cloud cloudflare\|ct\|dns` | Check Cloudflare settings, certificate records, mail records. The Cloudflare token needs read permissions for Zone, Zone Settings, DNS, SSL and Certificates, Zone WAF and Bot Management |
 | `vorwatch cloud dkim` | Check DKIM keys (switch `dns-mail`) |
 | `vorwatch cloud domain` | Check your domains: end of registration (switch `domain-rdap`); aliases and name servers that lead nowhere, CAA, DNSSEC (switch `domain-dns`; when the DS or DNSKEY answer cannot be used (timeout, SERVFAIL, no EDNS record, DO bit removed by the resolver, no records and no SOA) it says "DNSSEC could not be read for DOMAIN: REASON" and gives no reading). Optional: end dates over WHOIS where the registry has no RDAP (`domain-whois`); one HTTP request to your own names that lead to GitHub Pages or S3, to see whether the service says nothing is set up there, and, with `VORWATCH_SITE_PROOF`, whether an answering site at a hosting service is yours (`domain-web`) |
 | `vorwatch cloud firewall hetzner\|digitalocean` | Read your cloud firewall rules |

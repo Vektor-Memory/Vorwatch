@@ -918,42 +918,154 @@ def check_cloudflare(run):
         run.err("cloud", "the Cloudflare address was changed to another host, so the token was not sent")
         return
 
-    def get(path, label, missing_ok=False):
+    def get(path, label, missing_ok=False, kind=dict, whole=False):
+        """the answer's result, or None after saying that it was not checked"""
         try:
             d = call("cf-posture", "%s/zones/%s/%s" % (base, zone, path), "token and zone id, to read " + label,
                      {"Authorization": "Bearer " + token})
             if not d.get("success"):
                 raise ValueError("Cloudflare refused the request")
-            return d["result"]
+            if not isinstance(d["result"], kind):
+                raise ValueError("the answer was not in the expected form")
+            return d if whole else d["result"]
         except urllib.error.HTTPError as e:
             if missing_ok and e.code == 404:
-                return {}
-            run.err("cloud", "%s could not be read (%s)" % (label, why_failed(e)))
+                return kind()
+            unread(label, why_failed(e))
         except (OSError, ValueError, KeyError, AttributeError) as e:
-            run.err("cloud", "%s could not be read (%s)" % (label, why_failed(e)))
+            unread(label, why_failed(e))
 
-    def setting(name):
-        r = get("settings/" + name, name)
-        return r.get("value") if r else None
+    def unread(label, why="the answer did not say"):
+        run.err("cloud", "%s could not be read, so it was not checked (%s)" % (label, why))
+
+    def field(path, label, name, kind=str):
+        r = get(path, label)
+        if r is None:
+            return None
+        if not isinstance(r.get(name), kind):
+            unread(label)
+            return None
+        return r[name]
+
+    def setting(name, kind=str):
+        return field("settings/" + name, name, "value", kind)
+
+    def rules(phase, label):
+        """the rules that are on in a phase; [] when the zone has none there (404)"""
+        r = get("rulesets/phases/%s/entrypoint" % phase, label, missing_ok=True)
+        if r is None:
+            return None
+        found = r.get("rules") or []
+        if not isinstance(found, list) or not all(isinstance(x, dict) for x in found):
+            unread(label)
+            return None
+        return [x for x in found if x.get("enabled", True)]
 
     where = "cloudflare zone " + zone[:8]
+
+    def weak(severity, what, why, fix, at=None):
+        run.find("cloud", severity, at or where, what, why, fix)
+
     mode = setting("ssl")
     if mode in ("off", "flexible"):
-        run.find("cloud", "HIGH", where, "SSL mode is %s" % mode, "traffic to your server is not encrypted", "set SSL/TLS to Full (strict)")
+        weak("HIGH", "SSL mode is %s" % mode, "traffic to your server is not encrypted", "set SSL/TLS to Full (strict)")
     elif mode == "full":
-        run.find("cloud", "LOW", where, "SSL mode is full, not strict", "the server certificate is not verified", "set SSL/TLS to Full (strict)")
+        weak("LOW", "SSL mode is full, not strict", "the server certificate is not verified", "set SSL/TLS to Full (strict)")
     if setting("min_tls_version") in ("1.0", "1.1"):
-        run.find("cloud", "MEDIUM", where, "old TLS versions are allowed", "they have known weaknesses", "set the minimum TLS version to 1.2")
+        weak("MEDIUM", "old TLS versions are allowed", "they have known weaknesses", "set the minimum TLS version to 1.2")
     if setting("always_use_https") == "off":
-        run.find("cloud", "MEDIUM", where, "plain HTTP is not redirected", "visitors can be read on the way", "turn on Always Use HTTPS")
-    rules = get("rulesets/phases/http_request_firewall_custom/entrypoint", "firewall rules", missing_ok=True)
-    if rules is not None and not [r for r in rules.get("rules") or [] if r.get("enabled", True)]:
-        run.find("cloud", "LOW", where, "no custom firewall rule is on", "admin paths and bad traffic reach your server",
+        weak("MEDIUM", "plain HTTP is not redirected", "visitors can be read on the way", "turn on Always Use HTTPS")
+    if setting("tls_1_3") == "off":
+        weak("LOW", "TLS 1.3 is off", "visitors cannot use the newest protocol", "turn on TLS 1.3")
+    if setting("automatic_https_rewrites") == "off":
+        weak("LOW", "Automatic HTTPS Rewrites is off", "pages may load parts over plain HTTP", "turn on Automatic HTTPS Rewrites")
+    header = setting("security_header", dict)
+    if header is not None:
+        hsts = header.get("strict_transport_security")
+        age = hsts.get("max_age") if isinstance(hsts, dict) else None
+        if not isinstance(hsts, dict) or not isinstance(hsts.get("enabled"), bool) or hsts["enabled"] and not isinstance(age, int):
+            unread("security_header")
+        elif not hsts["enabled"] or age < 15552000:
+            weak("LOW", "HSTS is off" if not hsts["enabled"] or not age else "HSTS lasts less than 180 days",
+                 "a browser may still try plain HTTP", "turn on HSTS once every name works over HTTPS")
+    if setting("browser_check") == "off":
+        weak("LOW", "Browser Integrity Check is off", "requests with forged browser headers are not stopped", "turn on Browser Integrity Check")
+    level = setting("security_level")
+    if level in ("off", "essentially_off"):
+        weak("LOW", "security level is %s" % level, "visitors with a bad reputation are not challenged", "set the security level to Medium")
+    if setting("development_mode") == "on":
+        weak("LOW", "development mode is on", "the cache is bypassed and your server takes every request", "turn development mode off")
+    signed = field("dnssec", "DNSSEC", "status")
+    if signed is not None and signed != "active":
+        weak("LOW", "DNSSEC is not active (%s)" % vwp.clean(signed)[:30], "DNS answers for your domain can be forged",
+             "enable DNSSEC and add the DS record at your registrar")
+    if field("ssl/universal/settings", "Universal SSL", "enabled", bool) is False:
+        weak("LOW", "Universal SSL is off", "names without another certificate have no HTTPS",
+             "turn it on, unless your own certificates cover every name")
+
+    on = rules("http_request_firewall_custom", "firewall rules")
+    if on is not None:
+        if not [r for r in on if r.get("action") not in ("log", "skip")]:
+            weak("LOW", "no custom firewall rule is on", "admin paths and bad traffic reach your server",
                  "add rules for login and admin addresses")
-    for r in get("dns_records?per_page=100", "DNS records") or []:
-        if r.get("type") in ("A", "AAAA", "CNAME") and r.get("proxiable") and not r.get("proxied"):
-            run.find("cloud", "LOW", str(r.get("name")), "DNS record is not proxied", "it shows your server address and skips the firewall",
-                     "turn on the proxy unless the name must be direct")
+        if [r for r in on if r.get("action") == "skip" and str(r.get("expression", "")).strip().strip("()").strip() == "true"]:
+            weak("MEDIUM", "a firewall rule skips protection for all traffic", "the protections it names do not run",
+                 "limit the rule to the requests that need it")
+    on = rules("http_ratelimit", "rate limiting rules")
+    if on is not None and not [r for r in on if r.get("action") != "log"]:
+        weak("LOW", "no rate limiting rule is on", "password guessing and floods are not slowed down", "add a rate limit for login addresses")
+    on = rules("http_request_firewall_managed", "managed firewall rulesets")
+    if on is not None and not [r for r in on if r.get("action") == "execute"]:
+        weak("LOW", "your zone deploys no managed firewall ruleset", "known attacks are left to your server",
+             "deploy the Cloudflare Managed Ruleset (paid plans; the free one runs by itself and is not listed)")
+
+    bots = get("bot_management", "bot protection")
+    if bots is not None:
+        if bots.get("fight_mode") is False:
+            weak("LOW", "Bot Fight Mode is off", "simple bots are not challenged", "turn on Bot Fight Mode")
+        elif bots.get("sbfm_definitely_automated") == "allow":
+            weak("LOW", "definitely automated traffic is allowed", "plain bots are not stopped", "challenge or block it")
+        elif bots.get("fight_mode") is not True and bots.get("sbfm_definitely_automated") not in ("block", "managed_challenge"):
+            run.stats.append("bot protection was not checked: the answer named no setting this check knows")
+
+    records, page, complete = [], 1, False
+    while True:
+        d = get("dns_records?per_page=100" + ("&page=%d" % page if page > 1 else ""), "DNS records", kind=list, whole=True)
+        if d is None:
+            break
+        records += [r for r in d["result"] if isinstance(r, dict)]
+        info = d.get("result_info")
+        pages = info.get("total_pages") if isinstance(info, dict) else None
+        if not isinstance(pages, int):
+            complete = len(d["result"]) < 100
+            if not complete:
+                unread("DNS records after the first 100")
+            break
+        if page >= pages:
+            complete = True
+            break
+        if page >= 20:
+            run.err("cloud", "only the first %d DNS records were read, so the rest were not checked" % len(records))
+            break
+        page += 1
+    for r in records:
+        kind, name = r.get("type"), str(r.get("name"))
+        if kind not in ("A", "AAAA", "CNAME"):
+            continue
+        if r.get("proxiable") and not r.get("proxied"):
+            weak("LOW", "DNS record is not proxied", "it shows your server address and skips the firewall",
+                 "turn on the proxy unless the name must be direct", at=name)
+        if name.startswith("*."):
+            weak("LOW", "wildcard DNS record", "every made-up name under it answers", "name only the hosts you use", at=name)
+        try:
+            private = kind != "CNAME" and not r.get("proxied") and ipaddress.ip_address(str(r.get("content"))).is_private
+        except ValueError:
+            private = False
+        if private:
+            weak("LOW", "public DNS record holds a private address", "it tells strangers about your internal network",
+                 "move it to internal DNS", at=name)
+    if complete and not [r for r in records if r.get("type") == "CAA"]:
+        weak("LOW", "no CAA record", "any certificate authority may issue for your domain", "add a CAA record naming the ones you use")
     rights = cloudflare_token_rights(base, token)
     if rights is None:
         run.stats.append("whether the token can also change settings was not checked: it could not read its own rights")
@@ -962,7 +1074,7 @@ def check_cloudflare(run):
         if writes:
             run.find("cloud", "MEDIUM", "cloudflare token", "the token can also change settings: %s" % ", ".join(writes)[:200],
                      "a leaked copy could change your zone or DNS", "make a token with read permissions only for this check")
-    run.stats.append("Cloudflare zone settings, custom firewall rules and the first 100 DNS records")
+    run.stats.append("Cloudflare zone settings, DNSSEC, firewall, rate limit and managed rules, bot protection and DNS records")
 
 
 def cloudflare_token_rights(base, token):

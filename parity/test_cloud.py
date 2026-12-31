@@ -37,13 +37,28 @@ class Fake(http.server.BaseHTTPRequestHandler):
             self.reply({"success": True, "result": {"value": "1.0" if bad else "1.2"}})
         elif "always_use" in self.path:
             self.reply({"success": True, "result": {"value": "off" if bad else "on"}})
+        elif "settings/security_header" in self.path:
+            self.reply({"success": True, "result": {"value": {"strict_transport_security": {"enabled": not bad, "max_age": 31536000}}}})
+        elif "settings/" in self.path:
+            name = self.path.rsplit("/", 1)[1]
+            good = {"tls_1_3": "on", "automatic_https_rewrites": "on", "browser_check": "on", "security_level": "medium", "development_mode": "off"}
+            worse = {"tls_1_3": "off", "automatic_https_rewrites": "off", "browser_check": "off", "security_level": "essentially_off", "development_mode": "on"}
+            self.reply({"success": True, "result": {"value": (worse if bad else good)[name]}})
+        elif "dnssec" in self.path:
+            self.reply({"success": True, "result": {"status": "disabled" if bad else "active"}})
+        elif "universal" in self.path:
+            self.reply({"success": True, "result": {"enabled": not bad}})
+        elif "bot_management" in self.path:
+            self.reply({"success": True, "result": {"fight_mode": not bad}})
         elif "rulesets" in self.path:
             if bad:
                 self.reply({}, 404)
             else:
-                self.reply({"success": True, "result": {"rules": [{"enabled": True}]}})
+                action = "execute" if "managed" in self.path else "block"
+                self.reply({"success": True, "result": {"rules": [{"enabled": True, "action": action}]}})
         elif "dns_records" in self.path:
-            self.reply({"success": True, "result": [{"type": "A", "name": "direct.example.com", "proxiable": True, "proxied": not bad}]})
+            self.reply({"success": True, "result": [{"type": "A", "name": "direct.example.com", "proxiable": True, "proxied": not bad}]
+                        + ([] if bad else [{"type": "CAA", "name": "example.com"}])})
         else:
             self.reply([{"name_value": "example.com\n" + ("old.example.com" if bad else "www.example.com")}])
 
@@ -129,18 +144,18 @@ class Cloud(unittest.TestCase):
     def test_cloudflare_bad_and_clean_and_ledger_has_no_secret(self):
         self.cli("on", "cf-posture")
         finds, errors = self.finds(self.cli("cloudflare"))
-        self.assertEqual((len(finds), errors), (5, []))
+        self.assertEqual((len(finds), errors), (17, []))
         Fake.mode = "clean"
         self.assertEqual(self.finds(self.cli("cloudflare")), ([], []))
         text = self.cli("ledger", "--json")
-        self.assertEqual(len(json.loads(text)), 12)   # 5 reads a run, and the token's own id; the fake gives none, so no 3rd read
+        self.assertEqual(len(json.loads(text)), 34)   # 16 reads a run, and the token's own id; the fake gives none, so no 3rd read
         self.assertNotIn("SECRETTOKENVALUE", text)
 
     def test_redirect_and_foreign_host_do_not_get_the_token(self):
         self.cli("on", "cf-posture")
         Fake.mode = "redirect"
         finds, errors = self.finds(self.cli("cloudflare"))
-        self.assertEqual((finds, len(errors)), ([], 5))
+        self.assertEqual((finds, len(errors)), ([], 16))
         self.env["VORWATCH_CF_API_BASE"] = "https://evil.invalid/"
         self.assertIn("not sent", self.finds(self.cli("cloudflare"))[1][0][2])
 

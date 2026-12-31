@@ -73,7 +73,7 @@ Several of these do nothing until you give a key or address.
 | `aws-posture`, `azure-posture`, `gcp-posture` | your cloud provider, through its CLI | Your CLI sign-in; resources are listed and read |
 | `epss` | api.first.org | CVE ids found on this server |
 | `k8s-live` | your cluster, through `kubectl` | Read requests with your sign-in |
-| `cf-posture` | api.cloudflare.com | Your token and zone id; reads only, including the token's own permissions, so a token that can also write is named |
+| `cf-posture` | api.cloudflare.com | Your token and zone id; reads only: zone settings, DNSSEC, firewall, rate limit and managed rules, bot protection, DNS records (up to 2,000) and the token's own permissions, so a token that can also write is named. Anything it cannot read is reported as not checked. One zone per run |
 | `ct` | crt.sh, api.certspotter.com | Your domain names |
 | `licences` | api.deps.dev | Names and versions of packages with no known licence (`sbom --online`) |
 | `dns-mail` | your DNS resolver | Your mail domain names, and the names in their SPF and MX records |
