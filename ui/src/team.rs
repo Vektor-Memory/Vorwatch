@@ -30,7 +30,7 @@ pub enum Role {
 /// whether this role may make this request; `path` has no query string. Unknown requests are refused.
 pub fn can(role: Role, method: &str, path: &str) -> bool {
     let needed = match (method, path) {
-        ("GET", "/" | "/findings" | "/cves" | "/licences" | "/projects" | "/paths" | "/coverage" | "/history" | "/alerts" | "/servers" | "/checks") => Role::Viewer,
+        ("GET", "/" | "/findings" | "/cves" | "/licences" | "/components" | "/projects" | "/paths" | "/coverage" | "/history" | "/alerts" | "/servers" | "/checks") => Role::Viewer,
         ("GET", "/reports" | "/report.txt" | "/report.md" | "/report.html" | "/export.csv" | "/export.json" | "/cves.csv" | "/cve-history.csv" | "/cve-history.json" | "/sbom.cdx.json" | "/openvex.json" | "/cyclonedx-vex.json") => Role::Operator,
         // sets a finding aside in decisions.json; users are managed on the command line only
         ("POST", "/triage") => Role::Operator,

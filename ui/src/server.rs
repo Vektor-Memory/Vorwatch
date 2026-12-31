@@ -290,6 +290,9 @@ impl App {
             return see_other("/", Some(format!("{}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0", self.cookie)));
         }
         let Some(dir) = &self.dir else { return problem(403, "Sample data cannot be changed.") };
+        if path == "/work" && !field(r.body, "campaign").is_empty() {
+            return self.save_campaign(r, dir, &state, &user.name);
+        }
         if path == "/work" {
             return self.save_work(r, dir, &state, &user.name);
         }
@@ -325,6 +328,30 @@ impl App {
         let list = self.fleet.as_deref().map(|d| fleet::load(d, now())).unwrap_or_default();
         let items = work::merged(s, &self.hostname, &list);
         (list, items)
+    }
+
+    /// create or remove a campaign; `action` has checked who is asking
+    fn save_campaign(&self, r: &Req, dir: &Path, state: &TeamState, by: &str) -> Reply {
+        let path = work::path(dir);
+        let done = match field(r.body, "campaign").as_str() {
+            "remove" => work::remove(&path, &field(r.body, "cid")),
+            "create" => {
+                let name = crate::data::clean(field(r.body, "name").trim());
+                let (owner, due) = (field(r.body, "owner"), field(r.body, "due"));
+                if name.is_empty() || name.chars().count() > work::MAX_NAME || !members(state).contains(&owner) || !work::good_date(&due) {
+                    return problem(400, "A name (up to 80 characters), an active team member as owner and a due date are needed.");
+                }
+                let ids: Vec<String> = r.body.split('&').filter(|p| p.starts_with("id=")).map(|p| field(p, "id")).collect();
+                let s = self.snapshot();
+                let items = self.merged(&s).1;
+                work::create(&path, &items, &s, &self.hostname, &ids, work::Campaign { name, owner, due, by: by.into(), at: now(), ..Default::default() })
+            }
+            _ => return problem(400, "Unknown request."),
+        };
+        match done {
+            Ok(()) => see_other("/work#campaigns", None),
+            Err(e) => problem(400, &e),
+        }
     }
 
     /// status, assignee and comment for one merged finding; `action` has checked who is asking
@@ -427,7 +454,7 @@ impl App {
             ("GET", "/app.js") => reply(200, "text/javascript", include_str!("../assets/app.js")),
             ("POST", "/login") => self.login(r),
             ("POST", "/logout" | "/triage" | "/work" | "/checks") => self.action(r, path),
-            ("GET", "/" | "/findings" | "/cves" | "/licences" | "/sbom.cdx.json" | "/cves.csv" | "/cve-history.csv" | "/cve-history.json" | "/openvex.json" | "/cyclonedx-vex.json" | "/projects" | "/paths" | "/coverage" | "/checks" | "/history" | "/reports" | "/alerts" | "/servers" | "/work" | "/work.csv" | "/report.txt" | "/report.md" | "/report.html" | "/export.csv" | "/export.json") => {
+            ("GET", "/" | "/findings" | "/cves" | "/licences" | "/components" | "/sbom.cdx.json" | "/cves.csv" | "/cve-history.csv" | "/cve-history.json" | "/openvex.json" | "/cyclonedx-vex.json" | "/projects" | "/paths" | "/coverage" | "/checks" | "/history" | "/reports" | "/alerts" | "/servers" | "/work" | "/work.csv" | "/report.txt" | "/report.md" | "/report.html" | "/export.csv" | "/export.json") => {
                 let team = self.team();
                 // once there is a team the shared token opens nothing
                 let user = if team.on() {
@@ -454,6 +481,7 @@ impl App {
                     "/findings" => render::findings(&c, r.url),
                     "/coverage" => render::coverage(&c),
                     "/licences" => crate::sbom::page(&c, self.dir.as_deref()),
+                    "/components" => crate::sbom::components(&c, self.dir.as_deref(), r.url),
                     "/sbom.cdx.json" => {
                         return match crate::sbom::cyclonedx(self.dir.as_deref()) {
                             Some(t) => download("application/json", "sbom.cdx.json", t),
@@ -471,12 +499,12 @@ impl App {
                     "/servers" => render::servers(&c, self.fleet.as_deref().map(|d| fleet::load(d, now())).as_deref()),
                     "/work" | "/work.csv" => {
                         let (list, items) = self.merged(&s);
-                        let saved = self.dir.as_ref().map_or_else(|| Ok(Default::default()), |d| work::read(&work::path(d)));
+                        let saved = self.dir.as_ref().map_or_else(|| Ok(Default::default()), |d| work::read_file(&work::path(d)));
                         if path == "/work" {
                             work::page(&c, &items, &list, &saved, &members)
                         } else {
                             return match saved {
-                                Ok(r) => download("text/csv", "vorwatch-team-work.csv", work::csv(&items, &r)),
+                                Ok(r) => download("text/csv", "vorwatch-team-work.csv", work::csv(&items, &r.records)),
                                 Err(e) => problem(500, &e),
                             };
                         }
@@ -688,6 +716,14 @@ mod team_tests {
         assert!(page.contains("Assigned to ada") && page.contains("&lt;b&gt;") && !page.contains("action=\"/work\""));
         assert_eq!(send(&app, "GET", "/work.csv", &vic, "").status, 403);
         assert!(send(&app, "GET", "/work.csv", &oli, "").body.contains("\"waiting\",\"ada\""));
+        let make = |who: &str, cookie: &str| format!("csrf={}&campaign=create&name=%3Ci%3Eq&owner={who}&due=2030-01-31&id={w}", csrf(cookie.split_once('=').unwrap().1));
+        assert_eq!(send(&app, "POST", "/work", &vic, &make("ada", &vic)).status, 403);
+        assert_eq!(send(&app, "POST", "/work", &oli, &make("ada", &vic)).status, 403);
+        assert_eq!(send(&app, "POST", "/work", &oli, &make("nobody-here", &oli)).status, 400);
+        assert_eq!(send(&app, "POST", "/work", &oli, &make("ada", &oli)).status, 303);
+        let page = send(&app, "GET", "/work", &vic, "").body;
+        assert!(page.contains("&lt;i&gt;q") && page.contains("0 of 1 fixed"));
+        assert_eq!(send(&app, "GET", "/components", &vic, "").status, 200);
 
         // a role taken away applies at once, and a damaged file lets nobody in
         team.set_role("oli", Role::Viewer, 1).unwrap();
