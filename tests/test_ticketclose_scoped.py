@@ -21,5 +21,6 @@ scan = tc.Scan(ROWS)
 assert scan.why is None
 assert not scan.gone("repo", title, alert), "a finding still reported was called gone"
 assert not scan.gone("repo", "Vorwatch on repo: " + alert, alert)   # Jira keeps the "@"
-assert scan.gone("repo", title.replace("1.0.0", "0.9.0"), alert)   # a really gone one still closes
+assert scan.gone("repo", title.replace("GHSA-aaaa", "GHSA-zzzz"), alert)   # a really gone one still closes
+assert not scan.gone("repo", title.replace("1.0.0", "0.9.0"), alert)   # upgraded, still vulnerable
 print("PASS test_ticketclose_scoped")

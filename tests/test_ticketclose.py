@@ -25,7 +25,7 @@ class Mock(http.server.BaseHTTPRequestHandler):
         data = {}
         if "search" in self.path:
             data = {"issues": [{"key": "OPS-%d" % k, "fields": {"summary": v}} for k, v in TITLES.items()]}
-        elif self.path.endswith("/transitions") and self.command == "GET":
+        elif self.path.split("?")[0].endswith("/transitions") and self.command == "GET":
             data = {"transitions": [{"id": "31", "to": {"statusCategory": {"key": "done"}}}]}
         elif self.path == "/repos/me/ops":
             data = {"private": True}

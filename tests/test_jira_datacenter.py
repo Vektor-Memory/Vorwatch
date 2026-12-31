@@ -27,14 +27,18 @@ class DataCenter(http.server.BaseHTTPRequestHandler):
         s.seen.append((self.command, url.path, self.headers.get("Authorization")))
         if self.headers.get("Authorization") != "Bearer " + TOKEN:
             return self.reply(401, {})
-        parts = url.path.split("/")
-        if self.command == "GET" and url.path == "/rest/api/2/search":
+        if not url.path.startswith("/jira/"):          # installed under a context path
+            return self.reply(404, {})
+        path = url.path[5:]
+        parts = path.split("/")
+        if self.command == "GET" and path == "/rest/api/2/search":
             jql = urllib.parse.parse_qs(url.query)["jql"][0]
             label = jql.split('labels = "')[1].split('"')[0]
             found = [{"key": k, "fields": {"summary": t["summary"], "description": t["description"]}}
                      for k, t in s.tickets.items() if label in t["labels"] and not (t["done"] and "statusCategory != Done" in jql)]
-            return self.reply(200, {"startAt": 0, "total": len(found), "issues": found})
-        if self.command == "POST" and url.path == "/rest/api/2/issue":
+            at = int(urllib.parse.parse_qs(url.query).get("startAt", ["0"])[0])      # this server gives 2 a page
+            return self.reply(200, {"startAt": at, "maxResults": 2, "total": len(found), "issues": found[at:at + 2]})
+        if self.command == "POST" and path == "/rest/api/2/issue":
             key = "OPS-%d" % (len(s.tickets) + 1)
             s.tickets[key] = dict(json.loads(body)["fields"], done=False, comments=[])
             return self.reply(201, {"id": "1000", "key": key})
@@ -44,9 +48,13 @@ class DataCenter(http.server.BaseHTTPRequestHandler):
                 ticket["comments"].append(json.loads(body)["body"])
                 return self.reply(201, {"id": "1"})
             if parts[6] == "transitions" and self.command == "GET":
-                return self.reply(200, {"transitions": [{"id": "41", "to": {"statusCategory": {"key": "done"}}}]})
+                return self.reply(200, {"transitions": s.ways})
             if parts[6] == "transitions" and self.command == "POST":
-                ticket["done"] = json.loads(body)["transition"]["id"] == "41"
+                sent = json.loads(body)
+                if parts[5] in s.refused:
+                    return self.reply(400, {"errorMessages": ["refused"]})
+                ticket["sent"] = sent
+                ticket["done"] = True
                 return self.reply(204, None)
         self.reply(404, {})          # the Cloud search address among others
 
@@ -62,7 +70,8 @@ class DataCenter(http.server.BaseHTTPRequestHandler):
 class Flow(unittest.TestCase):
     def setUp(self):
         self.server = s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), DataCenter)
-        s.seen, s.tickets = [], {}
+        s.seen, s.tickets, s.refused = [], {}, set()
+        s.ways = [{"id": "41", "name": "Done", "to": {"name": "Done", "statusCategory": {"key": "done"}}}]
         threading.Thread(target=s.serve_forever, daemon=True).start()
         self.addCleanup(s.server_close)
         self.addCleanup(s.shutdown)
@@ -72,7 +81,7 @@ class Flow(unittest.TestCase):
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("VORWATCH_")}
         self.env.update(VORWATCH_CLOUD_CONF=os.path.join(d, "cloud.conf"), VORWATCH_DIR=d,
                         VORWATCH_CONFIG=os.path.join(d, "none"), VORWATCH_NOTIFY_NAME="web1", VORWATCH_RETRY_WAITS="",
-                        VORWATCH_JIRA_URL="http://127.0.0.1:%d" % s.server_port, VORWATCH_JIRA_PROJECT="OPS",
+                        VORWATCH_JIRA_URL="http://127.0.0.1:%d/jira/" % s.server_port, VORWATCH_JIRA_PROJECT="OPS",
                         VORWATCH_JIRA_TOKEN=TOKEN, no_proxy="127.0.0.1", NO_PROXY="127.0.0.1")
         self.run_tool("vorwatch-cloud", "", "on", "jira")
 
@@ -92,7 +101,46 @@ class Flow(unittest.TestCase):
         self.assertTrue(self.server.tickets["OPS-1"]["done"])
         self.assertEqual(len(self.server.tickets["OPS-1"]["comments"]), 1)
         self.assertEqual({a for _, _, a in self.server.seen}, {"Bearer " + TOKEN})
-        self.assertFalse([p for _, p, _ in self.server.seen if p.startswith("/rest/api/3/")])
+        self.assertFalse([p for _, p, _ in self.server.seen if "/rest/api/3/" in p])
+
+    def file(self, *names):
+        self.run_tool("vorwatch-notify-more", "".join(ALERT.replace("gone", n) + "\n" for n in names))
+
+    def done(self):
+        return [k for k, t in self.server.tickets.items() if t["done"]]
+
+    def test_every_page_and_only_what_is_gone(self):
+        self.file("a", "b", "c", "d", "e")
+        still = "FIND\tnpm\ta\t1.5\tGHSA-aaaa-bbbb-cccc\tCRITICAL\t2.0\t/p\n"   # upgraded, still vulnerable
+        self.run_tool("vorwatch-ticketclose", still + SCAN)
+        self.assertEqual(self.done(), ["OPS-2", "OPS-3", "OPS-4", "OPS-5"])
+
+    def test_transition_that_means_fixed(self):
+        cat = {"statusCategory": {"key": "done"}}
+        self.server.ways = [
+            {"id": "1", "name": "Won't Do", "to": dict(cat, name="Done")},
+            {"id": "2", "name": "Sign off", "to": dict(cat, name="Signed off"),
+             "fields": {"customfield_1": {"required": True}}},
+            {"id": "3", "name": "Resolve", "to": dict(cat, name="Resolved"), "fields": {"resolution": {
+                "required": True, "allowedValues": [{"name": "Won't Fix"}, {"name": "Fixed"}]}}}]
+        self.file("a")
+        self.run_tool("vorwatch-ticketclose", SCAN)
+        self.assertEqual(self.server.tickets["OPS-1"]["sent"],
+                         {"transition": {"id": "3"}, "fields": {"resolution": {"name": "Fixed"}}})
+
+    def test_no_fitting_transition_leaves_it_open(self):
+        self.server.ways = [{"id": "1", "name": "Cancel", "to": {"statusCategory": {"key": "done"}}}]
+        self.file("a")
+        self.assertIn("commented on OPS-1", self.run_tool("vorwatch-ticketclose", SCAN))
+        self.assertNotIn("OPS-1", self.run_tool("vorwatch-ticketclose", SCAN, "--comment-only"))
+        self.assertEqual((self.done(), len(self.server.tickets["OPS-1"]["comments"])), ([], 1))
+
+    def test_one_refused_ticket_does_not_stop_the_rest(self):
+        self.file("a", "b")
+        self.server.refused.add("OPS-1")
+        r = subprocess.run([sys.executable, os.path.join(BIN, "vorwatch-ticketclose")], input=SCAN, env=self.env,
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual((r.returncode, self.done()), (1, ["OPS-2"]), r.stdout + r.stderr)
 
 
 if __name__ == "__main__":

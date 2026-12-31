@@ -5,6 +5,7 @@ All notable changes to Vörwatch are documented here.
 ## [0.17.0]
 
 - Fixed, `vorwatch cloud domain`: an unused Pantheon name was missed, and so was one behind a Vercel custom-domain target (`vercel-dns`). More WHOIS end-date forms are read.
+- Tickets: `ticket-close` reads every page of open tickets (up to 1000), keeps a ticket open while the package has the same advisory at another version, skips Jira transitions such as "Won't Do", sets a required resolution, and carries on past a ticket the tracker refuses.
 - A project too large to index in full is now reported as an error, not a note, and `vorwatch ci --online-libs` reports advisory details it could not fetch as not checked.
 - A daily check now also reports as an error a cross-file pass that stops at a size, step or file limit, a file cut at 1 MB, a Go program that could not be read and server addresses over the posture limit.
 - A cross-file pass that runs out of time is now reported as an error, not only in the status line, so missed findings are not silent and earlier ones are not marked fixed.
