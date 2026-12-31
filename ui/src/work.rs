@@ -211,9 +211,17 @@ fn stem(what: &str) -> Option<&str> {
     what.find(" has ").map(|i| &what[..i + 5])
 }
 
+/// ("pkg", first word of the advisory) of "pkg 1.0 has ADV (CVEs)": an upgrade that keeps the advisory is the same finding
+fn lib_parts(what: &str) -> Option<(&str, &str)> {
+    let (left, rest) = what.split_once(" has ")?;
+    let (name, _version) = left.rsplit_once(' ')?;
+    Some((name, rest.split(' ').next().unwrap_or("")))
+}
+
 /// fixed only when every server it was on was read and none reports it any more
 pub fn state(id: &str, m: &Member, items: &[Item], own: &Snapshot, host: &str, fleet: &[Server]) -> State {
-    let same = |what: &str, place: &str| place == m.place && (what == m.what || stem(&m.what).is_some_and(|s| what.starts_with(s)));
+    let same = |what: &str, place: &str| place == m.place && (what == m.what || stem(&m.what).is_some_and(|s| what.starts_with(s))
+        || lib_parts(&m.what).is_some_and(|x| lib_parts(what) == Some(x)));
     if items.iter().any(|i| i.id == id || same(&i.what, &i.place)) {
         return State::Open;
     }
@@ -412,7 +420,8 @@ pub fn page(c: &Ctx, items: &[Item], fleet: &[Server], saved: &Result<File, Stri
 <label>Status<select name=\"status\">", esc(&u.csrf), i.id);
             options(&mut o, statuses(), &r.status);
             o.push_str("</select></label><label>Assignee<select name=\"assignee\"><option value=\"\">Nobody</option>");
-            options(&mut o, members.iter().map(|m| (m.clone(), m.clone())), owner);
+            // a suggestion is shown, never saved by a press of Save
+            options(&mut o, members.iter().map(|m| (m.clone(), m.clone())), &r.assignee);
             let _ = write!(o, "</select></label><label>Comment<input name=\"comment\" maxlength=\"{MAX_COMMENT}\" value=\"{}\"></label><button type=\"submit\">Save</button></form></details>", esc(&r.comment));
         }
         o.push_str("</li>");
@@ -466,6 +475,21 @@ mod tests {
         assert!(assigned.contains("data-who=\"oli\"") && !assigned.contains("Suggested"));
     }
 
+    /// ra-02: saving a status must not assign the suggested owner
+    #[test]
+    fn a_suggested_owner_is_not_preselected_for_saving() {
+        let s = Snapshot::default();
+        let fleet = [server("web1", Sev::parse("LOW"), "x", "")];
+        let items = merged(&s, "h", &fleet);
+        let u = render::User { name: "oli".into(), role: crate::team::Role::Operator, csrf: "c".into() };
+        let c = Ctx { s: &s, now: 0, demo: false, host: "h", channels: &[], user: Some(&u) };
+        TEST_OWNERS.with(|x| *x.borrow_mut() = Some(parse_owners("/a=ada").unwrap()));
+        let html = page(&c, &items, &fleet, &Ok(File::default()), &["ada".into(), "oli".into()]);
+        TEST_OWNERS.with(|x| *x.borrow_mut() = None);
+        assert!(html.contains("Suggested assignee: ada") && html.contains("name=\"assignee\""));
+        assert!(!html.contains("<option value=\"ada\" selected>"), "the suggestion would be saved as an assignment");
+    }
+
     #[test]
     fn merged_saved_escaped_and_damage_is_kept() {
         let s = Snapshot::default();
@@ -485,6 +509,19 @@ mod tests {
         assert!(set(&p, "w1", Record::default()).is_err());
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "{broken");
         let _ = std::fs::remove_file(p);
+    }
+
+    /// ra-01: an upgrade to a version that still has the advisory is not a fix
+    #[test]
+    fn a_still_vulnerable_upgrade_is_not_fixed() {
+        let s = Snapshot::default();
+        let before = [server("web1", Sev::High, "lib 1.0 has GHSA-aaaa (CVE-2099-1)", "")];
+        let items = merged(&s, "h", &before);
+        let m = Member { what: items[0].what.clone(), place: items[0].place.clone(), source: String::new(), servers: vec!["web1".into()] };
+        let after = [server("web1", Sev::High, "lib 1.1 has GHSA-aaaa (CVE-2099-1)", "")];
+        assert_eq!(state("old-id", &m, &merged(&s, "h", &after), &s, "h", &after), State::Open);
+        let gone = [server("web1", Sev::High, "lib 1.2 has GHSA-bbbb", "")];
+        assert_eq!(state("old-id", &m, &merged(&s, "h", &gone), &s, "h", &gone), State::Fixed);
     }
 
     #[test]
