@@ -237,6 +237,23 @@ class Test(unittest.TestCase):
         self.assertEqual([(f[0], f[1]) for f in finds],
                          [("LOW", "DigitalOcean droplet d1"), ("MEDIUM", "DigitalOcean database open")])
 
+    def test_split_ranges_are_the_whole_internet(self):
+        everyone = capi.firewall.open_to_world
+        for ranges in (["0.0.0.0/1", "128.0.0.0/1"], ["::/1", "8000::/1"], ["128.0.0.0/2", "192.0.0.0/2", "0.0.0.0/1"], ["*"]):
+            self.assertTrue(everyone(ranges), ranges)
+        for ranges in (["0.0.0.0/1"], ["0.0.0.0/1", "8000::/1"], ["10.0.0.0/8", None, "not-an-address"], [], None):
+            self.assertFalse(everyone(ranges), ranges)
+        self.on()
+
+        def halves(req):
+            if req.full_url.endswith("/firewall"):
+                return {"rules": [{"type": "ip_addr", "value": v} for v in ("0.0.0.0/1", "128.0.0.0/1")]}
+            return small_answer(req)
+
+        finds, errors = self.scan("digitalocean", halves)
+        self.assertEqual(errors, [])
+        self.assertIn(("HIGH", "DigitalOcean database open"), [(f[0], f[1]) for f in finds])
+
     def test_an_empty_account_is_read(self):
         self.on()
         for empty in (None, []):
