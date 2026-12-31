@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 const ASIDE: [&str; 4] = ["not_affected", "false_positive", "resolved", "accepted"];
 pub const JUSTIFY: [&str; 9] = [
@@ -173,6 +174,57 @@ pub struct Verdict<'a> {
     pub days: i64,
 }
 
+#[cfg(unix)]
+fn try_lock(f: &std::fs::File) -> bool {
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    // LOCK_EX | LOCK_NB
+    unsafe { flock(std::os::fd::AsRawFd::as_raw_fd(f), 2 | 4) == 0 }
+}
+
+#[cfg(windows)]
+fn try_lock(f: &std::fs::File) -> bool {
+    #[repr(C)]
+    struct Overlapped {
+        internal: [usize; 2],
+        offset: [u32; 2],
+        event: usize,
+    }
+    extern "system" {
+        fn LockFileEx(file: *mut std::ffi::c_void, flags: u32, reserved: u32, low: u32, high: u32, at: *mut Overlapped) -> i32;
+    }
+    let mut at = Overlapped { internal: [0; 2], offset: [0; 2], event: 0 };
+    // exclusive and fail at once, on the first byte: the one `vorwatch triage` locks
+    unsafe { LockFileEx(std::os::windows::io::AsRawHandle::as_raw_handle(f), 2 | 1, 0, 1, 0, &mut at) != 0 }
+}
+
+/// one writer of decisions.json at a time, `vorwatch triage` included. The system lock on <file>.lock ends with its
+/// process, so a lock file left behind stops nobody; it is never removed. Held until the file is dropped.
+fn lock(path: &Path, wait: Duration) -> Result<std::fs::File, String> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    let name = PathBuf::from(name);
+    if std::fs::symlink_metadata(&name).is_ok_and(|m| !m.is_file()) {
+        return Err("cannot write decisions.json (its lock file is not a plain file)".into());
+    }
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let f = o.open(&name).map_err(|e| format!("cannot write decisions.json ({})", e.kind()))?;
+    let end = Instant::now() + wait;
+    while !try_lock(&f) {
+        if Instant::now() >= end {
+            return Err("decisions.json is being written by another program, so nothing was recorded".into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(f)
+}
+
+const WAIT: Duration = Duration::from_secs(10);
+
 /// one decision for each finding, in one write; nothing is written unless all of them would count
 pub fn set_aside(path: &Path, ids: &[String], v: &Verdict, by: &str, now: i64) -> Result<(), String> {
     let mut new = Vec::new();
@@ -186,11 +238,13 @@ pub fn set_aside(path: &Path, ids: &[String], v: &Verdict, by: &str, now: i64) -
         }
         new.push(d);
     }
+    let _held = lock(path, WAIT)?;
     append(path, new)
 }
 
 /// ends the decision in force on a finding: a later `in_triage` entry wins over it, and the record stays
 pub fn undo(path: &Path, f: &Finding, by: &str, now: i64) -> Result<(), String> {
+    let _held = lock(path, WAIT)?;
     let list = read(path)?;
     let latest = date(now + 366 * 86400);
     let Some(old) = list.iter().rev().find(|d| usable(d, &latest) && applies(d, f)) else {
@@ -206,7 +260,7 @@ pub fn undo(path: &Path, f: &Finding, by: &str, now: i64) -> Result<(), String> 
     append(path, vec![d])
 }
 
-/// an unusable file is never overwritten
+/// an unusable file is never overwritten; the caller holds the lock
 fn append(path: &Path, new: Vec<Value>) -> Result<(), String> {
     let mut list = read(path)?;
     list.extend(new);
@@ -328,6 +382,43 @@ mod tests {
         std::fs::write(&theirs, "[{").unwrap();
         set_aside(&dec, &["v1".into()], &accepted("r", 1), "oli", 1_798_000_000).unwrap();
         assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "[{");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// the dashboard and `vorwatch triage` saving at once: every decision of both is kept
+    #[test]
+    fn saves_here_and_by_the_command_at_once_are_all_kept() {
+        let dir = std::env::temp_dir().join(format!("vorwatch-ui-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dec = dir.join("decisions.json");
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../bin/vorwatch-triage");
+        let python = ["python3", "python"].into_iter()
+            .find(|p| std::process::Command::new(p).args(["-c", ""]).status().is_ok_and(|s| s.success()));
+        let Some(python) = python else { return eprintln!("skipped: no python to run vorwatch triage") };
+
+        // held here: the command waits, and gives its turn up to nobody
+        let held = lock(&dec, WAIT).unwrap();
+        assert!(lock(&dec, Duration::from_millis(50)).is_err());
+        let command = |n: usize| {
+            std::process::Command::new(python).arg(&script).args(["decide", &format!("CVE-2026-{n:04}"), "npm:a", "false_positive", "--detail", "cli"])
+                .arg("--decisions").arg(&dec).env("VORWATCH_DIR", &dir).stdout(std::process::Stdio::null()).spawn().unwrap()
+        };
+        let mut first = command(0);
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(first.try_wait().unwrap().is_none() && !dec.exists(), "the command did not wait for the lock");
+        drop(held);
+        assert!(first.wait().unwrap().success());
+
+        let mut others: Vec<_> = (1..12).map(command).collect();
+        let mut here = 0;
+        while here < 40 || others.iter_mut().any(|c| c.try_wait().unwrap().is_none()) {
+            set_aside(&dec, &[format!("v{here}")], &accepted("ui", 1), "oli", 1_798_000_000).unwrap();
+            here += 1;
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(others.iter_mut().all(|c| c.wait().unwrap().success()));
+        assert_eq!(read(&dec).unwrap().len(), 12 + here);
         let _ = std::fs::remove_dir_all(dir);
     }
 

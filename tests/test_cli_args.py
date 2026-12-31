@@ -10,8 +10,7 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CLI = os.path.join(ROOT, "bin", "vorwatch")
-# by name alone, Windows would start the WSL bash from System32, not the one on PATH
-BASH = shutil.which("bash")
+BASH = shutil.which("bash") if os.name != "nt" else r"C:\Program Files\Git\bin\bash.exe"   # not the WSL launcher
 
 
 class Arguments(unittest.TestCase):

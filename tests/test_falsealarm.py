@@ -63,7 +63,7 @@ class FalseAlarm(unittest.TestCase):
     def test_marks_without_writing_a_report(self):
         before = set(os.listdir(self.tmp.name))
         self.assertEqual(self.run_main("false-alarm", self.ids["code"], "--reason", "not user input")[0], 0)
-        self.assertEqual(set(os.listdir(self.tmp.name)) - before, {"decisions.json"})
+        self.assertEqual(set(os.listdir(self.tmp.name)) - before, {"decisions.json", "decisions.json.lock"})
         self.assertEqual(self.decisions()[0]["state"], "false_positive")
         entries = vwt.triage(vwt.vwg.read_inputs([self.scan])[0], decisions_file=self.path("decisions.json"))[0]
         self.assertEqual([e["check"] for e in entries if e["ignored"]], ["code"])
