@@ -73,10 +73,19 @@ fn date(t: i64) -> String {
     crate::render::when(t.max(1))[..10].to_string()
 }
 
+fn unchanged(file: &str, sha: &str) -> bool {
+    if sha.is_empty() || !std::fs::metadata(file).is_ok_and(|m| m.is_file() && m.len() <= MAX_SIZE) {
+        return false;
+    }
+    let Ok(body) = std::fs::read(file) else { return false };
+    let hash = ring::digest::digest(&ring::digest::SHA256, &body);
+    hash.as_ref().iter().map(|b| format!("{b:02x}")).collect::<String>() == sha
+}
+
 fn applies(d: &Value, f: &Finding) -> bool {
     // a verdict with an anchor follows its statement, which only `vorwatch triage` can check: the line in its id
-    // may hold something else by now, so it sets nothing aside here
-    if d.get("anchor").is_some() {
+    // may hold something else by now, so here it holds only while the file is unchanged
+    if d.get("anchor").is_some() && !unchanged(text(d, "file"), text(d, "file_sha")) {
         return false;
     }
     let wanted = text(d, "id");
@@ -156,6 +165,14 @@ mod tests {
         let f = &crate::data::demo().findings[0];
         assert!(applies(&json!({ "id": f.id }), f));
         assert!(!applies(&json!({ "id": f.id, "anchor": "a0" }), f));
+        let file = std::env::temp_dir().join(format!("vorwatch-ui-anchor-{}", std::process::id()));
+        std::fs::write(&file, b"abc").unwrap();
+        let d = json!({ "id": f.id, "anchor": "a0", "file": file.to_str().unwrap(),
+                        "file_sha": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" });
+        assert!(applies(&d, f));
+        std::fs::write(&file, b"abcd").unwrap();
+        assert!(!applies(&d, f));
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]
