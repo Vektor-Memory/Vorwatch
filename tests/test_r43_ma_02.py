@@ -5,6 +5,7 @@ import importlib.util
 import os
 import signal
 import sys
+import time
 
 sys.dont_write_bytecode = True
 BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin")
@@ -18,8 +19,11 @@ def slow(*_):
     raise TimeoutError
 
 
-signal.signal(signal.SIGALRM, slow)
-signal.alarm(10)
+TIMED = hasattr(signal, "SIGALRM")      # Windows has no alarm: the time taken is checked afterwards
+if TIMED:
+    signal.signal(signal.SIGALRM, slow)
+    signal.alarm(10)
+began = time.monotonic()
 try:
     js = "const " + "x" * 8000 + " = req.query.q;\nconst y = req.query.r;\nre.match(" + "a " * 4000 + ")\n"
     if cr.tainted_names(js, False) != {"x" * 8000, "y"}:
@@ -29,7 +33,10 @@ try:
         failed.append("py names")
 except TimeoutError:
     failed.append("took over 10 s")
-signal.alarm(0)
+if TIMED:
+    signal.alarm(0)
+elif time.monotonic() - began > 10:
+    failed.append("took over 10 s")
 # still the same answers
 for text, names, want in (("re.match(r'^\\w+$', user)", {"user", "us"}, {"user"}), ("re.fullmatch(p, a.b)", {"a", "b", "a.b"}, {"a", "b", "a.b"}),
                           ("x.test( name )", {"name", "nam"}, {"name"}), ("re.match(p, $a$b)", {"a", "b", "a$b"}, {"a", "b", "a$b"})):

@@ -2015,39 +2015,133 @@ def rebound(n, since):
     return False
 
 
+def _rebound_from(n, since):
+    """(where rebound() first holds in all of `since`, the strings in it, the length of `since` without them)"""
+    strings, parts, last, size = [], [], 0, 0
+    for m in _JS_STRING.finditer(since):
+        parts += [since[last:m.start()], "''"]
+        size += m.start() - last
+        strings.append((m.start(), m.end(), size))
+        size, last = size + 2, m.end()
+    code = "".join(parts) + since[last:]
+    first = [len(code) + 1]
+    m = re.search(r"(?<![\w$.])%s\s*\+=" % n, code)
+    if m:
+        first.append(m.end())
+    word = re.compile(r"(?<![\w$])%s(?![\w$])" % n)
+    for part in re.finditer(r"[^=;]+", code):      # one pass over each stretch an unpacking can cover
+        m = _JS_UNPACK.search(code, part.start(), part.end())
+        m = m and word.search(code, m.end(), part.end())
+        if m:
+            first.append(m.end())
+            break
+    depth = 0
+    for m in re.finditer(r"[{}]", code):
+        depth += 1 if m.group() == "{" else -1
+        if depth < 0:
+            first.append(m.end())
+            break
+    return min(first), strings, [s for s, _, _ in strings], code
+
+
+def _rebound_at(n, text, start, end, at, cache):
+    """rebound(n, text[start:at]), reading text[start:end] only once for all the calls in it"""
+    if start not in cache:
+        cache[start] = _rebound_from(n, text[start:end])
+    first, strings, begins, code = cache[start]
+    cut = at - start
+    k = bisect.bisect_left(begins, cut) - 1
+    if k >= 0:
+        s, e, c = strings[k]
+        if cut < e:      # `at` is inside a string: cut off, its quote reads differently
+            return rebound(n, text[start:at])
+        cut = c + 2 + cut - e
+    if re.match(r"[\w$]{2}", code[max(cut - 1, 0):cut + 1]):      # `at` splits a word
+        return rebound(n, text[start:at])
+    return first <= cut
+
+
+_JS_WORDS = r"\[\s*(?:(?:'[\w.-]*'|\"[\w.-]*\")\s*,?\s*)+\]"
+_JS_EXITS = r"\s*\)\s*\{?\s*(?:return|throw)\b"
+_JS_GUARD = re.compile(r"\bif\s*\(((?:[^()\n]|\((?:[^()\n]|\([^()\n]*\))*\))*)\)\s*\{?\s*(?:return|throw)\b")
+_JS_CONST = re.compile(r"\bconst\s+([\w$]+)\s*=\s*(new\s+Set\(\s*)?%s" % _JS_WORDS)
+_JS_STRING = re.compile(r"""'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|`(?:[^`\\]|\\.)*`""")
+_JS_UNPACK = re.compile(r"\b(?:const|let|var)\s*[\[{]")
+_JS_SEEN = [None, {}]      # the last text asked about, and what was found in it once
+
+
+def _js_index(text):
+    """what js_checked looks for, found once in the whole text: searching everything before every call took quadratic time"""
+    if _JS_SEEN[0] is not text:
+        consts = {}
+        for m in _JS_CONST.finditer(text):
+            plain, any_ = consts.get(m.group(1), (None, None))
+            if not m.group(2) and plain is None:
+                plain = m.end()
+            if any_ is None:
+                any_ = m.end()
+            consts[m.group(1)] = (plain, any_)
+        guards = [(m.start(), m.end(), m.group(1)) for m in _JS_GUARD.finditer(text)]
+        _JS_SEEN[:] = text, {"consts": consts, "guards": guards, "made": {}, "sep": {}}
+    return _JS_SEEN[1]
+
+
 def js_checked(text, at, names):
     """(rule, name): names that a check with an early exit, or a fixed choice, has made safe for that rule before `at`"""
     out = set()
-    words = r"\[\s*(?:(?:'[\w.-]*'|\"[\w.-]*\")\s*,?\s*)+\]"
-    exits = r"\s*\)\s*\{?\s*(?:return|throw)\b"
-    head = text[:at]
+    seen = _js_index(text)
+
+    def const_before(name, with_set):     # const NAME = ['a', 'b'] (or new Set([...])) ends before `at`
+        plain, any_ = seen["consts"].get(name, (None, None))
+        end = any_ if with_set else plain
+        return end is not None and end <= at
+
     for name in names:
         n = re.escape(name)
-        made = list(re.finditer(r"(?<![\w$.])%s\s*=(?![=>])\s*([^\n;]*)" % n, head))
-        if not made:
+        if name not in seen["made"]:
+            made = [(m.start(1), m.end(1), m.end()) for m in re.finditer(r"(?<![\w$.])%s\s*=(?![=>])\s*([^\n;]*)" % n, text)]
+            ways = {}           # rule -> (starts of the checks that make the name safe, from each on: the earliest place it holds)
+            for a, b, test in seen["guards"]:
+                if name not in test or "&&" in test:
+                    continue
+                host = re.search(r"(?:^|\|\|)\s*!\s*([\w$]+)\.(?:has|includes)\(\s*%s\.(?:hostname|host|origin)\s*\)" % n, test)
+                if host and seen["consts"].get(host.group(1), (None, None))[1] is not None:
+                    ways.setdefault("ssrf", []).append((a, max(b, seen["consts"][host.group(1)][1])))
+                if re.search(r"(?:^|\|\|)\s*!\s*%s\.startsWith\(\s*(['\"])/\1\s*\)" % n, test) and \
+                        re.search(r"\|\|\s*%s\.startsWith\(\s*(['\"])//\1\s*\)" % n, test):
+                    ways.setdefault("redirect", []).append((a, b))
+            for rule, found in ways.items():
+                need = [e for _, e in found]
+                for i in range(len(need) - 2, -1, -1):
+                    need[i] = min(need[i], need[i + 1])
+                ways[rule] = [a for a, _ in found], need
+            seen["made"][name] = made, [v for v, _, _ in made], ways, {}
+        made, made_at, ways, gone = seen["made"][name]
+        k = bisect.bisect_right(made_at, at) - 1
+        if k < 0:
             continue
-        value, since = made[-1].group(1).strip(), head[made[-1].end():]
-        if rebound(n, since):      # the name after that block or assignment is not the one that was checked
+        value, start = text[made[k][0]:min(made[k][1], at)].strip(), min(made[k][2], at)
+        end = made[k + 1][0] if k + 1 < len(made) else len(text)
+        if _rebound_at(n, text, start, end, at, gone):      # the name after that block or assignment is not the one that was checked
             continue
         choice = re.fullmatch(r"([\w$]+)\.includes\(\s*([\w$.]+)\s*\)\s*\?\s*([\w$.]+)\s*:\s*(?:'\w*'|\"\w*\")", value)
-        if choice and choice.group(2) == choice.group(3) and re.search(r"\bconst\s+%s\s*=\s*%s" % (re.escape(choice.group(1)), words), head):
+        if choice and choice.group(2) == choice.group(3) and const_before(choice.group(1), False):
             out.add(("sqli", name))
         if re.fullmatch(r"[\w$.]+\.map\(\s*\(\s*\)\s*=>\s*(['\"])\?\1\s*\)\.join\(\s*(['\"])\s*,\s*\2\s*\)", value):
             out.add(("sqli", name))
         # a resolved path that must lie under a folder, the separator included
-        if re.match(r"path\.(?:resolve|join|normalize)\(", value) and \
-                re.search(r"\bif\s*\(\s*!\s*%s\.startsWith\(\s*[\w$]+\s*\+\s*path\.sep\s*\)%s" % (n, exits), since):
-            out.add(("pathtraver", name))
-        for m in re.finditer(r"\bif\s*\(((?:[^()\n]|\((?:[^()\n]|\([^()\n]*\))*\))*)\)\s*\{?\s*(?:return|throw)\b", since):
-            test = m.group(1)
-            if "&&" in test:
-                continue
-            host = re.search(r"(?:^|\|\|)\s*!\s*([\w$]+)\.(?:has|includes)\(\s*%s\.(?:hostname|host|origin)\s*\)" % n, test)
-            if host and re.search(r"\bconst\s+%s\s*=\s*(?:new\s+Set\(\s*)?%s" % (re.escape(host.group(1)), words), head):
-                out.add(("ssrf", name))
-            if re.search(r"(?:^|\|\|)\s*!\s*%s\.startsWith\(\s*(['\"])/\1\s*\)" % n, test) and \
-                    re.search(r"\|\|\s*%s\.startsWith\(\s*(['\"])//\1\s*\)" % n, test):
-                out.add(("redirect", name))
+        if re.match(r"path\.(?:resolve|join|normalize)\(", value):
+            if name not in seen["sep"]:
+                seen["sep"][name] = [(m.start(), m.end()) for m in re.finditer(
+                    r"\bif\s*\(\s*!\s*%s\.startsWith\(\s*[\w$]+\s*\+\s*path\.sep\s*\)%s" % (n, _JS_EXITS), text)]
+            sep = seen["sep"][name]
+            g = bisect.bisect_left(sep, (start,))
+            if g < len(sep) and sep[g][1] <= at:      # the checks do not overlap, so the first one ends first
+                out.add(("pathtraver", name))
+        for rule, (starts, need) in ways.items():
+            g = bisect.bisect_left(starts, start)
+            if g < len(starts) and need[g] <= at:
+                out.add((rule, name))
     return out
 
 
