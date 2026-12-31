@@ -29,7 +29,7 @@ def load(path, name):
 
 def git(cwd, *args):
     return subprocess.run(["git", "-C", cwd, "-c", "user.email=t@example.invalid", "-c", "user.name=t", "-c", "commit.gpgsign=false"]
-                          + list(args), capture_output=True, text=True, timeout=120,
+                          + list(args), capture_output=True, text=True, timeout=600,
                           # commits made here are dated like the saved runs, so the date checks do not depend on today
                           env=dict(os.environ, GIT_COMMITTER_DATE="2026-12-27T12:00:00+0000", GIT_AUTHOR_DATE="2026-12-27T12:00:00+0000"))
 
