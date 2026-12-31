@@ -106,6 +106,8 @@ Entries that are gone are left out.
 | `vorwatch inventory policy RULES.json` | Check your own package rules |
 | `vorwatch inventory trend record SERVER LIBS_FINDINGS` / `trend show [SERVER]` | Progress over time. `LIBS_FINDINGS` is a library scan, such as `libs-findings.txt` in the data folder; other scans are refused |
 
+A verdict (`ignore`, `false-alarm`, or `decide` with a `v...` id) on a code or file finding is saved with the flagged statement and the function around it (outside a function: the code outside every function; other file types: the whole file). Edits elsewhere in the file do not bring the finding back. A change to the statement or that scope, a copy of the statement in the same scope, a renamed file, or a source file that cannot be read does. Python, and languages with braces, are read by function. The dashboard cannot check this, so it lists such a finding as open. Verdicts saved earlier, ones saved from the dashboard, and ones for a finding with no source line still match by id, which changes when the line moves. If the list was made with `--base`, give the same `--base` when recording.
+
 ## Several servers
 
 | Command | What it does |

@@ -74,6 +74,11 @@ fn date(t: i64) -> String {
 }
 
 fn applies(d: &Value, f: &Finding) -> bool {
+    // a verdict with an anchor follows its statement, which only `vorwatch triage` can check: the line in its id
+    // may hold something else by now, so it sets nothing aside here
+    if d.get("anchor").is_some() {
+        return false;
+    }
     let wanted = text(d, "id");
     if wanted == f.id {
         return true;
@@ -145,6 +150,13 @@ pub fn suppress(path: &Path, id: &str, reason: &str, days: i64, by: &str, now: i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_anchored_verdict_is_not_matched_by_id() {
+        let f = &crate::data::demo().findings[0];
+        assert!(applies(&json!({ "id": f.id }), f));
+        assert!(!applies(&json!({ "id": f.id, "anchor": "a0" }), f));
+    }
 
     #[test]
     fn suppressions_expire_and_damage_is_kept() {

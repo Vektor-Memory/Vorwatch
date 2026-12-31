@@ -4,6 +4,7 @@ All notable changes to Vörwatch are documented here.
 
 ## Unreleased
 
+- Fixed: a false alarm or ignore was lost when lines were added or removed elsewhere in the file. New verdicts follow the flagged statement and its function; verdicts saved earlier work as before. The dashboard cannot check the new ones and lists those findings as open.
 - `vorwatch exposed` now follows jumps and gotos to your own nftables chains, named sets and verdict maps, and works out firewalld rich rules, where these were listed as not checked. Sets whose entries expire or are added by rules, and what is not understood, still are.
 - Fixed: a `cpanfile` or `Podfile` with no lock file was skipped without a word. Its modules or pods are now listed as not checked.
 - Fleet reports (`fleet export`, `pull`, `view`) now carry posture findings and attack paths. The live `fleet` page no longer says a server did not answer when its SSH key allows only the export.
