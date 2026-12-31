@@ -206,7 +206,7 @@ Vorwatch makes no backups. It checks the ones your own tool makes, and it never 
   temporary folder, compares them with the live files, and deletes that folder. A live file that changed since the backup is
   compared by size only. Tarsnap needs `--file`, a key that can read, and charges for the download.
 
-restic 0.20.0 was run for real on a local repository. borg 1.2.8 was run for real on local repositories and over SSH to a throwaway server on the same machine (not OpenSSH sshd, not a second machine), kopia and Tarsnap with stand-in programs only. Kopia writes to its own cache folder while it lists.
+restic 0.20.0 was run for real on a local repository. borg 1.2.8 was run for real on local repositories and over SSH to a throwaway server on the same machine (not OpenSSH sshd, not a second machine), kopia 0.23.1 on a local repository, Tarsnap with stand-in programs only. Kopia writes to its own cache folder while it lists.
 
 ## Scheduled jobs (off by default)
 

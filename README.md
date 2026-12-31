@@ -175,7 +175,7 @@ It finds common signs and known problems. It will miss things, so a clean result
 - AWS has read one new, nearly empty account; regional services were read in one region and refused by an organisation policy in the others. Azure ran on an empty subscription only. Google Cloud accepted the token and the project refused all four checks. DigitalOcean: an empty account only. Hetzner: the token was rejected, so its checks have not run
 - databases and panels open to the internet: not run on a server with a public address. Rules were compared in containers, nftables with real `nft` output and firewalld with real connections (IPv4, one port)
 - programs needing a restart: tried with real library updates in containers, systemd services included, not on a real server
-- backup checks: restic and borg run for real, Tarsnap and kopia only with stand-ins
+- backup checks: restic, borg and kopia run for real on local repositories, Tarsnap only with stand-ins
 - the block rule: never on a live server
 - probed-route matching: run by hand once on a live internet server (2026-12-30): its real logs were read, and the probe it found had been written into a separate test log
 - Kubernetes: a local test cluster only

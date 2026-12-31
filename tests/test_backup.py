@@ -357,7 +357,7 @@ class Others(Box):
             self.assertEqual(self.check(dict(e, ssh_key_file=bad)), "unknown")
             self.assertEqual(self.called(), [])
 
-    # ---- kopia stand-in: the real program has not been run
+    # ---- kopia stand-in (the real program was run by hand, see parity/records)
     def kopia(self, *snaps, storage=None, rc=0):
         rows = [{"id": "x", "source": {"host": socket.gethostname().upper(), "userName": "root", "path": s.get("path", self.at("live"))},
                  "startTime": iso(s.get("hours", 1)), "rootEntry": {"summ": {"size": s.get("size", 100), "files": s.get("files", 2),
