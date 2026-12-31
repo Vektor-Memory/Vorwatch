@@ -9,8 +9,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MAX_HEAD: usize = 8 * 1024;
-// room for a long password or reason once form encoded
-const MAX_BODY: usize = 8 * 1024;
+// room for a long comment once form encoded, and an id for every row a page can list (several hundred)
+const MAX_BODY: usize = 64 * 1024;
+// how much of a refused body is read and thrown away, so the browser gets the answer and not a reset connection
+const MAX_DRAIN: usize = 1024 * 1024;
 const MAX_OPEN: usize = 64;
 const READ_TIME: Duration = Duration::from_secs(5);
 
@@ -103,7 +105,27 @@ fn one(mut stream: TcpStream, app: &App) {
             write_reply(&mut stream, &a);
         }
         Err(0) => {}
+        Err(413) => {
+            write_reply(&mut stream, &crate::server::problem(413, "That was too large to send, so nothing was saved. Select fewer rows or shorten the text, then try again."));
+            drain(&mut stream);
+        }
         Err(status) => write_reply(&mut stream, &Reply { status, headers: Vec::new(), body: String::new() }),
+    }
+}
+
+fn drain(stream: &mut TcpStream) {
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let deadline = Instant::now() + READ_TIME;
+    let (mut chunk, mut got) = ([0u8; 4096], 0);
+    while got < MAX_DRAIN {
+        let Some(left) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else { return };
+        if stream.set_read_timeout(Some(left)).is_err() {
+            return;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => got += n,
+        }
     }
 }
 
@@ -126,5 +148,33 @@ pub fn serve(listener: TcpListener, app: Arc<App>) {
         if started.is_err() {
             open.fetch_sub(1, Ordering::SeqCst);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn post(to: std::net::SocketAddr, length: usize) -> String {
+        let mut s = TcpStream::connect(to).unwrap();
+        let head = format!("POST /work HTTP/1.1\r\nHost: {to}\r\nContent-Length: {length}\r\n\r\n");
+        s.write_all(head.as_bytes()).unwrap();
+        s.write_all("a".repeat(length).as_bytes()).unwrap();
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).unwrap();
+        answer
+    }
+
+    #[test]
+    fn hundreds_of_rows_fit_and_too_much_gets_a_readable_answer() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = listener.local_addr().unwrap();
+        let app = App { token: "t".repeat(32), hosts: vec![to.to_string()], cookie: "vw".into(), dir: None, hostname: "h".into(), channels: vec![], totp: None, auth: Default::default(), team: Default::default(), fleet: None };
+        std::thread::spawn(move || serve(listener, Arc::new(app)));
+        // 500 rows of a campaign form: read and answered by the app, not refused for size
+        let rows = post(to, "&id=v00000000000".len() * 500 + 300);
+        assert!(rows.starts_with("HTTP/1.1 ") && !rows.starts_with("HTTP/1.1 413"), "{rows}");
+        let big = post(to, MAX_BODY + 100_000);
+        assert!(big.starts_with("HTTP/1.1 413") && big.contains("too large to send"), "{big}");
     }
 }

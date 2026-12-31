@@ -175,7 +175,7 @@ fn see_other(to: &str, cookie: Option<String>) -> Reply {
 }
 
 /// a refusal a person can read and get back from
-fn problem(status: u16, text: &str) -> Reply {
+pub(crate) fn problem(status: u16, text: &str) -> Reply {
     let body = format!("<h1>Not done</h1><p>{}</p><p><a class=\"button\" href=\"/\">Go to the overview</a></p>", render::esc(text));
     reply(status, "text/html", render::bare("Not done", &body))
 }

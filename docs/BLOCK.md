@@ -17,6 +17,10 @@ vorwatch block --route '/shop/item/{any}' --shape sql --method GET
 vorwatch block --route '/shop/item/{any}' --shape sql --for cloudflare
 ```
 
+**The printed nginx rule blocks at once**: matching requests get 403 as soon as nginx reloads with it. The fail2ban, ModSecurity,
+Apache httpd and Caddy rules are log-only as written. The Cloudflare text is only a matching expression: the action you choose decides.
+For log-only in nginx use `vorwatch block apply` (below).
+
 In a route, `{any}` is one part, `{number}` is digits and `{rest}` is everything below. Shapes: `traversal`, `sql`, `command`,
 `script`, `template`, `code`, `ssrf`, `redirect`, `nosql`, `ldap`, `xpath`, `object`, `xml`.
 
@@ -27,6 +31,7 @@ A header rule in nginx has the same log-only step, end date and undo. Its log-on
 hold Referer and User-Agent, Caddy JSON logs all headers); otherwise `enforce` refuses. A body rule is printed for ModSecurity only.
 
 `--for apache` prints mod_rewrite lines for the `<VirtualHost>`: log-only as written, with an end date; to undo, delete them and reload.
+To block, use the `[F,E=...]` line given in its last comments, so that refused requests are still logged.
 Give the virtual host a `CustomLog` of its own for normal requests before you add them, or those stop going to the server-wide log.
 
 ## Use it in nginx

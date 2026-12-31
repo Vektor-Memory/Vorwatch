@@ -122,5 +122,25 @@ class Apache(unittest.TestCase):
                 self.assertFalse(fits(patterns, ordinary), (shape, ordinary))
 
 
+class PrintedWording(unittest.TestCase):
+    def test_apache_block_line_still_marks_for_the_log(self):
+        rule = tb.vwb.Rule(tb.ROUTE, ["sql"], allow=["203.0.113.9"])
+        text = rule.apache()
+        self.assertIn("#   RewriteRule ^ - [F,E=VORWATCH_%s:1]" % rule.id, text)
+        self.assertIn("env=VORWATCH_%s" % rule.id, text)
+
+    def test_only_the_nginx_print_says_it_blocks_at_once(self):
+        def printed(kind):
+            r = subprocess.run([sys.executable, "-I", os.path.join(tb.ROOT, "bin", "vorwatch-block"), "--route", tb.ROUTE, "--shape", "sql",
+                                "--allow", "203.0.113.9", "--for", kind], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            return r.stdout
+        self.assertIn("THIS BLOCKS AT ONCE", printed("nginx"))
+        self.assertIn("return 403", printed("nginx"))
+        for kind in ("fail2ban", "modsecurity", "apache", "caddy"):
+            self.assertNotIn("BLOCKS AT ONCE", printed(kind))
+            self.assertIn("log-only", printed(kind).lower())
+
+
 if __name__ == "__main__":
     unittest.main()
