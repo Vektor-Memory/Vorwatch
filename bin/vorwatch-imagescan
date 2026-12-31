@@ -464,35 +464,61 @@ def layer_members(fileobj):
 def read_layer(fileobj, files, notes, budget, tmp):
     """apply one layer to {path: [packages] or os-release bytes}; returns what it wrote"""
     added, databases, exact, below = {}, {}, set(), set()
-    for t, m in layer_members(fileobj):
+    # hardlinks: a name is only ever looked up among this layer's own entries, never on disk
+    regular, links, binaries, unread = {}, {}, {}, set()   # {path: entry number}, {link: entry number of its file}
+
+    def take(t, m, path):
+        database = posixpath.basename(path) in RPM_NAMES and "rpm" in posixpath.dirname(path)
+        limit = MAX_DB if database or path.lower().endswith(ARCHIVES) else MAX_FILE
+        if m.size > limit or budget[1] - m.size < 0:
+            notes.add("%s is too large, so it was not checked" % path)
+            return
+        budget[1] -= m.size
+        data = t.extractfile(m).read()
+        if database:
+            databases[path] = data
+        elif path.endswith(("os-release", "etc/alpine-release", "etc/debian_version")):
+            added[path] = data
+        else:
+            added[path] = parse(path, data, notes, tmp)
+
+    for number, (t, m) in enumerate(layer_members(fileobj)):
         budget[0] -= 1
         if budget[0] < 0:
             raise ValueError("the image holds more files than the limit")
         path = norm(m.name)
         folder, base = posixpath.dirname(path), posixpath.basename(path)
+        if not m.isdir():   # a later entry of the same name replaces the earlier one
+            regular.pop(path, None)
+            links.pop(path, None)
+            unread.discard(path)
         if base == ".wh..wh..opq":
             below.add(folder)
         elif base.startswith(".wh."):
             target = posixpath.join(folder, base[4:])
             exact.add(target)
             below.add(target)
+        elif m.islnk():
+            exact.add(path)
+            below.add(path)
+            added.pop(path, None)
+            databases.pop(path, None)
+            target = norm(m.linkname)
+            found = regular.get(target, links.get(target))   # a link to a link is settled here, so no loops
+            if found is not None:
+                links[path] = found
+            elif wanted(path):
+                unread.add(path)
+            elif isinstance(files.get(target), list) and not wanted(target):
+                added[path] = files[target]   # a program of a lower layer under a second name
         elif m.isfile() and wanted(path):
-            database = base in RPM_NAMES and "rpm" in folder
-            limit = MAX_DB if database or base.lower().endswith(ARCHIVES) else MAX_FILE
-            if m.size > limit or budget[1] - m.size < 0:
-                notes.add("%s is too large, so it was not checked" % path)
-                continue
-            budget[1] -= m.size
-            data = t.extractfile(m).read()
-            if database:
-                databases[path] = data
-            elif path.endswith(("os-release", "etc/alpine-release", "etc/debian_version")):
-                added[path] = data
-            else:
-                added[path] = parse(path, data, notes, tmp)
+            regular[path] = number
+            take(t, m, path)
         elif not m.isdir():
             exact.add(path)     # replaced by a link or an unrelated file
             below.add(path)
+            if m.isfile():
+                regular[path] = number
             if m.isfile() and m.mode & 0o111 and 1024 <= m.size <= MAX_BINARY:
                 stream = t.extractfile(m)
                 head = stream.read(4)
@@ -501,7 +527,21 @@ def read_layer(fileobj, files, notes, budget, tmp):
                     if modules == "old":
                         notes.add("%s was built with Go older than 1.18 and was not read" % path)
                     elif modules:
-                        added[path] = modules
+                        added[path] = binaries[number] = modules
+    again = {}   # entry number -> the package lists that are another name of it
+    for path, number in links.items():
+        if wanted(path):
+            again.setdefault(number, []).append(path)
+        elif number in binaries:
+            added[path] = binaries[number]
+    if again:    # a zstd layer is a stream, so the files are read on a second pass
+        fileobj.seek(0)
+        for number, (t, m) in enumerate(layer_members(fileobj)):
+            for path in again.get(number, ()):
+                take(t, m, path)
+    if unread:
+        notes.add("%d hardlinked file(s) point outside their own layer or at no regular file, so they were not checked "
+                  "(first: %s)" % (len(unread), min(unread)[:200]))
     for path, data in databases.items():
         if not path.endswith("-wal"):
             added[path] = rpm_packages(path, data, databases.get(path + "-wal"), notes)
