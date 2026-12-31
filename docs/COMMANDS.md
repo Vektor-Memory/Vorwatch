@@ -243,8 +243,8 @@ also set `VORWATCH_JOB_CHECKS=true`. No job is started, stopped or changed, and 
   phpMyAdmin, Adminer, pgAdmin, mongo-express, Grafana, Jenkins. phpMyAdmin and Adminer are also found as files in the web folders under `/var/www`, `/srv/www` and `/usr/share/nginx/html`.
 - Docker's published ports go around ufw, so they are judged by the `DOCKER-USER` rules instead.
 - On a server with no public IPv4 address of its own (behind a router or a cloud provider's address) the command lists the finding one level lower, and `check` raises no alert by name.
-- Not seen: a firewall in front of the server, and a panel that listens on 127.0.0.1 behind a reverse proxy. Rules written in nftables or firewalld are not
-  worked out port by port; such a port is listed as not checked.
+- Not seen: a firewall in front of the server, and a panel that listens on 127.0.0.1 behind a reverse proxy. nftables chains, sets and maps and firewalld rich rules
+  are followed; where a rule cannot be worked out, the port is listed as not checked.
 
 ## Outside calls
 
