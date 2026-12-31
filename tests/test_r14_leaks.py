@@ -23,6 +23,7 @@ import time
 
 sys.dont_write_bytecode = True
 BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin")
+BASH = r"C:\Program Files\Git\bin\bash.exe" if os.name == "nt" else "bash"   # Windows "bash" is the WSL launcher
 rnd = random.Random(1414)
 NET = {"http_proxy": "http://127.0.0.1:9", "https_proxy": "http://127.0.0.1:9", "HTTP_PROXY": "http://127.0.0.1:9",
        "HTTPS_PROXY": "http://127.0.0.1:9", "no_proxy": "localhost,127.0.0.1"}
@@ -93,9 +94,9 @@ def test_report_html_export_bundle_mask_alert_lines():
             for shape, v in zip(SHAPES, vals):
                 f.write("[2026-12-27 10:00:00 UTC] ALERT: new process: %s\n" % shape.replace("@V@", v))
         env = {"VORWATCH_DIR": d, "HOME": t}
-        text = run(["bash", os.path.join(BIN, "vorwatch"), "report"], env=env, cwd=t)
-        text += run(["bash", os.path.join(BIN, "vorwatch"), "report", "--json"], env=env, cwd=t)
-        run(["bash", os.path.join(BIN, "vorwatch"), "html", os.path.join(t, "r.html")], env=env, cwd=t)
+        text = run([BASH, os.path.join(BIN, "vorwatch"), "report"], env=env, cwd=t)
+        text += run([BASH, os.path.join(BIN, "vorwatch"), "report", "--json"], env=env, cwd=t)
+        run([BASH, os.path.join(BIN, "vorwatch"), "html", os.path.join(t, "r.html")], env=env, cwd=t)
         with open(os.path.join(t, "r.html"), encoding="utf-8") as f:
             text += f.read()
         text += run([sys.executable, "-I", os.path.join(BIN, "vorwatch-export"), "json", os.path.join(d, "alerts.log")],

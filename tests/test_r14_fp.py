@@ -37,7 +37,7 @@ def ci(files):
         for base, dirs, _ in os.walk(d):
             os.chmod(base, 0o755)        # the env-file check asks whether every account can reach the file
         env = dict(os.environ, VORWATCH_CONFIG="/nonexistent", HOME=out)
-        subprocess.run([os.path.join(BIN, "vorwatch-ci"), d, "--out", out, "--fail-on", "NONE"], capture_output=True, text=True,
+        subprocess.run([sys.executable, os.path.join(BIN, "vorwatch-ci"), d, "--out", out, "--fail-on", "NONE"], capture_output=True, text=True,
                        timeout=900, env=env)
         with open(os.path.join(out, "vorwatch-triage.json")) as f:
             got = json.load(f)["findings"]
@@ -175,7 +175,9 @@ report("e2e folder: not a default-tier secret", not has(got, "sec/e2e/backend.py
 report("*Fixtures file: not a default-tier secret", not has(got, "sec/lib/nextAuthTokenFixtures.ts", "secret"), got)
 report("twin: the same line in src/: MEDIUM", has(got, "sec/src/backend.py", "secret", 1), got)
 report("env file with change-me only: not reported", not has(got, "envf/docker-compose.env", "readable"), got)
-report("twin: env file with a real-looking value: reported", has(got, "envg/docker-compose.env", "readable"), got)
+# file modes say nothing on Windows, so the check does not run there
+report("twin: env file with a real-looking value: reported (never on Windows)",
+       has(got, "envg/docker-compose.env", "readable") == (os.name == "posix"), got)
 dup = [x for x in got if x[0] == "default" and x[2] == "dup/docker-compose.yml"]
 report("compose and secret search on one line: one finding a line", sorted(l for _, _, _, l, _ in dup) == [5, 6], dup)
 

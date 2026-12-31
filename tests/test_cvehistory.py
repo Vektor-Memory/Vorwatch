@@ -48,6 +48,35 @@ class History(unittest.TestCase):
             self.rec(lines, "2099-01-02", **kw)
             self.assertEqual((self.one()["status"], self.one()["gone"]), ("not_checked", ""), (lines, kw))
 
+    def test_folder_not_searched_is_not_gone_while_the_file_is_there(self):
+        lock = os.path.join(self.d, "old-backup", "package-lock.json")
+        os.makedirs(os.path.dirname(lock))
+        open(lock, "w").close()
+        find = FIND.split("\t")
+        find[7] = lock.replace(os.sep, "/")
+        self.rec(["\t".join(find)], "2099-01-01", roots=[self.d])
+        skipped = ["UNSEARCHED\t" + os.path.dirname(find[7])]
+        self.rec(skipped, "2099-01-02", roots=[self.d])
+        self.assertEqual((self.one()["status"], self.one()["gone"]), ("not_checked", ""))
+        os.remove(lock)
+        self.rec(skipped, "2099-01-03", roots=[self.d])
+        self.assertEqual(self.one()["status"], "gone")
+
+    def test_the_scan_names_the_folders_it_did_not_search(self):
+        path = os.path.join(os.path.dirname(HELPER), "vorwatch-libscan")
+        lib = importlib.util.module_from_spec(importlib.util.spec_from_loader(
+            "libscan_u", importlib.machinery.SourceFileLoader("libscan_u", path)))
+        lib.__spec__.loader.exec_module(lib)
+        top, old = os.path.join(self.d, "a"), os.path.join(self.d, "site-backup")
+        os.makedirs(top)
+        os.makedirs(old)
+        lib.ROOTS = [self.d.replace(os.sep, "/")]
+        same = lambda ps: sorted(os.path.normpath(p) for p in ps)
+        for depth, passed_over in ((0, [top, old]), (7, [old])):     # too deep, then only the backup
+            lib.DEPTH = depth
+            lib.walk_lockfiles([])
+            self.assertEqual(same(lib.UNSEARCHED), same(passed_over))
+
     def test_system_packages(self):
         name = os.path.join(self.d, "vuln-cache.txt")
         with open(name, "w") as f:
