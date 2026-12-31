@@ -53,6 +53,34 @@ def cpan_in(version, expression):
     return True
 
 
+def cpan_range_hits(raw, ranged):
+    """(hits, records, checked) for cpanfile modules asked for as a range with no lock file: ranged is
+    {(distribution, requirement): cpanfile}. An advisory is reported only when every released version the requirement
+    allows is affected, so it holds whichever one is installed. Anything less stays not checked."""
+    dists = json.loads(raw.decode("utf-8")).get("dists") or {}
+    hits, records, checked = [], {}, 0
+    for (name, wanted), src in sorted(ranged.items()):
+        entry = dists.get(name)
+        if not isinstance(entry, dict):
+            continue
+        allowed = [v for v in (str(x.get("version") or "") for x in entry.get("versions") or [] if isinstance(x, dict))
+                   if "_" not in v and cpan_version(v) is not None and cpan_in(v, wanted or "0")]
+        if not allowed:
+            continue
+        checked += 1
+        common = None
+        for version in (allowed[0], allowed[-1]) + tuple(allowed):
+            found, known, _ = cpan_hits(raw, [("CPAN", name, version, src)])
+            records.update(known)
+            ids = set(found[0][4]) if found else set()
+            common = ids if common is None else common & ids
+            if not common:
+                break
+        if common:
+            hits.append(("CPAN", name, wanted or "any version", src, sorted(common)))
+    return hits, records, checked
+
+
 def cpan_hits(raw, items):
     """(hits, records by id, "name version" not fully compared). items: (ecosystem, name, version, source).
     Raises ValueError when raw is not the advisory database."""
@@ -94,6 +122,83 @@ def cpan_hits(raw, items):
 
 PODSPEC_URL = "https://cdn.jsdelivr.net/cocoa/Specs/%s/%s/%s/%s/%s/%s.podspec.json"
 TRUNK = set()    # (name, version) a Podfile.lock says came from the public pod repository
+# Pods matched by name, for review: pod -> (upstream repository, tag made from the upstream version). Only pods whose
+# version is the upstream release they build. Checked by hand against each repository's tags on 2027-01-01.
+# The first five are React Native's own copies of C++ libraries, which Podfile.lock lists from a folder of node_modules.
+POD_NAMES = {
+    "boost": ("https://github.com/boostorg/boost", "boost-%s"),
+    "glog": ("https://github.com/google/glog", "v%s"),
+    "fmt": ("https://github.com/fmtlib/fmt", "%s"),
+    "RCT-Folly": ("https://github.com/facebook/folly", "v%s"),
+    "DoubleConversion": ("https://github.com/google/double-conversion", "v%s"),
+    "libdav1d": ("https://code.videolan.org/videolan/dav1d", "%s"),      # the podspec names a build wrapper
+    "sqlite3": ("https://github.com/sqlite/sqlite", "version-%s"),
+    "OpenSSL-Universal": ("https://github.com/openssl/openssl", "openssl-%s"),   # the podspec names a binary release
+}
+VENDORED = set()    # (name, version) a Podfile.lock takes from React Native's third-party folders
+
+
+def pod_upstream(name, version):
+    """(repository, tag, upstream version) from the name map, or None. OpenSSL-Universal 3.3.3001 is OpenSSL 3.3.3
+    (the last three digits count the pod's own builds); its 1.1 numbering is irregular and is not converted."""
+    if name not in POD_NAMES:
+        return None
+    version = version.split("+")[0]
+    if name == "OpenSSL-Universal":
+        m = re.match(r"^(3\.\d+)\.(\d{1,2})\d{3}$", version)
+        if not m:
+            return None
+        version = "%s.%d" % (m.group(1), int(m.group(2)))
+    elif not re.match(r"^\d+(\.\d+)+$", version):
+        return None
+    repo, tag = POD_NAMES[name]
+    return repo, tag % version, version
+
+
+VERSIONS_URL = "https://cdn.cocoapods.org/all_pods_versions_%s_%s_%s.txt"
+RANGED = {}    # (name, requirements) -> Podfile, a public pod asked for as a range with no lock file
+MAX_RANGE = 100
+
+
+def versions_url(name):
+    return VERSIONS_URL % tuple(hashlib.md5(name.encode("utf-8")).hexdigest()[:3])
+
+
+def _plain(text):
+    """a released version as a tuple, or None for a pre-release"""
+    if not re.match(r"^\d+(\.\d+)*(\+[\w.]+)?$", text):
+        return None
+    out = [int(x) for x in text.split("+")[0].split(".")]
+    while out and not out[-1]:
+        out.pop()
+    return tuple(out)
+
+
+def pod_allowed(raw, name, requirements):
+    """released versions of the pod that every requirement ("~> 1.2", ">= 1.0") allows, oldest first; None when a
+    requirement is not understood. raw: the public version list the pod is on"""
+    wants = []
+    for r in requirements:
+        m = re.match(r"^\s*(~>|>=|<=|!=|=|>|<)?\s*(\d+(?:\.\d+)*)\s*$", r)
+        if not m:
+            return None
+        op, want = m.group(1) or "=", _plain(m.group(2))
+        if op == "~>":      # ~> 1.2.3 is at least that, and below 1.3
+            parts = [int(x) for x in m.group(2).split(".")]
+            upper = parts[:-1] or parts
+            wants += [(">=", want), ("<", tuple(upper[:-1] + [upper[-1] + 1]))]
+        else:
+            wants.append((op, want))
+    line = [x for x in raw.decode("utf-8").splitlines() if x.split("/")[0] == name]
+    out = []
+    for text in line[0].split("/")[1:] if line else []:
+        have = _plain(text)
+        if have is not None and all({">=": have >= w, "<=": have <= w, ">": have > w, "<": have < w, "=": have == w,
+                                     "!=": have != w}[op] for op, w in wants):
+            out.append((have, text))
+    return [text for _, text in sorted(out)]
+
+
 # OSV matches repository names by exact case
 CASED = {n.lower(): n for n in ("github.com/sparkle-project/Sparkle", "github.com/emqx/CocoaMQTT", "github.com/marmelroy/Zip",
                                "github.com/weichsel/ZIPFoundation", "github.com/migueldeicaza/SwiftTerm")}
@@ -250,6 +355,8 @@ def podfile_lock(path, read, gap):
         if m:
             pk[("CocoaPods", m.group(1).split("/")[0], m.group(2))] = path
     TRUNK.update((n, v) for _, n, v in pk if n in public)
+    vendored = set(re.findall(r'(?m)^  - "?([^\s"(/]+) \(from `[^`]*(?:react-native/third-party-podspecs/|build/rndeps-facades/)', read(path)))
+    VENDORED.update((n, v) for _, n, v in pk if n in vendored)
     return pk
 
 
