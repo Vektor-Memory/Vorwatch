@@ -235,7 +235,7 @@ fn tried_cell(f: &Finding) -> &'static str {
 }
 
 /// days since 1970 for "YYYY-MM-DD"
-fn day_number(date: &str) -> Option<i64> {
+pub(crate) fn day_number(date: &str) -> Option<i64> {
     let mut p = date.split('-').map(|x| x.parse::<i64>().ok());
     let (y, m, d) = (p.next()??, p.next()??, p.next()??);
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) || !(1970..3000).contains(&y) {
@@ -1058,6 +1058,7 @@ pub fn history(c: &Ctx) -> String {
         let _ = write!(o, "<section class=\"card\"><h2>Change since {}</h2><dl><dt>High</dt><dd>{}</dd><dt>Medium</dt><dd>{}</dd><dt>Low</dt><dd>{}</dd></dl></section>",
             esc(&when(a.time)), change(a.high, b.high), change(a.medium, b.medium), change(a.low, b.low));
     }
+    o.push_str(&crate::trend::section(c));
     shell(c, "/history", "History", "Trends over the last 30 scans, alert days and 8 weeks.", &o, "")
 }
 

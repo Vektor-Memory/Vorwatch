@@ -116,6 +116,15 @@ pub fn model(s: &Snapshot, host: &str, now: i64, demo: bool) -> Vec<Block> {
         List(false, s.fixed.iter().map(|x| format!("{}: {} (verified {}, first seen {})", x.place, x.what, x.fixed, x.first)).collect())
     });
 
+    o.push(H2("Age and time to fix"));
+    let a = crate::trend::ages(s, now);
+    let mut table = vec![row(&["Severity", "CVE open age (median)", "CVE time to fix (median)", "Application open age (median)"])];
+    for ((v, open, fix), (_, app)) in a.cve.iter().zip(&a.app) {
+        table.push(row(&[v.label(), open, fix, app]));
+    }
+    o.push(Table(table));
+    o.push(P(format!("Application time to fix, all severities: {}. {}", a.app_fix, a.window.join(" "))));
+
     o.push(H2("Accepted risks and set aside"));
     if s.aside.is_empty() {
         o.push(P("None.".into()));

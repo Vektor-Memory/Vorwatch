@@ -10,6 +10,7 @@ mod render;
 mod sbom;
 mod report;
 mod server;
+mod trend;
 mod team;
 mod totp;
 mod triage;
