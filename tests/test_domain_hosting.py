@@ -13,7 +13,11 @@ from test_domain import dom
 NOTHING = {"gcs": ("c.storage.googleapis.com", b"<Error><Code>NoSuchBucket</Code></Error>"),
            "pan": ("live-x.pantheonsite.io", b"<title>404 - Unknown Site</title>"),
            "az": ("x.azurewebsites.net", b"<h2>404 Web Site not found.</h2>"),
-           "oss": ("b.oss-cn-hangzhou.aliyuncs.com", b"<Error><Code>NoSuchBucket</Code></Error>")}
+           "oss": ("b.oss-cn-hangzhou.aliyuncs.com", b"<Error><Code>NoSuchBucket</Code></Error>"),
+           "ver": ("cname.vercel-dns.com", b"The deployment could not be found.\n\nDEPLOYMENT_NOT_FOUND\n"),
+           "ver2": ("d1d4fc829fe7bc7c.vercel-dns-017.com", b"DEPLOYMENT_NOT_FOUND"),
+           "pan2": ("live-y.pantheonsite.io", b"<title>404 - Unknown site</title>"),
+           "az2": ("y.azurewebsites.net", b"<title>Error 404 - Web app not found.</title>")}
 
 
 class Hosting(base.Base):
@@ -45,13 +49,39 @@ class Hosting(base.Base):
 
     def test_nothing_set_up_is_reported(self):
         finds, _, errors, out = self.look(404, {k: v[1] for k, v in NOTHING.items()})
-        self.assertEqual(sorted((f[3].split(".")[0], f[2]) for f in finds), [("az", "HIGH"), ("gcs", "HIGH"), ("oss", "HIGH"), ("pan", "HIGH")], out)
+        self.assertEqual(sorted((f[3].split(".")[0], f[2]) for f in finds), sorted((n, "HIGH") for n in NOTHING), out)
         self.assertEqual(errors, [], out)
 
     def test_a_working_site_is_quiet(self):
         for status, body in ((200, {k: v[1] for k, v in NOTHING.items()}), (404, dict.fromkeys(NOTHING, b"no such page"))):
             finds, _, errors, out = self.look(status, body)
             self.assertEqual((finds, errors), ([], []), out)
+
+
+class Whois(unittest.TestCase):
+    def test_registry_forms(self):
+        for tld, lines in (("fi", "domain.............: a.fi\nexpires............: 2.3.2027 14:08:22"),
+                           ("rs", "Domain name: a.rs\nExpiration date: 02.03.2027 12:00:00"),
+                           ("il", "domain:       a.il\nvalidity:     02-03-2027"),
+                           ("it", "Domain:             a.it\nExpire Date:        2027-03-02"),
+                           ("sk", "Domain:    a.sk\nValid Until:   2027-03-02"),
+                           ("pl", "DOMAIN NAME:   a.pl\nrenewal date:   2027.03.02 12:54:27"),
+                           ("is", "domain:       a.is\nexpires:      March  2 2027"),
+                           ("tr", "** Domain Name: a.tr\nExpires on..............: 2027-Mar-02."),
+                           ("kr", "Domain Name                 : a.kr\nExpiration Date             : 2027. 03. 02."),
+                           ("tw", "Domain Name: a.tw\n   Record expires on 2027-03-02 23:59:59 (UTC+8)"),
+                           ("ee", "Domain:\nname:       a.ee\nexpire:     2027-03-02\n\nRegistrar:\nname:  Someone"),
+                           ("md", "Domain  name:   a.md\nExpires    on:     2027-03-02")):
+            self.assertEqual(dom.whois_end("a." + tld, lines), datetime.date(2027, 3, 2), lines)
+
+    def test_unsure_is_not_read(self):
+        for tld, lines in (("pt", "Domain: a.pt\nExpiration Date: 02/03/2027"),
+                           ("de", "Domain: a.de\nvalidity: 2027-03-02"),
+                           ("com", "Domain: a.com\nrenewal date: 2020-03-02"),
+                           ("pl", "DOMAIN NAME: a.pl\nrenewal date: not defined"),
+                           ("ee", "Domain:\n\nRegistrar:\nname: a.ee\nexpire: 2027-03-02"),
+                           ("com", "Domain: a.com\nRegistrar Registration Expiration Date: 2027-03-02")):
+            self.assertRaises(ValueError, dom.whois_end, "a." + tld, lines)
 
 
 class Unlisted(base.Base):
