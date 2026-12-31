@@ -91,7 +91,8 @@ class History(unittest.TestCase):
         make = lambda listed: h.vex(data, listed, "openvex", "2099-01-02T00:00:00Z")["statements"][0]
         self.assertEqual(make([])["status"], "affected")
         self.assertEqual(h.vex(data, [], "cyclonedx", "2099-01-02T00:00:00Z")["vulnerabilities"][0]["analysis"]["state"], "in_triage")
-        mine = {"id": h.finding_id(data["entries"][0]), "state": "not_affected", "detail": "not used", "by": "ada"}
+        mine = {"id": h.finding_id(data["entries"][0]), "state": "not_affected", "justification": "code_not_reachable",
+                "detail": "not used", "by": "ada"}
         self.assertEqual(make([mine])["status"], "not_affected")
         self.assertIn("not used", make([mine])["impact_statement"])
         self.assertEqual(make([dict(mine, expires="2000-01-01")])["status"], "affected")

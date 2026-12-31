@@ -1522,7 +1522,7 @@ ROWS = [
     ("1", "Secrets in git history", G, "", T("deepsecrets packedsecrets"), history_secrets),
     ("2", "Secrets in image layers", G, "", T("deepsecrets"), image_secrets),
     ("3", "Reachability", B, "the affected functions: most advisories list none (Ruby, Java and all GHSA records never do), "
-     "and reading them from the fix commit is off by default and often finds none (a commit named only by the advisory's CVE or PYSEC record, or only as the fixed point of a GIT range, is read too, and can show a path but not rule one out; only github.com commits are read; how often this finds one is not measured)", T("reach reach_fn callgraph callgraph_more"), reach_calls),
+     "and reading them from the fix commit is off by default and often finds none (a commit named only by the advisory's CVE or PYSEC record, or only as the fixed point of a GIT range, is read too, and can show a path but not rule one out; only github.com commits and pull requests are read (a pull request's patch from patch-diff.githubusercontent.com); how often this finds one is not measured)", T("reach reach_fn callgraph callgraph_more"), reach_calls),
     ("4", "Go programs", G, "", T("image"), go_binary),
     ("5", "Published parity table", G, "", [], parity_doc),
     ("6", "Image package scan", G, "", T("image oci"), images),

@@ -601,6 +601,14 @@ def private(value):
         return False
 
 
+def prefix(value):
+    """the prefix length of an address block, 128 when it cannot be read"""
+    try:
+        return ipaddress.ip_network(value, strict=False).prefixlen
+    except ValueError:
+        return 128
+
+
 def fits(words, port, outer, forward):
     """(True, False or None for perhaps, target): does this rule catch a new TCP connection from anywhere to the port"""
     return rule_fits(words, port, outer, forward)[:2]
@@ -649,6 +657,8 @@ def rule_fits(words, port, outer, forward):
                 hit = None
         elif w == "-s":           # one private range left out still lets the rule catch the internet, a public one only part of it
             hit = True if value.endswith("/0") else None if no and not private(value) else False
+            if hit is False and not no and not private(value) and prefix(value) < 8:
+                hit = None        # 0.0.0.0/1 or 2000::/3: half or all of the internet, not some callers
         elif w == "-d":
             hit = True if value.endswith("/0") else False if value.startswith(("127.", "224.", "ff", "255.")) else None
         elif w == "--dst-type":
@@ -679,6 +689,29 @@ def walk(chains, name, port, outer, forward, doubt, depth=0, memo=None):
     return got
 
 
+def widened(words, port, outer, forward, memo):
+    """a rule that lets in only callers from one address block, as rule_fits. Such rules are added up: many of them
+    (one for each /8, for half the internet) let in so many that the port cannot be called closed"""
+    where = [i for i, w in enumerate(words[:-1]) if w == "-s" and (i == 0 or words[i - 1] != "!")]
+    if len(where) != 1:
+        return False, "", False
+    i = where[0]
+    try:
+        net = ipaddress.ip_network(words[i + 1], strict=False)
+    except ValueError:
+        return False, "", False
+    if net.is_private:
+        return False, "", False
+    hit, target, goto = rule_fits(words[:i] + words[i + 2:], port, outer, forward)
+    if hit is False or target in ("DROP", "REJECT", "RETURN", ""):
+        return False, "", False
+    key = ("\0span", net.version)
+    memo[key] = memo.get(key, 0) + net.num_addresses
+    if memo[key] < 2 ** (net.max_prefixlen - 2):
+        return False, "", False
+    return None, target, goto
+
+
 def chain_verdict(chains, name, port, outer, forward, doubt, depth, memo):
     if depth >= 12:     # deeper than this is not read: what it holds is not known
         if chains.get(name):
@@ -686,6 +719,8 @@ def chain_verdict(chains, name, port, outer, forward, doubt, depth, memo):
         return ""
     for words in chains.get(name, []):
         hit, target, goto = rule_fits(words, port, outer, forward)
+        if hit is False:
+            hit, target, goto = widened(words, port, outer, forward, memo)
         if hit is False:
             continue
         if target in ("ACCEPT", "DROP", "REJECT", "RETURN"):
@@ -859,16 +894,45 @@ def nft_elements(found):
     return out
 
 
-def nft_wide(items, family):
-    """whether the address blocks of a set add up to so much that "only some callers" cannot be said"""
+def nft_span(items, family):
+    """how many addresses the address blocks of a set hold"""
     bits, total = 32 if family == "4" else 128, 0
     for x in items:
         if isinstance(x, dict) and "prefix" in x:
-            total += 2 ** max(0, bits - int(x["prefix"].get("len", 0)))
+            try:
+                total += 2 ** max(0, bits - int(x["prefix"].get("len", 0)))
+            except (TypeError, ValueError):
+                total += 2 ** bits
         elif isinstance(x, dict) and "range" in x:
-            ends = [nft_address(v) for v in x["range"]]
+            ends = [nft_address(v) for v in x["range"]] if isinstance(x["range"], list) else [None]
             total += 0 if None in ends else int(ends[-1]) - int(ends[0]) + 1
-    return total >= 2 ** (bits - 2)
+        elif isinstance(x, str) and nft_address(x):
+            total += 1
+    return total
+
+
+def nft_wide(items, family):
+    """whether the address blocks of a set add up to so much that "only some callers" cannot be said"""
+    return nft_span(items, family) >= 2 ** ((32 if family == "4" else 128) - 2)
+
+
+def nft_from(m, family, sets):
+    """how many addresses a "from these callers only" match lets through (0 when it is no such match)"""
+    left, right = m.get("left"), m.get("right")
+    pay = left.get("payload") if isinstance(left, dict) else None
+    if m.get("op") not in ("==", "in") or not isinstance(pay, dict) or pay.get("field") != "saddr" \
+            or pay.get("protocol") != ("ip" if family == "4" else "ip6"):
+        return 0
+    if isinstance(right, str) and right.startswith("@"):
+        items = nft_elements(sets.get(right[1:])) or []
+    elif isinstance(right, dict) and list(right) == ["set"]:
+        items = right["set"] if isinstance(right["set"], list) else []
+    else:
+        items = [right]
+    return nft_span(items, family)
+
+
+SPAN = ("\0span",)     # in nft_walk's memo: the addresses let in so far by rules for some callers only
 
 
 def nft_named(m, port, family, devices, sets):
@@ -901,17 +965,26 @@ def nft_walk(name, chains, port, family, devices, sets, maps, memo, depth=0):
     memo[name] = {"?"}     # met again while being worked out: a loop
     out = set()
     for expr in chains[name]:
-        hit, action, value = True, "", None
+        hit, action, value, narrow = True, "", None, 0
         for e in expr:
             kind, value = next(iter(e.items())) if isinstance(e, dict) and len(e) == 1 else ("?", None)
             if kind == "match":
                 got = nft_named(value, port, family, devices, sets)
+                size = nft_from(value, family, sets) if got is False else 0
+                if size:     # some callers only: weighed below, with the other rules of this kind
+                    narrow, got = narrow + size, True
                 hit = False if got is False or hit is False else None if got is None else hit
             elif kind in ("limit", "quota"):
                 hit = hit and None
             elif kind not in ("counter", "log", "comment"):
                 action = kind
                 break
+        if narrow and hit is not False:
+            if action in ("drop", "reject", "return", ""):
+                hit = False
+            else:
+                memo[SPAN] = memo.get(SPAN, 0) + narrow
+                hit = None if memo[SPAN] >= 2 ** ((32 if family == "4" else 128) - 2) else False
         if hit is False or not action:
             continue
         todo = [(hit, action, value)]
@@ -930,13 +1003,17 @@ def nft_walk(name, chains, port, family, devices, sets, maps, memo, depth=0):
                     if not ok or pair[0] == "*":
                         todo.append((None, "?", None))
                         continue
-                    got = nft_named({"op": "==", "left": value.get("key"), "right": pair[0]}, port, family, devices, sets)
+                    entry = {"op": "==", "left": value.get("key"), "right": pair[0]}
+                    got = nft_named(entry, port, family, devices, sets)
+                    if got is False and next(iter(pair[1])) not in ("drop", "reject", "return"):
+                        memo[SPAN] = memo.get(SPAN, 0) + nft_from(entry, family, sets)
                     if got is not False:
                         todo.append((None if got is None else hit, *next(iter(pair[1].items()))))
                 key = value.get("key")
                 pay = key.get("payload") if isinstance(key, dict) else None
                 if not todo and isinstance(pay, dict) and pay.get("field") == "saddr" \
-                        and nft_wide([x[0] for x in items if isinstance(x, list) and x], family):
+                        and (nft_wide([x[0] for x in items if isinstance(x, list) and x], family)
+                             or memo.get(SPAN, 0) >= 2 ** ((32 if family == "4" else 128) - 2)):
                     todo = [(None, "?", None)]     # address blocks that together are nearly everyone
         stops = False
         for sure, action, value in todo:
@@ -1108,6 +1185,7 @@ class Firewalld:
                 return unread
         if not action:
             return None     # it only logs or marks
+        narrow = []     # a source block that keeps it to some callers: added up over all such rules of the zone
         for part, a in attrs:
             got = True
             if part in ("source", "destination"):
@@ -1126,6 +1204,9 @@ class Firewalld:
                     got = True if length and private(net) else None
                 else:
                     got = True if length == 0 else False if length >= 8 else None
+                    if got is False and action == "accept" and not private(net):
+                        narrow.append(ipaddress.ip_network(net, strict=False))
+                        got = True     # weighed below
             elif part == "port":
                 got = a.get("protocol") == "tcp" and covers(a.get("port", "").replace("-", ":"), port)
             elif part == "service":
@@ -1139,6 +1220,11 @@ class Firewalld:
             if got is False:
                 return None
             hit = hit and got
+        if narrow:
+            self.span = getattr(self, "span", 0) + sum(n.num_addresses for n in narrow)
+            if self.span < 2 ** (narrow[0].max_prefixlen - 2):
+                return None
+            return priority, action, None
         return priority, action, True if hit else None
 
     def zone(self, name, port, family=None):
@@ -1151,7 +1237,7 @@ class Firewalld:
             return "unknown"
         # firewalld's order: rich rules below priority 0; then at 0 its drops and rejects before everything that lets in
         # (ports, services, rich accepts); then rules above 0; then the zone's target
-        stages = {}
+        stages, self.span = {}, 0
         for line in f.get("rich rules", "").split("\n"):
             got = self.rich(line, port, family) if line else None
             if got and got[1] == "?":
@@ -1281,7 +1367,7 @@ class Firewall:
                 got.append(nft_verdict(self.items, port, family, self.devices, isinstance(rules, str), bool(self.firewalld)))
             elif self.nft and nft_holds(self.nft):
                 got.append("unknown")
-        except (AttributeError, TypeError, KeyError, IndexError):     # a shape of rule list this does not know
+        except (AttributeError, TypeError, KeyError, IndexError, ValueError):     # a shape of rule list this does not know
             got.append("unknown")
         return both(got)
 
