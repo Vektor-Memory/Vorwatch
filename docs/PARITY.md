@@ -34,7 +34,7 @@ green: shipped and tested. basic: works, but narrower. partial: not fully run fo
 | G27 | Findings probed in web logs | green | Run by hand on 2026-12-30 on a live internet server: its real nginx logs were read (59,064 requests, no probe of the made-up app), and a probe written into a separate test log was found. Off by default, read only. Rewritten or proxied paths may not match, request bodies are not seen, and a probe is not a breach |
 | 1 | Secrets in git history | green |  |
 | 2 | Secrets in image layers | green |  |
-| 3 | Reachability | basic | the affected functions: most advisories list none (Ruby, Java and all GHSA records never do), and reading them from the fix commit is off by default and often finds none (a commit named only by the advisory's CVE or PYSEC record is now read too, and can show a path but not rule one out) |
+| 3 | Reachability | basic | the affected functions: most advisories list none (Ruby, Java and all GHSA records never do), and reading them from the fix commit is off by default and often finds none (a commit named only by the advisory's CVE or PYSEC record, or only as the fixed point of a GIT range, is read too, and can show a path but not rule one out; only github.com commits are read; how often this finds one is not measured) |
 | 4 | Go programs | green |  |
 | 5 | Published parity table | green |  |
 | 6 | Image package scan | green |  |

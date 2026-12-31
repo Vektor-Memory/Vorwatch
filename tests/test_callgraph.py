@@ -134,6 +134,19 @@ if not (borrowed and links[0][0] == "zorb-zorblib-abcdef1234567.patch" and Lib.a
 own = dict(ADV, references=[{"type": "FIX", "url": "https://github.com/a/b/commit/1234567abcdef"}])
 if fixes.links(own)[1] or len(Lib.asked) != 1:
     bad.append("own commit first: %r" % Lib.asked)
+SHA = "0123456789abcdef0123456789abcdef01234567"
+RANGE = {"affected": [{"ranges": [{"type": "GIT", "repo": "https://github.com/zorb/zorblib.git", "events": [{"introduced": "0"}, {"fixed": SHA}]},
+                                  {"type": "GIT", "repo": "https://example.com/z/z", "events": [{"fixed": SHA}]},
+                                  {"type": "GIT", "repo": "https://github.com/zorb/other", "events": [{"fixed": "../x"}, {"last_affected": SHA}]},
+                                  {"type": "ECOSYSTEM", "events": [{"fixed": "1.1"}]}]}, None]}
+got, why = fixes.links(RANGE)
+if not (why and got == [("zorb-zorblib-%s.patch" % SHA, "https://github.com/zorb/zorblib/commit/%s.patch" % SHA)] and len(Lib.asked) == 1):
+    bad.append("commit from a git range: %r %r" % (got, why))
+if fixes.links(dict(RANGE, aliases=["CVE-2000-0001"]))[0][0][0] != "zorb-zorblib-abcdef1234567.patch":
+    bad.append("a named commit comes before a range")
+if fixes.links(dict(RANGE, references=own["references"]))[1]:
+    bad.append("own commit before a range")
+del Lib.asked[1:]
 Lib.Cloud.on = False
 if fixes.links(ADV) != ([], False) or len(Lib.asked) != 1:
     bad.append("no lookup with fix-commits off: %r" % Lib.asked)
