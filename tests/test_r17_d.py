@@ -42,7 +42,9 @@ class Records(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp(prefix="vw-r17d-")
         cls.repo = os.path.join(cls.tmp, "r")
-        r = git(ROOT, "clone", "-q", "--no-hardlinks", ROOT, cls.repo)
+        # --shared borrows the objects instead of copying them: copying from a slow disk (WSL /mnt/c) while the whole
+        # suite runs can outlast the time limit. Commits made here still land in the clone only.
+        r = git(ROOT, "clone", "-q", "--shared", ROOT, cls.repo)
         if r.returncode:
             raise unittest.SkipTest("could not clone: " + r.stderr[-200:])
         # the clone gets this work tree's uncommitted changes, so the code under test is the one here
