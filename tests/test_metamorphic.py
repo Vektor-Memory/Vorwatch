@@ -2,6 +2,8 @@
 about it (the rules and levels reported, and the exit code). Samples are made up, each flawed one with a safe twin.
 KNOWN lists the rewrites that still change the answer."""
 import concurrent.futures
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
@@ -69,9 +71,7 @@ LANGS = {
 REWRITES = ("rename", "comments", "dead", "wrap", "split")
 NOTHING_TO_SPLIT = {("c", "flawed", "split"), ("ruby", "flawed", "split")}
 KNOWN = {
-    ("python", "flawed", "wrap"),       # reported twice: at the query in the helper and at the call into it
-    ("javascript", "flawed", "wrap"),   # same level, another rule and wording, so a baseline sees a new finding
-    # MISS, exit 0: the C follower does not treat argv as outside data, and the line pattern needs argv beside the sink
+    # found (see Wrapped), but by the follower, whose C wording and so rule IDs differ from the line rules'
     ("c", "flawed", "wrap"),
 }
 
@@ -152,6 +152,39 @@ class Metamorphic(unittest.TestCase):
                     self.assertNotEqual(got, self.got[lang, kind, None], "fixed: take it out of KNOWN")
                 else:
                     self.assertEqual(got, self.got[lang, kind, None])
+
+
+def cflow():
+    loader = importlib.machinery.SourceFileLoader("vwmeta_cflow", os.path.join(os.path.dirname(CI), "vorwatch-cflow"))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(mod)
+    return mod
+
+
+class Wrapped(unittest.TestCase):
+    """what each of the three former weaknesses must now say"""
+
+    def test_c_argv_through_a_helper(self):
+        flow = cflow()
+        def rules(body, main="int main(int argc, char **argv)"):
+            text = "#include <stdlib.h>\n#include <stdio.h>\nstatic void run(const char *s) {\n%s}\n%s {\n    run(argv[1]);\n    return 0;\n}\n" % (body, main)
+            d = tempfile.mkdtemp(prefix="vwmeta")
+            try:
+                return {r for r, _, _ in flow.scan_file(os.path.join(d, "a.c"), d, text)}
+            finally:
+                shutil.rmtree(d, ignore_errors=True)
+        self.assertIn("command", rules("    system(s);\n"))
+        self.assertIn("command", rules("    system(s);\n", "int main(int argc, char *argv[])"))
+        self.assertNotIn("command", rules('    puts(s);\n    system("ls");\n'))
+        self.assertEqual(rules('    FILE *f = fopen(s, "r");\n    if (f) fclose(f);\n'), set())   # opening the named file is the job
+        self.assertNotIn("command", rules("    system(s);\n", "int start(int argc, char **argv)"))
+
+    def test_python_said_once_and_javascript_keeps_its_id(self):
+        for lang in ("python", "javascript"):
+            found = scan(lang, "flawed", "wrap")
+            self.assertEqual(len(found[0]), 1, found)
+            self.assertEqual(found, scan(lang, "flawed", None))
+            self.assertEqual(scan(lang, "safe", "wrap"), scan(lang, "safe", None))
 
 
 if __name__ == "__main__":
