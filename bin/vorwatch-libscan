@@ -149,6 +149,7 @@ def _binary(path):
 def parse_file(path):
     """one damaged or hostile file is reported and never ends the whole scan"""
     try:
+        _say_cut_off(path)
         found = PARSERS[os.path.basename(path)](path)
         if not found and os.path.basename(path) in PARSERS and os.path.basename(path) != "bun.lockb" \
                 and not path.endswith(".egg") and _binary(path):
@@ -300,8 +301,16 @@ def pip_installed():
 def _toml_lite(path):
     """enough of a lock file or pyproject.toml for Python before 3.11: tables, name/version strings and string lists"""
     out, table, key, items = {}, None, None, None
+    text_block = None      # inside """ or '''
     for line in open(path, encoding="utf-8", errors="replace"):
         s = line.strip()
+        if text_block:
+            if s.count(text_block) % 2:
+                text_block = None
+            continue
+        for quotes in ('"""', "'''"):
+            if s.count(quotes) % 2 and not s.startswith("#"):
+                text_block = quotes
         if items is not None:
             items.extend(a or b for a, b in re.findall(r'"((?:[^"\\]|\\.)*)"|\'([^\']*)\'', s.split(" #")[0]))
             if re.sub(r'"[^"]*"|\'[^\']*\'', "", s).count("]"):
@@ -320,7 +329,15 @@ def _toml_lite(path):
                 for part in name.split("."):
                     table = table.setdefault(part, {})
             continue
+        if s.startswith("["):
+            raise ValueError("unfinished table heading")
         m = re.match(r'^"?([\w.\-]+)"?\s*=\s*(.*)$', s)
+        if m and not text_block:
+            v = m.group(2)
+            if not v or v[0] in "\"'" and v.find(v[0], 1) < 0 or v[0] == "{" and "}" not in v:
+                raise ValueError("unfinished value")
+            if v[0] == "[" and not re.sub(r'"[^"]*"|\'[^\']*\'', "", v).count("]"):
+                items = []      # also for a list above the first table, which is not kept
         if not m or not isinstance(table, dict):
             continue
         key, value = m.group(1), m.group(2)
@@ -332,6 +349,8 @@ def _toml_lite(path):
             found = table[key] = [a or b for a, b in re.findall(r'"((?:[^"\\]|\\.)*)"|\'([^\']*)\'', value)]
             if not re.sub(r'"[^"]*"|\'[^\']*\'', "", value).count("]"):
                 items = found
+    if items is not None or text_block:
+        raise ValueError("the file ends inside a value")
     return out
 
 
@@ -341,8 +360,8 @@ def _toml(path):
             import tomllib
         except ImportError:
             return _toml_lite(path)
-        with open(path, "rb") as f:
-            return tomllib.load(f)
+        with open(path, encoding="utf-8") as f:      # open() takes a UTF-16 or UTF-8 mark into account
+            return tomllib.loads(f.read())
     except Exception as e:
         print("ERR\tcould not read %s: %s" % (field(path), field(e)[:60]))
         return {}
@@ -1351,6 +1370,130 @@ class _Parsers(dict):
             if name.endswith(endings):
                 return parser
         raise KeyError(name)
+
+
+# ---------------------------------------------------------------- damaged or cut-off files
+# A line by line reader finds nothing in a damaged file and says nothing, which reads as "clean". JSON and XML
+# readers refuse such a file by themselves; these are the formats that do not.
+NEVER_EMPTY = ("pnpm-lock.yaml", "Gemfile.lock", "gems.locked", "Cargo.lock", "poetry.lock", "uv.lock", "pdm.lock",
+               "pylock.toml", "gradle.lockfile", "pubspec.lock", "mix.lock", "Manifest.toml", "Podfile.lock",
+               "cpanfile.snapshot", "cabal.project.freeze", "stack.yaml.lock")
+# written by a tool that always ends the last line: without that end, the file was cut off inside it
+ENDS_LINE = ("yarn.lock", "pnpm-lock.yaml", "Gemfile.lock", "gems.locked", "Cargo.lock", "poetry.lock", "uv.lock",
+             "pdm.lock", "gradle.lockfile", "pubspec.lock", "Podfile.lock", "cpanfile.snapshot")
+GO_WORDS = ("module", "go", "toolchain", "require", "exclude", "replace", "retract", "godebug", "tool", "ignore")
+
+
+def _cut_off(name, text):
+    """why a lock file or go.mod does not look whole, or None"""
+    if not text.strip():
+        return "the file is empty" if name in NEVER_EMPTY else None
+    if name in ENDS_LINE and not text.endswith(("\n", "\r")):
+        return "the last line is cut off"
+    lines = [x.rstrip() for x in text.splitlines()]
+    if any(x.startswith(("<<<<<<< ", ">>>>>>> ")) for x in lines):
+        return "it holds merge conflict markers"
+    used = [x for x in lines if x.strip() and not x.lstrip().startswith("#")]
+    has = lambda pattern: re.search(pattern, text, re.M)
+    if name == "yarn.lock":
+        header = None
+        for x in used + ["end:"]:
+            if x.count('"') % 2:
+                return "a quoted value is not closed"
+            if x[0].isspace():
+                if re.match(r"^\s+version:?\s", x):
+                    header = None
+                continue
+            if not x.endswith(":"):
+                return "a line is not a yarn.lock entry"
+            if header and not header.startswith("__metadata"):
+                return "an entry has no version"
+            header = x
+    elif name == "pnpm-lock.yaml":
+        last = used[-1] if used else ""
+        if not has(r"^['\"]?lockfileVersion['\"]?\s*:"):
+            return "there is no lockfileVersion"
+        if any(last.count(a) != last.count(b) for a, b in ("{}", "[]")) or last.endswith(":") and last.startswith(" "):
+            return "the last entry is cut off"
+    elif name in ("Gemfile.lock", "gems.locked"):
+        if not has(r"^[A-Z][A-Z ]*\r?$"):
+            return "there is no section heading"
+        if any(x.count("(") != x.count(")") for x in used):
+            return "an entry is cut off"
+    elif name == "gradle.lockfile":
+        if any(not re.match(r"^(empty|[^=:\s]+:[^=:\s]+:[^=\s]+)=", x) for x in used):
+            return "a line is not group:artifact:version=configurations"
+    elif name == "go.mod":
+        block = False
+        for x in (y.split("//")[0].strip() for y in lines):
+            if not x:
+                continue
+            if block and x == ")":
+                block = False
+                continue
+            word, _, rest = (block, "", x) if block else x.partition(" ")
+            if not block:
+                if word.endswith("()") and not rest:
+                    continue
+                if word.rstrip("(") not in GO_WORDS:
+                    return "a line is not a go.mod directive"
+                rest = rest.strip()
+                if rest == "(" or word.endswith("("):
+                    block = word.rstrip("(")
+                    continue
+            if word == "require" and not re.match(r'^"?[^\s"]+"?\s+v\d\S*$', rest.strip()):
+                return "a requirement has no version"
+            if word == "replace" and not re.search(r"=>\s*\S+", rest):
+                return "a replacement is cut off"
+        if block:
+            return "a block is not closed"
+    elif name in ("Cargo.lock", "poetry.lock"):
+        for part in re.split(r"(?m)^\[\[package\]\][^\n]*$", text)[1:]:
+            part = re.split(r"(?m)^\[", part)[0]
+            if not (re.search(r"(?m)^name\s*=", part) and re.search(r"(?m)^version\s*=", part)):
+                return "a package has no name or no version"
+    elif name == "pubspec.lock":
+        if not has(r"^packages:"):
+            return "there is no packages section"
+        entry = None
+        for x in used + ["end:"]:
+            if re.match(r"^(  )?\S", x):
+                if entry is not None and "version" not in entry:
+                    return "a package has no version"
+                entry = set() if re.match(r"^  \S+:$", x) else None
+            elif entry is not None:
+                entry.add(x.strip().split(":")[0])
+    elif name == "mix.lock":
+        if not (text.strip().startswith("%{") and text.strip().endswith("}")):
+            return "it does not open and close as a map"
+    elif name == "Podfile.lock":
+        if not has(r"^(PODS|DEPENDENCIES|COCOAPODS|PODFILE CHECKSUM):"):
+            return "there is no CocoaPods section"
+    elif name == "cpanfile.snapshot":
+        if not has(r"^DISTRIBUTIONS\s*$"):
+            return "there is no DISTRIBUTIONS section"
+    elif name == "cabal.project.freeze":
+        code = [x.strip() for x in lines if x.strip() and not x.strip().startswith("--")]
+        if not has(r"^\s*constraints\s*:") or code[-1].endswith((",", "=", ":", "&&", "||")):
+            return "the constraints are missing or cut off"
+    elif name == "stack.yaml.lock":
+        if not has(r"^(packages|snapshots):"):
+            return "there is no packages or snapshots section"
+    return None
+
+
+def _say_cut_off(path):
+    """ERR beside whatever was found when the file does not look whole"""
+    name = os.path.basename(path)
+    try:
+        text = _text(path)
+    except OSError:
+        return      # the parser says why it cannot read it
+    why = None if "\0" in text else _cut_off(name, text)
+    if why:
+        print("ERR\tcould not read all of %s: %s" % (field(path), why))
+    elif name == "Manifest.toml":
+        _toml(path)      # read line by line: this says when the TOML itself is broken
 
 
 PARSERS = _Parsers({
