@@ -219,6 +219,13 @@ class Hits(unittest.TestCase):
         self.run_it("--log", self.put("a.log", combined("/")), seconds=55)
         self.assertLess(time.time() - start, 50)
 
+    def test_unclosed_calls_do_not_stall(self):
+        """every call left open once made each one read the rest of the file: minutes, not seconds"""
+        self.app("express")
+        self.put("apps/express/y.js", "app.get('/a', " * 20000)
+        self.put("apps/express/u.js", "app.use(" * 20000)
+        self.run_it("--log", self.put("a.log", combined("/")), seconds=55)
+
     @unittest.skipIf(os.name == "nt", "the vorwatch command is a shell script for Linux")
     def test_from_the_command_and_an_ignored_finding(self):
         self.app("flask")
