@@ -8,6 +8,8 @@ All notable changes to Vörwatch are documented here.
 - Tickets: `ticket-close` reads every page of open tickets (up to 1000), keeps a ticket open while the package has the same advisory at another version, skips Jira transitions such as "Won't Do", sets a required resolution, and carries on past a ticket the tracker refuses.
 - `cloud cloudflare` also reads TLS 1.3, HSTS, HTTPS rewrites, browser check, security level, development mode, DNSSEC, Universal SSL, rate limit and managed rules, a skip-everything rule, bot protection, and every page of DNS records (wildcard, private address, no CAA). What cannot be read is reported as not checked.
 - New: `vorwatch block apply --for apache|caddy` adds log-only, blocking, end date and undo for Apache 2.4 and Caddy 2, off by default. Tested against stand-ins only.
+- Fixed, alerts: "High request volume" and "Path-scanning pattern" were written to the log but never reached the urgent email, webhook or chat channels.
+- Fixed, alerts: a long webhook message is no longer cut inside a character, and a long ntfy message stays a message instead of becoming an attachment.
 - A project too large to index in full is now reported as an error, not a note, and `vorwatch ci --online-libs` reports advisory details it could not fetch as not checked.
 - A daily check now also reports as an error a cross-file pass that stops at a size, step or file limit, a file cut at 1 MB, a Go program that could not be read and server addresses over the posture limit.
 - A cross-file pass that runs out of time is now reported as an error, not only in the status line, so missed findings are not silent and earlier ones are not marked fixed.
