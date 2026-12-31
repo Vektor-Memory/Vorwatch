@@ -30,3 +30,24 @@ every file, so they were left as they are; both run once a day.
 | library scan | 3,613 |
 | logins | 2,406 |
 | secrets | 2,193 |
+
+## 2026-12-31, more speed-ups (base 2de491b)
+
+WSL Ubuntu 24.04, 12 processors, made-up data: a 400,000-line sign-in log, 20 small applications (1,220 files), and this
+machine's own packages and files. Each step timed alone, twice, no shell tracing; not comparable with the rows above.
+Old and new output compared byte for byte: the same.
+
+| Step | Before (ms) | After (ms) |
+|---|---|---|
+| file permissions (`find / -xdev`, 3,052 findings) | 8,251 / 8,407 | 2,774 / 2,731 |
+| package integrity, check run as root (571 packages) | 3,336 / 2,420 | 1,202 / 1,187 |
+| secrets (second pass) | 24,543 / 22,885 | 15,290 / 13,762 |
+| host audit: logs | 1,150 / 1,164 | 1,006 / 878 |
+| host audit: sign-ins | 904 / 888 | 548 / 500 |
+| logins (`vorwatch logins`) | 2,068 / 1,936 | 1,438 / 1,360 |
+| logins (`--watch`) | 1,985 / 2,059 | 1,484 / 1,455 |
+| user-agent rotation, 3,000 lines (already rewritten; now timed) | | 63 to 69 |
+| library scan, local reading only (16,000 npm packages; unchanged) | | about 600 |
+
+Package integrity is unchanged for a check run without root. The library scan's advisory lookups need the network and were
+not timed.
