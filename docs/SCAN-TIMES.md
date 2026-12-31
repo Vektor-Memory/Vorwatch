@@ -51,3 +51,18 @@ Old and new output compared byte for byte: the same.
 
 Package integrity is unchanged for a check run without root. The library scan's advisory lookups need the network and were
 not timed.
+
+## Load test, 2027-01-01
+
+A temporary container capped at 2 CPUs and 4 GB (arm64 server, Ubuntu 24.04), made-up files, single runs unless shown.
+
+| What | Time (ms) |
+|---|---|
+| `check --now`, three runs | 15,853 / 12,967 / 12,128 |
+| `check --now`, 1,000,000 line access log | 13,678 |
+| `html` report | 5,144 |
+| `ci`, 1,000 small files, two runs | 17,220 / 16,643 |
+| `ci`, 10,000 small files, two runs | 155,063 / 154,727 |
+| 4 / 8 / 16 `ci` runs at once, 1,000 files each | 39,461 / 82,272 / 168,156 |
+
+No run failed and nothing was killed for memory. Peak memory of the container, file cache included: 3,429 MB.

@@ -396,6 +396,10 @@ class Others(Box):
                         {"type": "sftp", "config": {"host": "h", "externalSSH": True, "sshCommand": "/tmp/x"}}):
             self.assertEqual(self.check(self.kopia({}, storage=storage)), "unknown")
             self.assertEqual(self.called(), [])
+        # what kopia itself writes for sftp: sshCommand is there but not used
+        self.check(self.kopia({}, storage={"type": "sftp", "config": {"host": "h", "externalSSH": False, "sshCommand": "ssh"}}))
+        self.assertIn("backup-read is off", self.errors[0])
+        self.assertEqual(self.called(), [])
         e = self.kopia({}, storage={"type": "s3", "config": {"endpoint": "s3.example", "bucket": "b"}})
         self.check(e)
         self.assertIn("backup-read is off", self.errors[0])

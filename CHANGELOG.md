@@ -5,6 +5,7 @@ All notable changes to Vörwatch are documented here.
 ## [0.17.0]
 
 - Fixed, `vorwatch cloud domain`: an unused Pantheon name was missed, and so was one behind a Vercel custom-domain target (`vercel-dns`). More WHOIS end-date forms are read.
+- Fixed, `vorwatch backup`: a kopia repository over SFTP was always refused as one that can start another program. Only one set to use an outside `ssh` is refused now.
 - Fixed: a finding that returns after `ticket-close` closed its ticket now gets a new ticket. A ticket a person closed is not filed again.
 - Tickets: `ticket-close` reads every page of open tickets (up to 1000), keeps a ticket open while the package has the same advisory at another version, skips Jira transitions such as "Won't Do", sets a required resolution, and carries on past a ticket the tracker refuses.
 - `cloud cloudflare` also reads TLS 1.3, HSTS, HTTPS rewrites, browser check, security level, development mode, DNSSEC, Universal SSL, rate limit and managed rules, a skip-everything rule, bot protection, and every page of DNS records (wildcard, private address, no CAA). What cannot be read is reported as not checked.
