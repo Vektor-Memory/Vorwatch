@@ -101,8 +101,8 @@ pub(crate) fn badge(s: Sev) -> String {
     format!("<span class=\"sev sev-{}\"><span aria-hidden=\"true\">{}</span> {}</span>", s.label().to_ascii_lowercase(), s.shape(), s.label())
 }
 
-const NAV: [(&str, &str); 13] =
-    [("/", "Overview"), ("/findings", "Findings"), ("/cves", "CVEs"), ("/licences", "Licences"), ("/projects", "Projects"), ("/paths", "Attack paths"), ("/coverage", "Coverage"), ("/checks", "Checks"), ("/history", "History"), ("/reports", "Reports"), ("/alerts", "Alerts"), ("/servers", "Servers"), ("/work", "Team work")];
+const NAV: [(&str, &str); 14] =
+    [("/", "Overview"), ("/findings", "Findings"), ("/cves", "CVEs"), ("/licences", "Licences"), ("/components", "Components"), ("/projects", "Projects"), ("/paths", "Attack paths"), ("/coverage", "Coverage"), ("/checks", "Checks"), ("/history", "History"), ("/reports", "Reports"), ("/alerts", "Alerts"), ("/servers", "Servers"), ("/work", "Team work")];
 
 fn document(title: &str, body: &str) -> String {
     format!(
