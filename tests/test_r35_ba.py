@@ -17,7 +17,6 @@ APPSCAN = os.path.join(HERE, "..", "bin", "vorwatch-appscan")
 # known gaps, kept so that a change in either direction is seen
 MISSED = {"java supplier lambda exec"}                        # a lambda kept in a variable and called later is not followed
 FLAGGED = {"py namedtuple field",                             # collections.namedtuple fields are not told apart
-           "py pydantic body sql",                            # a FastAPI body model's int field is not known to be a number
            "py lxml resolve entities"}                        # the twin also echoes the parsed request body: an honest finding
 
 

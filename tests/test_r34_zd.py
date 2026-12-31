@@ -293,7 +293,7 @@ class Owner(td.Web):
         self.env["VORWATCH_HOSTING_OWNER"] = "azure:%s heroku:x-1.herokudns.com" % vid.lower()
         finds, _, errors, out = self.cli()
         hosts = {h for h, _ in td.Web.seen}
-        self.assertNotIn("app.mine.example", hosts)          # taken as yours: not even asked for the proof file
+        self.assertEqual([p for h, p in td.Web.seen if h == "app.mine.example"], ["/"])   # yours: only App Service's nothing-here answer, no proof file
         self.assertEqual([p for h, p in td.Web.seen if h == "h.mine.example"], ["/"])     # only Heroku's nothing-here answer
         self.assertNotIn("h.mine.example", out.split("not checked whether")[-1] if "not checked whether" in out else "")
         self.assertEqual([(f[3], f[2]) for f in finds], [("h2.mine.example", "MEDIUM")], out)   # no proof file, not verified
