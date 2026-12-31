@@ -37,7 +37,7 @@ Each check writes what it finds to a local log. With email or a chat channel set
 - a rootkit scan finding
 - software on the CISA known-exploited list
 
-Email also treats certificate and watched-token warnings as urgent. Everything else is in the report and the scheduled email digest. Chat channels can be set to send all alerts (`VORWATCH_NOTIFY_LEVEL=all`). It only alerts: it never blocks, bans or fixes anything it watches, unless you put a [block rule](docs/BLOCK.md) into nginx yourself (off by default). Such a rule checks the request line only: attacks in headers or a request body pass.
+Email also treats certificate and watched-token warnings as urgent. Everything else is in the report and the scheduled email digest. Chat channels can be set to send all alerts (`VORWATCH_NOTIFY_LEVEL=all`). It only alerts: it never blocks, bans or fixes anything it watches, unless you put a [block rule](docs/BLOCK.md) into nginx yourself (off by default). Such a rule checks one place, the request line (default) or one header: attacks elsewhere, including a request body, pass.
 
 ## Why and who for
 
@@ -173,7 +173,7 @@ It finds common signs and known problems. It will miss things, so a clean result
 - AWS has read one new, nearly empty account; regional services were read in one region and refused by an organisation policy in the others. Azure ran on an empty subscription only. Google Cloud accepted the token and the project refused all four checks. DigitalOcean: an empty account only. Hetzner: the token was rejected, so its checks have not run
 - databases and panels open to the internet: not run on a server with a public address. Rules were compared in containers, nftables with real `nft` output and firewalld with real connections (IPv4, one port)
 - programs needing a restart: tried with real library updates in containers, systemd services included, not on a real server
-- backup checks: restic and borg run for real, Tarsnap only with a stand-in
+- backup checks: restic and borg run for real, Tarsnap and kopia only with stand-ins
 - the block rule and probed-route matching: never on a live server
 - Kubernetes: a local test cluster only
 - certificate and model endpoint checks
