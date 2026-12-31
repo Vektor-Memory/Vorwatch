@@ -129,7 +129,7 @@ class Pnpm(unittest.TestCase):
         for text, fn, why in ((PNPM, held, "held back by top"),
                               (PNPM.replace("specifier: ^1.0.0", "specifier: 1.0.0"), ask, "does not fit"),
                               (PNPM.replace("lib@1.0.0: {}", "lib@1.0.0(x@1.0.0): {}"), ask, "peer"),
-                              (PNPM.replace("'9.0'", "'6.0'"), ask, "version 9"),
+                              (PNPM.replace("'9.0'", "'5.4'"), ask, "version 9"),
                               (PNPM.replace("      lib: 1.0.0", "      alias: lib@1.0.0"), ask, "another name")):
             with self.assertRaisesRegex(pr.Refuse, why):
                 pr.edit_pnpm({"pnpm-lock.yaml": text}.get, "pnpm-lock.yaml", "lib", "1.0.0", "1.0.1", fn)
