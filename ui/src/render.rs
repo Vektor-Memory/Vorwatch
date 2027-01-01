@@ -148,6 +148,62 @@ pub(crate) fn shell(c: &Ctx, active: &str, title: &str, sub: &str, body: &str, e
     )
 }
 
+fn without_under(why: &str) -> String {
+    for kind in ["folders", "files"] {
+        if let Some(rest) = why.strip_prefix(&format!("some {kind} under ")) {
+            if let Some((_, tail)) = rest.split_once(" could not be read") {
+                return format!("some {kind} could not be read{tail}");
+            }
+        }
+    }
+    why.to_string()
+}
+
+/// one line for each cause, naming every check it held back; a check that only repeats another check's gap adds
+/// no line, and no cause is left out. The report groups the same way
+pub(crate) fn group_gaps(gaps: &[String]) -> Vec<String> {
+    fn add(rows: &mut Vec<(String, Vec<String>)>, area: &str, why: String) {
+        let at = rows.iter().position(|r| r.0 == why).unwrap_or_else(|| {
+            rows.push((why, Vec::new()));
+            rows.len() - 1
+        });
+        if !area.is_empty() && !rows[at].1.iter().any(|a| a == area) {
+            rows[at].1.push(area.to_string());
+        }
+    }
+    let name = |a: &str| (2..=25).contains(&a.len()) && a.chars().all(|c| c.is_ascii_lowercase() || c == ' ');
+    let (mut rows, mut echoes, mut unset) = (Vec::new(), Vec::new(), Vec::new());
+    for line in gaps {
+        let line = line.strip_prefix("applications: ").unwrap_or(line);
+        let (area, why) = line.split_once(": ").filter(|(a, _)| name(a)).unwrap_or(("", line));
+        if let Some(said) = why.strip_prefix("an input scan was incomplete: ") {
+            echoes.push(said);
+            continue;
+        }
+        if area == "cloud" {
+            let key = why.strip_suffix(" is not set or is not a key or token").or_else(|| why.strip_prefix("set ").and_then(|r| r.split_once(" to ")).map(|r| r.0));
+            if let Some(k) = key.filter(|k| k.starts_with("VORWATCH_")) {
+                unset.push(k.to_string());
+                continue;
+            }
+        }
+        add(&mut rows, area, without_under(why));
+    }
+    for said in echoes {
+        let (area, why) = said.split_once(' ').map_or(("", said), |(a, w)| (a.trim_end_matches(':'), w));
+        let why = without_under(why);
+        // a long line is cut short where it is repeated
+        if !rows.iter().any(|r| r.0.starts_with(&why)) {
+            add(&mut rows, area, why);
+        }
+    }
+    let mut out: Vec<String> = rows.into_iter().map(|(why, areas)| if areas.is_empty() { why } else { format!("{}: {why}", areas.join(", ")) }).collect();
+    if !unset.is_empty() {
+        out.push(format!("cloud: accounts not set up, so not checked (not set, or not a key or token: {})", unset.join(", ")));
+    }
+    out
+}
+
 pub(crate) fn notices(s: &Snapshot, o: &mut String, open: bool) {
     if s.sources.is_empty() && !s.not_checked.is_empty() {
         o.push_str("<section class=\"notice\"><h2>No data loaded</h2><p>There are Vorwatch results in the data folder, but none could be loaded. This does not mean the server is clean.</p></section>");
@@ -158,9 +214,10 @@ pub(crate) fn notices(s: &Snapshot, o: &mut String, open: bool) {
         let _ = write!(o, "<section class=\"notice\"><p>{} more result(s) in the extra tier (lower precision, not shown here). See them with <code>vorwatch report --extra-tier</code>.</p></section>", s.extra_tier);
     }
     if !s.not_checked.is_empty() {
-        let n = s.not_checked.len();
+        let gaps = group_gaps(&s.not_checked);
+        let n = gaps.len();
         let _ = write!(o, "<details class=\"notice\"{}><summary>Not fully checked: {n} {}</summary><ul>", if open && n <= 4 { " open" } else { "" }, if n == 1 { "item" } else { "items" });
-        for e in &s.not_checked {
+        for e in &gaps {
             let _ = write!(o, "<li>{}</li>", esc(e));
         }
         o.push_str("</ul></details>");

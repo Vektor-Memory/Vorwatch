@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """vorwatch export holds every saved finding, library rows in their own columns; one action per thing to fix"""
+import importlib.machinery
+import importlib.util
 import json
 import os
 import subprocess
@@ -36,6 +38,33 @@ class Saved(unittest.TestCase):
     def test_nothing_saved_is_not_success(self):
         r = run([os.path.join(BIN, "vorwatch-export"), "json"], tempfile.mkdtemp())
         self.assertEqual((r.returncode, r.stdout), (1, ""))
+
+    def test_one_line_for_each_cause_of_a_gap(self):
+        loader = importlib.machinery.SourceFileLoader("vwg", os.path.join(BIN, "vorwatch-gcommon"))
+        vwg = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwg", loader))
+        loader.exec_module(vwg)
+        got = vwg.group_gaps(["code: some folders under /home could not be read (first: /home/opc)",
+                              "env: some folders could not be read (first: /home/opc)",
+                              "chain: an input scan was incomplete: code some folders under /home could not be read (first: /home",
+                              "runtime: an input scan was incomplete: secrets: time limit reached",
+                              "cloud: VORWATCH_GCP_TOKEN is not set or is not a key or token"])
+        self.assertEqual(got[:2], ["code, env: some folders could not be read (first: /home/opc)", "secrets: time limit reached"])
+        self.assertEqual(len(got), 3)
+        self.assertIn("VORWATCH_GCP_TOKEN", got[2])
+
+    def test_system_packages_are_not_this_servers_web_application(self):
+        def load(name):
+            loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), os.path.join(BIN, name))
+            module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+            loader.exec_module(module)
+            return module
+        conf, risk = load("vorwatch-confscan"), load("vorwatch-deprisk")
+        found = lambda line: [k for k, _ in conf.systemd("[Service]\nExecStart=%s\n" % line) if k == "s-root"]
+        self.assertEqual(found("/usr/bin/python3 /usr/lib/ubuntu-advantage/reboot_cmds.py"), [])
+        self.assertEqual(found("/usr/bin/python3 /srv/app/server.py"), ["s-root"])
+        self.assertEqual(found("/usr/bin/node /usr/lib/node_modules/n8n/bin/n8n"), ["s-root"])
+        self.assertIsNone(risk.squat("npm", "sqlite"))
+        self.assertIsNotNone(risk.squat("npm", "expresss"))
 
     def test_one_action_for_each_thing_to_fix(self):
         r = run([os.path.join(BIN, "vorwatch-review"), "evidence", "--format", "text"], self.data)
