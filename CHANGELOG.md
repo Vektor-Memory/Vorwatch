@@ -4,6 +4,7 @@ All notable changes to Vörwatch are documented here.
 
 ## [0.17.0]
 
+- Fixed, `ci`: a run that ended INCOMPLETE could still print grade A.
 - Fixed, libraries: a `Cargo.toml`, `composer.json`, `Gemfile` and other manifests with no lock file that is read were passed over without a "not checked" line, so `ci` could pass with grade A.
 - Fixed: crafted Go, PHP and Swift files could stall a scan for many seconds.
 - Fixed: an OSS-Fuzz record for a repository's own library was dropped when the fuzz project has another name.
