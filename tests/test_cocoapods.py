@@ -140,4 +140,12 @@ Cloud.on = False
 del Cloud.sent[:]
 hits, out = scan()
 assert not hits and not Cloud.sent and "3 package(s) listed but not checked" in out, out
+# a fuzzing record names one project; other pods built from the same repository are not reported for it
+fuzz = {"affected": [{"package": {"ecosystem": "OSS-Fuzz", "name": "firestore"}}]}
+sdk = "https://github.com/firebase/firebase-ios-sdk"
+assert s._more.other_part(fuzz, sdk, "FirebaseAuth") and s._more.other_part(fuzz, sdk + ".git", "Firebase/Core")
+assert not s._more.other_part(fuzz, sdk, "FirebaseFirestore") and not s._more.other_part(fuzz, sdk, "Firebase/Firestore")
+own = {"affected": [{"package": {"ecosystem": "OSS-Fuzz", "name": "libwebp"}}]}
+assert not s._more.other_part(own, "https://github.com/webmproject/libwebp", "WebP")
+assert not s._more.other_part({"affected": [{"ranges": []}]}, sdk, "FirebaseAuth") and not s._more.other_part(None, sdk, "FirebaseAuth")
 print("ok  cocoapods")
