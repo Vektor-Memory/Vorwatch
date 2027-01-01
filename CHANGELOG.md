@@ -57,7 +57,7 @@ All notable changes to Vörwatch are documented here.
 - Fixed: a long run of `token:` with no spaces could take seconds to mask (20 s for 100 KB).
 - Fixed: secrets were still shown in some comparison calls, password lists over several lines and multi-line `ENV.fetch` blocks.
 - Fixed: a Caddy rule could miss its route when `uri strip_prefix` or `rewrite` is set; it now checks the address as sent and as rewritten.
-- Fixed: backup check: kopia config keys in another case, or an `apiServer` entry, are now refused.
+- Fixed: backup check: kopia config keys are read in any letter case, as kopia reads them. A config that turns on outside `ssh` or names an `apiServer` that way, or gives a key twice, is refused.
 - Fixed: an OSS-Fuzz record for one project in a shared repository (Firestore in firebase-ios-sdk) was reported against other pods from it, such as FirebaseAuth.
 - CocoaPods: with the new `nvd-pods` service (off by default), public pods are also compared with NVD by product name, so AFNetworking 2.5.1 (CVE-2015-3996) is reported. It sends repository names to services.nvd.nist.gov, asks at most 20 new names a run and keeps answers a week. This product uses the NVD API but is not endorsed or certified by the NVD.
 - `vorwatch reach`: when an advisory names no function and no fix commit, a commit named by its CVE or PYSEC record in OSV.dev is read (only with `fix-commits` on). It can show a call path, never rule one out. The fixed commit at the end of a GIT range in the advisory or in those records is read the same way. With `fix-commits` on, the CVE, PYSEC or GHSA ids go to api.osv.dev, and pull request patches come from patch-diff.githubusercontent.com.

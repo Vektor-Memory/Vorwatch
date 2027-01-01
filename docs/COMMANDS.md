@@ -189,7 +189,7 @@ Vorwatch makes no backups. It checks the ones your own tool makes, and it never 
 | `rustic` | The same, read with the `restic` program, which must be installed. Not tried on a repository rustic wrote |
 | `tarsnap` | Key file, whether the key can delete, age, paths named on the archive's command line |
 | `borg` | Age, password file, delete access, encryption off. Paths are not checked. For a remote repository, `ssh_key_file` and `known_hosts_file` name the key and host list ssh uses |
-| `kopia` | Needs `config_file` (kopia already connected) and `password_file`. Age, size drop and unread files for this host name, per source (user and folder; a retired source is reported while its snapshots are kept), each path against the backed-up folders (excludes not looked at), delete access. `rclone` and external-ssh storage are not read. Tried with stand-in programs only, never with kopia itself |
+| `kopia` | Needs `config_file` (kopia already connected) and `password_file`. Age, size drop and unread files for this host name, per source (user and folder; a retired source is reported while its snapshots are kept), each path against the backed-up folders (excludes not looked at), delete access. `rclone` and external-ssh storage are not read. kopia 0.23.1 was run on a local repository and over SFTP; how its config file is read changed after those runs and has not been run with real kopia since |
 | `folder` | Any other tool: age and size of the newest file, who can read it, same disk |
 | `marker` | Any other tool: age of a file your job touches after a good run |
 
@@ -206,7 +206,7 @@ Vorwatch makes no backups. It checks the ones your own tool makes, and it never 
   temporary folder, compares them with the live files, and deletes that folder. A live file that changed since the backup is
   compared by size only. Tarsnap needs `--file`, a key that can read, and charges for the download.
 
-restic 0.20.0 was run for real on a local repository. borg 1.2.8 was run for real on local repositories and over SSH to a throwaway server on the same machine (not OpenSSH sshd, not a second machine), kopia 0.23.1 on a local repository, Tarsnap with stand-in programs only. Kopia writes to its own cache folder while it lists.
+restic 0.20.0 was run for real on a local repository. borg 1.2.8 was run for real on local repositories and over SSH to a throwaway server on the same machine (not OpenSSH sshd, not a second machine), kopia 0.23.1 on a local repository and over SFTP from a second container, Tarsnap with stand-in programs only. Kopia writes to its own cache folder while it lists.
 
 ## Scheduled jobs (off by default)
 
