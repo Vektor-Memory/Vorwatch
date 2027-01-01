@@ -789,10 +789,107 @@ def _joined(text):
 _ZERO_WIDTH = re.compile(r"(?<=[ -~])[\u200b-\u200d\u2060\ufeff]+(?=[!-~])")
 
 
+# the structural rule: after a secret name, read the whole statement (brackets, quotes and continued lines balanced,
+# at most _SPAN characters) and mask its string literals, whatever the shape. The rules above know shapes one by one
+_SPAN = 2000
+_SECRET_WORD = re.compile(r"(?i)(?:passw(?:or)?d|passwd|passphrase|pwd|secret|token|api[_\-]?key|access[_\-]?key|private[_\-]?key"
+                          r"|credential|(?<=_)pass(?![a-z])|(?<![a-z])db_?pass(?![a-z]))")
+# password_field, token_url, secret_name: the name of a thing about a secret, not the secret
+_ABOUT = re.compile(r"(?:[_\-](?i:field|input|url|uri|name|path|file|dir|type|regex|re|pattern|len|length|policy|label|column|header"
+                    r"|prompt|message|msg|error|endpoint|expiry|ttl|id)|Field|Input|Url|URL|Name|Path|File|Type|Regex|Pattern|Length|Policy"
+                    r"|Label|Column|Header|Prompt|Message|Error|Endpoint|Id|ID)[sS]?$")
+_TOKEN = re.compile(r"(?P<join>\\\r?\n)|(?P<nl>\r?\n)|(?P<skip>[ \t\r]+|/\*(?:(?!\*/)[\s\S])*\*/|(?:#|//)[^\n]*)"
+                    r"|(?P<str>\"\"\"(?:(?!\"\"\")[\s\S])*\"\"\"|\'\'\'(?:(?!\'\'\')[\s\S])*\'\'\'"
+                    r"|\"(?:\\[\s\S]|[^\"\\\n])*\"|\'(?:\\[\s\S]|[^\'\\\n])*\'|`(?:\\[\s\S]|[^`\\])*`)"
+                    r"|(?P<word>\w+)|(?P<op>\|\|=?|&&|\?\?=?|\?:|[=!]==?|:=|=>|->|::|\+=|\.=|[\s\S])")
+_STARTS = frozenset("= := => : == != === !== || ||= ?? ??= ?: += .= ( [ or".split())
+_OPEN_END = frozenset("= := => == != === !== || ||= && ?? ??= ?: += .= + . ? & or and".split())
+_NEXT_GOES_ON = re.compile(r"[ \t\r\n]{0,200}(?:\|\||&&|\?\?|\?:|[=!]=|[+.?]|(?:or|and)\b)")
+_JOINING = frozenset("or and not new await return in if else as is mut static const".split())
+_PLAIN_KEYS = frozenset("name id type kind label field url path file description message title".split())
+
+
+def _not_a_secret(v):
+    """empty and short strings, names, placeholders, addresses with no sign-in, sentences, and anything with no digit"""
+    return (len(v) < 4 or not re.search(r"\d", v) or "[redacted" in v or v.count(" ") > 2
+            or v[0] in "<$%{),+" or v[0].isspace()
+            or re.fullmatch(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|[xX*.\-_0]+|v\d+(?:/[\w.\-]*)*|(?:sha|md|utf|oauth|base)[\-_]?\d+", v)
+            or re.match(r"\.{0,2}/|[a-z][a-z0-9+.\-]{1,20}://(?![^/\s]*@)", v)
+            or (re.fullmatch(r"[a-z0-9]+(?:[_.\-][a-z0-9]+)+", v) and _SECRET_WORD.search(v)))
+
+
+def _statement(text, start, quoted):
+    """(end, [(from, to) of each literal to mask]) for the statement that follows a secret name at start"""
+    stop = min(len(text), start + _SPAN)
+    found, stack, seen, words, pos = [], [], [], 0, start
+    while pos < stop:
+        t = _TOKEN.match(text, pos, stop)
+        kind, tok, pos = t.lastgroup, t.group(), t.end()
+        if kind in ("skip", "join"):
+            continue
+        last = seen[-1] if seen else ""
+        if kind == "nl":
+            if not seen or stack or last in _OPEN_END or _NEXT_GOES_ON.match(text, pos, stop):
+                continue
+            break
+        if not seen and tok not in _STARTS and not (tok == "," and quoted):
+            if not (tok == "." and re.compile(r"(?:equals|contentEquals|eql|equal)\w{0,12}[?]?\(").match(text, pos, stop)):
+                break
+        words = words + 1 if kind == "word" and tok not in _JOINING else 0
+        if words > 2:       # three plain words in a row: a sentence, not code
+            break
+        if kind == "str":
+            n = 3 if tok[:3] in ('"""', "\'\'\'") else 1
+            key = (last in ("{", ",") and re.compile(r"[ \t]*(?::(?!:)|=>)").match(text, pos, stop))
+            plain = last in (":", "=>") and len(seen) > 1 and seen[-2][1:-1].lower() in _PLAIN_KEYS
+            subscript = stack and stack[-1] == "sub"
+            if not (key or plain or subscript or _not_a_secret(tok[n:-n])):
+                found.append((t.start() + n, pos - n))
+        elif tok in ("(", "[", "{"):
+            if tok == "{" and not stack and last == ")":
+                break
+            stack.append("sub" if tok == "[" and (last[-1:].isalnum() or last[-1:] in ("_", "]", ")", '"', "\'")) else tok)
+        elif tok in (")", "]", "}"):
+            if not stack:
+                break
+            stack.pop()
+        elif not stack and (tok == ";" or tok == "," and seen and not (quoted and len(seen) == 0)):
+            if not (quoted and seen[0] == "," ):
+                break
+        seen.append(tok)
+    return pos, found
+
+
+def _mask_statements(text):
+    """one pass: a name inside a statement already read is not read again, so the time grows with the length"""
+    spans, done = [], 0
+    for m in _SECRET_WORD.finditer(text):
+        if m.start() < done:
+            continue
+        end = m.end() + len(re.compile(r"[\w\-]{0,40}").match(text, m.end()).group())
+        if _ABOUT.search(text[m.end():end]):
+            continue
+        # the name may be quoted: "DB_PASSWORD", cfg["password]x"], f"token_{env}"
+        quote = re.search(r"([\"\'])[\w.\-\[\]{} ]{0,40}$", text[max(0, m.start() - 42):m.start()])
+        closing = quote and re.compile(r"[\w.\-\[\]{} ]{0,40}" + quote.group(1)).match(text, end)
+        if closing:
+            end = closing.end()
+        end = re.compile(r"(?:[ \t]{0,3}\]){0,4}").match(text, end).end()
+        # password.value = "x", password, user = "x", "y": the assignment still follows
+        end = re.compile(r"(?:\.\w{1,40}(?![\w(])){0,3}(?:(?:[ \t]{0,3},[ \t]{0,3}\w{1,40}){1,4}(?=[ \t]{0,3}:?=(?!=)))?").match(text, end).end()
+        done, found = _statement(text, end, bool(closing))
+        spans += found
+    out, at = [], 0
+    for a, b in spans:
+        out += (text[at:a], "[redacted]", "\n" * text.count("\n", a, b))
+        at = b
+    return "".join(out) + text[at:]
+
+
 # the same texts (why, fix, a path) come back on thousands of findings; the answer depends on the text alone
 @functools.lru_cache(maxsize=8192)
 def redact_more(text):
-    text = _ZERO_WIDTH.sub("", text)
+    text = _mask_statements(_ZERO_WIDTH.sub("", text))
     for pattern, repl in _IN_CODE + CMD_FIRST:
         text = pattern.sub(repl, text)
     text = _mask_tool_args(text)

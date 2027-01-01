@@ -4,6 +4,7 @@ All notable changes to Vörwatch are documented here.
 
 ## [0.17.0]
 
+- More secrets written across lines, in lists or inside calls are masked in reports (the whole statement after a secret-named value is read).
 - Fixed, dashboard: a findings file over 4 MB was read from its end only, so its first findings were left out without a "not checked" line.
 - Fixed, libraries: some `setup.py`, Gradle, `pom.xml` and .NET declarations were passed over without a "not checked" line.
 - Fixed: one advisory record with a null or misshapen entry ended the whole library or system-package scan.
