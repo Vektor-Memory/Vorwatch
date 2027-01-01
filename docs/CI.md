@@ -31,7 +31,7 @@ None has been run on its host.
 ## Which Vorwatch runs
 
 No release of 0.17.0 is published yet. As copied, the templates fetch one commit of the public repository,
-`6f081049ddefc9229040a280b8204875b80e2cdc`, and check that the checked-out commit has that hash. The job needs `git` and access to github.com.
+`aa8326b4d4bc6846eec51f32ff7b5e6360d29c96`, and check that the checked-out commit has that hash. The job needs `git` and access to github.com.
 The pin does not move: fixes made after that commit are not in it until you change `VORWATCH_COMMIT`.
 
 **The pinned commit is older than this guide.** It has the settings and options the templates use, but not the later
