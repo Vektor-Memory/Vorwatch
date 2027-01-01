@@ -186,6 +186,22 @@ It finds common signs and known problems. It will miss things, so a clean result
 
 The package behaviour checks read text signs. They are not proof, and hidden variants are missed.
 
+## How a release is checked
+
+Passing tests is where checking starts. Before a release, several AI reviewers each take one area and try to break it, and a person decides what ships.
+
+- A finding needs a command that fails on it, and a code fix gets a test that failed before and passes after.
+- The next round attacks what the last one changed.
+- What was checked, and what was not, is written down. A code change reopens its area.
+
+Blockers an outside AI reviewer reported on eight release candidates in a row, oldest first (31 December 2026 to 1 January 2027):
+
+| a647dc4 | 95bb1e0 | da8d9ee | a745146 | 105baf2 | aac91e4 | 4f271ba | b799fa5 |
+|--:|--:|--:|--:|--:|--:|--:|--:|
+| 11 | 19 | 4 | 4 | 18 | 11 | 7 | 5 |
+
+After the last of these, a first round of reviewers working in parallel (14 of 15 reported) found 16 more. A falling count from one reviewer did not mean the faults had run out. These numbers show problems found and fixed, not that none are left. The reviews differ in scope, so this is not a defect rate.
+
 ## Benchmarks
 
 **The high scores below do not carry over to real code.** Vörwatch's rules were tuned on these five suites. On real vulnerabilities it had not been tuned on, the default tier finds very little.
