@@ -105,7 +105,8 @@ class Tools(Base):
     def test_list_and_filters(self):
         out = body(self.dir, "list_findings")
         self.assertEqual([f["severity"] for f in out["findings"]], ["CRITICAL", "HIGH", "LOW"])
-        self.assertFalse(out["incomplete"])
+        self.assertTrue(out["incomplete"])   # the fixture has no library run, and git history was not read
+        self.assertIn("posture repo: git history was not read", out["not_checked"])
         self.assertEqual(body(self.dir, "list_findings", severity="high")["matched"], 1)
         self.assertEqual(body(self.dir, "list_findings", check="libs", text="lodash", source="vorwatch")["matched"], 1)
         self.assertEqual(len(body(self.dir, "list_findings", limit=1, offset=1)["findings"]), 1)

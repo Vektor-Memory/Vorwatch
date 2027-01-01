@@ -6,6 +6,7 @@
 
 Settings: VORWATCH_TRACEE_MIN (low, medium or high; default medium), VORWATCH_TRACEE_MAX_ALERTS (10 a run),
 VORWATCH_TRACEE_REPEAT_HOURS (24), VORWATCH_DIR (where the read position is kept)."""
+import functools
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -33,7 +34,7 @@ NAMES = ("INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL")
 SECRET_ARGS = (
     (re.compile(r"(?i)(authorization\s*:\s*(?:bearer|basic|token)?\s*)[^\s\"']+"), r"\1[redacted]"),
     (re.compile(r"(?i)((?:x-api-key|cookie|x-auth-token)\s*:\s*)[^\"']+"), r"\1[redacted]"),
-    (re.compile(r"(?i)(--?[\w-]*(?:pass(?:word|wd|phrase)?|secret|token|api-?key|access-?key|credential)[\w-]*(?:=|\s+))(?!-)[^\s]+"), r"\1[redacted]"),
+    (re.compile(r"(?i)(--?(?=[\w-]{0,120}?(?:pass|secret|token|api-?key|access-?key|credential))[\w-]{1,140}(?:=|\s+))(?!-)[^\s]+"), r"\1[redacted]"),
     (re.compile(r"(?i)\b([A-Z0-9_]*(?:PASS|PWD|SECRET|TOKEN|KEY|CREDENTIAL|AUTH)[A-Z0-9_]*=)[^\s]+"), r"\1[redacted]"),
     (re.compile(r"((?:^|\s)(?:-u|--user)(?:=|\s+)[^\s:]+:)[^\s]+"), r"\1[redacted]"),
     (re.compile(r"(\b(?:mysql|mysqldump|mariadb|sshpass)\b.*?\s-p\s*)(?!-)[^\s]+"), r"\1[redacted]"),
@@ -53,11 +54,12 @@ SECRET_ARGS = (
     (re.compile(r"((?:\s-U\s*|\s--user[=\s])[^\s%]+%)\S+"), r"\1[redacted]"),
     (re.compile(r"(\bldap\w*\b[^|;&]*?\s-w\s+)(?!-)\S+"), r"\1[redacted]"),
     # a flag that takes a secret, then the end of options marker, then the value
-    (re.compile(r"(?i)(--?[\w-]*(?:pass(?:word|wd|phrase)?|secret|token|api-?key|credential)[\w-]*\s+--\s+)\S+"), r"\1[redacted]"),
+    (re.compile(r"(?i)(--?(?=[\w-]{0,120}?(?:pass|secret|token|api-?key|credential))[\w-]{1,140}\s+--\s+)\S+"), r"\1[redacted]"),
     (re.compile(r"\b[A-Za-z0-9+/_\-]{40,}={0,2}(?![A-Za-z0-9/])"), "[redacted]"),
 )
 
 
+@functools.lru_cache(maxsize=4096)
 def scrub(text, limit=160):
     text = vwp.clean(text)[:4000]
     text = vwg.vwc.redact_more(text)
@@ -115,8 +117,8 @@ def severity(event):
     return NAMES[max(0, min(4, int(s)))] if isinstance(s, (int, float)) else "MEDIUM"
 
 
-def detection(event):
-    """one plain record, or None when the event is not a detection"""
+def detection(event, known=()):
+    """one plain record, or None when the event is not a detection; only the key when that is in known"""
     sev = severity(event)
     if sev is None:
         return None
@@ -131,14 +133,16 @@ def detection(event):
     pid = pid.get("value") if isinstance(pid, dict) else pid
     container = get(event, "workload", "container", "name") or get(event, "container", "name") \
         or str(get(event, "workload", "container", "id") or event.get("containerId") or "")[:12]
+    where = scrub(exe or comm or "unknown program")
+    # not the pid, time or arguments: a loop or an attacker varying them must still count as one
+    key = hashlib.sha256("\0".join((rule, where, str(container))).encode("utf-8", "replace")).hexdigest()[:24]
+    if key in known:          # a repeat is only counted: masking every command line again made a large log take minutes
+        return {"key": key}
     argv = args.get("argv")
     # an argument with a space is quoted again, so a secret given as one argument is taken out whole
     command = " ".join(quoted(str(a)) for a in argv) if isinstance(argv, list) else ""
     target = next((args[k] for k in ("pathname", "file_path", "path") if isinstance(args.get(k), str)), "")
-    where = scrub(exe or comm or "unknown program")
     detail = "command: " + scrub(command) if command else "file: " + scrub(target) if target and target != exe else ""
-    # not the pid, time or arguments: a loop or an attacker varying them must still count as one
-    key = hashlib.sha256("\0".join((rule, where, str(container))).encode("utf-8", "replace")).hexdigest()[:24]
     what = "%s: %s%s%s%s" % (title, scrub(comm or os.path.basename(exe) or "a program", 40),
                              " (pid %s)" % pid if isinstance(pid, int) else "",
                              " in container %s" % scrub(container, 60) if container else "",
@@ -158,7 +162,7 @@ def parse(lines):
             event = json.loads(raw.decode("utf-8", "replace"))
             if not isinstance(event, dict) or not (event.get("name") or event.get("eventName")):
                 raise ValueError("not an event")
-            d = detection(event)
+            d = detection(event, found)
         except (ValueError, TypeError, AttributeError, OverflowError, RecursionError):
             bad += 1
             continue
