@@ -4,6 +4,7 @@ All notable changes to Vörwatch are documented here.
 
 ## [0.17.0]
 
+- Fixed, libraries: a `Cargo.toml`, `composer.json`, `Gemfile` and other manifests with no lock file that is read were passed over without a "not checked" line, so `ci` could pass with grade A.
 - Fixed: crafted Go, PHP and Swift files could stall a scan for many seconds.
 - Fixed: an OSS-Fuzz record for a repository's own library was dropped when the fuzz project has another name.
 - Fixed, masking: a `compare_digest` call with `.encode("utf-8")` printed the value.
