@@ -13,8 +13,7 @@ Fine-grained tokens, each limited to those repositories:
 A case whose settings are missing is skipped. Turn the tool on first: vorwatch cloud on fix-pr (and library-cve).
 
   python3 tests/live_fixpr_owner.py          shows diffs only; changes nothing
-  python3 tests/live_fixpr_owner.py --open   also opens pull requests, and leaves them and their branches for you to delete
-"""
+  python3 tests/live_fixpr_owner.py --open   also opens pull requests, and leaves them and their branches for you to delete"""
 import os
 import re
 import subprocess

@@ -1,8 +1,4 @@
-"""python tests/test_userflow_langs.py - your own sources, sinks and sanitisers on JavaScript, Go, Ruby and PHP.
-
-Every case is a small program that must be found (positive) or must not (negative).
-A case listed in KNOWN_GAPS is one the engine gets wrong: it is run, and reported as an expected failure.
-"""
+"""python tests/test_userflow_langs.py - your own sources, sinks and sanitisers on JavaScript, Go, Ruby and PHP."""
 import json
 import os
 import subprocess

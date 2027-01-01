@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""As root, `uninstall --purge` from a copy must leave /etc/vorwatch when it was told to work somewhere else.
-
-Nothing is deleted: only the text of cmd_uninstall is run, with stand-ins for every function and command it could
-change the machine with. `id -u` is faked to say root, and _purge_dir only prints the folder it was given.
-"""
+"""As root, `uninstall --purge` from a copy must leave /etc/vorwatch when it was told to work somewhere else."""
 import os
 import re
 import shutil

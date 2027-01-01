@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""Round 13: uninstall --purge and install.sh --with-dashboard.
-
-Nothing on this machine is deleted: the purge part of cmd_uninstall runs with _purge_dir replaced by a stand-in that
-only prints the folder, and with stand-ins for id and getent. Other users' folders are made in a temporary folder.
-"""
+"""Round 13: uninstall --purge and install.sh --with-dashboard."""
 import contextlib
 import importlib.machinery
 import importlib.util

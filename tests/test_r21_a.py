@@ -6,8 +6,7 @@
    and a key joined them into one long "word", which was kept; the run then folded to "[long value]" and the first
    characters of the key were sent.
 2. vorwatch-ci --changed read every file of a submodule that was added or moved (round 20), but not of a submodule
-   inside it: that one was a folder name again, skipped without a word, and the gate passed.
-"""
+   inside it: that one was a folder name again, skipped without a word, and the gate passed."""
 import importlib.machinery
 import importlib.util
 import os

@@ -1,8 +1,4 @@
-"""python test_depth.py [BIN] [-v] - follower depth cases for Ruby, PHP, Go, JavaScript and TypeScript.
-
-Written from CWE descriptions and framework documentation habits. A case is (name, {file: source}, expected), where
-expected is a set of "file:category" or "category" (any file); an empty set means nothing may be reported.
-Only findings of the default tier count: input traced to the call."""
+"""python test_depth.py [BIN] [-v] - follower depth cases for Ruby, PHP, Go, JavaScript and TypeScript."""
 import importlib.machinery
 import importlib.util
 import os

@@ -7,8 +7,7 @@
 2. the masking for models and chat (vorwatch-cloud redact) tried every place of a long word: a client's 404 requests
    for long ".env" paths made one CRITICAL probe alert that kept vorwatch-notify-chat and vorwatch-notify-more busy for
    minutes, so the chat alerts of that run came late or not at all.
-Every value is made up here; nothing leaves this machine (the chat stand-in listens on 127.0.0.1).
-"""
+Every value is made up here; nothing leaves this machine (the chat stand-in listens on 127.0.0.1)."""
 import http.server
 import importlib.machinery
 import importlib.util

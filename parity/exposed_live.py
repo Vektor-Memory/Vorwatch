@@ -2,12 +2,7 @@
 """Owner-run check of "vorwatch exposed" on a real server with a public address. Read-only: it changes nothing.
 
   on the server:       sudo python3 -I parity/exposed_live.py server  exposed-live.json
-  on another machine:  python3 -I parity/exposed_live.py outside exposed-live.json YOUR_SERVER
-
-"server" runs the check and notes what it says about every listening port (only listing commands are run; nothing is
-contacted). "outside" opens one TCP connection to each of those ports on YOUR OWN server, from a machine outside it, and
-writes beside each verdict whether the connection got through. No address or host name is written to the file.
-"""
+  on another machine:  python3 -I parity/exposed_live.py outside exposed-live.json YOUR_SERVER"""
 import datetime
 import json
 import os

@@ -7,8 +7,6 @@
 #       WSL only. Also runs install.sh, an upgrade of the installed files and real cron,
 #       inside private mounts held in memory, which vanish when the script ends.
 #
-# PKG defaults: --new ../package, --old ../../0.16.0/package (upgrade tests are skipped without it).
-#
 # --sandbox mode
 #   Writes: only inside DIR (copies of both packages, test config, data folders, temp files,
 #     results). DIR is removed at the end unless --keep or a test failed.

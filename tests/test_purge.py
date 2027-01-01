@@ -1,11 +1,5 @@
 #!/usr/bin/env python3
-"""`vorwatch uninstall [--purge]` in a throwaway folder.
-
-Confinement: it runs only as an ordinary user (so the system refuses writes to system files and other users'
-crontabs), on a copy of the script (never the installed one), with an empty environment that points every
-folder into the temporary one, and with stand-ins for crontab, sudo and getent first on PATH. As root, or
-when the stand-ins are not the ones found, it is skipped.
-"""
+"""`vorwatch uninstall [--purge]` in a throwaway folder."""
 import os
 import shutil
 import subprocess

@@ -1,11 +1,5 @@
 #!/usr/bin/env python3
-"""install.sh and `vorwatch uninstall [--purge]` inside a throwaway container.
-
-Confinement: each test runs as root in its own mount and process namespace, in an overlay whose lower layer is
-this machine's root folder and whose upper layer is a new temporary folder, entered with chroot. Every write lands
-in that temporary folder, which is deleted afterwards. Not run unless root, with unshare, overlayfs and chroot.
-VORWATCH_NEED_BOX=1 (the CI job that runs this as root) makes "could not run" a failure, never a quiet skip.
-"""
+"""install.sh and `vorwatch uninstall [--purge]` inside a throwaway container."""
 import fnmatch
 import os
 import shutil

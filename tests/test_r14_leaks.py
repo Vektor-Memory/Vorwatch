@@ -8,8 +8,7 @@
    vorwatch-triage.json, the GitLab reports or the printed list.
 3. the "calls not followed:" line printed a token-shaped function or folder name that every finding's path hides.
 4. a copied C header whose version text is a token: the "changed or unreleased copy" line quoted it.
-Every value is made up at run time; none is printed.
-"""
+Every value is made up at run time; none is printed."""
 import importlib.machinery
 import importlib.util
 import json

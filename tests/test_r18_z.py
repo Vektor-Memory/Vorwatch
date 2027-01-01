@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""round 18 (part z): the items left open after round 17, each with its safe twin. Synthetic, offline.
-
-Java: a ProcessBuilder whose program is changed after the fixed-program check. Python: command calls held under
-another name through a, b = ..., or called through a function defined inside the route. Redaction: class and module
-names made of hex letters are not addresses. Chat: which channels keep addresses, as the privacy page says."""
+"""round 18 (part z): the items left open after round 17, each with its safe twin. Synthetic, offline."""
 import importlib.machinery
 import importlib.util
 import json

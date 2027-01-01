@@ -1,9 +1,4 @@
-"""python3 parity/cloudflare_live.py  - owner-run: the Cloudflare posture check against your real zone, read requests only.
-
-Set VORWATCH_CF_API_TOKEN (read permissions only: Zone, Zone Settings, DNS, SSL and Certificates, Zone WAF,
-Bot Management) and VORWATCH_CF_ZONE_ID in the environment. The token is never printed. Offline mode and
-"vorwatch cloud off cf-posture" still block it, and each call is written to the usual ledger.
-Exit: 0 everything was read, 1 something was not checked, 2 not set up."""
+"""python3 parity/cloudflare_live.py  - owner-run: the Cloudflare posture check against your real zone, read requests only."""
 import importlib.machinery
 import importlib.util
 import os

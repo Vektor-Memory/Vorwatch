@@ -4,6 +4,9 @@ All notable changes to Vörwatch are documented here.
 
 ## [0.17.0]
 
+- Fixed: `status` showed the configured cron schedule, not the installed one.
+- `vorwatch ci` now ends a passing run with PASSED and the number of files, and warns about an empty folder. `ci`, `fix-pr` and `cloud` say what was wrong with their arguments.
+- Fixed, masking: a `[` or `]` inside one item of a one-line password list left every item of the list in clear.
 - Fixed, `vorwatch cloud domain`: an unused Pantheon name was missed, and so was one behind a Vercel custom-domain target (`vercel-dns`). More WHOIS end-date forms are read.
 - Fixed, masking: comparisons, fallback values, one-line password lists and bold labels printed a secret; two kinds of input could stall every output for seconds.
 - Fixed, `vorwatch block`: the Caddy rule tested the address after rewrites, so on many sites it matched nothing while saying it was blocking.

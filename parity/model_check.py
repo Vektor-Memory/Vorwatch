@@ -10,14 +10,7 @@ Runs the real commands against YOUR model, on four small made-up files in parity
 A model on this machine (no key):   VORWATCH_AI_URL=http://127.0.0.1:11434/v1/chat/completions VORWATCH_AI_MODEL=name
 A model on another machine:         the https address, VORWATCH_AI_MODEL, VORWATCH_AI_KEY, and
                                     VORWATCH_AI_PRICE_IN and VORWATCH_AI_PRICE_OUT (USD per million tokens; 0 on a free tier)
-Only the made-up samples are sent. The key is read from the environment, never printed and never saved.
-
-Wording is free: answers are judged by what they must contain, not by exact text. This shows that the commands work with a
-model. It does not measure how good a model is. A wrong or failed answer is asked again, up to --tries (default 2); every
-try is in the record. --out writes the record: date, model, each try and the answers.
-In CI it is always skipped, so no key has to be stored there.
-Exit: 0 all passed, 1 something did not pass, 2 wrong use, 77 skipped (a skip is not a pass).
-"""
+Only the made-up samples are sent. The key is read from the environment, never printed and never saved."""
 import hashlib
 import importlib.machinery
 import importlib.util

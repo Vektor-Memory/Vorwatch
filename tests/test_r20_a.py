@@ -8,8 +8,7 @@
    no more (too short for its pattern), and the long run before it folds to "[long value]", so half the key was sent.
 3. a method too long to follow to its end (round 19 fix) made vorwatch-javaflow drop every finding of the file: in C#,
    whose line rules do not see a query built in a variable, a real HIGH in a short method beside the long one was lost.
-4. `vorwatch report` read a named pipe as the nginx log with wc and awk, and waited for ever.
-"""
+4. `vorwatch report` read a named pipe as the nginx log with wc and awk, and waited for ever."""
 import importlib.machinery
 import importlib.util
 import os

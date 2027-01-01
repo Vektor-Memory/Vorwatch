@@ -8,8 +8,7 @@
 - JavaScript: an import path longer than 200 characters is followed
 - the line reaches vorwatch-triage.json, the SARIF file and the pull request comment
 - a parity row that rests on parity/records/live-runs.json drops when the record is missing, has another date,
-  ran on files that changed since, or claims an arrival with no evidence that can be looked up
-"""
+  ran on files that changed since, or claims an arrival with no evidence that can be looked up"""
 import importlib.machinery
 import importlib.util
 import json
