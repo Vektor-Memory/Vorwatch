@@ -29,7 +29,7 @@ green: shipped and tested. basic: works, but narrower. partial: not fully run fo
 | G22 | Merge gate, new findings only | green |  |
 | G23 | SARIF and GitLab reports | green |  |
 | G24 | Triage and ignore | green |  |
-| G25 | Many servers | basic | Collected over real SSH on 2026-12-30 (parity/records) from two local WSL2 sandbox servers, one of them the collecting machine itself, not internet servers. Application findings, posture findings and an attack path were collected. With an SSH key locked to the export command use `fleet pull`: the live `fleet` page only says that the key allows just the export. A fixed finding stays until the next daily scan or `check --now` |
+| G25 | Many servers | green | Collected over real SSH on 2027-01-01 (parity/records) by a home machine from a temporary container on an internet server, with a key locked to the export command; a fixed finding cleared on the next pull. One remote server, not a full install. With a locked key use `fleet pull`: the live `fleet` page only says that the key allows just the export. A fixed finding stays until the next daily scan or `check --now` |
 | G26 | MCP server, read only | green |  |
 | G27 | Findings probed in web logs | green | Run by hand on 2026-12-30 on a live internet server: its real nginx logs were read (59,064 requests, no probe of the made-up app), and a probe written into a separate test log was found. Off by default, read only. Rewritten or proxied paths may not match, request bodies are not seen, and a probe is not a breach |
 | 1 | Secrets in git history | green |  |
