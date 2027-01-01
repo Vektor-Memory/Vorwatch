@@ -200,7 +200,7 @@ Blockers an outside AI reviewer reported on eight release candidates in a row, o
 |--:|--:|--:|--:|--:|--:|--:|--:|
 | 11 | 19 | 4 | 4 | 18 | 11 | 7 | 5 |
 
-After the last of these, a first round of reviewers working in parallel (14 of 15 reported) found 16 more. A falling count from one reviewer did not mean the faults had run out. These numbers show problems found and fixed, not that none are left. The reviews differ in scope, so this is not a defect rate.
+After the last of these, a first round of reviewers working in parallel (14 of 15 reported) found 16 more. A second round found and fixed more, including two that showed only by running the software on the merged code: checks never ran on Alpine, and a failed lookup stopped the library scan. A falling count from one reviewer did not mean the faults had run out. These numbers show problems found and fixed, not that none are left. The reviews differ in scope, so this is not a defect rate.
 
 ## Benchmarks
 
