@@ -6,7 +6,7 @@ This page describes release 0.17.0.
 
 ## Install
 
-Install these first: Linux with bash, coreutils, `ss` (package iproute2), `ps` (procps), `curl`, cron (`crontab`) for scheduled checks (`install.sh` warns at the start when one is missing; without `ss` the baseline holds no ports), and `python3` 3.9 or newer for most checks. Optional, used if present: Docker, journald, fail2ban, `chkrootkit` or `rkhunter`, gitleaks, trivy, semgrep. More setup detail is in [docs/README.md](docs/README.md).
+Install these first: Linux with bash, coreutils, `git` (to clone), `ss` (package iproute2), `ps` (procps), `curl`, cron (`crontab`) for scheduled checks (`install.sh` warns at the start when one is missing; without `ss` the baseline holds no ports), and `python3` 3.9 or newer for most checks. Optional, used if present: Docker, journald, fail2ban, `chkrootkit` or `rkhunter`, gitleaks, trivy, semgrep. More setup detail is in [docs/README.md](docs/README.md).
 
 ```bash
 sudo git clone https://github.com/Vektor-Memory/Vorwatch.git /usr/local/src/Vorwatch
@@ -21,7 +21,7 @@ The first check, and `check --now`, take a few minutes (about 3 in our test cont
 
 It installs on Linux only. Say yes at the end of `install.sh` to record a baseline and add the cron job. The baseline treats whatever is already on the server as normal, so read the sections of your first report and not only the alert counts. Root sign-ins are the exception: the first check sends an urgent `NEW-ROOT-SIGNIN` for each way in as root still in the sign-in logs (your own included; ten at most, then one line naming the rest).
 
-Run it as root. Without root it cannot read `/etc/shadow` or see other users' programs. If you use `install.sh --defaults` and then run it as root from cron, give root the config and data folder (`sudo chown -R root:root`), or the scheduled run skips them.
+Run it as root. Without root it cannot read `/etc/shadow` or see other users' programs. If you use `install.sh --defaults` and then run it as root from cron, set `VORWATCH_DIR="/var/lib/vorwatch"` in `/etc/vorwatch/vorwatch.conf` and give root that file (`sudo chown root:root /etc/vorwatch/vorwatch.conf`), or the scheduled run skips it.
 
 After fixing something, run `sudo vorwatch check --now`: without `--now`, a check skips the daily scans already run that day.
 
@@ -243,15 +243,15 @@ For secrets: `vorwatch ci` also runs the second pass. Measured on the whole data
 
 Secrets in test, example and document files that local scoring is very sure of are listed by default, ranked LOW, so expect more LOW findings there: on six public projects the secret findings went from 127 to 302, all of the new ones LOW. CredData counts made-up-looking test passwords as real, which favours this. High findings, which fail a build with `--fail-on HIGH`, did not change with this: 2.5% of the labelled secrets, at 95.5% precision. Folders more than 7 levels down are not read. Our own line-matching scorer; the data had been scored before, so this is not an independent test.
 
-Tuned suites, held-out halves (Windows, Python 3.13), all measured on 2026-12-29. Score is true positive rate minus false positive rate, averaged over categories.
+Tuned suites, held-out halves (Windows, Python 3.13), OWASP measured on 2026-12-29, Juliet on 2026-12-31. Score is true positive rate minus false positive rate, averaged over categories.
 
 | Held-out half | Default | With `--extra-tier` |
 |---|--:|--:|
 | OWASP BenchmarkPython | 88.1 | 94.7 |
 | OWASP BenchmarkJava | 87.5 | 87.5 |
-| NIST Juliet Java | 79.7 | 93.9 |
-| NIST Juliet C/C++ | 62.9 | 80.8 |
-| NIST Juliet C# | 76.4 | 91.3 |
+| NIST Juliet Java | 80.0 | 94.0 |
+| NIST Juliet C/C++ | 59.6 | 78.5 |
+| NIST Juliet C# | 74.9 | 90.7 |
 
 - The held-out half shares code templates with the development half, so these are not independent results.
 - None of the tuned suites measures JavaScript, TypeScript, Go, PHP or Ruby.
@@ -288,7 +288,7 @@ Run one of the two. After a plain uninstall the `vorwatch` command is gone; to d
 
 `--purge` deletes the files Vörwatch made in its data folders. Another user's own `~/.vorwatch` is kept, with a message. A data folder, or `/etc/vorwatch`, that also holds files of yours is kept, and it says so.
 
-The npm package is `@vektormemory/vorwatch`. Check `npm view @vektormemory/vorwatch version` says 0.17.0 or later before you install it.
+The npm package is `@vektormemory/vorwatch`. Check `npm view @vektormemory/vorwatch version` says 0.17.0 or later, then run `sudo npm install -g @vektormemory/vorwatch && sudo vorwatch-install`. To upgrade, run `sudo npm install -g @vektormemory/vorwatch@latest && sudo vorwatch-install` (answer N to keep your config). To delete the settings and data after a plain uninstall, run `sudo bash "$(npm root -g)/@vektormemory/vorwatch/bin/vorwatch" uninstall --purge` before removing the package. To remove it, run `sudo vorwatch uninstall`, then `sudo npm uninstall -g @vektormemory/vorwatch`.
 
 ## More
 

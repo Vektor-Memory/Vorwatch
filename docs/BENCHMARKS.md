@@ -1,6 +1,6 @@
 # Benchmarks
 
-Measured on a Windows desktop with Python 3.13.3. The five accuracy benchmarks were measured on 2026-12-29 on commit b65cf58. Package reading, exposure ranking and the Older Python figure were not remeasured: they date from 2026-12-25, on earlier 0.17.0 code. `bin/vorwatch-sbom` was missing from the measuring machine (removed by antivirus), so the code digests differ from those of a full checkout; it is not a scanning file. The kit is in [`benchmarks/`](../benchmarks); `benchmarks/results/` holds these runs, with the SHA-256 of every file measured.
+Measured on a Windows desktop with Python 3.13.3. The five accuracy benchmarks were measured on 2026-12-29 on commit b65cf58; the three Juliet suites were measured again on 2026-12-31 with a new split into halves. Package reading, exposure ranking and the Older Python figure were not remeasured: they date from 2026-12-25, on earlier 0.17.0 code. `bin/vorwatch-sbom` was missing from the measuring machine (removed by antivirus), so the code digests differ from those of a full checkout; it is not a scanning file. The kit is in [`benchmarks/`](../benchmarks); `benchmarks/results/` holds these runs, with the SHA-256 of every file measured.
 
 ## Read this first
 
@@ -18,9 +18,9 @@ Score is true positive rate minus false positive rate, averaged over categories.
 |---|--:|--:|
 | OWASP BenchmarkPython | 88.1 | 94.7 |
 | OWASP BenchmarkJava | 87.5 | 87.5 |
-| NIST Juliet Java | 79.7 | 93.9 |
-| NIST Juliet C/C++ | 62.9 | 80.8 |
-| NIST Juliet C# | 76.4 | 91.3 |
+| NIST Juliet Java | 80.0 | 94.0 |
+| NIST Juliet C/C++ | 59.6 | 78.5 |
+| NIST Juliet C# | 74.9 | 90.7 |
 
 Until 2026-12-29 the scorer did not match two finding names to the answer files (Python `deserialization`, Java `nullderef`), so both categories
 showed 0 although the findings were reported. The higher BenchmarkPython and Juliet Java figures come from that fix, not from better detection.
