@@ -4,7 +4,7 @@ All notable changes to Vörwatch are documented here.
 
 ## [0.17.0] - 2027-01-01
 
-- Faster secret search with the same results: words are looked for before patterns, and a file that is the same in several archives is searched once.
+- Faster secret search with the same results: words are looked for before patterns, and a file that is the same in several archives is searched once. On Linux it uses more than one processor (`VORWATCH_APP_JOBS=1` turns that off). npm's download cache (`_cacache`) is no longer searched for secrets.
 - Fewer false alarms: a request whose host is fixed in its options (`https.request({hostname: HOST, path})`) is not an address a visitor chooses.
 - Fewer false alarms: results of the extra tier no longer make a running program look weak.
 - Fewer false alarms: a password in a list of made-up keys (a scanner's own test set) is in the extra tier, unless the list holds one real-looking key.
