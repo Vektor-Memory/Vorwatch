@@ -415,6 +415,8 @@ pub fn load_cached(dir: &Path) -> Arc<Snapshot> {
 
 fn read_dir_with(dir: &Path, mut seen: impl FnMut(&Path)) -> Snapshot {
     let seen = std::cell::RefCell::new(&mut seen);
+    // results and errors; of a log (.log, .jsonl) the end is what is wanted
+    let cut = std::cell::RefCell::new(Vec::new());
     let mut s = from_reader(|name| {
         let p = dir.join(name);
         (seen.borrow_mut())(&p);
@@ -423,7 +425,12 @@ fn read_dir_with(dir: &Path, mut seen: impl FnMut(&Path)) -> Snapshot {
             return Err(format!("is over {} MB, too large for the dashboard, so it is not loaded", limit(&p) >> 20));
         }
         match read_tail(&p) {
-            Some(t) => Ok(Some(t)),
+            Some(t) => {
+                if name.ends_with(".txt") && std::fs::symlink_metadata(&p).is_ok_and(|m| m.len() > limit(&p)) {
+                    cut.borrow_mut().push(format!("{name} is over {} MB, so only its end is read and what comes before is not shown", limit(&p) >> 20));
+                }
+                Ok(Some(t))
+            }
             // "not there" is fine; anything else (usually permissions) must be shown
             None => match std::fs::symlink_metadata(&p) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -431,6 +438,7 @@ fn read_dir_with(dir: &Path, mut seen: impl FnMut(&Path)) -> Snapshot {
             },
         }
     });
+    s.not_checked.extend(cut.into_inner());
     s.not_checked.dedup();
     if let Some(h) = &s.cve.history {
         s.projects_running = h.entries.iter().filter(|e| e.run == "running" && e.gone.is_empty()).map(|e| (e.id.clone(), e.place.clone())).collect();
@@ -871,6 +879,34 @@ mod tests {
         });
         assert_eq!((s.findings.len(), s.findings[0].check.as_str(), s.calls.len(), s.posture.len()), (1, "config", 1, 3));
         assert!(s.not_checked.iter().any(|m| m == "repo: could not read"));
+    }
+
+    #[test]
+    fn a_cut_findings_file_is_said_not_to_be_fully_checked() {
+        let dir = std::env::temp_dir().join(format!("vorwatch-ui-cut-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pad = "\n".repeat(MAX_FILE as usize + 1);
+        let first = [
+            ("libs-findings.txt", "FIND\tnpm\tfirst\t1.0\tGHSA-1\tCRITICAL\t2.0\t/srv/a\t\n"),
+            ("app-findings.txt", "CRITICAL APP-WATCH: code - /srv/a.py:1: first\n"),
+            ("extra-findings.txt", "config\tdocker\tHIGH\t/srv/Dockerfile:1\tfirst\tw\tf\n"),
+            ("software-findings.txt", "SOFTWARE-EOL-WATCH: first is out of support\n"),
+        ];
+        for (name, row) in first {
+            std::fs::write(dir.join(name), format!("{row}{pad}")).unwrap();
+        }
+        // a log is read from its end on purpose
+        std::fs::write(dir.join("alerts.log"), &pad).unwrap();
+        std::fs::write(dir.join("extra-stats.txt"), "config\tran\t2 files\n").unwrap();
+        let s = load(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        for (name, _) in first {
+            assert!(s.not_checked.iter().any(|m| m.starts_with(&format!("{name} is over 4 MB"))), "{name}: {:?}", s.not_checked);
+        }
+        assert!(!s.not_checked.iter().any(|m| m.starts_with("alerts.log")));
+        for key in ["library", "software", "config", "code"] {
+            assert!(crate::render::checked(&s, key).0 != crate::render::Checked::Yes, "{key}");
+        }
     }
 
     #[test]

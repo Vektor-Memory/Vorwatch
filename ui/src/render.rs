@@ -783,7 +783,8 @@ pub fn checked(s: &Snapshot, key: &str) -> (Checked, Vec<String>) {
         "config" | "repo" | "supply" | "site" | "cloud" | "chain" => {
             let rows: Vec<&(String, String, String)> = s.posture.iter().filter(|r| r.0 == key).collect();
             let ran = rows.iter().any(|r| r.1 == "ran");
-            let why: Vec<String> = rows.iter().filter(|r| r.1 != "ran").map(|r| r.2.clone()).collect();
+            let mut why: Vec<String> = rows.iter().filter(|r| r.1 != "ran").map(|r| r.2.clone()).collect();
+            why.extend(starting(&["extra-findings.txt", "extra-stats.txt"]));
             let state = match (ran, why.is_empty()) {
                 (true, true) => Checked::Yes,
                 (true, false) => Checked::Partly,
