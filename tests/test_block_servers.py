@@ -129,7 +129,7 @@ class InPlace(unittest.TestCase):
         for server, reload in (("apache", "apache2ctl -k graceful"), ("caddy", "caddy reload")):
             i = self.apply(server)
             self.assertEqual((self.files(), self.calls()), ([], ""))
-            with open(self.log, "a") as f:
+            with open(self.log, "w") as f:      # only this request: one from the round before can fall in the same second
                 f.write('198.51.100.7 - - [%s] "GET /shop/item/1\'+or+1=1 HTTP/1.1" 200 1 "-" "x"\n' % __import__("time").strftime("%d/%b/%Y:%H:%M:%S +0000", __import__("time").gmtime()))
             self.assertIn("1 would be blocked", self.vw("list"))
             self.assertIn("Nothing was done", self.vw("enforce", i, "--allow", "none"))
