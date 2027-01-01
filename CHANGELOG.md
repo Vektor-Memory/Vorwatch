@@ -2,7 +2,7 @@
 
 All notable changes to Vörwatch are documented here.
 
-## [0.17.0]
+## [0.17.0] - 2027-01-01
 
 - More secrets written across lines, in lists or inside calls are masked in reports (the whole statement after a secret-named value is read).
 - Fixed, dashboard: a findings file over 4 MB was read from its end only, so its first findings were left out without a "not checked" line.

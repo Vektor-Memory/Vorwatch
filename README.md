@@ -2,14 +2,14 @@
 
 Security monitoring for a Linux server. It looks for early signs of a break-in, weak settings, vulnerable or out-of-date software and risky code in your apps, then writes down what it found and can tell you about it.
 
-**0.17.0 is not yet released.** This page describes the `release-0.17.0` branch.
+This page describes release 0.17.0.
 
 ## Install
 
 Install these first: Linux with bash, coreutils, `ss` (package iproute2), `ps` (procps), `curl`, cron (`crontab`) for scheduled checks (`install.sh` warns at the start when one is missing; without `ss` the baseline holds no ports), and `python3` 3.9 or newer for most checks. Optional, used if present: Docker, journald, fail2ban, `chkrootkit` or `rkhunter`, gitleaks, trivy, semgrep. More setup detail is in [docs/README.md](docs/README.md).
 
 ```bash
-sudo git clone -b release-0.17.0 https://github.com/Vektor-Memory/Vorwatch.git /usr/local/src/Vorwatch
+sudo git clone -b v0.17.0 https://github.com/Vektor-Memory/Vorwatch.git /usr/local/src/Vorwatch
 cd /usr/local/src/Vorwatch
 sudo bash install.sh                            # asks a few questions, offers to start
 sudo vorwatch check && sudo vorwatch report     # run once, read the result
@@ -288,7 +288,7 @@ Run one of the two. After a plain uninstall the `vorwatch` command is gone; to d
 
 `--purge` deletes the files Vörwatch made in its data folders. Another user's own `~/.vorwatch` is kept, with a message. A data folder, or `/etc/vorwatch`, that also holds files of yours is kept, and it says so.
 
-The npm package `@vektormemory/vorwatch` gives an earlier version until 0.17.0 is released.
+The npm package is `@vektormemory/vorwatch`. Check `npm view @vektormemory/vorwatch version` says 0.17.0 or later before you install it.
 
 ## More
 
