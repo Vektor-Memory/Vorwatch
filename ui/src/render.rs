@@ -140,7 +140,7 @@ pub(crate) fn shell(c: &Ctx, active: &str, title: &str, sub: &str, body: &str, e
         title,
         &format!(
             "<div class=\"shell\"><aside class=\"side\"><div class=\"who\">{BRAND}<span class=\"host\">{}</span>{sample}</div>\
-<nav aria-label=\"Main\">{nav}</nav><div class=\"foot\">{who}<p>Alert only. Nothing on this server is changed.</p></div></aside>\
+<nav aria-label=\"Main\">{nav}</nav><div class=\"foot\"><a class=\"docs\" href=\"https://vektormemory.com/docs/vorwatch\" target=\"_blank\" rel=\"noopener noreferrer\">Documentation \u{2197}</a>{who}<p>Alert only. Nothing on this server is changed.</p></div></aside>\
 <main><header class=\"head\"><h1>{}</h1><p class=\"sub\">{}</p></header>{body}</main></div>{extra}",
             esc(c.host),
             esc(title),
