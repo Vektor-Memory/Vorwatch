@@ -175,8 +175,8 @@ It finds common signs and known problems. It will miss things, so a clean result
 - AWS has read one new, nearly empty account; regional services were read in one region and refused by an organisation policy in the others. Azure ran on an empty subscription only. Google Cloud accepted the token and the project refused all four checks. DigitalOcean: an empty account only. Hetzner: the token was rejected, so its checks have not run
 - databases and panels open to the internet: not run on a server with a public address. Rules were compared in containers, nftables with real `nft` output and firewalld with real connections (IPv4, one port)
 - programs needing a restart: tried with real library updates in containers, systemd services included, not on a real server
-- backup checks: restic, borg and kopia run for real on local repositories, Tarsnap only with stand-ins
-- the block rule: never on a live server
+- backup checks: restic, borg and kopia run for real on local repositories, borg over SSH and kopia over SFTP from a second container, Tarsnap only with stand-ins
+- the block rule: nginx, Apache and Caddy in temporary containers with made-up requests; never on a production server
 - probed-route matching: run by hand once on a live internet server (2026-12-30): its real logs were read, and the probe it found had been written into a separate test log
 - Kubernetes: a local test cluster only
 - certificate and model endpoint checks
@@ -257,7 +257,7 @@ Time for one `check --now` on one server (Ubuntu 26.04, a made-up application fo
 
 Before an earlier fix, the full check had not finished after 270,000 ms in the CVE history step. `vorwatch cloud domain` took 1,090 ms for one domain. These are single runs, taken before the latest review fixes. A first load test (2027-01-01, 2 CPUs) is in the same file. See [docs/SCAN-TIMES.md](docs/SCAN-TIMES.md).
 
-Feature parity with the two tools we compare against: 49 rows green, 16 basic, 3 partial, 2 missing, of 70. See [docs/PARITY.md](docs/PARITY.md).
+Feature parity with the two tools we compare against: 50 rows green, 15 basic, 3 partial, 2 missing, of 70. See [docs/PARITY.md](docs/PARITY.md).
 
 ## Upgrade and uninstall
 

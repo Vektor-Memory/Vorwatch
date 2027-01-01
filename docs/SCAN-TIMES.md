@@ -54,7 +54,7 @@ not timed.
 
 ## Load test, 2027-01-01
 
-A temporary container capped at 2 CPUs and 4 GB (arm64 server, Ubuntu 24.04), made-up files, single runs unless shown.
+A temporary container capped at 2 CPUs and 4 GB (arm64 server, Ubuntu 24.04), made-up files, single runs unless shown. Taken at commit aac91e4; there is no record of this run in `parity/records`.
 
 | What | Time (ms) |
 |---|---|
