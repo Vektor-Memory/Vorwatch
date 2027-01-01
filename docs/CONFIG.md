@@ -36,6 +36,7 @@ File: `/etc/vorwatch/vorwatch.conf` (another path: `VORWATCH_CONFIG`). It is run
 | `VORWATCH_ENGINES_DIR` | `<VORWATCH_DIR>/engines` | Where `vorwatch engines install` puts scanners |
 | `VORWATCH_ENGINE_TIMEOUT` | `45` | Seconds for the Dockerfile and Terraform scanners |
 | `VORWATCH_SEMGREP_CONFIG` | unset | Your local rules; semgrep and opengrep do not run without them |
+| `VORWATCH_FLOW_MAX_FILES` | `3000` | Files of a large project indexed to follow calls between files |
 | `VORWATCH_APP_TIMEOUT` | `300` | Seconds |
 | `VORWATCH_TAINT` | `true` | Follow request input across files |
 | `VORWATCH_LIB_ROOTS` | `/home /opt /srv /var/www` | Folders searched for lockfiles . When `node_modules` or a `.venv` next to a lock file holds another version, `vorwatch libs` says `NOTE: ... lock file says X 1.0 but 1.2 is installed`; results are from the lock |
