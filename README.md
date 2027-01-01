@@ -2,6 +2,12 @@
 
 <img src="docs/vektor-mark.png" alt="Vektor Memory" width="80">
 
+<img width="1600" height="860" alt="vorwatch-0-17-0-slide3" src="https://github.com/user-attachments/assets/07436cf9-53d4-4b6f-a03a-910499efeeea" />
+<img width="1600" height="860" alt="vorwatch-0-17-0-slide2" src="https://github.com/user-attachments/assets/4b509c44-bdfe-4204-a877-994813b31dfd" />
+<img width="1600" height="860" alt="vorwatch-0-17-0-slide1" src="https://github.com/user-attachments/assets/eb4ca3c4-c1a7-4f20-ad26-397ecf801898" />
+<img width="1600" height="860" alt="vorwatch-0-17-0-slide4" src="https://github.com/user-attachments/assets/286f2243-f8df-4799-ba8d-738d2ee43896" />
+
+
 **A Vektor Memory solution.** [Documentation](https://vektormemory.com/docs/vorwatch)
 
 Security monitoring for a Linux server. It looks for early signs of a break-in, weak settings, vulnerable or out-of-date software and risky code in your apps, then writes down what it found and can tell you about it.
