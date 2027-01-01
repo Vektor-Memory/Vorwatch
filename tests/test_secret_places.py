@@ -49,7 +49,31 @@ class Store(unittest.TestCase):
             return {(s, t) for _, s, t in run_report([URL], path, False)}
 
     def test_private_store(self):
-        self.assertEqual(self.grade(".pm2/dump.pm2", 0o600), {("LOW", "default")})
+        self.assertEqual(self.grade(".pm2/dump.pm2", 0o600), {("LOW", "extra")})
+
+    def test_settings_file_only_its_owner_reads(self):
+        for name in ("app/.env", "app/.env.production", "app/docker-compose.yml", "app/ecosystem.config.js", "app/ecosystem-hook.config.js"):
+            self.assertEqual(self.grade(name, 0o600), {("LOW", "extra")}, name)
+            self.assertEqual(self.grade(name, 0o640), {("MEDIUM", "default")}, name)
+        for name in ("app/.env.pre-draft", "app/main.py", "backups/app/.env", "app-old/x/.env", "env-backup/.env"):    # a copy, or code
+            self.assertEqual(self.grade(name, 0o600), {("MEDIUM", "default")}, name)
+
+    def test_settings_file_in_git_is_not_private(self):
+        with tempfile.TemporaryDirectory() as d:
+            env = os.path.join(d, "srv", ".env")
+            os.makedirs(os.path.dirname(env))
+            open(env, "w").close()
+            os.chmod(env, 0o600)
+            if os.stat(env).st_mode & 0o77:
+                self.skipTest("this file system keeps no modes")
+            self.assertEqual(s2.private_store(env), "settings")
+            os.mkdir(os.path.join(d, ".git"))
+            self.assertEqual(s2.private_store(env), "settings")
+            for index, want in ((b"DIRC\0\0\0\2..other\0", "settings"), (b"DIRC\0\0\0\2..srv/.env\0", ""),
+                                (b"DIRC\0\0\0\4..other\0", ""), (b"junk", "")):
+                with open(os.path.join(d, ".git", "index"), "wb") as f:
+                    f.write(index)
+                self.assertEqual(s2.private_store(env), want, index)
 
     def test_readable_store_or_another_copy(self):
         self.assertEqual(self.grade(".pm2/dump.pm2", 0o644), {("MEDIUM", "default")})

@@ -24,6 +24,9 @@ import urllib.parse
 
 MAX_READ = 1024 * 1024
 RUNTIMES = re.compile(r"^(node|nodejs|python[\d.]*|uwsgi|gunicorn|uvicorn|daphne|celery|ruby|puma|unicorn|java|bun|deno|php[\d.]*|php-fpm[\d.]*|dotnet|pm2)$")
+# commands that load an app from the folder they were started in
+APP_SERVERS = re.compile(r"^(gunicorn|uvicorn|hypercorn|daphne|uwsgi|celery|flask|waitress-serve|django-admin|supervisord|puma|rackup|rails|bundle|npm|npx|yarn|pnpm|pm2)")
+IN_CONTAINER = re.compile(r"(?:docker|libpod|cri-containerd|containerd)[-/:][0-9a-f]{12,}|kubepods")
 FORWARDERS = re.compile(r"^(cloudflared|caddy|traefik|haproxy|ngrok|frpc|tailscaled)$")
 MARKERS = ("package.json", "requirements.txt", "pyproject.toml", "setup.py", "Pipfile", "composer.json", "Gemfile", "go.mod", ".git")
 
@@ -564,10 +567,14 @@ class Live:
         self.images = []       # (image name, open beyond loopback, proxied) of containers not started by compose
         self.forwarder = None
         self.problems = []     # reasons the picture is incomplete; then nothing is ranked down
+        self.contained = False # a program that could not be inspected runs in a container
+        self.listed = False    # the containers and their mounts were read
         self.processes()
         self.units_and_jobs()
         self.pm2()
         self.containers()
+        if self.contained and not self.listed:
+            self.problems.append("some running programs could not be inspected (run as root)")
 
     def add(self, path, pid=None):
         if not path or not os.path.exists(path):
@@ -607,7 +614,10 @@ class Live:
                 cwd = link(proc + "/cwd", self.sys_root)
             except PermissionError:
                 if RUNTIMES.match(name):
-                    self.problems.append("some running programs could not be inspected (run as root)")
+                    if IN_CONTAINER.search(read_text(proc + "/cgroup") or ""):
+                        self.contained = True      # what it can run is its image and its mounts: see containers()
+                    elif not self.named_script(argv):
+                        self.problems.append("some running programs could not be inspected (run as root)")
                 continue
             except OSError:
                 continue
@@ -627,6 +637,15 @@ class Live:
                 local = (len(addr) == 8 and addr.endswith("7F")) or addr == "0" * 24 + "01000000" or \
                         (len(addr) == 32 and addr[16:24] == "FFFF0000" and addr.endswith("7F"))
                 self.ports.setdefault(inode_pid[f[9]], []).append((int(port, 16), not local))
+
+    def named_script(self, argv):
+        """the command line alone says what runs: one script by its full path, which loads no app from its own folder"""
+        args = [a for a in argv[1:] if not a.startswith("-")]
+        if len(argv) < 2 or argv[1:2] != args[:1] or not args[0].startswith("/") or APP_SERVERS.match(os.path.basename(args[0])) \
+                or any(re.match(r"^[\w.]+:\w+$", a) for a in args[1:]):
+            return False
+        self.add(self.sys_root + args[0])
+        return True
 
     def command_paths(self, command, cwd=""):
         try:
@@ -654,6 +673,8 @@ class Live:
                 self.add(cwd)
             for cmd in re.findall(r"(?m)^\s*ExecStart(?:Pre|Post)?=[-@+!:]*(.+)$", text):
                 self.command_paths(cmd, cwd)
+        for line in self.own_jobs():
+            self.command_paths(line)
         for pat in ("/etc/crontab", "/etc/cron.d/*", "/var/spool/cron/crontabs/*", "/var/spool/cron/*"):
             for f in glob.glob(self.sys_root + pat):
                 if not os.path.isfile(f):
@@ -667,6 +688,16 @@ class Live:
                     if cwd:
                         self.add(cwd)
                     self.command_paths(s, cwd)
+
+    def own_jobs(self):
+        """the scheduled jobs of the account this runs as: cron keeps them where only root can list them"""
+        if self.sys_root or not shutil.which("crontab"):
+            return []
+        try:
+            text = subprocess.run(["crontab", "-l"], capture_output=True, text=True, errors="replace", timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            return []
+        return [s for s in text.splitlines() if re.match(r"^\s*(@\w+|[\d*])", s)]
 
     def active(self, unit):
         if self.sys_root or not shutil.which("systemctl"):
@@ -700,6 +731,7 @@ class Live:
         try:
             ids = subprocess.run(cmd + ["ps", "-q"], capture_output=True, text=True, errors="replace", timeout=10, check=True).stdout.split()
             if not ids:
+                self.listed = True
                 return
             data = json.loads(subprocess.run(cmd + ["inspect"] + ids, capture_output=True, text=True, errors="replace", timeout=10, check=True).stdout)
             compose = {}       # compose folder: whether every one of its containers is root on this server
@@ -732,6 +764,7 @@ class Live:
                             and os.path.dirname(norm(f)) != norm(f):
                         self.docker.append((norm(f), public, proxied))
             self.host_root += [norm(f) for f, rooted in compose.items() if rooted and os.path.isdir(f)]
+            self.listed = True
         except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
             self.problems.append("docker is installed but its containers could not be listed")
 
@@ -788,5 +821,5 @@ class Live:
 
 def rank(sev, exposure):
     if sev != "HIGH":
-        return sev
+        return "LOW" if exposure == "dormant" else sev
     return {"dormant": "LOW", "local": "MEDIUM"}.get(exposure, sev)
