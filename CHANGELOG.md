@@ -4,6 +4,9 @@ All notable changes to Vörwatch are documented here.
 
 ## [0.17.0]
 
+- Fixed: crafted Go, PHP and Swift files could stall a scan for many seconds.
+- Fixed: an OSS-Fuzz record for a repository's own library was dropped when the fuzz project has another name.
+- Fixed, masking: a `compare_digest` call with `.encode("utf-8")` printed the value.
 - Fixed: `status` showed the configured cron schedule, not the installed one.
 - `vorwatch ci` now ends a passing run with PASSED and the number of files, and warns about an empty folder. `ci`, `fix-pr` and `cloud` say what was wrong with their arguments.
 - Fixed, masking: a `[` or `]` inside one item of a one-line password list left every item of the list in clear.
