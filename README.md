@@ -274,9 +274,19 @@ The kit is in [`benchmarks/`](benchmarks). Method and how to rerun: [docs/BENCHM
 
 ## Speed and progress
 
-**Work in progress.** These figures are a snapshot of 2026-12-30 and will keep changing while we build and improve.
+**Work in progress.** These figures are snapshots and will keep changing while we build and improve.
 
-Time for one `check --now` on one server (Ubuntu 26.04, a made-up application folder, library folders as found, warm caches, shell tracing on):
+The secret search on our production server (arm64, 4 processors, 2027-01-01), old code 68f7f0d against 956841f:
+
+| What | Before | After |
+|---|--:|--:|
+| Time to finish, limit lifted | 158.6 s | 43.9 s |
+| Files searched in the daily check (60 second limit) | 1,263, stopped by the limit | 3,417, finished |
+| Files searched inside archives | 3,290, stopped by the limit | 4,646, finished |
+
+Two runs each, with identical findings. It looks for key words before it tries slower patterns, searches a file that is the same in several archives once, uses up to four processors on Linux and skips npm's download cache. A full `check --now` there took 169 s, one run.
+
+Earlier figures, 2026-12-30. Time for one `check --now` on one server (Ubuntu 26.04, a made-up application folder, library folders as found, warm caches, shell tracing on):
 
 | What | Before (ms) | After (ms) |
 |---|--:|--:|
@@ -284,7 +294,7 @@ Time for one `check --now` on one server (Ubuntu 26.04, a made-up application fo
 | Log audit, timed alone | 7,630 | 2,231 |
 | Sign-in audit, timed alone | 5,417 | 3,690 |
 
-Before an earlier fix, the full check had not finished after 270,000 ms in the CVE history step. `vorwatch cloud domain` took 1,090 ms for one domain. These are single runs, taken before the latest review fixes. A first load test (2027-01-01, 2 CPUs) is in the same file. See [docs/SCAN-TIMES.md](docs/SCAN-TIMES.md).
+Before an earlier fix, the full check had not finished after 270,000 ms in the CVE history step. `vorwatch cloud domain` took 1,090 ms for one domain. These older figures are single runs, taken before the latest review fixes. A first load test (2027-01-01, 2 CPUs) is in the same file. See [docs/SCAN-TIMES.md](docs/SCAN-TIMES.md).
 
 Feature parity with the two tools we compare against: 50 rows green, 15 basic, 3 partial, 2 missing, of 70. See [docs/PARITY.md](docs/PARITY.md).
 

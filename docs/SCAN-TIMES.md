@@ -66,3 +66,16 @@ A temporary container capped at 2 CPUs and 4 GB (arm64 server, Ubuntu 24.04), ma
 | 4 / 8 / 16 `ci` runs at once, 1,000 files each | 39,461 / 82,272 / 168,156 |
 
 No run failed and nothing was killed for memory. Peak memory of the container, file cache included: 3,429 MB.
+
+## Secret search, 2027-01-01 (68f7f0d against 956841f)
+
+Our production server: arm64, 4 processors, Ubuntu 26.04, real files. The second secret pass timed alone with `VORWATCH_PAR_TIMEOUT=900`, two runs each, old and new in turn.
+
+| What | Before | After |
+|---|---|---|
+| Time (ms) | 158,663 / 158,626 | 43,981 / 43,908 |
+| Files searched | 3,958 | 3,416 (npm's `_cacache` is left out) |
+| Files searched inside archives | 4,646 | 4,646 |
+| Findings (raw lines, compared by checksum) | 137 | 137, the same |
+
+In the daily check, with its normal 60 second limit, the old code stopped after 1,263 files and 3,290 files inside archives. The new code finished: 3,417 and 4,646. A full `check --now` took 169 s (one run), and 186 s with the first half of these changes (e1115fb).
