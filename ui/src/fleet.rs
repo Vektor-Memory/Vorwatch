@@ -93,6 +93,9 @@ fn one(folder: &Path, file: &str, now: i64, seen: &Value) -> Server {
     if seen[name].as_i64().is_some_and(|t| stamp < t) {
         v.notes.push("this report is older than one seen before".into());
     }
+    if FILES.iter().all(|n| sources.get(*n).is_none_or(Value::is_null)) {
+        v.problem = "no scan results in it, so nothing was checked".into();
+    }
     for n in FILES {
         let Some(s) = sources.get(n).filter(|s| !s.is_null()) else {
             let why = if sources.contains_key(n) { "never written" } else { "not sent (that server runs an older version)" };

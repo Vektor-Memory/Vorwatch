@@ -998,7 +998,8 @@ pub fn servers(c: &Ctx, list: Option<&[Server]>) -> String {
         o.push_str("</details>");
     };
     let own: Vec<(Sev, &str, &str)> = c.s.findings.iter().map(|f| (f.sev, f.title.as_str(), f.place.as_str())).collect();
-    row(&mut o, &format!("{} (this server)", c.host), "", count_sev(c.s.findings.iter()), &c.s.not_checked, &own);
+    let none = if c.s.sources.is_empty() { "no scan results, so nothing was checked" } else { "" };
+    row(&mut o, &format!("{} (this server)", c.host), none, count_sev(c.s.findings.iter()), &c.s.not_checked, &own);
     match list {
         None => o.push_str(&empty("One server", "Start with --fleet FOLDER to show the reports made by vorwatch fleet export.")),
         Some([]) => o.push_str(&empty("No reports", "The fleet folder has no reports. That does not mean the servers are clean.")),
