@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""round 7 findings that were still open on 1fe69d7: each case below failed there. Loopback and made-up data only."""
+"""round 7 findings that were still open on 83c49f4: each case below failed there. Loopback and made-up data only."""
 import importlib.machinery
 import importlib.util
 import os

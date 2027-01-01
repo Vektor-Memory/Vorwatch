@@ -1,4 +1,4 @@
-"""a2181e9 masks a fallback beside a secret name, but not a default given by keyword (configparser fallback=) or in a
+"""257cc01 masks a fallback beside a secret name, but not a default given by keyword (configparser fallback=) or in a
 Ruby block (ENV.fetch('X') { 'v' }): the value was printed. Synthetic text only."""
 import importlib.machinery
 import importlib.util

@@ -1,6 +1,6 @@
 # Benchmarks
 
-Measured on a Windows desktop with Python 3.13.3. The five accuracy benchmarks were measured on 2026-12-29 on commit 8b58786. Package reading, exposure ranking and the Older Python figure were not remeasured: they date from 2026-12-25, on earlier 0.17.0 code. `bin/vorwatch-sbom` was missing from the measuring machine (removed by antivirus), so the code digests differ from those of a full checkout; it is not a scanning file. The kit is in [`benchmarks/`](../benchmarks); `benchmarks/results/` holds these runs, with the SHA-256 of every file measured.
+Measured on a Windows desktop with Python 3.13.3. The five accuracy benchmarks were measured on 2026-12-29 on commit b65cf58. Package reading, exposure ranking and the Older Python figure were not remeasured: they date from 2026-12-25, on earlier 0.17.0 code. `bin/vorwatch-sbom` was missing from the measuring machine (removed by antivirus), so the code digests differ from those of a full checkout; it is not a scanning file. The kit is in [`benchmarks/`](../benchmarks); `benchmarks/results/` holds these runs, with the SHA-256 of every file measured.
 
 ## Read this first
 

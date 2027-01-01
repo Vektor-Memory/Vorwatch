@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""round 11 recheck of round 10 blockers that were only partly fixed in f0b565b. Each case failed on f0b565b.
+"""round 11 recheck of round 10 blockers that were only partly fixed in 4421380. Each case failed on 4421380.
 Made-up values only, built at run time; nothing is sent anywhere (local listener on 127.0.0.1)."""
 import http.server
 import json

@@ -1,4 +1,4 @@
-"""58c03fd: a quoted YAML or JSON list on one line under password ('password: ["x", "y"]') and Markdown bold with a
+"""dcf5674: a quoted YAML or JSON list on one line under password ('password: ["x", "y"]') and Markdown bold with a
 word before the name ('**DB password**: x') still printed the value. Synthetic text only."""
 import importlib.machinery
 import importlib.util

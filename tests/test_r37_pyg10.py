@@ -1,5 +1,5 @@
 """G10, round 37: 40 made-up Python flawed/safe pairs, written before the code changes (35 found and 6 twins flagged
-on 2de491b). The two Django address-parameter pairs carry a urls.py, added after the first measurement: without one
+on 0f4ec54). The two Django address-parameter pairs carry a urls.py, added after the first measurement: without one
 the parameters are not read as input. QUIET_FAILS: a netloc-only redirect check lets backslash forms through, so it
 stays reported;
 Path(x).name keeps "..", so pathlib-div's twin is flagged too. python tests/test_r37_pyg10.py"""

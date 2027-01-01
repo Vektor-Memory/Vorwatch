@@ -5,9 +5,9 @@ One server: Ubuntu 26.04, made-up application folder, library folders as found, 
 
 | Date | Code | What | Time (ms) |
 |---|---|---|---|
-| 2026-12-30 | 898c72d | full check | not finished after 270,000 in the CVE history step |
-| 2026-12-30 | 898c72d + history fix | full check | 77,077 |
-| 2026-12-30 | 898c72d + history fix | `cloud domain`, one domain | 1,090 |
+| 2026-12-30 | a8af0e4 | full check | not finished after 270,000 in the CVE history step |
+| 2026-12-30 | a8af0e4 + history fix | full check | 77,077 |
+| 2026-12-30 | a8af0e4 + history fix | `cloud domain`, one domain | 1,090 |
 | 2026-12-30 | plus log and crawler speed-ups | full check | 62,273 |
 
 Speed-ups, same server, same output:
@@ -31,7 +31,7 @@ every file, so they were left as they are; both run once a day.
 | logins | 2,406 |
 | secrets | 2,193 |
 
-## 2026-12-31, more speed-ups (base 2de491b)
+## 2026-12-31, more speed-ups (base 0f4ec54)
 
 WSL Ubuntu 24.04, 12 processors, made-up data: a 400,000-line sign-in log, 20 small applications (1,220 files), and this
 machine's own packages and files. Each step timed alone, twice, no shell tracing; not comparable with the rows above.
@@ -54,7 +54,7 @@ not timed.
 
 ## Load test, 2027-01-01
 
-A temporary container capped at 2 CPUs and 4 GB (arm64 server, Ubuntu 24.04), made-up files, single runs unless shown. Taken at commit aac91e4; there is no record of this run in `parity/records`.
+A temporary container capped at 2 CPUs and 4 GB (arm64 server, Ubuntu 24.04), made-up files, single runs unless shown. Taken at commit 5ec1781; there is no record of this run in `parity/records`.
 
 | What | Time (ms) |
 |---|---|

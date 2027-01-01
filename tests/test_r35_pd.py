@@ -1,4 +1,4 @@
-"""Review of f9aef57 (PHP and Ruby flow rules): fixed code that the new rules flagged in the default tier, each with a
+"""Review of e59145e (PHP and Ruby flow rules): fixed code that the new rules flagged in the default tier, each with a
 vulnerable twin that stays flagged. Synthetic cases. python3 tests/test_r35_pd.py"""
 import importlib.machinery
 import importlib.util

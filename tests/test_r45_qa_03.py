@@ -1,4 +1,4 @@
-"""a2181e9 masks a literal compared with a secret name, but only as 'password == "x"'. The same check written
+"""257cc01 masks a literal compared with a secret name, but only as 'password == "x"'. The same check written
 '"x" == password', password.equals("x") or strcmp(password, "x") still printed the value. Synthetic text only."""
 import importlib.machinery
 import importlib.util

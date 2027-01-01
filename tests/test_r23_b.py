@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""round 23 (part b): the code gate at e325628. Synthetic, offline.
+"""round 23 (part b): the code gate at ffb4800. Synthetic, offline.
 1. Crash: a JavaScript file that ends right after "= await" or "= new" (a half-written file in a pull request) made
    vorwatch-jsflow raise IndexError; vorwatch-ci --fail-on HIGH then exited 2 ("the check crashed") on safe code.
 2. Regression from round 21: the Python BASE = Path(...) helper rule worked out the module's path constants again for
    every call followed and put all of them in each function's values. A module with many path constants and helpers
-   hit the 5 s per-file limit: exit 3 where 3fb1bf9 gave 0 (3000 constants, 1500 helpers: 2.7 s at 3fb1bf9, 5.5 s at
-   e325628). Now once per module, and only the names the function uses. Tested by count, not by time."""
+   hit the 5 s per-file limit: exit 3 where 6163534 gave 0 (3000 constants, 1500 helpers: 2.7 s at 6163534, 5.5 s at
+   ffb4800). Now once per module, and only the names the function uses. Tested by count, not by time."""
 import ast
 import importlib.machinery
 import importlib.util

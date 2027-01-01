@@ -1,4 +1,4 @@
-"""YAML list masking (58c03fd): every '- password:' line read all later list items again, so a 50 KB file of such
+"""YAML list masking (dcf5674): every '- password:' line read all later list items again, so a 50 KB file of such
 lines took 6 s in every output that masks. Synthetic text only."""
 import importlib.machinery
 import importlib.util

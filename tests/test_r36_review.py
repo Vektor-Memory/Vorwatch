@@ -10,7 +10,7 @@ _l.exec_module(S)
 
 class ClosureBody(unittest.TestCase):
     def test_spaces_after_in_end_quickly(self):
-        # f7fe204: 2000 spaces took 2.3 s, 4000 took 25 s (cubic in the run of spaces)
+        # d83f0f6: 2000 spaces took 2.3 s, 4000 took 25 s (cubic in the run of spaces)
         for line in ("let f = { (u: String) in " + " " * 20000 + "x",
                      "let f = { (u: String) in " + "a " * 20000,
                      "let f = { (u: String) in" + " \t" * 20000 + "}"):
