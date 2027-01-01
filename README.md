@@ -257,7 +257,7 @@ Time for one `check --now` on one server (Ubuntu 26.04, a made-up application fo
 
 Before an earlier fix, the full check had not finished after 270,000 ms in the CVE history step. `vorwatch cloud domain` took 1,090 ms for one domain. These are single runs, taken before the latest review fixes. A first load test (2027-01-01, 2 CPUs) is in the same file. See [docs/SCAN-TIMES.md](docs/SCAN-TIMES.md).
 
-Feature parity with the two tools we compare against: 49 rows green, 16 basic, 3 partial, 2 missing, of 70. See [docs/PARITY.md](docs/PARITY.md).
+Feature parity with the two tools we compare against: 50 rows green, 15 basic, 3 partial, 2 missing, of 70. See [docs/PARITY.md](docs/PARITY.md).
 
 ## Upgrade and uninstall
 
