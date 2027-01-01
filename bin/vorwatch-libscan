@@ -836,7 +836,7 @@ def pom_xml(path):
         v = v or managed.get((g, a), "")
         exact = re.match(r"^\[([^,\]]+)\]$", v)
         v = exact.group(1) if exact else v
-        if g and a and re.match(r"^\d[\w.\-+]*$", v) and not (g == own and v == props.get("project.version")):
+        if g and a and "$" not in g + a and re.match(r"^\d[\w.\-+]*$", v) and not (g == own and v == props.get("project.version")):
             pk[("Maven", g + ":" + a, v)] = path
         elif not (g == own and v in ("", props.get("project.version"))):
             missed.append("%s:%s" % (g, a))
@@ -877,7 +877,12 @@ def _msbuild(path, props, versions, seen, refs=None):
         elif el.tag == "PropertyGroup":
             for p in el:
                 if isinstance(p.tag, str) and p.text:
-                    props[p.tag] = _fill(p.text, props)
+                    value, when = _fill(p.text, props), el.get("Condition") or p.get("Condition")
+                    if when and props.get(p.tag, value) != value:
+                        if re.sub(r"\s", "", when).lower() == "'$(%s)'==''" % p.tag.lower():
+                            continue        # a default: it does not replace a value already set
+                        value = "$(differs by condition)"      # conditions are not worked out: not known
+                    props[p.tag] = value
         elif el.tag == "PackageReference" and refs is not None:
             refs.append(el)
         elif el.tag in ("PackageVersion", "GlobalPackageReference"):
@@ -1241,8 +1246,30 @@ def setup_py(path):
         return pk
     named = {t.id: n.value for n in tree.body if isinstance(n, ast.Assign) for t in n.targets if isinstance(t, ast.Name)}
 
+    # names that code adds to or sets again: what is written first is not all of it
+    changed, set_once = set(), set()
+    for n in ast.walk(tree):
+        at = []
+        if isinstance(n, ast.Assign):
+            at = n.targets
+        elif isinstance(n, ast.AugAssign):
+            at = [n.target]
+            changed.update(t.id for t in at if isinstance(t, ast.Name))
+        elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in ("append", "extend", "insert", "update", "setdefault"):
+            at = [ast.Subscript(value=n.func.value)]
+        for t in at:
+            if isinstance(t, ast.Subscript):
+                while isinstance(t, ast.Subscript):
+                    t = t.value
+                if isinstance(t, ast.Name):
+                    changed.add(t.id)
+            elif isinstance(t, ast.Name):
+                (changed if t.id in set_once else set_once).add(t.id)
+
     def take(node, what):
         if isinstance(node, ast.Name):
+            if node.id in changed:
+                missed.append("%s (%s is added to by code)" % (what, node.id))
             node = named.get(node.id, node)
         if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
             for item in node.elts:
@@ -1257,11 +1284,24 @@ def setup_py(path):
         else:
             missed.append("%s (built by code)" % what)
 
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and getattr(node.func, "id", getattr(node.func, "attr", "")) == "setup":
-            for kw in node.keywords:
-                if kw.arg in ("install_requires", "extras_require", "setup_requires", "tests_require"):
-                    take(kw.value, kw.arg)
+    wanted = ("install_requires", "extras_require", "setup_requires", "tests_require")
+    calls = [n for n in ast.walk(tree)
+             if isinstance(n, ast.Call) and getattr(n.func, "id", getattr(n.func, "attr", "")) == "setup"]
+    for node in calls:
+        for kw in node.keywords:
+            if kw.arg in wanted:
+                take(kw.value, kw.arg)
+            elif kw.arg is None:        # setup(**options)
+                given = named.get(kw.value.id) if isinstance(kw.value, ast.Name) else kw.value
+                if isinstance(given, ast.Dict):
+                    for key, value in zip(given.keys, given.values):
+                        if isinstance(key, ast.Constant) and key.value in wanted:
+                            take(value, key.value)
+                known = isinstance(given, ast.Dict) and None not in given.keys and getattr(kw.value, "id", None) not in changed
+                if not known and "install_requires" not in [k.arg for k in node.keywords]:
+                    missed.append("setup() arguments (built by code)")
+    if not calls:
+        missed.append("setup.py (no setup() call found)")
     gap(path, missed, "dependencies not checked, no exact version written")
     return pk
 
@@ -1337,11 +1377,16 @@ def gradle_build(path):
         if quote == '"':
             artifact, version = fill(artifact), fill(version)
         _maven_entry(pk, missed, path, group, artifact, version)
+    declares = r'''(?m)^[^\S\n]*(?:api|compileOnly|runtimeOnly|annotationProcessor|classpath|kapt|ksp|\w*Implementation|implementation|test\w*)'''
+    for m in re.finditer(declares + r'''\s*\(\s*(["'])([\w.\-]+)\1\s*,\s*(["'])([\w.\-]+)\3(?:\s*,\s*(["'])([^"'\n]*)\5)?\s*\)''', text):
+        _maven_entry(pk, missed, path, m.group(2), m.group(4), fill(m.group(6)) if m.group(6) else None)
+    for m in re.finditer(r'''\bgroup\s*[:=]\s*['"]([^'"\n]+)['"]\s*,\s*name\s*[:=]\s*['"]([^'"\n]+)['"](?!\s*,\s*version\b)''', text):
+        missed.append("%s:%s" % m.groups())
     for m in re.finditer(r'''\bgroup\s*[:=]\s*['"]([^'"\n]+)['"]\s*,\s*name\s*[:=]\s*['"]([^'"\n]+)['"]\s*,\s*version\s*[:=]\s*(['"]?)([^'",\s)]+)''', text):
         group, artifact, quote, version = m.groups()
         _maven_entry(pk, missed, path, group, artifact, fill(version) if quote else values.get(version))
-    # a name with no version: it comes from a platform or BOM that is not read here
-    for m in re.finditer(r'''(?m)^[^\S\n]*(?:api|implementation|compileOnly|runtimeOnly|annotationProcessor|classpath|test\w*)\s*\(?\s*(['"])([A-Za-z][\w.\-]*:[\w.\-]+)\1''', text):
+    # a name with no version (it comes from a platform or BOM that is not read here), or a range or "latest.release"
+    for m in re.finditer(declares + r'''\s*\(?\s*(['"])([A-Za-z][\w.\-]*:[\w.\-]+)(?::(?![\d$])[^'"\n]*)?\1''', text):
         missed.append(m.group(2))
     gap(path, missed, "Gradle dependencies not checked, no exact version written here (a gradle.lockfile gives them all)")
     gap(path, re.findall(r'''(?m)^[^\S\n]*id\s*\(?\s*['"]([\w.\-]+)['"]\s*\)?\s*version\b''', text), "Gradle build plugins not checked")
@@ -1594,6 +1639,17 @@ def cvss3_level(vector):
     return "CRITICAL" if score >= 9 else "HIGH" if score >= 7 else "MODERATE" if score >= 4 else "LOW"
 
 
+def tidy(value, key=""):
+    """an advisory record without its nulls and misshapen entries: one bad entry must not end the scan"""
+    if isinstance(value, dict):
+        return {k: tidy(v, k) for k, v in value.items()
+                if v is not None and (k not in ("package", "database_specific", "ecosystem_specific") or isinstance(v, dict))}
+    if isinstance(value, list):
+        kind = dict if key in ("affected", "ranges", "events", "severity") else str if key == "aliases" else object
+        return [tidy(v) for v in value if v is not None and isinstance(v, kind)]
+    return value
+
+
 def sev_of(detail):
     if str(detail.get("id", "")).startswith("MAL-"):   # known malware usually carries no rating
         return "CRITICAL"
@@ -1679,7 +1735,8 @@ CENTOS_WARNING = ("CentOS publishes no security advisory data that can be matche
                   "not apply reliably to CentOS. This is not a clean result.")
 RPM_CACHES = ("/var/cache/dnf", "/var/cache/libdnf5", "/var/cache/yum", "/var/cache/zypp/raw")
 NEVRA = re.compile(r"^(.+)-((?:\d+:)?[^-:]+-[^-]+)\.(?:x86_64|aarch64|noarch|i686|armv7hl|ppc64le|s390x)$")
-ADVISORY = re.compile(r"^(?:FEDORA(?:-EPEL)?-\d{4}-\w+|ALAS\w*-\d{4}-\d+)$")
+# Amazon Linux 2 extras have dots and dashes in the id: ALAS2KERNEL-5.10-2027-001
+ADVISORY = re.compile(r"^(?:FEDORA(?:-EPEL)?-\d{4}-\w+|ALAS[\w.\-]*-\d{4}-\d+)$")
 
 
 def os_release(path=None):
@@ -2171,7 +2228,7 @@ def main():
         pass
 
     seen, bare = set(), set()
-    cache = dict(cache, **perl_records)
+    cache = tidy(dict(cache, **perl_records))
     for eco, name, ver, src, ids in sorted(hits + perl_hits):
         for vid in ids:
             d = cache.get(vid)

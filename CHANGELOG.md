@@ -5,6 +5,10 @@ All notable changes to Vörwatch are documented here.
 ## [0.17.0]
 
 - Fixed, dashboard: a findings file over 4 MB was read from its end only, so its first findings were left out without a "not checked" line.
+- Fixed, libraries: some `setup.py`, Gradle, `pom.xml` and .NET declarations were passed over without a "not checked" line.
+- Fixed: one advisory record with a null or misshapen entry ended the whole library or system-package scan.
+- Fixed, system packages: advisories of Amazon Linux 2 extras (such as `ALAS2KERNEL-5.10-…`) were not listed.
+- Fixed, `ci`: "folder(s) could not be read" and copied libraries that were not compared did not count as not checked.
 - Fixed, `ci`: a run that ended INCOMPLETE could still print grade A.
 - Fixed, libraries: a `Cargo.toml`, `composer.json`, `Gemfile` and other manifests with no lock file that is read were passed over without a "not checked" line, so `ci` could pass with grade A.
 - Fixed, dashboard: after `ui-team.json` was deleted, a browser that had signed in as a team member could still set findings aside until its session ended.
