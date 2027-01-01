@@ -24,7 +24,7 @@ def load(name):
 class T(unittest.TestCase):
     def test_words(self):
         e = urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
-        for got in (load("vorwatch-libscan").why(e), load("vorwatch-eolscan").why(e), load("vorwatch-cloud").why_failed(e)):
+        for got in (load("vorwatch-libscan").why_failed(e), load("vorwatch-eolscan").why(e), load("vorwatch-cloud").why_failed(e)):
             self.assertEqual(got, "no connection: Connection refused")
 
 
