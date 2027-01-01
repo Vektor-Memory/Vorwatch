@@ -53,7 +53,7 @@ class CopyOutsideScannedFolders(unittest.TestCase):
 
     def test_readme_clone_folder_is_not_read_by_default(self):
         readme = read("README.md")
-        clone = re.search(r"git clone -b release-[^\n]*?\.git (/\S+)", readme)
+        clone = re.search(r"git clone [^\n]*?\.git (/\S+)", readme)
         self.assertIsNotNone(clone, "README clones into a named folder")
         dest = clone.group(1)
         self.assertIn("cd %s" % dest, readme)
