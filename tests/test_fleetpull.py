@@ -61,7 +61,7 @@ class Pull(unittest.TestCase):
             f.write(SSH.replace('''printf '{"body": {"server": "%s"}}' "$name"''',
                                 'case "$target" in *@inf) printf \'{"body":{"format":1,"server":"%s","time":1e999,"sources":{}}}\' "$name"; exit 0 ;;\n'
                                 '  *@slow) sleep 30; exit 0 ;; esac\n'
-                                'printf \'{"body": {"format": 1, "server": "%s", "time": %s, "sources": {}}}\' "$name" "$(date +%s)"'))
+                                'printf \'{"body": {"format": 1, "server": "%s", "time": %s, "sources": {"app-findings.txt": {"checked": 4000000000, "cut": false, "lines": []}}}}\' "$name" "$(date +%s)"'))
         os.chmod(os.path.join(d, "ssh"), 0o755)
         conf, out = os.path.join(d, "fleet.conf"), os.path.join(d, "out")
         with open(conf, "w", newline="\n") as f:
@@ -96,7 +96,7 @@ class Pull(unittest.TestCase):
         with open(os.path.join(d, "ssh"), "w", newline="\n") as f:
             f.write(SSH.replace('printf \'{"body": {"server": "%s"}}\' "$name"',
                                 'case "$target" in *@inf) printf \'{"body":{"format":1,"server":"%s","time":1e999,"sources":{}}}\' "$name"; exit 0 ;; esac\n'
-                                'printf \'{"body": {"format": 1, "server": "%s", "time": %s, "sources": {}}}\' "$name" "$(date +%s)"'))
+                                'printf \'{"body": {"format": 1, "server": "%s", "time": %s, "sources": {"app-findings.txt": {"checked": 4000000000, "cut": false, "lines": []}}}}\' "$name" "$(date +%s)"'))
         os.chmod(os.path.join(d, "ssh"), 0o755)
         conf, out = os.path.join(d, "fleet.conf"), os.path.join(d, "out")
         with open(conf, "w", newline="\n") as f:
@@ -126,7 +126,7 @@ class Pull(unittest.TestCase):
         self.addCleanup(shutil.rmtree, d, True)
         with open(os.path.join(d, "ssh"), "w", newline="\n") as f:
             f.write(SSH.replace('printf \'{"body": {"server": "%s"}}\' "$name"',
-                                'printf \'{"body": {"format": 1, "server": "%s", "time": %s, "sources": {}}}\' "$name" "${target%@*}"'))
+                                'printf \'{"body": {"format": 1, "server": "%s", "time": %s, "sources": {"app-findings.txt": {"checked": 4000000000, "cut": false, "lines": []}}}}\' "$name" "${target%@*}"'))
         os.chmod(os.path.join(d, "ssh"), 0o755)
         conf, out = os.path.join(d, "fleet.conf"), os.path.join(d, "out")
         env = dict(os.environ, PATH=d + os.pathsep + os.environ["PATH"], VORWATCH_FLEET=conf)

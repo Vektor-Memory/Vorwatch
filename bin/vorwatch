@@ -1348,7 +1348,10 @@ _once_per_day() {
 }
 
 check_nginx_anomalies() {
-  [ -r "$NGINX_ACCESS_LOG_FOR_CHECK" ] || return
+  if [ ! -r "$NGINX_ACCESS_LOG_FOR_CHECK" ]; then
+    [ ! -e "$NGINX_ACCESS_LOG_FOR_CHECK" ] || _no_root "web log rules (the nginx access log cannot be read)" 2>/dev/null
+    return
+  fi
   local recent
   recent=$(_tail_log "$NGINX_WINDOW_LINES" "$NGINX_ACCESS_LOG_FOR_CHECK")
   [ -n "$recent" ] || return
@@ -1852,7 +1855,10 @@ check_pkg_integrity() {
   local stamp="$DIR/pkgverify-stamp" now
   if [ -f "$stamp" ] && [ -z "$(find "$stamp" -mmin +$((PKGVERIFY_HOURS * 60)) 2>/dev/null)" ]; then return 0; fi
   touch "$stamp"
-  now=$( _dpkg_verify | awk '$2 != "c"' | sed -E 's/[[:space:]]+/ /g' | sort )
+  local rc=0
+  now=$( _dpkg_verify | awk '$2 != "c"' | sed -E 's/[[:space:]]+/ /g' | sort ) || rc=$?
+  if [ "$rc" = 124 ]; then echo "did not finish" > "$DIR/pkgverify-error"; return 0; fi
+  rm -f "$DIR/pkgverify-error"
   compare_state "$PKGVERIFY_STATE" "$now" "PKG-INTEGRITY-WATCH: package file changed or missing -"
 }
 
@@ -2707,7 +2713,7 @@ _docker_findings() {
   command -v docker >/dev/null 2>&1 || return 0
   local d="docker" ids
   docker ps -q >/dev/null 2>&1 || d="sudo -n docker"
-  ids=$($d ps -q 2>/dev/null) || return 0
+  ids=$($d ps -q 2>/dev/null) || return 3
   [ -n "$ids" ] || return 0
   local TAB=$'\x1f' name priv net pid ports mounts image p m created age
   # shellcheck disable=SC2086
@@ -2737,7 +2743,12 @@ _docker_findings() {
 check_docker() {
   [ "$DOCKER_AUDIT" = "true" ] || return 0
   local now
-  now=$(_docker_findings | sort -u)
+  now=$(_docker_findings)
+  if [ $? = 3 ]; then   # Docker did not answer: keep what was seen, which is not the same as no problems
+    { [ "$(id -u)" = 0 ] || [ -n "${SUDO_OK:-}" ]; } || _no_root "Docker containers" 2>/dev/null
+    return 0
+  fi
+  now=$(sort -u <<< "$now" | sed '/^$/d')
   compare_state "$DIR/docker-state.txt" "$now" "DOCKER-WATCH:"
 }
 
@@ -2807,7 +2818,11 @@ check_perms() {
   local id users=() groups=()
   for id in $(_known_ids passwd); do users+=( ! -uid "$id" ); done
   for id in $(_known_ids group); do groups+=( ! -gid "$id" ); done
-  now=$( { sudo -n timeout 300 find / -xdev \( "${skip[@]}" -false \) -prune -o ! -type l \( -type f -perm -0002 -o -type d -perm -0002 ! -perm -1000 -o "${users[@]}" -nouser -o "${groups[@]}" -nogroup \) -print 2>/dev/null; } | sort )
+  local rc=0
+  now=$( { sudo -n timeout 300 find / -xdev \( "${skip[@]}" -false \) -prune -o ! -type l \( -type f -perm -0002 -o -type d -perm -0002 ! -perm -1000 -o "${users[@]}" -nouser -o "${groups[@]}" -nogroup \) -print 2>/dev/null; } | sort ) || rc=$?
+  # stopped part way: a short list must not replace the record or read as "nothing found"
+  if [ "$rc" = 124 ]; then echo "did not finish" > "$DIR/perms-error"; return 0; fi
+  rm -f "$DIR/perms-error"
   compare_state "$DIR/perms-state.txt" "$now" "PERMS-WATCH: world-writable or ownerless -"
 }
 
@@ -2888,12 +2903,17 @@ check_exposure() {
   ufw=$(sudo -n ufw status 2>/dev/null || ufw status 2>/dev/null || true)
   if [ -z "$ufw" ]; then
     # ufw is there but cannot be read: say nothing rather than guess
-    command -v ufw >/dev/null 2>&1 && return 0
+    if command -v ufw >/dev/null 2>&1; then
+      { [ "$(id -u)" = 0 ] || [ -n "${SUDO_OK:-}" ]; } || _no_root "firewall rules (ufw), so open ports were not judged" 2>/dev/null
+      return 0
+    fi
     # no ufw: judge only when the rule lists can be read and hold nothing back
     [ -n "$(_firewall_findings)" ] || return 0
     ufw="Status: inactive"
   fi
-  now=$(ss -tlnH 2>/dev/null | awk '{print $4}' | UFW_TXT="$ufw" _exposure_filter | awk -v p=" ${EXPOSED_PORTS:-}" '!index(p, " " $2 " ")' | sort -u)
+  local listening
+  listening=$(ss -tlnH 2>/dev/null) || return 0
+  now=$(awk '{print $4}' <<< "$listening" | UFW_TXT="$ufw" _exposure_filter | awk -v p=" ${EXPOSED_PORTS:-}" '!index(p, " " $2 " ")' | sort -u)
   compare_state "$DIR/exposure-state.txt" "$now" "EXPOSURE-WATCH:"
 }
 
@@ -4061,10 +4081,14 @@ report_rootkit_text() {
   echo
 }
 
+_have_blocklist() { grep -qsE '^[0-9]{1,3}(\.[0-9]{1,3}){3}' "$BLOCKLIST" || [ -s "$CROWDSEC_BLOCKLIST" ]; }
+
 # why a zero in the report would mean "not looked", one short name each
 _blind() {
   command -v ss >/dev/null 2>&1 || echo "outbound connections and listening ports"
   if command -v ss >/dev/null 2>&1 && ! _ports_recorded; then echo "new listening ports"; fi
+  [ -f "$BASELINE" ] || echo "new ports and changed files (no baseline)"
+  _have_blocklist || echo "addresses against the threat blocklist"
   if ! _kev_looked; then echo "exploited CVEs (KEV)"; fi
   [ -s "$DIR/root-skipped.txt" ] && echo "checks that need root (see Not Checked)"
   if [ "$ROOTKIT_SCAN" = "true" ] && [ -s "$ROOTKIT_ERRSTATE" ]; then echo "rootkit scan"; fi
@@ -4101,6 +4125,15 @@ _gaps() {   # one line for each lookup that failed or has not run
   [ -n "$bin" ] || { echo "the vorwatch-gcommon helper is missing"; return; }
   _with_conf python3 -I "$bin" gaps "$DIR" 2>/dev/null || echo "the list of checks that did not run could not be made"
   _root_skipped
+  if [ ! -f "$DIR/last-check" ]; then echo "no 'vorwatch check' has finished yet, so nothing here is a clean result"
+  elif [ -n "$(find "$DIR/last-check" -mmin +1440 2>/dev/null)" ]; then echo "the last finished check is more than a day old (is cron running? see: vorwatch status)"; fi
+  [ -f "$BASELINE" ] || echo "there is no baseline, so new ports and changed files are not checked (run 'vorwatch baseline')"
+  if ! _have_blocklist; then echo "the threat blocklist was never downloaded, so addresses are not compared with it"
+  elif [ -f "$BLOCKLIST" ] && [ -n "$(find "$BLOCKLIST" -mmin +4320 2>/dev/null)" ]; then echo "the threat blocklist is more than 3 days old, so its newest entries are missed"; fi
+  if [ -n "$CROWDSEC_API_KEY" ] && [ -n "$CROWDSEC_BLOCKLIST_ID" ] && [ ! -s "$CROWDSEC_BLOCKLIST" ]; then echo "the CrowdSec blocklist was never downloaded (check the key and list id)"; fi
+  if [ "$VORWATCH_CF_EDGE_SCAN" = "true" ] && [ -n "${VORWATCH_CF_API_TOKEN:-}" ] && [ -f "$DIR/cf-edge-error" ]; then echo "Cloudflare edge probes: the last query was refused or got no answer"; fi
+  if [ -f "$DIR/perms-error" ]; then echo "world-writable and ownerless files: the search did not finish within 300 seconds"; fi
+  if [ -f "$DIR/pkgverify-error" ]; then echo "package file integrity: 'dpkg --verify' did not finish within 300 seconds"; fi
   if [ -f "$BASELINE" ] && ! grep -q '^## file_hashes' "$BASELINE" 2>/dev/null; then echo "the baseline is cut short or damaged, so critical files are not checked (run 'vorwatch baseline')"; fi
   _ports_recorded || echo "the baseline holds no listening ports, so new ports are not checked (run 'vorwatch baseline' once ss works)"
   if [ "$ROOTKIT_SCAN" = "true" ] && [ -s "$ROOTKIT_ERRSTATE" ]; then sed 's/^/rootkit scan: /' "$ROOTKIT_ERRSTATE"; fi
@@ -4267,22 +4300,27 @@ cmd_report() {
     echo "${C_CYAN}-- Alerts Logged ($range): messages sent in this range, not what is open --${C_RESET}"
     local no_ss=0 no_ports=0 no_kev=0 no_root=0 gaps gap_n=0
     command -v ss >/dev/null 2>&1 || no_ss=1
-    { [ "$no_ss" -eq 0 ] && _ports_recorded; } || no_ports=1
+    { [ "$no_ss" -eq 0 ] && _ports_recorded && [ -f "$BASELINE" ]; } || no_ports=1
+    local no_base=0 no_out=$no_ss no_list=0 no_dns=0
+    [ -f "$BASELINE" ] || no_base=1
+    _have_blocklist || { no_list=1; no_out=1; }
+    [ -n "$DNS_LOG" ] && [ -r "$DNS_LOG" ] || no_dns=1
     _kev_looked || no_kev=1
     [ "$ROOTKIT_SCAN" = "true" ] && [ -s "$ROOTKIT_ERRSTATE" ] && no_root=1
+    command -v chkrootkit >/dev/null 2>&1 || command -v rkhunter >/dev/null 2>&1 || no_root=1
     gaps=$(_gaps)
     [ -n "$gaps" ] && gap_n=$(grep -c . <<< "$gaps")
     echo "  Total alerts logged:    $total"
     while IFS= read -r _u; do [ -n "$_u" ] && echo "  could not read: $_u (its counts are not shown as real zeros)"; done <<< "$(_unread_files "$LOG")"
     echo "  New listening ports:    $(_count_or_not "${n[1]}" $no_ports)"
-    echo "  Critical file changed:  ${n[15]}"
+    echo "  Critical file changed:  $(_count_or_not "${n[15]}" $no_base)"
     echo "  First-seen outbound IP: $(_count_or_not "${n[2]}" $no_ss)"
-    echo "  Blocklisted outbound:   $(_count_or_not "${n[3]}" $no_ss)"
+    echo "  Blocklisted outbound:   $(_count_or_not "${n[3]}" $no_out)"
     echo "  Suspicious proc tree:   ${n[4]}"
-    echo "  Blocklisted SSH source: ${n[5]}"
+    echo "  Blocklisted SSH source: $(_count_or_not "${n[5]}" $no_list)"
     echo "  CIS hardening findings: ${n[16]}"
     echo "  Rootkit findings:       $(_count_or_not "${n[17]}" $no_root)"
-    echo "  First-seen DNS queries: ${n[18]}"
+    echo "  First-seen DNS queries: $(_count_or_not "${n[18]}" $no_dns)"
     echo "  Vulnerable packages:    ${n[19]}"
     echo "  KEV (actively exploited): $(_count_or_not "${n[6]}" $no_kev)"
     echo "  Hardening changes:      ${n[7]}"
@@ -4423,7 +4461,7 @@ _open_counts() {
 _open_row() {   # <label> <count> <error file or "">
   local n="$2"
   [ "$n" = "-" ] && n="not checked yet"
-  [ -n "$3" ] && [ -s "$3" ] && n="$n (check incomplete, see below)"
+  [ -n "$3" ] && grep -qs . "$3" && n="$n (check incomplete, see below)"
   printf '  %-26s %s\n' "$1:" "$n"
 }
 
@@ -4434,7 +4472,7 @@ report_open_text() {
   _open_row "Library vulnerabilities" "$OPEN_LIBS" "$LIB_ERRSTATE"
   _open_row "  of those critical or high" "$OPEN_LIBS_HIGH" ""
   if _dpkg_scanned; then _open_row "Packages to upgrade" "$OPEN_OS" "$DIR/vuln-error-state.txt"
-  else _open_row "System advisories" "$OPEN_OS" ""; fi
+  else _open_row "System advisories" "$OPEN_OS" "$SYSADV_ERRSTATE"; fi
   _open_row "Software and images" "$OPEN_SOFTWARE" "$SW_ERRSTATE"
   _open_row "Posture findings" "$OPEN_POSTURE" ""
   _open_row "Server settings and state" "$OPEN_HOST" ""
@@ -4632,7 +4670,7 @@ _purge_data() {   # <folder>
       "$d"/once-*.txt "$d"/probe-*-*.txt "$d"/cron.log "$d"/cron.log.[0-9]* "$d"/alerts.log "$d"/alerts.log.[0-9]* \
       "$d"/{.vorwatch-data,.token-cf-last,allow.txt,allowed.log,app-extra-tier.txt,app-fixed.txt,app-snapshot.txt,baseline.txt,check.lock} \
       "$d"/{daily-alert-keys.txt,rootkit-last-scan.txt,extra-failed.txt,extra-version,imported-strix.txt,last-check,libs-gaps.txt,libs-notes.txt,newthings-error,agent-state.txt,runtime-in.txt} \
-      "$d"/{seen-domains.txt,seen-outbound-ips.txt,snapshot_passwd,snapshot_shadow,system-advisories.txt,token-age.txt,tracee-error,backup-error,backup-status.json} \
+      "$d"/{seen-domains.txt,seen-outbound-ips.txt,snapshot_passwd,snapshot_shadow,system-advisories.txt,token-age.txt,tracee-error,backup-error,backup-status.json,cf-edge-error,perms-error,pkgverify-error} \
       "$d"/{trusted-cidrs.txt,checks-disabled.txt,ai-cache.json,ai-findings.json,app-ledger.json,app-scan.json,code-cache.json} \
       "$d"/{confirm.json,cve-history.json,decisions.json,decisions.json.lock,epss-cache.json,file-cache.json,newthings.json,osv-detail-cache.json} \
       "$d"/{schedules.json,schedules-state.json,logins.json,tracee-state.json,app-history.jsonl,library-trend.jsonl,outbound.jsonl,projects-history.jsonl} \

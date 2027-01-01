@@ -28,7 +28,7 @@ class Lows(unittest.TestCase):
         self.t = os.path.realpath(tmp.name)
 
     def test_view_reads_what_pull_keeps(self):
-        body = {"format": 1, "server": "a", "time": 1, "sources": {}, "pad": "x" * 16900000}
+        body = {"format": 1, "server": "a", "time": 1, "sources": {"app-findings.txt": {"checked": 1, "cut": False, "lines": []}}, "pad": "x" * 16900000}
         put(os.path.join(self.t, "a.json"), json.dumps({"body": body}))
         r = py(os.path.join(BIN, "vorwatch-fleetview"), "view", self.t, "--json", VORWATCH_FLEET_KEY_FILE="")
         self.assertEqual(json.loads(r.stdout)[0]["problem"], "", r.stdout[:300])
