@@ -9,6 +9,7 @@ All notable changes to Vörwatch are documented here.
 - Fixed, libraries: a `Cargo.toml`, `composer.json`, `Gemfile` and other manifests with no lock file that is read were passed over without a "not checked" line, so `ci` could pass with grade A.
 - Fixed, dashboard: after `ui-team.json` was deleted, a browser that had signed in as a team member could still set findings aside until its session ended.
 - Fixed: more checks that failed or never ran showed as clean: counts with no baseline, blocklist, DNS log or rootkit tool; a failed Cloudflare edge query, system-advisory scan, Docker query or timed-out file search; gaps missing from the fleet page and export.
+- Fixed: an error page or cut download could replace the trusted ranges, the CrowdSec list or the KEV list with part of one.
 - Fixed: crafted Go, PHP and Swift files could stall a scan for many seconds.
 - Fixed: an OSS-Fuzz record for a repository's own library was dropped when the fuzz project has another name.
 - Fixed, masking: a `compare_digest` call with `.encode("utf-8")` printed the value.
