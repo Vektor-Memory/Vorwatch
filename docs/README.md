@@ -48,7 +48,7 @@ Look at what the first run records: the baseline treats what is already there as
 
 After fixing something, run `sudo vorwatch check --now` and then `sudo vorwatch report`. A plain `check` repeats the daily scans only once a day.
 
-Releases are published at https://github.com/Vektor-Memory/Vorwatch and as the npm package `@vektormemory/vorwatch` (then `sudo vorwatch-install`). Until 0.17.0 is released, those give an earlier version.
+Releases are published at https://github.com/Vektor-Memory/Vorwatch and as the npm package `@vektormemory/vorwatch` (then `sudo vorwatch-install`). Check `npm view @vektormemory/vorwatch version` says 0.17.0 or later before you install from npm.
 
 ## Outside calls
 

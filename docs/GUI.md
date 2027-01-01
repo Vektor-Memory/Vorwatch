@@ -17,7 +17,7 @@ sudo bash install.sh --with-dashboard      # add --defaults for no questions
 sudo vorwatch-ui --data /var/lib/vorwatch  # your data folder (VORWATCH_DIR)
 ```
 
-This downloads one file from the [dashboard-preview-0.17.0](https://github.com/Vektor-Memory/Vorwatch/releases/tag/dashboard-preview-0.17.0) pre-release on GitHub, for Linux x86_64 or aarch64. The installer holds its size and SHA-256, and installs nothing if they differ. The file is not signed. It is a preview: Vorwatch 0.17.0 is not released yet. `vorwatch uninstall` removes it. Licences of the software in it: `/usr/local/share/vorwatch/DASHBOARD-NOTICES.txt`.
+This downloads one file from the [dashboard-preview-0.17.0](https://github.com/Vektor-Memory/Vorwatch/releases/tag/dashboard-preview-0.17.0) pre-release on GitHub, for Linux x86_64 or aarch64. The installer holds its size and SHA-256, and installs nothing if they differ. The file is not signed. It is a preview, older than the 0.17.0 source. `vorwatch uninstall` removes it. Licences of the software in it: `/usr/local/share/vorwatch/DASHBOARD-NOTICES.txt`.
 
 The preview build was pinned before the newer features (known exploited and EPSS on Findings, sorting and filter links, grouping, next actions, licences and components, SBOM download, age and compare, bulk set-aside and undo, campaigns, SLA targets and path owners) and before the latest fleet fixes; build from the `ui` folder to get them.
 
@@ -86,6 +86,6 @@ Off unless `VORWATCH_UI_PROXY_HEADER` and `VORWATCH_UI_PROXY_SECRET` (24 or more
 
 ## VS Code: Scan workspace
 
-Install [Vorwatch findings](https://marketplace.visualstudio.com/items?itemName=vektor-memory.vorwatch-findings) from the Visual Studio Marketplace, or run `code --install-extension vektor-memory.vorwatch-findings`. The extension does not include Vorwatch, and Vorwatch 0.17.0 is not released yet: until then, scan with a git copy of the `release-0.17.0` branch.
+Install [Vorwatch findings](https://marketplace.visualstudio.com/items?itemName=vektor-memory.vorwatch-findings) from the Visual Studio Marketplace, or run `code --install-extension vektor-memory.vorwatch-findings`. The extension does not include Vorwatch, so install Vorwatch 0.17.0 or later too.
 
 Set `vorwatch.ciPath` in your user settings to the full path of `vorwatch-ci`. It runs only in a trusted workspace. Run in VS Code 1.151 on Windows; not yet on Linux or macOS.
