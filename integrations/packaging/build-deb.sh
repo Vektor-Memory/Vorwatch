@@ -18,7 +18,7 @@ Version: $version
 Section: admin
 Priority: optional
 Architecture: all
-Depends: bash, python3 (>= 3.8), curl, iproute2
+Depends: bash, python3 (>= 3.9), curl, iproute2
 Recommends: cron | systemd, logrotate
 Maintainer: ${VORWATCH_MAINTAINER:-Vorwatch <packages@example.invalid>}
 Description: lightweight server anomaly and vulnerability alerts
