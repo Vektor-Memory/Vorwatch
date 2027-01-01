@@ -4,6 +4,10 @@ All notable changes to Vörwatch are documented here.
 
 ## [0.17.0] - 2027-01-01
 
+- Fewer false alarms: a request whose host is fixed in its options (`https.request({hostname: HOST, path})`) is not an address a visitor chooses.
+- Fewer false alarms: results of the extra tier no longer make a running program look weak.
+- Fewer false alarms: a password in a list of made-up keys (a scanner's own test set) is in the extra tier, unless the list holds one real-looking key.
+- The PM2 dump and the rclone settings are LOW while only their owner can read them. A `curl -k` that only reads the status code is in the extra tier.
 - More secrets written across lines, in lists or inside calls are masked in reports (the whole statement after a secret-named value is read).
 - Fixed, dashboard: a findings file over 4 MB was read from its end only, so its first findings were left out without a "not checked" line.
 - Fixed, libraries: some `setup.py`, Gradle, `pom.xml` and .NET declarations were passed over without a "not checked" line.
