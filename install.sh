@@ -68,6 +68,7 @@ done
 command -v ss >/dev/null 2>&1 || echo "[WARN] ss is missing, so ports and connections are not checked and the baseline will hold no ports. Install the iproute2 package first, then run this again."
 command -v crontab >/dev/null 2>&1 || echo "[WARN] crontab is missing, so checks cannot be scheduled. Install cron (cronie on Fedora and Alpine-like systems) first, then run this again."
 command -v python3 >/dev/null 2>&1 || echo "[WARN] python3 is missing, so most checks cannot run. Install python3 first, then run this again."
+command -v python3 >/dev/null 2>&1 && ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' && echo "[WARN] python3 is older than 3.9, so some checks fail. Install Python 3.9 or newer as python3, then run this again."
 # the checks read /home, /root, /opt, /srv and /var/www: a git copy of Vorwatch there brings test files that are unsafe
 # on purpose, and every one of them shows as a finding about this server (the npm package has no such files)
 if [ -d "$SCRIPT_DIR/parity/fixtures" ] || [ -d "$SCRIPT_DIR/tests" ]; then

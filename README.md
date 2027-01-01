@@ -6,7 +6,7 @@ Security monitoring for a Linux server. It looks for early signs of a break-in, 
 
 ## Install
 
-Install these first: Linux with bash, coreutils, `ss` (package iproute2), `ps` (procps), `curl`, cron (`crontab`) for scheduled checks (`install.sh` warns at the start when one is missing; without `ss` the baseline holds no ports), and `python3` for most checks. Optional, used if present: Docker, journald, fail2ban, `chkrootkit` or `rkhunter`, gitleaks, trivy, semgrep. More setup detail is in [docs/README.md](docs/README.md).
+Install these first: Linux with bash, coreutils, `ss` (package iproute2), `ps` (procps), `curl`, cron (`crontab`) for scheduled checks (`install.sh` warns at the start when one is missing; without `ss` the baseline holds no ports), and `python3` 3.9 or newer for most checks. Optional, used if present: Docker, journald, fail2ban, `chkrootkit` or `rkhunter`, gitleaks, trivy, semgrep. More setup detail is in [docs/README.md](docs/README.md).
 
 ```bash
 sudo git clone -b release-0.17.0 https://github.com/Vektor-Memory/Vorwatch.git /usr/local/src/Vorwatch
