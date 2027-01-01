@@ -90,5 +90,43 @@ class Tiers(unittest.TestCase):
             self.assertEqual(self.tier(("code", "HIGH", where, "x"), "untested", level=level), want, where)
 
 
+class TreeKey(unittest.TestCase):
+    """the key that says "nothing changed since the last scan" must not read gigabytes of backups"""
+    def test_big_files_are_not_read(self):
+        app = load("vorwatch-appscan")
+        with tempfile.TemporaryDirectory() as d:
+            big, small = os.path.join(d, "home.tar.gz"), os.path.join(d, "a.js")
+            with open(big, "wb") as f:
+                f.truncate(app.KEY_BIG + 1)
+            with open(small, "w") as f:
+                f.write("1")
+            opened, real = [], open
+
+            def watch(path, *a, **k):
+                opened.append(path)
+                return real(path, *a, **k)
+            scan = app.Scan(20, 100)
+            with mock.patch.object(app, "open", watch, create=True):
+                first = app.tree_key(scan, [d])
+            self.assertTrue(first)
+            self.assertIn(small, opened)
+            self.assertNotIn(big, opened)
+            self.assertEqual(app.tree_key(scan, [d]), first)
+            with open(big, "ab") as f:
+                f.write(b"x")
+            second = app.tree_key(scan, [d])
+            self.assertNotEqual(second, first)
+            with open(small, "w") as f:
+                f.write("2")
+            self.assertNotEqual(app.tree_key(scan, [d]), second)
+
+    def test_gives_up_in_time(self):
+        app = load("vorwatch-appscan")
+        with tempfile.TemporaryDirectory() as d:
+            open(os.path.join(d, "a"), "w").close()
+            with mock.patch.object(app, "KEY_SECONDS", -1):
+                self.assertIsNone(app.tree_key(app.Scan(20, 100), [d]))
+
+
 if __name__ == "__main__":
     unittest.main()
