@@ -309,7 +309,7 @@ if [ ! -f "$ROTATE_FILE" ] || cmp -s "$ROTATE_FILE" "$ROTATE_NEW" \
    || [ "$(sha256sum < "$ROTATE_FILE")" = "$(cat "$ROTATE_RECORD" 2>/dev/null)" ] \
    || { [ ! -e "$ROTATE_RECORD" ] && head -n 1 "$ROTATE_FILE" | grep -qx '# /etc/logrotate.d/vorwatch' \
         && [ "$(_rotate_body "$ROTATE_FILE")" = "$(_rotate_body "$ROTATE_NEW")" ]; }; then
-  if install -m 644 "$ROTATE_NEW" "$ROTATE_FILE"; then
+  if install -m 644 "$ROTATE_NEW" "$ROTATE_FILE" 2>/dev/null; then
     sha256sum < "$ROTATE_FILE" > "$ROTATE_RECORD"
     echo "[OK] Installed $ROTATE_FILE -> ${LOGROTATE_DIRS[*]} (weekly rotation, 8 weeks retained)"
   else
