@@ -52,6 +52,12 @@ class AlertEndToEnd(unittest.TestCase):
                         VORWATCH_CONFIG=os.path.join(self.d, "none.conf"), VORWATCH_NGINX_LOG=log,
                         VORWATCH_RETRY_WAITS="0", VORWATCH_EMAIL_TO="ops@example.com", VORWATCH_RESEND_API_KEY=KEY,
                         VORWATCH_EMAIL_API_URL=self.base + "/emails", VORWATCH_WEBHOOK_URL=self.base + "/hooks/" + HOOK)
+        # only the log checks matter here; the scans of the whole machine take minutes on a CI runner
+        for scan in ("APP_SCAN", "BUILD_TOOL_SCAN", "CRED_SCAN", "DROPPER_SCAN", "EXTRA_SCAN", "LIB_SCAN", "SW_SCAN",
+                     "VULN_SCAN", "ROOTKIT_SCAN", "PKGVERIFY", "FIM_CHECKS", "INVENTORY_CHECKS", "HIDDEN_CHECKS",
+                     "SSRF_SCAN", "DOCKER_AUDIT", "KEV_SCAN"):
+            self.env["VORWATCH_" + scan] = "false"
+        self.env.update(VORWATCH_SUID_ROOTS=self.d, VORWATCH_WEB_ROOTS="none")
 
     def test_check_sends_urgent_email_and_webhook(self):
         r = subprocess.run(["bash", os.path.join(BIN, "vorwatch"), "check"], env=self.env, stdin=subprocess.DEVNULL,

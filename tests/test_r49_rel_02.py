@@ -20,9 +20,12 @@ class NoExecutableBits(unittest.TestCase):
                 shutil.copyfile(f, os.path.join(d, os.path.basename(f)))
                 os.chmod(os.path.join(d, os.path.basename(f)), 0o644)
             none = os.path.join(d, "none")
+            # a real, empty folder: the test is about finding the helper, not about scanning this machine
+            empty = os.path.join(d, "app")
+            os.mkdir(empty)
             env = dict(os.environ, HOME=d, VORWATCH_DIR=os.path.join(d, "data"), VORWATCH_CONFIG=none,
                        VORWATCH_CLOUD_CONF=none, VORWATCH_OFFLINE="true", VORWATCH_LIB_ROOTS=none,
-                       VORWATCH_APP_ROOTS=none, PATH="/usr/bin:/bin")
+                       VORWATCH_APP_DIRS=empty, VORWATCH_SYS_ROOT=empty, VORWATCH_WEB_ROOTS="none", PATH="/usr/bin:/bin")
             res = subprocess.run(["bash", os.path.join(d, "vorwatch"), "app"], env=env,
                                  capture_output=True, text=True, timeout=300)
             self.assertNotIn("helper is missing", res.stdout + res.stderr)
