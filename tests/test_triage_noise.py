@@ -124,6 +124,51 @@ class Scans(unittest.TestCase):
         self.write("a/run.js", "require('./old')\nuse(process.env.LIVE_SECRET)\n")
         self.assertEqual(self.scan(app.check_env, []).lower, set())
 
+    def test_the_key_of_an_outside_service(self):
+        self.write("a/package.json", "{}")
+        self.write("a/.env", "OTHER=1\n")
+        self.write("a/run.js", "use(process.env.OPENAI_API_KEY, process.env.GEMINI_API_KEY_2, process.env.ACCESS_API_KEY, process.env.ADMIN_SECRET)\n")
+        got = {(f[1], f[3]) for f in self.scan(app.check_env, []).finds}
+        self.assertEqual({w.split()[0] for sev, w in got if sev == "HIGH"}, {"ACCESS_API_KEY", "ADMIN_SECRET"})
+        self.assertIn(("LOW", "also unset: GEMINI_API_KEY_2, OPENAI_API_KEY"), got)
+
+    def test_a_script_that_nothing_loads(self):
+        self.write("a/package.json", '{"main": "run.js"}')
+        self.write("a/.env", "OTHER=1\n")
+        self.write("a/run.js", "use(process.env.LIVE_SECRET)\n")
+        self.write("a/old-run.js", "use(process.env.OLD_SECRET || '')\n")
+
+        class Live:
+            problems, sys_root = [], os.path.join(self.root, "nosys")
+            paths = {app.context.norm(os.path.join(self.root, "a", "run.js")): {"1"}}
+
+            def level(self, folder):
+                return "public", "it runs"
+
+        def lower(live):
+            s = self.scan(lambda scan, roots, files: app.check_env(scan, roots, files, live), [])
+            return {f[3].split()[0]: (f[0], f[2], f[3]) in s.lower for f in s.finds}
+        self.assertEqual(lower(Live()), {"LIVE_SECRET": False, "OLD_SECRET": True})
+        self.assertEqual(lower(None), {"LIVE_SECRET": False, "OLD_SECRET": False})      # not known what runs
+        self.write("a/start.sh", "node old-run.js\n")
+        self.assertEqual(lower(Live()), {"LIVE_SECRET": False, "OLD_SECRET": False})
+        self.write("a/start.sh", "")
+        for load_it in ("require(file)", "require('./' + n + '-run')", "import(`./${n}.js`)", "fork(__dirname + '/' + n)", "new Worker('./' + n)", "spawn('node', [n])", "execFile(process.execPath, [n])"):       # a name worked out as it runs
+            self.write("a/run.js", load_it + "\nuse(process.env.LIVE_SECRET)\n")
+            self.assertEqual(lower(Live()), {"LIVE_SECRET": False, "OLD_SECRET": False}, load_it)
+        self.write("a/run.js", "use(process.env.LIVE_SECRET)\n")
+        self.assertTrue(lower(Live())["OLD_SECRET"])
+        self.write("a/dist/go.js", "require('../old-run')\n")       # named by built code
+        self.assertFalse(lower(Live())["OLD_SECRET"])
+        self.write("a/dist/go.js", "execFile('pdftotext', [n])\n")
+        self.assertTrue(lower(Live())["OLD_SECRET"])
+        Live.problems = ["the list of running programs could not be read"]
+        self.assertFalse(lower(Live())["OLD_SECRET"])
+        Live.problems = ["some running programs could not be inspected (run as root)"]
+        self.assertTrue(lower(Live())["OLD_SECRET"])
+        self.write("nosys/proc/7/cmdline", "node\0old-run.js\0")       # another account runs it
+        self.assertFalse(lower(Live())["OLD_SECRET"])
+
 
 CONTEXT = app.context
 conf = load("vorwatch-confscan")

@@ -160,8 +160,68 @@ fn without_under(why: &str) -> String {
     why.to_string()
 }
 
+fn lost_found(why: &str) -> bool {
+    why.starts_with("some folders ") && why.contains("could not be read (first: /") && why.ends_with("/lost+found)")
+}
+
+/// a cause without the place it names: (the cause, the place)
+fn kind_of(why: &str) -> Option<(&str, &str)> {
+    for kind in ["some folders could not be read", "some files could not be read"] {
+        if let Some(place) = why.strip_prefix(kind).and_then(|r| r.strip_prefix(" (first: ")).and_then(|r| r.strip_suffix(')')).filter(|p| p.starts_with('/')) {
+            return Some((kind, place));
+        }
+    }
+    if !why.starts_with('/') {
+        return None;
+    }
+    let at = [" is an ", " is a ", " is larger ", " was only ", " could not be "].iter().filter_map(|w| why.rfind(w)).max()?;
+    Some((&why[at + 1..], &why[..at]))
+}
+
+/// the causes that differ only in the file or folder put together; every place is still named
+fn group_places(rows: Vec<(String, Vec<String>)>) -> Vec<(String, Vec<String>)> {
+    let mut out: Vec<(String, Vec<String>, String, Vec<String>)> = Vec::new();
+    for (why, areas) in rows {
+        let Some((kind, place)) = kind_of(&why).map(|(k, p)| (k.to_string(), p.to_string())) else {
+            out.push((why, areas, String::new(), Vec::new()));
+            continue;
+        };
+        if let Some(row) = out.iter_mut().find(|r| r.2 == kind) {
+            row.3.push(place);
+            for a in areas {
+                if !row.1.contains(&a) {
+                    row.1.push(a);
+                }
+            }
+        } else {
+            out.push((why, areas, kind, vec![place]));
+        }
+    }
+    out.into_iter()
+        .map(|(why, areas, mut kind, places)| {
+            if places.len() < 2 {
+                return (why, areas);
+            }
+            if kind.starts_with("some ") {
+                return (format!("{kind} (first: {})", places.join(", ")), areas);
+            }
+            for (one, more) in [("is an ", "are "), ("is a ", "are "), ("is ", "are "), ("was ", "were ")] {
+                if let Some(rest) = kind.strip_prefix(one) {
+                    kind = format!("{more}{rest}");
+                    break;
+                }
+            }
+            kind.push(' ');
+            for (one, more) in [(" archive ", " archives "), ("as an archives", "as archives"), ("pipe or a device, not a file", "pipes or devices, not files"), ("so it was ", "so they were "), ("only its start", "only their start")] {
+                kind = kind.replace(one, more);
+            }
+            (format!("{} files {}: {}", places.len(), kind.trim_end(), places.join(", ")), areas)
+        })
+        .collect()
+}
+
 /// one line for each cause, naming every check it held back; a check that only repeats another check's gap adds
-/// no line, and no cause is left out. The report groups the same way
+/// no line, and no cause or place is left out. The report groups the same way
 pub(crate) fn group_gaps(gaps: &[String]) -> Vec<String> {
     fn add(rows: &mut Vec<(String, Vec<String>)>, area: &str, why: String) {
         let at = rows.iter().position(|r| r.0 == why).unwrap_or_else(|| {
@@ -181,6 +241,9 @@ pub(crate) fn group_gaps(gaps: &[String]) -> Vec<String> {
             echoes.push(said);
             continue;
         }
+        if lost_found(why) {
+            continue; // fsck's own folder: nothing of yours is put there
+        }
         if area == "cloud" {
             let key = why.strip_suffix(" is not set or is not a key or token").or_else(|| why.strip_prefix("set ").and_then(|r| r.split_once(" to ")).map(|r| r.0));
             if let Some(k) = key.filter(|k| k.starts_with("VORWATCH_")) {
@@ -192,13 +255,16 @@ pub(crate) fn group_gaps(gaps: &[String]) -> Vec<String> {
     }
     for said in echoes {
         let (area, why) = said.split_once(' ').map_or(("", said), |(a, w)| (a.trim_end_matches(':'), w));
+        if lost_found(why) {
+            continue;
+        }
         let why = without_under(why);
         // a long line is cut short where it is repeated
         if !rows.iter().any(|r| r.0.starts_with(&why)) {
             add(&mut rows, area, why);
         }
     }
-    let mut out: Vec<String> = rows.into_iter().map(|(why, areas)| if areas.is_empty() { why } else { format!("{}: {why}", areas.join(", ")) }).collect();
+    let mut out: Vec<String> = group_places(rows).into_iter().map(|(why, areas)| if areas.is_empty() { why } else { format!("{}: {why}", areas.join(", ")) }).collect();
     if !unset.is_empty() {
         out.push(format!("cloud: accounts not set up, so not checked (not set, or not a key or token: {})", unset.join(", ")));
     }
@@ -355,13 +421,16 @@ fn severity_bar(counts: [usize; 5], filter: Option<&str>) -> String {
 /// what one action deals with, counted the way the report counts: an installed package, the old archives
 /// in a folder, or one file of secrets
 fn thing(f: &Finding) -> (u8, String) {
+    if !f.package.is_empty() && !crate::cve::carrier(&f.place).is_empty() {
+        return (4, f.place.clone()); // one update of the package that carries the copies
+    }
     if !f.package.is_empty() {
         return (0, format!("{}\t{}\t{}", f.place, f.package, f.version));
     }
     if let Some((archive, _)) = f.place.split_once('!') {
         return (1, archive.rsplit_once('/').map_or("", |x| x.0).to_string());
     }
-    if f.check == "secrets" {
+    if f.check == "secrets" || (f.check == "pm2" || f.check == "compose") && f.title.starts_with("a secret is written into") {
         let file = f.place.rsplit_once(':').filter(|(_, n)| n.bytes().all(|b| b.is_ascii_digit())).map_or(f.place.as_str(), |x| x.0);
         return (2, file.to_string());
     }
@@ -1379,6 +1448,29 @@ mod tests {
         assert!(old.contains("not current") && old.contains("UNKNOWN") && !old.contains("</span> OK</span>"));
         s.backups.as_mut().unwrap().error = "gone".into();
         assert!(page(&s, 1500).contains("UNKNOWN"));
+    }
+
+    #[test]
+    fn gaps_are_one_line_for_each_cause_and_name_every_place() {
+        let got = group_gaps(&[
+            "secrets: /a/x.tgz is an archive over 20 MB, so it was not searched".into(),
+            "config: some folders could not be read (first: /r)".into(),
+            "secrets: /b/y.zip is an archive over 20 MB, so it was not searched".into(),
+            "supply: some folders could not be read (first: /s)".into(),
+            "secrets: /c/z.zip could not be read as an archive (PermissionError)".into(),
+            "repo: some folders could not be read (first: /srv/lost+found)".into(),
+            "repo: some folders could not be read (first: /lost+found)".into(),
+            "chain: an input scan was incomplete: config: some folders could not be read (first: /mnt/my disk/lost+found)".into(),
+            "secrets: /srv/this is a test.zip could not be read as an archive (PermissionError)".into(),
+        ]);
+        assert_eq!(got, [
+            "secrets: 2 files are archives over 20 MB, so they were not searched: /a/x.tgz, /b/y.zip",
+            "config, supply: some folders could not be read (first: /r, /s)",
+            "secrets: 2 files could not be read as archives (PermissionError): /c/z.zip, /srv/this is a test.zip",
+        ]);
+        assert_eq!(crate::cve::carrier("/usr/lib/node_modules/@a/b (global)"), "@a/b");
+        assert_eq!(crate::cve::carrier("/usr/lib/node_modules (global)"), "");
+        assert_eq!(crate::cve::carrier("/usr/lib/node_modules/a;id (global)"), "");
     }
 
     #[test]

@@ -699,7 +699,10 @@ fn libs(s: &mut Snapshot, text: &str) {
         }
         let cves = p.get(8).copied().unwrap_or("");
         // a fixed version starts with a digit (or v1.2); anything else is a sentence or a blank
-        let fix = if p[6].trim_start_matches('v').starts_with(|c: char| c.is_ascii_digit()) {
+        let holder = crate::cve::carrier(p[7]);
+        let fix = if p[6].trim_start_matches('v').starts_with(|c: char| c.is_ascii_digit()) && !holder.is_empty() {
+            format!("Update {holder}, which carries this copy of {}, to a release with {} or later. Installing {} on its own does not replace the copy.", p[2], p[6], p[2])
+        } else if p[6].trim_start_matches('v').starts_with(|c: char| c.is_ascii_digit()) {
             format!("Upgrade {} to {} or later, then restart what uses it.", p[2], p[6])
         } else {
             format!("No fixed version is listed. Read https://osv.dev/vulnerability/{}", p[4])

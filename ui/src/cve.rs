@@ -85,6 +85,13 @@ fn part(s: &str, extra: &str) -> bool {
     s.starts_with(|c: char| c.is_ascii_alphanumeric()) && s.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
 }
 
+/// the globally installed npm package that holds the copy, or "" when the package itself was installed
+pub fn carrier(place: &str) -> &str {
+    let name = place.strip_suffix(" (global)").and_then(|p| p.rsplit_once("/node_modules/")).map_or("", |x| x.1);
+    let whole = name.strip_prefix('@').map_or_else(|| part(name, "._-"), |s| s.split_once('/').is_some_and(|(a, b)| part(a, "._-") && part(b, "._-")));
+    if whole { name } else { "" }
+}
+
 /// the upgrade command, or nothing. The same rules as vorwatch-cvehistory.
 pub fn fix_command(eco: &str, name: &str, fixed: &str, tool: &str) -> String {
     let lower = !name.chars().any(|c| c.is_ascii_uppercase());
@@ -245,7 +252,12 @@ pub fn rows(s: &Snapshot, now: i64) -> Vec<Row> {
         let cves: BTreeSet<&str> = f.advisories.iter().map(|a| cve_of(a)).filter(|a| a.starts_with("CVE-")).collect();
         let advisory = f.advisories.first().map_or("", String::as_str);
         let (fixed, name) = d.fixed.get(&f.key()).map_or(("", ""), |v| (v.0.as_str(), v.1.as_str()));
-        let command = fix_command(&f.check, name, fixed, if f.place.contains("(global)") { "global" } else { "" });
+        let holder = carrier(&f.place);
+        let command = if f.check == "npm" && !holder.is_empty() {
+            if holder.chars().any(|c| c.is_ascii_uppercase()) { String::new() } else { format!("npm install -g {holder}@latest") }
+        } else {
+            fix_command(&f.check, name, fixed, if f.place.contains("(global)") { "global" } else { "" })
+        };
         for id in if cves.is_empty() { vec![advisory] } else { cves.into_iter().collect() } {
             let mut r = row(id, advisory, &f.package, &f.version, f.sev, fixed, &f.place);
             r.command = command.clone();

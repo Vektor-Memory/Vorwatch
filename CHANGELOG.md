@@ -4,6 +4,10 @@ All notable changes to Vörwatch are documented here.
 
 ## [0.17.0] - 2027-01-01
 
+- Fewer false alarms: a secret that only a script reads which nothing starts or loads no longer makes the running application look unprotected (extra tier). One secret found by two checks in the same file counts as one thing to fix.
+- Fewer false alarms: an unset key of an outside service (`OPENAI_API_KEY`, `SENDGRID_API_KEY` and the like) is LOW, on one line for each application: the feature does not work, but no check is switched off.
+- Libraries: a copy that a globally installed npm package carries inside itself now names that package (`update npm, which carries this copy of tar`), and all of its copies count as one thing to fix. Before, the command shown (`npm install -g tar@...`) did not replace the copy.
+- "Not checked" puts files and folders held back for the same reason on one line, with every path named. Sockets, units turned off with a link to `/dev/null` and `lost+found` are no longer listed there, because they hold nothing of yours to check.
 - Faster secret search with the same results: words are looked for before patterns, and a file that is the same in several archives is searched once. On Linux it uses more than one processor (`VORWATCH_APP_JOBS=1` turns that off). npm's download cache (`_cacache`) is no longer searched for secrets.
 - Fewer false alarms: a request whose host is fixed in its options (`https.request({hostname: HOST, path})`) is not an address a visitor chooses.
 - Fewer false alarms: results of the extra tier no longer make a running program look weak.

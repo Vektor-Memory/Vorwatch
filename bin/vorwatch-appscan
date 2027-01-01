@@ -46,6 +46,7 @@ import shutil
 import signal
 import socket
 import ssl
+import stat
 import sys
 import subprocess
 import tempfile
@@ -217,6 +218,14 @@ def clean(s):
 
 def digest(text):
     return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def holds_nothing(path):
+    """a socket, or a link to /dev/null (how systemd turns a unit off): there is no content that could be read"""
+    try:
+        return stat.S_ISSOCK(os.stat(path).st_mode) or os.path.realpath(path) == os.devnull
+    except OSError:
+        return False
 
 
 def runtime_folders(base, dirs, files):
@@ -476,7 +485,7 @@ class Scan:
     def read(self, path, check):
         try:
             if not os.path.isfile(path):
-                if os.path.exists(path) and not os.path.isdir(path):
+                if os.path.exists(path) and not os.path.isdir(path) and not holds_nothing(path):
                     self.err(check, "%s is a pipe or a device, not a file, so it was not checked" % path)
                 return None
             with open(path, "rb") as f:
@@ -1165,6 +1174,50 @@ def unused_typescript(scan, app, paths):
     return True
 
 
+# a file loaded or started by a name that is worked out as the program runs
+LOADS_BY_NAME = re.compile(r"(?:(?<![\w.$])(?:require|import)|\b(?:fork|Worker|(?:spawn|execFile)(?:Sync)?))\s*\(\s*(?!['\"`\s)])"
+                           r"|\b(?:require|import|fork|Worker)\s*\(\s*(?:`[^`]*\$\{|'[^'\n]*'\s*[+.]|\"[^\"\n]*\"\s*[+.])"
+                           r"|\b(?:spawn|exec|execFile)(?:Sync)?\s*\(\s*['\"`](?:[^'\"`\s]*/)?(?:node|nodejs|bun|deno|npx|tsx)\b")
+
+
+# the key of an outside service: without it that service says no, and no check of this program is switched off
+SERVICE_KEY = re.compile(r"^(?:VITE_|NEXT_|REACT_APP_)?(?:OPENAI|ANTHROPIC|CLAUDE|GEMINI|GOOGLE(?:_AI|_MAPS)?|GROQ|MISTRAL|COHERE|XAI|DEEPSEEK|OPENROUTER|"
+                         r"TOGETHER(?:_AI)?|PERPLEXITY|FIREWORKS|CEREBRAS|NVIDIA|VOYAGE|JINA|ELEVENLABS|DEEPGRAM|REPLICATE|HUGGINGFACE|HF|TAVILY|SERPAPI|"
+                         r"BRAVE|EXA|FIRECRAWL|PINECONE|QDRANT|SENDGRID|MAILGUN|POSTMARK|RESEND|BREVO)_(?:API_)?(?:KEY|TOKEN)(?:_\d+)?$")
+
+
+def never_loaded(scan, app, paths, live):
+    """the application runs from another script, and no file of it names these ones or loads files by a worked-out name"""
+    if not live or not paths or not all(p.endswith((".js", ".mjs", ".cjs")) for p in paths):
+        return False
+    here, mine = context.norm(app), {context.norm(p) for p in paths}
+    if not any(context.inside(p, here) and p.endswith((".js", ".mjs", ".cjs")) for p in live.paths) or mine & set(live.paths):
+        return False
+    stems = [os.path.splitext(os.path.basename(p))[0] for p in paths]
+    if any(s in ("index", "main", "server", "app") for s in stems):     # started by folder or by habit
+        return False
+    named = re.compile(r"(?<![\w-])(?:%s)(?![\w-])" % "|".join(re.escape(s) for s in stems))
+    # an incomplete picture lowers nothing. A program of another account that could not be looked into still shows its command line
+    if any("could not be inspected" not in p for p in live.problems):
+        return False
+    for proc in glob.glob(glob.escape(live.sys_root) + "/proc/[0-9]*/cmdline") if live.problems else ():
+        if named.search((context.read_text(proc) or "").replace("\0", " ")):
+            return False
+    for base, dirs, files in scan.walk(app, "env"):
+        if not all(os.access(os.path.join(base, d), os.R_OK | os.X_OK) for d in dirs):
+            return False
+        for name in files:
+            path = os.path.join(base, name)
+            if path in paths or not name.endswith(CODE_EXT + (".json", ".sh", ".yml", ".yaml", ".service")) and name not in ("Dockerfile", "Procfile", "Makefile"):
+                continue
+            text = scan.read(path, "env")
+            if text is None or os.path.getsize(path) > MAX_READ:
+                return False
+            if named.search(text) or name.endswith(CODE_EXT) and LOADS_BY_NAME.search(text):
+                return False
+    return not scan.stopped
+
+
 def route_spans(path, text):
     """[(first line, last line, route path)] of handlers written inside their route call"""
     py = path.endswith(".py")
@@ -1225,7 +1278,7 @@ def env_left_to_deployment(scan, app, root, loads_dotenv):
 
 
 def check_env(scan, roots, extra_files, live=None):
-    apps, markers, readers, mentions, dotenv = {}, {}, {}, {}, set()
+    apps, markers, readers, bare, mentions, dotenv = {}, {}, {}, {}, {}, set()
     for root in roots:
         for base, dirs, files in scan.walk(root, "env"):
             dirs[:] = [d for d in dirs if d not in CODE_SKIP_DIRS]
@@ -1247,6 +1300,9 @@ def check_env(scan, roots, extra_files, live=None):
                     reads[var] = min(reads.get(var, YES), fallback)
                     if fallback != YES:
                         readers.setdefault((app, var), set()).add(path)
+                    if fallback == NO:
+                        bare.setdefault((app, var), set()).add(path)
+    unknown = []
     for (app, root), reads in sorted(apps.items()):
         have, known = environment_for(scan, app, root, extra_files)
         unset = sorted(v for v, fb in reads.items() if fb != YES and v not in have and v not in BUILTIN_ENV)
@@ -1256,11 +1312,11 @@ def check_env(scan, roots, extra_files, live=None):
             # a folder that reads no secrets, or that nothing runs, needs no environment
             if not any(secret_env(v) and reads[v] == NO for v in unset) or (live and live.level(app)[0] == "dormant"):
                 continue
-            scan.err("env", "cannot tell what environment %s gets (no .env, service unit or running program found); add the file to VORWATCH_APP_ENV_FILES" % app)
+            unknown.append(app)
             continue
         operator = app not in scan.env_told and not extra_files and env_left_to_deployment(scan, app, root, app in dotenv) and not (live and live.level(app)[0] in ("public", "local"))
         for v in unset:
-            if secret_env(v) and reads[v] == NO:
+            if secret_env(v) and reads[v] == NO and not SERVICE_KEY.match(v):
                 what = "%s is read with no fallback and nothing sets it" % v
                 scan.find("env", "HIGH", app, what, folder=app)
                 if operator:
@@ -1269,14 +1325,17 @@ def check_env(scan, roots, extra_files, live=None):
                 routes = only_web_routes(scan, app, v, mentions.get((app, v), set()))
                 if routes:
                     scan.web_only[("env", "HIGH", app, clean(what))] = routes
-                if unused_typescript(scan, app, readers.get((app, v), set())):
+                if unused_typescript(scan, app, readers.get((app, v), set())) or never_loaded(scan, app, bare.get((app, v), set()), live):
                     scan.lower.add(("env", clean(app), what))
-        other = [v for v in unset if not secret_env(v) or reads[v] == NAMED_NONE]
+        other = [v for v in unset if not secret_env(v) or reads[v] == NAMED_NONE or SERVICE_KEY.match(v)]
         if other:
             what = "also unset: %s" % ", ".join(other[:20])
             scan.find("env", "LOW", app, what, folder=app)
             if all(unused_typescript(scan, app, readers.get((app, v), set())) for v in other):
                 scan.lower.add(("env", clean(app), clean(what)))
+    if unknown:     # one line, not one for each folder
+        scan.err("env", "cannot tell what environment %s (no .env, service unit or running program found); add the file to VORWATCH_APP_ENV_FILES"
+                 % ("%s gets" % unknown[0] if len(unknown) == 1 else "%d folders get, first %s" % (len(unknown), unknown[0])))
 
 
 # ---------------------------------------------------------------- code rules
