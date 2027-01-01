@@ -45,6 +45,18 @@ class Upgrade(unittest.TestCase):
         r = bash('eval "$(sed -n "/^_cron_lines() {/,/^}/p" "$0")"; _cron_lines rest /usr/local/bin/vorwatch <<< "$1"', tab)
         self.assertIn("/opt/old-clone/", r.stdout)
 
+    def test_unquoted_line_of_an_older_version_is_replaced(self):
+        log = "/home/u/vorwatch/cron.log"
+        tab = "\n".join([
+            "*/15 * * * * /usr/local/bin/vorwatch check >> %s 2>&1" % log,
+            "*/15 * * * * /opt/old-clone/bin/vorwatch check >> %s 2>&1" % log,
+            "0 7 * * * /home/u/expiry-check.sh >> %s 2>&1" % log,
+            "*/15 * * * * /usr/local/bin/vorwatch check >> /home/u/mine.txt 2>&1"]) + "\n"
+        r = bash('eval "$(sed -n "/^_cron_lines() {/,/^}/p" "$0")"; _cron_lines rest /usr/local/bin/vorwatch "$1" <<< "$2"', log, tab)
+        kept = [k for k in r.stdout.splitlines() if k]
+        self.assertEqual([k.split()[5] for k in kept], ["/home/u/expiry-check.sh", "/usr/local/bin/vorwatch"], r.stderr)
+        self.assertIn("mine.txt", kept[1])
+
     def test_file_watch_not_doubled_for_a_user(self):
         os.makedirs(os.path.join(self.d, "etc"))
         os.makedirs(os.path.join(self.d, "state"))
