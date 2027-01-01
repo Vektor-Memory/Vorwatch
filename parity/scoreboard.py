@@ -1403,7 +1403,7 @@ exec chroot $B/m env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/
 '''
 DASHBOARD = r'''
 cd /; pins=REPO/bin/vorwatch-engines; cp "$pins" /pins
-sed -i 's/"4535c62e/"0535c62e/; s/"fa678bf5/"0a678bf5/' "$pins"
+sed -i 's/"a9a4ede0/"09a4ede0/; s/"348fb0ba/"048fb0ba/' "$pins"
 bash REPO/install.sh --defaults --with-dashboard; echo "changed-pin rc=$? installed=$(ls /usr/local/bin | grep -c vorwatch)"
 cp /pins "$pins"
 bash REPO/install.sh --defaults --with-dashboard; echo "install rc=$?"

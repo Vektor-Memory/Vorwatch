@@ -17,7 +17,7 @@ sudo bash install.sh --with-dashboard      # add --defaults for no questions
 sudo vorwatch-ui --data /var/lib/vorwatch  # your data folder (VORWATCH_DIR)
 ```
 
-This downloads one file from the [dashboard-preview-0.17.0-2](https://github.com/Vektor-Memory/Vorwatch/releases/tag/dashboard-preview-0.17.0-2) pre-release on GitHub, for Linux x86_64 or aarch64. The installer holds its size and SHA-256, and installs nothing if they differ. The file is not signed. It is a preview. `vorwatch uninstall` removes it. Licences of the software in it: `/usr/local/share/vorwatch/DASHBOARD-NOTICES.txt`.
+This downloads one file from the [dashboard-preview-0.17.0-3](https://github.com/Vektor-Memory/Vorwatch/releases/tag/dashboard-preview-0.17.0-3) pre-release on GitHub, for Linux x86_64 or aarch64. The installer holds its size and SHA-256, and installs nothing if they differ. The file is not signed. It is a preview. `vorwatch uninstall` removes it. Licences of the software in it: `/usr/local/share/vorwatch/DASHBOARD-NOTICES.txt`.
 
 The preview build was pinned before the newer features (known exploited and EPSS on Findings, sorting and filter links, grouping, next actions, licences and components, SBOM download, age and compare, bulk set-aside and undo, campaigns, SLA targets and path owners) and before the latest fleet fixes; build from the `ui` folder to get them.
 
