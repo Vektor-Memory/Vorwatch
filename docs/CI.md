@@ -34,6 +34,15 @@ No release of 0.17.0 is published yet. As copied, the templates fetch one commit
 `a5cf4ee7aadc327ebe5356ef7a77e95a344edc93`, and check that the checked-out commit has that hash. The job needs `git` and access to github.com.
 The pin does not move: fixes made after that commit are not in it until you change `VORWATCH_COMMIT`.
 
+**The pinned commit is older than this guide.** It has the settings and options the templates use, but not the later
+fixes, and it may not behave as the sections below say. To run newer code, change `VORWATCH_COMMIT` in your copy to
+the full hash of a newer commit you have checked (40 characters, not a branch or tag name). In `github-tickets.yml`
+change the same line. Keep `VORWATCH_VERSION` equal to the `version` in that commit's `package.json`.
+
+Maintainers, after the release commit is pushed: run `python3 parity/repin_ci.py FULL_HASH`, which changes the hash
+in `templates/ci/` and in this file. Then edit by hand the "No release is published yet" wording here, in the template
+headers and in `README.md`, and remove the paragraph above.
+
 | Setting | Before release (default) | After release |
 |---|---|---|
 | `VORWATCH_VERSION` | `0.17.0` | exact version |
