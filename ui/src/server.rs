@@ -49,7 +49,8 @@ pub struct TeamState {
 impl TeamState {
     fn refresh(&mut self, path: &Path) {
         match Team::read(path) {
-            Ok(None) => (self.text, self.broken) = (None, false),
+            // no team: its users and sessions go too, or they could still change things
+            Ok(None) => (self.team, self.text, self.broken) = (Team::default(), None, false),
             Ok(Some(text)) => {
                 if self.text.as_ref() != Some(&text) {
                     self.broken = self.team.replace(&text).is_err();
@@ -680,6 +681,27 @@ mod team_tests {
     fn send(app: &App, method: &str, url: &str, cookie: &str, body: &str) -> Reply {
         let headers = vec![("Host".into(), HOST.into()), ("Cookie".into(), cookie.into()), ("Authorization".into(), format!("Bearer {}", "t".repeat(32)))];
         app.handle(&Req { method, url, headers, body })
+    }
+
+    /// deleting the team file ends team sign-in: a browser that was signed in before can change nothing
+    #[test]
+    fn a_deleted_team_file_ends_its_sessions() {
+        let dir = std::env::temp_dir().join(format!("vorwatch-ui-team-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("app-findings.txt"), "HIGH APP-WATCH: files - /var/www/a.sql: database dump in a web folder\n").unwrap();
+        let mut team = Team::with_iterations(1000);
+        team.add("ada", Role::Admin, PW, 0).unwrap();
+        team.save(&dir.join(TEAM_FILE)).unwrap();
+        let app = App { token: "t".repeat(32), hosts: vec![HOST.into()], cookie: "vw_7878".into(), dir: Some(dir.clone()), hostname: "h".into(), channels: vec![], totp: None, auth: Mutex::default(), team: Mutex::default(), fleet: None };
+        let a = send(&app, "POST", "/login", "", &format!("name=ada&password={}", encode(PW)));
+        let cookie = a.headers.iter().find(|h| h.0 == "Set-Cookie").unwrap().1.split(';').next().unwrap().to_string();
+        let id = app.snapshot().findings[0].id.clone();
+        let form = format!("csrf={}&id={id}&reason=x&days=5", csrf(cookie.split_once('=').unwrap().1));
+        std::fs::remove_file(dir.join(TEAM_FILE)).unwrap();
+        assert_eq!(send(&app, "POST", "/triage", &cookie, &form).status, 401);
+        assert!(!dir.join("decisions.json").exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
