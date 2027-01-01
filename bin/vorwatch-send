@@ -1,0 +1,530 @@
+#!/usr/bin/env python3
+"""vorwatch-send: findings from a Vorwatch SARIF file to your DefectDojo, GitHub Issues, Splunk, Elasticsearch or
+Datadog, or into a SonarQube import file. Only when you run it.
+
+  vorwatch send defectdojo FILE.sarif [--dry-run] [--create] [--close-old]
+  vorwatch send issues FILE.sarif [--dry-run] [--min HIGH|MEDIUM|LOW] [--max N] [--allow-public OWNER/NAME]
+  vorwatch send splunk|elastic FILE.sarif [--dry-run]
+  vorwatch send datadog FILE.sarif [--dry-run] [--min HIGH|MEDIUM|LOW]
+  vorwatch send sonarqube FILE.sarif --out REPORT.json [--dry-run]      writes a file; no network
+  vorwatch cloud on defectdojo|finding-issues|splunk|elasticsearch|datadog      each is off until you do this
+
+  VORWATCH_DEFECTDOJO_URL, VORWATCH_DEFECTDOJO_TOKEN, VORWATCH_DEFECTDOJO_PRODUCT, VORWATCH_DEFECTDOJO_ENGAGEMENT
+      VORWATCH_DEFECTDOJO_TEST (default Vorwatch), VORWATCH_DEFECTDOJO_PRODUCT_TYPE (only with --create, for a new product)
+  VORWATCH_GITHUB_ISSUES_REPO (owner/name), VORWATCH_GITHUB_ISSUES_TOKEN
+  VORWATCH_SPLUNK_HEC_URL (https://host:8088), VORWATCH_SPLUNK_HEC_TOKEN, VORWATCH_SPLUNK_INDEX (optional)
+  VORWATCH_ELASTIC_URL, VORWATCH_ELASTIC_API_KEY (the encoded form), VORWATCH_ELASTIC_INDEX (default vorwatch-findings)
+  VORWATCH_DATADOG_API_KEY, VORWATCH_DATADOG_SITE (default datadoghq.com), VORWATCH_DATADOG_APP_KEY (only if refused without)
+
+--dry-run shows what would be sent, makes no call and needs no token.
+DefectDojo: uploads again into the same test, so a repeat is not a second copy. --create lets DefectDojo make a missing
+  product, engagement or test. --close-old closes findings the file no longer has; refused for an incomplete scan.
+Issues: one for each rule and file, new ones only (--max, 5 unless set, at most 50 a run), HIGH only unless --min says less.
+  Extra-tier and ignored findings are never filed. A public repository is refused unless --allow-public names it.
+Splunk, Elasticsearch, Datadog, SonarQube: ignored and extra-tier findings are left out, and the text of a finding
+  about a secret is replaced. Splunk keeps every send; Elasticsearch adds a finding once; Datadog gets one summary event.
+Exit code: 0 fine, 1 failed or the scan behind the file was incomplete, 2 wrong use."""
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import sys
+import time
+import urllib.parse
+
+sys.dont_write_bytecode = True
+_l = importlib.machinery.SourceFileLoader("vwnm", os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-notify-more"))
+nm = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwnm", _l))
+_l.exec_module(nm)
+vwc, env = nm.vwc, nm.env
+
+MAX_FILE = 16 * 1024 * 1024
+MAX_PAGES = 20          # of 100 issues; past that a duplicate could not be ruled out
+LABEL = "vorwatch-finding"
+SEVERITY = {"error": "HIGH", "warning": "MEDIUM", "note": "LOW"}
+RANK = {"LOW": 0, "MEDIUM": 1, "HIGH": 2}
+TOKENS = ("VORWATCH_DEFECTDOJO_TOKEN", "VORWATCH_GITHUB_ISSUES_TOKEN", "VORWATCH_SPLUNK_HEC_TOKEN", "VORWATCH_ELASTIC_API_KEY",
+          "VORWATCH_DATADOG_API_KEY", "VORWATCH_DATADOG_APP_KEY")
+MARK = re.compile(r"<!-- vorwatch-finding:([0-9a-f]{20}) -->")
+# control characters, and the invisible ones that hide or reorder text
+HIDDEN = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]")
+# findings about a secret: their text is replaced as a whole, not only masked
+SECRETISH = re.compile(r"(?i)hard-?coded|may contain|credential|passw|private key|\b(?:secret|token|key)s?\b[^.]{0,40}\b(?:in|works)\b"
+                       # another tool's words for a match it quotes: "detected secret for file X: VALUE", "token value VALUE"
+                       r"|detected (?:a )?secret|secret (?:for|found|detected)|\b(?:secret|token|key)s? (?:value|material|found)\b")
+LEFT_OUT = "A possible secret or credential. Its text is left out here; run the scan yourself to see it."
+
+
+def masked(text):
+    text = HIDDEN.sub(" ", str(text))
+    for name in TOKENS:   # our own tokens have no shape a pattern must know
+        if len(env(name)) >= 4:
+            text = text.replace(env(name), "[redacted]")
+    return vwc.redact_secrets(text)
+
+
+def is_full(path):
+    return os.path.isabs(path) or bool(re.match(r"[A-Za-z]:|/", path))
+
+
+# a folder named after a machine's address or a person's e-mail address
+ADDRESSY = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b|[0-9a-fA-F]{0,4}:[0-9a-fA-F]{0,4}:[0-9a-fA-F:]*|[^@\s]+@[\w\-]+\.\w")
+
+
+def shown_path(path):
+    if is_full(path):
+        return nm.short_path(path)
+    return "/".join(p if masked(p) == p and not ADDRESSY.search(p) else "[redacted]" for p in path.split("/"))[-300:]
+
+
+def as_dict(x):
+    return x if isinstance(x, dict) else {}
+
+
+def as_list(x):
+    return x if isinstance(x, list) else []
+
+
+def read(path):
+    """(findings, complete, set aside). Only the fields used below are taken over; the rest of the file never leaves."""
+    with open(path, "rb") as f:
+        data = f.read(MAX_FILE + 1)
+    if len(data) > MAX_FILE:
+        raise vwc.Setup("the file is larger than 16 MB")
+    try:
+        runs = as_list(as_dict(json.loads(data.decode("utf-8-sig"))).get("runs"))
+    except (ValueError, RecursionError):
+        raise vwc.Setup("the file is not SARIF") from None
+    if not runs or any(as_dict(as_dict(as_dict(r).get("tool")).get("driver")).get("name") != "Vorwatch" for r in runs):
+        raise vwc.Setup("the file is not SARIF made by Vorwatch")
+    out, complete, aside = [], True, 0
+    for run in runs:
+        calls = as_list(run.get("invocations"))
+        complete = complete and bool(calls) and all(as_dict(c).get("executionSuccessful") is True for c in calls)
+        for res in as_list(run.get("results")):
+            res = as_dict(res)
+            if res.get("suppressions"):
+                aside += 1
+                continue
+            place = as_dict(as_dict((as_list(res.get("locations")) or [{}])[0]).get("physicalLocation"))
+            line = as_dict(place.get("region")).get("startLine")
+            path = str(as_dict(place.get("artifactLocation")).get("uri") or "?").replace("%20", " ")
+            # a file: address is a full path, and is shortened like one
+            path = re.sub(r"(?i)^file://(?:localhost)?(?=/)", "", path)
+            rule = re.sub(r"[^\w./-]", "_", masked(res.get("ruleId") or "vorwatch"))[:120]
+            text = masked(as_dict(res.get("message")).get("text") or rule)[:1000]
+            local = path
+            if is_full(path):   # for a file that stays on this machine: from the folder this is run in
+                try:
+                    under = os.path.relpath(path, os.getcwd()).replace("\\", "/")
+                    local = path if under == ".." or under.startswith("../") else under
+                except ValueError:
+                    pass
+            out.append({"rule": rule, "local": shown_path(local), "text": text, "severity": SEVERITY.get(str(res.get("level")), "MEDIUM"),
+                        "path": shown_path(path), "line": line if type(line) is int and 0 < line < 10 ** 8 else 1,
+                        "extra": as_dict(res.get("properties")).get("tier") == "extra",
+                        # no line number: the same finding keeps its id when code above it moves. A full path is
+                        # shortened first: the folders above the project differ between machines
+                        "id": hashlib.sha256((rule + "\0" + (shown_path(path) if is_full(path) else path)).encode("utf-8", "replace")).hexdigest()[:20]})
+    return out, complete, aside
+
+
+def token(name):
+    value = env(name)
+    if not re.fullmatch(r"[\x21-\x7e]{4,500}", value):
+        raise vwc.Setup("set " + name)
+    return value
+
+
+def address(name, example):
+    base = env(name).rstrip("/")
+    u = urllib.parse.urlsplit(base)
+    if not u.hostname or u.username is not None or u.password is not None or u.query or u.fragment:
+        raise vwc.Setup("set %s to a plain address, for example %s" % (name, example))
+    if u.scheme != "https" and not (u.scheme == "http" and u.hostname in vwc.LOOPBACK):
+        raise vwc.Setup(name + " must start with https (http only for this machine)")
+    return base
+
+
+# ---------------------------------------------------------------- DefectDojo
+
+def sarif_for_upload(findings):
+    rules, results, seen = {}, [], {}
+    # the text of a finding about a secret is left out here too: DefectDojo shows it to everyone with access. Addresses,
+    # e-mail addresses, links and folder names go as for the other targets (DefectDojo renders links and images)
+    findings = [dict(f, text=safe_text(f)) for f in findings]
+    for f in findings:
+        rule = rules.setdefault(f["rule"], {"id": f["rule"], "shortDescription": {"text": f["text"]}, "top": 0})
+        rule["top"] = max(rule["top"], RANK[f["severity"]])
+        n = seen[f["id"]] = seen.get(f["id"], 0) + 1   # the same rule twice in one file: told apart by order
+        results.append({"ruleId": f["rule"], "level": {v: k for k, v in SEVERITY.items()}[f["severity"]],
+                        "message": {"text": f["text"]}, "partialFingerprints": {"vorwatchSend/v1": "%s-%d" % (f["id"], n)},
+                        "locations": [{"physicalLocation": {"artifactLocation": {"uri": f["path"].replace(" ", "%20")},
+                                                            "region": {"startLine": f["line"]}}}]})
+    for rule in rules.values():
+        if rule.pop("top") == 0:   # DefectDojo reads the level "note" as Info
+            rule["properties"] = {"security-severity": "Low"}
+    return {"$schema": "https://json.schemastore.org/sarif-2.1.0.json", "version": "2.1.0", "runs": [{
+        "tool": {"driver": {"name": "Vorwatch", "rules": list(rules.values())}}, "results": results}]}
+
+
+def form(fields, data):
+    """multipart/form-data; the boundary is a hash of what is sent, so it cannot be inside it by chance or by design"""
+    mark = "vorwatch" + hashlib.sha256(os.urandom(16) + data).hexdigest()[:40]
+    parts = [('--%s\r\nContent-Disposition: form-data; name="%s"\r\n\r\n%s\r\n' % (mark, k, v)).encode() for k, v in fields.items()]
+    parts.append(('--%s\r\nContent-Disposition: form-data; name="file"; filename="vorwatch.sarif"\r\n'
+                  "Content-Type: application/json\r\n\r\n" % mark).encode() + data + ("\r\n--%s--\r\n" % mark).encode())
+    return b"".join(parts), "multipart/form-data; boundary=" + mark
+
+
+def defectdojo(findings, complete, opts):
+    if opts["close"] and not complete:
+        raise vwc.Setup("--close-old is refused: the scan behind this file was incomplete, so a finding may only look gone")
+    data = json.dumps(sarif_for_upload(findings)).encode()
+    names = {"product_name": env("VORWATCH_DEFECTDOJO_PRODUCT"), "engagement_name": env("VORWATCH_DEFECTDOJO_ENGAGEMENT"),
+             "test_title": env("VORWATCH_DEFECTDOJO_TEST") or "Vorwatch"}
+    if env("VORWATCH_DEFECTDOJO_PRODUCT_TYPE") and opts["create"]:
+        names["product_type_name"] = env("VORWATCH_DEFECTDOJO_PRODUCT_TYPE")
+    if opts["dry"]:
+        for f in sarif_for_upload(findings[:20])["runs"][0]["results"]:
+            place = f["locations"][0]["physicalLocation"]
+            print("  %-6s %s:%d  %s" % (SEVERITY[f["level"]], place["artifactLocation"]["uri"].replace("%20", " "),
+                                        place["region"]["startLine"], f["message"]["text"][:150]))
+        if len(findings) > 20:
+            print("  and %d more" % (len(findings) - 20))
+        return "dry run, nothing sent: would upload %d finding(s), %d bytes" % (len(findings), len(data))
+    base = address("VORWATCH_DEFECTDOJO_URL", "https://defectdojo.example.com")
+    key = token("VORWATCH_DEFECTDOJO_TOKEN")
+    if not names["product_name"] or not names["engagement_name"]:
+        raise vwc.Setup("set VORWATCH_DEFECTDOJO_PRODUCT and VORWATCH_DEFECTDOJO_ENGAGEMENT")
+    if any(HIDDEN.search(v) for v in names.values()):
+        raise vwc.Setup("a DefectDojo name holds a control character")
+    fields = dict(names, scan_type="SARIF", minimum_severity="Info", auto_create_context="true" if opts["create"] else "false",
+                  # DefectDojo closes by default; here only when asked
+                  close_old_findings="true" if opts["close"] else "false")
+    body, kind = form(fields, data)
+    try:
+        answer = vwc.call("defectdojo", base + "/api/v2/reimport-scan/", "%d redacted finding(s) as SARIF" % len(findings),
+                          {"Authorization": "Token " + key, "Accept": "application/json", "Content-Type": kind}, body, timeout=120)
+    except Exception as e:
+        if getattr(e, "code", None) in (400, 404) and not opts["create"]:
+            raise vwc.Setup("HTTP %d; if the product, engagement or test does not exist yet, add --create" % e.code) from None
+        raise
+    test = as_dict(answer).get("test_id", as_dict(answer).get("test"))
+    if type(test) is not int:
+        raise ValueError
+    return "uploaded %d finding(s) to test %d" % (len(findings), test)
+
+
+# ---------------------------------------------------------------- GitHub Issues
+
+def grouped(findings, least):
+    out = {}
+    for f in sorted(findings, key=lambda f: -RANK[f["severity"]]):
+        if not f["extra"] and RANK[f["severity"]] >= RANK[least]:
+            out.setdefault(f["id"], dict(f, lines=[]))["lines"].append(f["line"])
+    return out
+
+
+def safe_text(f):
+    """what may leave: nothing of the text of a finding about a secret"""
+    if "secret" in f["rule"].lower() or SECRETISH.search(f["text"]):
+        return LEFT_OUT
+    return vwc.redact(f["text"])
+
+
+def issue(f):
+    text = safe_text(f)
+    lines = sorted(set(f["lines"]))
+    where = "%s, line%s %s%s" % (f["path"], "s" if len(lines) > 1 else "", ", ".join(map(str, lines[:20])),
+                                 " and %d more" % (len(lines) - 20) if len(lines) > 20 else "")
+    title = ("Vorwatch %s: %s (%s)" % (f["severity"], text.split(". Fix: ")[0][:120], f["path"][-90:])).replace("@", "(at)")
+    # inside a fence nothing is a mention, a link or a closing word; the text cannot end the fence
+    body = "~~~~\n%s\n\nWhere: %s\nRule: %s\n~~~~\nFiled by `vorwatch send issues`. Vorwatch changes nothing and does not close this issue.\n" % tuple(
+        # no mark of our own may come from a finding: it could make another finding look filed
+        x.replace("~", "-").replace("<!--", "<! --") for x in (text, where, f["rule"]))
+    return title, body + "<!-- vorwatch-finding:%s -->" % f["id"]
+
+
+def issues(findings, complete, opts):
+    todo = grouped(findings, opts["min"])
+    repo = env("VORWATCH_GITHUB_ISSUES_REPO")
+    key = "finding:%s:" % repo.lower()
+    if opts["dry"]:
+        fresh = [f for i, f in todo.items() if key + i not in nm.filed()]
+        for f in fresh[:opts["max"]]:
+            print("---\n%s\n\n%s" % issue(f))
+        return "dry run, nothing sent: %d issue(s) would be filed now, %d left for a later run (issues already on GitHub were not looked up)" \
+               % (min(len(fresh), opts["max"]), max(len(fresh) - opts["max"], 0))
+    secret = token("VORWATCH_GITHUB_ISSUES_TOKEN")
+    if not re.fullmatch(r"[A-Za-z0-9\-]+/(?!\.+$)[\w.\-]+", repo, re.A):
+        raise vwc.Setup("set VORWATCH_GITHUB_ISSUES_REPO to owner/name")
+    api = (env("VORWATCH_GITHUB_API_BASE") or "https://api.github.com").rstrip("/")
+    if api != "https://api.github.com" and urllib.parse.urlsplit(api).hostname not in vwc.LOOPBACK:
+        raise vwc.Setup("VORWATCH_GITHUB_API_BASE may only name this machine")
+    headers = dict(nm.JSON, Authorization="Bearer " + secret, Accept="application/vnd.github+json")
+    url = "%s/repos/%s" % (api, repo)
+    private = as_dict(vwc.deliver("finding-issues", url, "a check that the repository is private", headers)).get("private")
+    if private is not True and not (private is False and opts["public"].lower() == repo.lower()):
+        raise vwc.Setup("nothing filed: the repository is not private (to file there anyway: --allow-public %s)" % repo)
+    known = set()
+    for page in range(1, MAX_PAGES + 2):
+        if page > MAX_PAGES:
+            raise vwc.Setup("nothing filed: more than %d Vorwatch issues, so duplicates cannot be ruled out" % (MAX_PAGES * 100))
+        got = vwc.deliver("finding-issues", url + "/issues?state=all&labels=%s&per_page=100&page=%d" % (LABEL, page),
+                          "a request for earlier Vorwatch issues", headers)
+        if not isinstance(got, list):   # never read as "no issues"
+            raise ValueError
+        for i in got:
+            # only the mark at the end is ours; one inside the text is someone else's words
+            known.update(MARK.findall(str(as_dict(i).get("body") or "").rstrip()[-60:]))
+        if len(got) < 100:
+            break
+    state = nm.filed()
+    fresh = [f for i, f in todo.items() if i not in known and key + i not in state]
+    made = 0
+    for f in fresh[:opts["max"]]:
+        title, body = issue(f)
+        # call, not deliver: a try repeated after a lost answer could file the issue twice
+        answer = as_dict(vwc.call("finding-issues", url + "/issues", "1 redacted finding as an issue", headers,
+                                  {"title": title, "body": body, "labels": [LABEL]}))
+        number = answer["number"]
+        if type(number) is not int:
+            raise ValueError
+        nm.remember(key + f["id"], str(number))
+        made += 1
+        if LABEL not in [as_dict(l).get("name") for l in as_list(answer.get("labels"))]:
+            # GitHub drops labels without a word when the token may not set them; the next run could not find the issue
+            raise vwc.Setup("stopped after issue %d: GitHub did not keep its label; give the token Issues write access" % number)
+    left = len(fresh) - made
+    return "%d new issue(s), %d already filed%s" % (made, len(todo) - len(fresh), ", %d left for a later run" % left if left else "")
+
+
+# ---------------------------------------------------------------- Splunk, Elasticsearch, Datadog, SonarQube
+
+BATCH = 700 * 1000      # bytes in one request
+
+
+def listed(findings):
+    """most serious first; extra-tier findings stay out, and each text is made safe"""
+    seen, out = {}, []
+    for f in sorted((f for f in findings if not f["extra"]), key=lambda f: -RANK[f["severity"]]):
+        n = seen[f["id"]] = seen.get(f["id"], 0) + 1
+        out.append(dict(f, text=safe_text(f), key="%s-%d" % (f["id"], n)))
+    return out
+
+
+def fields_of(f):
+    return {"rule": f["rule"], "severity": f["severity"], "message": f["text"], "file": f["path"], "line": f["line"]}
+
+
+def batches(parts):
+    """(bytes, count) for each request"""
+    held, size, n = [], 0, 0
+    for p in parts:
+        if held and size + len(p) > BATCH:
+            yield b"".join(held), n
+            held, size, n = [], 0, 0
+        held.append(p)
+        size, n = size + len(p), n + 1
+    if held:
+        yield b"".join(held), n
+
+
+def preview(rows):
+    for f in rows[:20]:
+        print("  %-6s %s:%d  %s" % (f["severity"], f["path"], f["line"], f["text"][:150]))
+    if len(rows) > 20:
+        print("  and %d more" % (len(rows) - 20))
+
+
+def splunk(findings, complete, opts):
+    rows = listed(findings)
+    if opts["dry"]:
+        preview(rows)
+        return "dry run, nothing sent: would send %d event(s)" % len(rows)
+    base = address("VORWATCH_SPLUNK_HEC_URL", "https://splunk.example.com:8088")
+    key, index = token("VORWATCH_SPLUNK_HEC_TOKEN"), env("VORWATCH_SPLUNK_INDEX")
+    if index and not re.fullmatch(r"[a-z0-9][a-z0-9_\-]{0,79}", index):
+        raise vwc.Setup("VORWATCH_SPLUNK_INDEX is not an index name")
+    extra, now = {"index": index} if index else {}, int(time.time())
+    parts = [json.dumps(dict(extra, time=now, source="vorwatch", sourcetype="_json",
+                             event=dict(fields_of(f), id=f["key"], scan_complete=complete))).encode() for f in rows]
+    sent = 0
+    for body, n in batches(parts):
+        # call, not deliver: a try repeated after a lost answer would index the events twice
+        answer = as_dict(vwc.call("splunk", base + "/services/collector/event", "%d redacted finding(s) as events" % n,
+                                  {"Authorization": "Splunk " + key, "Content-Type": "application/json"}, body, timeout=60))
+        if answer.get("code") != 0:
+            raise vwc.Setup("Splunk did not accept the events (%d sent before)" % sent)
+        sent += n
+    return "%d event(s) sent" % sent
+
+
+def elastic(findings, complete, opts):
+    rows = listed(findings)
+    if opts["dry"]:
+        preview(rows)
+        return "dry run, nothing sent: would add up to %d document(s)" % len(rows)
+    base, key = address("VORWATCH_ELASTIC_URL", "https://elastic.example.com:9200"), token("VORWATCH_ELASTIC_API_KEY")
+    index = env("VORWATCH_ELASTIC_INDEX") or "vorwatch-findings"
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_.\-]{0,199}", index):
+        raise vwc.Setup("VORWATCH_ELASTIC_INDEX is not an index name")
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    # "create" with our own id: data streams take it too, and a finding already there is answered 409, not doubled
+    parts = [(json.dumps({"create": {"_id": f["key"]}}) + "\n" +
+              json.dumps(dict(fields_of(f), **{"@timestamp": now, "tool": "vorwatch", "scan_complete": complete})) + "\n").encode()
+             for f in rows]
+    made = there = failed = 0
+    for body, n in batches(parts):
+        answer = as_dict(vwc.deliver("elasticsearch", "%s/%s/_bulk" % (base, index), "%d redacted finding(s) as documents" % n,
+                                     {"Authorization": "ApiKey " + key, "Content-Type": "application/x-ndjson",
+                                      "Accept": "application/json"}, body, timeout=60))
+        items = as_list(answer.get("items"))
+        if len(items) != n:
+            raise ValueError
+        for item in items:
+            status = as_dict(as_dict(item).get("create")).get("status")
+            if status in (200, 201):
+                made += 1
+            elif status == 409:
+                there += 1
+            else:
+                failed += 1
+    if failed:
+        raise vwc.Setup("Elasticsearch refused %d document(s); %d added, %d already there" % (failed, made, there))
+    return "%d document(s) added, %d already there" % (made, there)
+
+
+DATADOG_SITES = ("datadoghq.com", "us3.datadoghq.com", "us5.datadoghq.com", "datadoghq.eu", "ap1.datadoghq.com",
+                 "ap2.datadoghq.com", "uk1.datadoghq.com", "ddog-gov.com", "us2.ddog-gov.com")
+
+
+def datadog(findings, complete, opts):
+    """one summary event a run, not one a finding: events page people and are rate limited"""
+    rows = [f for f in listed(findings) if RANK[f["severity"]] >= RANK[opts["min"]]]
+    if not rows:
+        return "no finding at %s or above, so no event" % opts["min"]
+    count = {s: sum(f["severity"] == s for f in rows) for s in ("HIGH", "MEDIUM", "LOW")}
+    title = "Vorwatch: %d finding(s), %d high" % (len(rows), count["HIGH"])
+    message = "" if complete else "The scan was incomplete.\n"
+    for n, f in enumerate(rows):
+        line = "%s %s:%d %s\n" % (f["severity"], f["path"], f["line"], f["text"][:300])
+        if len(message) + len(line) > 3900:
+            message += "and %d more\n" % (len(rows) - n)
+            break
+        message += line
+    mark = "vorwatch-" + hashlib.sha256(" ".join(sorted(f["key"] for f in rows)).encode()).hexdigest()[:40]
+    event = {"data": {"type": "event", "attributes": {
+        "title": title, "category": "alert", "integration_id": "custom-events", "message": message[:4000],
+        "aggregation_key": mark, "tags": ["source:vorwatch"],
+        "attributes": {"status": "error" if count["HIGH"] else "warn", "custom": {k.lower(): v for k, v in count.items()}}}}}
+    if opts["dry"]:
+        print(title)
+        print(message)
+        return "dry run, nothing sent: would post 1 event"
+    site = env("VORWATCH_DATADOG_SITE") or "datadoghq.com"
+    if site not in DATADOG_SITES:
+        raise vwc.Setup("VORWATCH_DATADOG_SITE must be one of: " + ", ".join(DATADOG_SITES))
+    headers = {"DD-API-KEY": token("VORWATCH_DATADOG_API_KEY"), "Content-Type": "application/json", "Accept": "application/json"}
+    if env("VORWATCH_DATADOG_APP_KEY"):
+        headers["DD-APPLICATION-KEY"] = token("VORWATCH_DATADOG_APP_KEY")
+    api = env("VORWATCH_DATADOG_API_BASE").rstrip("/")
+    if api and urllib.parse.urlsplit(api).hostname not in vwc.LOOPBACK:
+        raise vwc.Setup("VORWATCH_DATADOG_API_BASE may only name this machine")
+    url = (api or "https://event-management-intake." + site) + "/api/v2/events"
+    answer = as_dict(vwc.call("datadog", url, "1 event naming %d redacted finding(s)" % len(rows), headers, event, timeout=60))
+    if not as_dict(answer.get("data")):
+        raise ValueError
+    return "1 event posted for %d finding(s)" % len(rows)
+
+
+def sonarqube(findings, complete, opts):
+    """SonarQube's generic issue import format. A file only: your scanner reads it (sonar.externalIssuesReportPaths)"""
+    rules, found = {}, []
+    for f in listed(findings):
+        level = f["severity"]
+        rule = rules.setdefault(f["rule"], {"id": f["rule"], "name": f["text"][:200], "description": f["text"],
+                                            "engineId": "vorwatch", "cleanCodeAttribute": "TRUSTWORTHY",
+                                            "impacts": [{"softwareQuality": "SECURITY", "severity": level}]})
+        if RANK[level] > RANK[rule["impacts"][0]["severity"]]:
+            rule["impacts"][0]["severity"] = level
+        found.append({"ruleId": f["rule"], "primaryLocation": {"message": f["text"], "filePath": f["local"],
+                                                              "textRange": {"startLine": f["line"]}}})
+    if opts["dry"]:
+        preview(listed(findings))
+        return "dry run, no file written: would write %d issue(s)" % len(found)
+    if not opts["out"]:
+        raise vwc.Setup("name the file to write with --out")
+    if os.path.exists(opts["out"]) and os.path.samefile(opts["out"], opts["file"]):
+        raise vwc.Setup("--out names the input file")
+    try:
+        with open(opts["out"], "w", encoding="utf-8") as f:
+            json.dump({"rules": list(rules.values()), "issues": found}, f, indent=1)
+    except OSError:
+        raise vwc.Setup("--out could not be written") from None
+    return "%d issue(s) written; give the scanner sonar.externalIssuesReportPaths" % len(found)
+
+
+def options(argv):
+    opts = {"dry": False, "create": False, "close": False, "min": "HIGH", "max": 5, "public": "", "out": ""}
+    if len(argv) < 2 or argv[0] not in TARGETS:
+        return None
+    flags = {"--dry-run": "dry", "--create": "create", "--close-old": "close"}
+    values = {"--min": "min", "--max": "max", "--allow-public": "public", "--out": "out"}
+    mine = TARGETS[argv[0]][2]
+    files, it = [], iter(argv[1:])
+    for a in it:
+        if a in mine:
+            opts[(flags.get(a) or values[a])] = True if a in flags else next(it, "")
+        elif a.startswith("-"):
+            return None
+        else:
+            files.append(a)
+    if len(files) != 1 or opts["min"] not in RANK or not re.fullmatch(r"[1-9]|[1-4][0-9]|50", str(opts["max"])):
+        return None
+    opts["max"], opts["file"] = int(opts["max"]), files[0]
+    return argv[0], files[0], opts
+
+
+# name: (switch, sender, options it takes); no switch: nothing leaves this machine
+TARGETS = {"defectdojo": ("defectdojo", defectdojo, ("--dry-run", "--create", "--close-old")),
+           "issues": ("finding-issues", issues, ("--dry-run", "--min", "--max", "--allow-public")),
+           "splunk": ("splunk", splunk, ("--dry-run",)), "elastic": ("elasticsearch", elastic, ("--dry-run",)),
+           "datadog": ("datadog", datadog, ("--dry-run", "--min")), "sonarqube": (None, sonarqube, ("--dry-run", "--out"))}
+
+
+def main(argv):
+    got = options(argv)
+    if not got:
+        sys.stderr.write(__doc__)
+        return 2
+    what, path, opts = got
+    service, send = TARGETS[what][:2]
+    try:
+        if service and not opts["dry"]:
+            ok, why = vwc.allowed(service)
+            if not ok:
+                raise vwc.Setup("nothing sent: " + why)
+        findings, complete, aside = read(path)
+        if aside:
+            print("%d ignored finding(s) are not sent" % aside)
+        if not complete:
+            sys.stderr.write("vorwatch send: the scan behind this file was incomplete; findings may be missing\n")
+        lock = opts["dry"] or what != "issues" or nm.lock()
+        if not lock:
+            raise vwc.Setup("another run is filing tickets")
+        print("%s: %s" % (what, send(findings, complete, opts)))
+        return 0 if complete else 1
+    except Exception as e:   # only the kind of error: library messages can quote an address or a header
+        sys.stderr.write("vorwatch send: %s failed (%s)\n" % (what, vwc.failure(e)))
+        return 1
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

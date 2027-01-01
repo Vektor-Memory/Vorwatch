@@ -1,0 +1,1610 @@
+#!/usr/bin/env python3
+"""vorwatch-cloud: every outside service Vorwatch can talk to, its switch, the record of calls, and the optional checks.
+
+  vorwatch-cloud list [--json]        every service: on or off, what is sent, to whom, when
+  vorwatch-cloud on|off SERVICE       change one switch
+  vorwatch-cloud offline on|off       block every outside call, whatever the switches say
+  vorwatch-cloud ledger [--json]      the calls that were recorded
+  vorwatch-cloud is-offline           for scripts: exit 0 if offline mode is on, exit 3 if not
+  vorwatch-cloud env                  shell settings that apply the switches to the existing vorwatch script
+  vorwatch-cloud allowed SERVICE      for scripts: exit 0 if allowed, exit 3 if not; records nothing
+  vorwatch-cloud gate SERVICE         for scripts: exit 0 and record the call if allowed, exit 3 if not
+  vorwatch-cloud cloudflare           read-only check of your Cloudflare zone (your token)
+  vorwatch-cloud ct                   certificates issued for your domains that name hosts you did not list
+  vorwatch-cloud dns                  SPF, DMARC and MX records of your mail domains
+  vorwatch-cloud explain FINDINGS [--number N] [--dry-run]   ask your own model to explain a finding (redacted)
+
+New services are off until you turn them on. Switches are read from VORWATCH_CLOUD_CONF (/etc/vorwatch/cloud.conf);
+keys and addresses come from the environment (vorwatch.conf) and are never written to the record.
+"""
+import base64
+import functools
+import importlib
+import importlib.machinery
+import importlib.util
+import ipaddress
+import json
+import os
+import re
+import shlex
+import socket
+import sys
+import time
+import urllib.error
+import urllib.parse
+
+sys.dont_write_bytecode = True
+_p = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-pcommon")
+_l = importlib.machinery.SourceFileLoader("vwp", _p)
+vwp = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwp", _l))
+_l.exec_module(vwp)
+
+# name: (on by default, new here, to whom, what is sent, when, settings that switch off the existing script's part)
+SERVICES = {
+    "os-cve": (True, False, "api.osv.dev", "installed operating system package names and versions", "during check, cached 24 h", {"VORWATCH_VULN_SCAN": "false"}),
+    "library-cve": (True, False, "api.osv.dev", "library names and versions from lockfiles and installed packages", "daily", {"VORWATCH_LIB_SCAN": "false"}),
+    "rpm-advisories": (False, True, "dl.fedoraproject.org or cdn.amazonlinux.com",
+                       "nothing about packages: the advisory list of the release is downloaded",
+                       "when you scan a Fedora or Amazon Linux image", {}),
+    "maven-central": (False, True, "repo.maven.apache.org or your mirror",
+                      "names and versions of Maven parent and BOM files that are not on this machine", "during the library scan", {}),
+    "cpan-advisories": (False, True, "raw.githubusercontent.com", "nothing: the advisory list is downloaded",
+                        "during the library scan, only when CPAN packages are found", {}),
+    "fix-commits": (False, True, "github.com, patch-diff.githubusercontent.com and api.osv.dev",
+                    "the address of the public fix commit or pull request an advisory names; the advisory's CVE, PYSEC or GHSA ids when it names none",
+                    "when you run reach, only for advisories that list no function", {}),
+    "cocoapods-specs": (False, True, "cdn.jsdelivr.net and cdn.cocoapods.org", "names of public pods in Podfile.lock or a Podfile and their versions (their repositories and tags then go to api.osv.dev)",
+                        "during the library scan, only when such pods are found", {}),
+    "nvd-pods": (False, True, "services.nvd.nist.gov", "names of the public repositories of pods in Podfile.lock or pinned in a Podfile",
+                 "during the library scan, only when such pods are found", {}),
+    "kev": (True, False, "www.cisa.gov", "nothing: the list is downloaded", "daily", {"VORWATCH_KEV_SCAN": "false"}),
+    "eol": (True, False, "endoflife.date", "names of the installed products and Docker images it looks up", "daily", {"VORWATCH_SW_SCAN": "false"}),
+    "node-releases": (True, False, "nodejs.org", "nothing: the release list is downloaded", "daily", {"VORWATCH_NODEWATCH": "false"}),
+    "blocklist": (True, False, "raw.githubusercontent.com or your blocklist address", "nothing: the list is downloaded", "daily",
+                  {"VORWATCH_BLOCKLIST_URL": "http://127.0.0.1:9/"}),
+    "crowdsec": (True, False, "admin.api.crowdsec.net", "your CrowdSec key and list id (only if set)", "daily", {"VORWATCH_CROWDSEC_API_KEY": ""}),
+    "trusted-ranges": (True, False, "the address you set", "nothing: the list is downloaded (only if set)", "weekly", {"VORWATCH_TRUSTED_CIDRS_URL": ""}),
+    "cloudflare-edge": (True, False, "api.cloudflare.com", "your token and zone id (only if set)", "during check", {"VORWATCH_CF_EDGE_SCAN": "false"}),
+    "token-verify": (True, False, "api.cloudflare.com", "the watched token, to ask if it is valid (only if set)", "weekly", {"VORWATCH_TOKEN_CF_DOW": "0"}),
+    "ip-reputation": (True, False, "api.abuseipdb.com", "visitor IP addresses from your web log (only with a key)", "during report", {"VORWATCH_ABUSEIPDB_KEY": ""}),
+    "email": (True, False, "api.resend.com", "alert text and your recipient addresses (only if set)", "urgent alerts and digest", {"VORWATCH_RESEND_API_KEY": ""}),
+    "webhook": (True, False, "your webhook address", "alert text and the server name (only if set)", "when there are alerts", {"VORWATCH_WEBHOOK_URL": ""}),
+    "discord": (False, True, "your Discord webhook", "redacted alert text and the name you chose", "when there are alerts", {}),
+    "teams": (False, True, "your Microsoft Teams workflow webhook", "redacted alert text and the name you chose", "when there are alerts", {}),
+    "ntfy": (False, True, "your ntfy server", "redacted alert text and the name you chose", "when there are alerts", {}),
+    "pagerduty": (False, True, "events.pagerduty.com", "redacted urgent alert text and the name you chose", "when there are urgent alerts", {}),
+    "gotify": (False, True, "your Gotify server", "your token, and redacted alert text and the name you chose", "when there are alerts", {}),
+    "mattermost": (False, True, "your Mattermost webhook", "redacted alert text and the name you chose", "when there are alerts", {}),
+    "matrix": (False, True, "your Matrix homeserver", "your token, and redacted alert text and the name you chose", "when there are alerts", {}),
+    "zulip": (False, True, "your Zulip server", "your bot's sign-in, and redacted alert text and the name you chose", "when there are alerts", {}),
+    "healthchecks": (False, True, "hc-ping.com or your Healthchecks server", "that a check finished or did not; no alert text", "at the end of each check", {}),
+    "uptime-kuma": (False, True, "your Uptime Kuma server", "that a check finished or did not; no alert text", "at the end of each check", {}),
+    "ui-forward": (True, False, "your webhook, Slack or Telegram address", "finding titles and file paths (only if set up)", "while the dashboard runs", {}),
+    "hetzner-fw": (False, True, "api.hetzner.cloud", "your token; firewalls and servers are only read", "when you run it", {}),
+    "do-fw": (False, True, "api.digitalocean.com", "your token; firewalls and droplets are only read", "when you run it", {}),
+    "pr-comment": (False, True, "your code host (GitHub or GitLab API)", "your token, and a summary of problem titles and file paths",
+                   "only when a CI job is run with --comment or --annotate", {}),
+    "syslog": (False, True, "your syslog collector on another machine", "alert and finding text, and the server name", "when you export", {}),
+    "slack": (False, True, "hooks.slack.com (your incoming webhook)", "alert text and the server name", "when there are alerts", {}),
+    "telegram": (False, True, "api.telegram.org", "alert text and the server name, to your chat", "when there are alerts", {}),
+    "alert-webhook": (False, True, "your second webhook address", "alerts as JSON and the server name", "when there are alerts", {}),
+    "signed-webhook": (False, True, "your signed webhook address", "redacted alerts as JSON and the name you chose", "when there are alerts", {}),
+    "google-chat": (False, True, "your Google Chat webhook", "redacted alert text and the name you chose", "when there are alerts", {}),
+    "jira": (False, True, "your Jira site", "redacted alert text as tickets, and your Jira token", "when there are alerts", {}),
+    "github-issues": (False, True, "api.github.com", "redacted alert text as issues in your private repository, and your token",
+                      "when there are alerts", {}),
+    "defectdojo": (False, True, "your DefectDojo server", "redacted findings and file paths as SARIF, and your token",
+                   "when you run send defectdojo", {}),
+    "finding-issues": (False, True, "api.github.com", "redacted findings and file paths as issues in the repository you name, and your token",
+                       "when you run send issues", {}),
+    "fix-pr": (False, True, "api.github.com, gitlab.com, api.bitbucket.org or your Gitea or Forgejo server; registry.npmjs.org, proxy.golang.org, sum.golang.org, rubygems.org, pypi.org, index.crates.io and repo.packagist.org",
+               "a new branch and pull or merge request with raised library versions in the repository you name, and your token; package names and versions to the registries",
+               "when you run fix-pr", {}),
+    "splunk": (False, True, "your Splunk HTTP Event Collector", "redacted findings and file paths as events, and your token",
+               "when you run send splunk", {}),
+    "elasticsearch": (False, True, "your Elasticsearch server", "redacted findings and file paths as documents, and your API key",
+                      "when you run send elastic", {}),
+    "datadog": (False, True, "your Datadog site", "one event with redacted findings and file paths, and your API key",
+                "when you run send datadog", {}),
+    "aws-posture": (False, True, "AWS APIs, through your aws CLI", "your CLI's own sign-in; resources are only listed and read", "when on", {}),
+    "azure-posture": (False, True, "Azure APIs, through your az CLI", "your CLI's own sign-in; resources are only listed and read", "when on", {}),
+    "gcp-posture": (False, True, "Google Cloud APIs, through your gcloud CLI", "your CLI's own sign-in; resources are only listed and read", "when on", {}),
+    "aws-api": (False, True, "amazonaws.com", "requests signed with your read-only key; resources are only listed and read", "when you run it", {}),
+    "azure-api": (False, True, "management.azure.com", "your token; resources are only listed", "when you run it", {}),
+    "gcp-api": (False, True, "googleapis.com", "your token; resources and the access policy are only read", "when you run it", {}),
+    "hetzner-account": (False, True, "api.hetzner.cloud", "your token; servers are only read", "when you run it", {}),
+    "do-account": (False, True, "api.digitalocean.com", "your token; droplets and databases are only read", "when you run it", {}),
+    "epss": (False, True, "api.first.org", "CVE ids found on this server", "daily", {}),
+    "k8s-live": (False, True, "your cluster, through your kubectl", "read requests (kubectl get) with your own sign-in", "when you run it", {}),
+    "cf-posture": (False, True, "api.cloudflare.com", "your token and zone id; settings are only read", "when you run it", {}),
+    "registry-pull": (False, True, "the container registry you name, and the hosts it signs you in or serves files from",
+                      "the image name, and your registry sign-in if you set one", "when you pull an image", {}),
+    "signature-verify": (False, True, "the image registry and Sigstore, through your cosign",
+                         "the image name or signature data", "when you verify", {}),
+    "ct": (False, True, "crt.sh and api.certspotter.com", "your domain names", "when you run it", {}),
+    "licences": (False, True, "api.deps.dev", "names and versions of packages with no known licence", "when you run sbom --online", {}),
+    "dns-mail": (False, True, "your DNS resolver", "your mail domain names, and the names in their SPF and MX records", "when on, daily; and when you run it", {}),
+    "domain-dns": (False, True, "your DNS resolver", "your domain and host names, and the names their records point to", "when on, daily; and when you run it", {}),
+    "domain-rdap": (False, True, "data.iana.org, then the registry of each domain", "your domain names, to their registry only", "when on, daily; and when you run it", {}),
+    "domain-whois": (False, True, "whois.iana.org, then the WHOIS server of a registry without RDAP, in plain text",
+                     "your domain names, to their registry only", "with domain-rdap: when on, daily; and when you run it", {}),
+    "domain-web": (False, True, "your own host names that lead to a hosting service", "plain HTTP for /; with VORWATCH_SITE_PROOF also your proof file, whose secret name is sent",
+                   "with domain-dns: when on, daily; and when you run it", {}),
+    "ai": (False, True, "your model address on this machine", "one finding, redacted", "when you ask", {}),
+    "ai-remote": (False, True, "your model address on another machine", "one finding, redacted", "when you ask (also needs ai on)", {}),
+    "ai-code": (False, True, "your model address on this machine", "your source code, with secrets and comments removed", "only with ai-scan --send", {}),
+    "ai-code-remote": (False, True, "your model address on another machine", "your source code, with secrets and comments removed",
+                       "only with ai-scan --send (also needs ai-code on)", {}),
+}
+LOOPBACK = ("127.0.0.1", "::1", "localhost")
+
+
+def whole_internet(sources):
+    """do these source ranges let everyone in: a /0, or parts that together add up to one (0.0.0.0/1 and 128.0.0.0/1)"""
+    parts = {4: [], 6: []}
+    for s in sources or []:
+        text = str(s).strip()
+        if text.lower() in ("*", "internet", "any") or text.endswith("/0"):
+            return True
+        try:
+            net = ipaddress.ip_network(text, strict=False)
+        except ValueError:
+            continue
+        parts[net.version].append(net)
+    return any(n.prefixlen == 0 for v in parts for n in ipaddress.collapse_addresses(parts[v]))
+
+
+def combined_open(rules):
+    """{protocol: [(low, high)]}: ports that rules open to everyone only between them. rules: (sources, [(protocol, low, high)])"""
+    parts = [(list(s), spans) for s, spans in rules if not whole_internet(s)]   # one open alone is reported by itself
+    out, seen = {}, {}
+    for proto in ("tcp", "udp"):
+        mine = [(lo, hi, i) for i, (_, spans) in enumerate(parts) for p, lo, hi in spans if p == proto and lo <= hi]
+        edges = sorted({e for lo, hi, _ in mine for e in (lo, hi + 1)})
+        for start, after in zip(edges, edges[1:]):
+            who = frozenset(i for lo, hi, i in mine if lo <= start <= hi)
+            if who not in seen:
+                seen[who] = whole_internet([x for i in who for x in parts[i][0]])
+            if seen[who]:
+                found = out.setdefault(proto, [])
+                if found and found[-1][1] == start - 1:
+                    found[-1] = (found[-1][0], after - 1)
+                else:
+                    found.append((start, after - 1))
+    return out
+
+
+def conf_path():
+    return os.environ.get("VORWATCH_CLOUD_CONF") or "/etc/vorwatch/cloud.conf"
+
+
+def ledger_path():
+    return os.environ.get("VORWATCH_CLOUD_LEDGER") or os.path.join(
+        os.environ.get("VORWATCH_DIR") or os.path.expanduser("~/.vorwatch"), "outbound.jsonl")
+
+
+def switch_key(name):
+    return "VORWATCH_CLOUD_" + name.upper().replace("-", "_")
+
+
+def settings():
+    """(dict, problem). A config that exists but cannot be read blocks everything; it never falls back to defaults."""
+    out = {}
+    try:
+        with open(conf_path(), encoding="utf-8") as f:
+            for line in f:
+                m = re.match(r"^\s*(VORWATCH_(?:CLOUD_\w+|OFFLINE))=[\"']?(\w*)[\"']?\s*(?:#.*)?$", line)
+                if m:
+                    out[m.group(1)] = m.group(2).lower()
+    except FileNotFoundError:
+        pass
+    except (OSError, UnicodeDecodeError) as e:
+        return {"VORWATCH_OFFLINE": "true"}, "%s could not be read, so every outside call is blocked (%s)" % (conf_path(), e)
+    return out, None
+
+
+def main_conf_offline():
+    """offline set only in vorwatch.conf counts too; a file that cannot be read blocks, as cloud.conf does"""
+    path = os.environ.get("VORWATCH_CONFIG") or "/etc/vorwatch/vorwatch.conf"
+    value = ""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                m = re.match(r"^\s*(?:export\s+)?VORWATCH_OFFLINE=[\"']?(\w*)", line)
+                if m:
+                    value = m.group(1).lower()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    return value in ("true", "1", "yes", "on")
+
+
+ON_WORDS = ("true", "1", "yes", "on")
+
+
+def offline(conf):
+    return str(conf.get("VORWATCH_OFFLINE", "")).lower() in ON_WORDS \
+        or os.environ.get("VORWATCH_OFFLINE", "").lower() in ON_WORDS or main_conf_offline()
+
+
+def enabled(name, conf):
+    value = conf.get(switch_key(name))
+    return SERVICES[name][0] if value is None else value in ("on", "true")
+
+
+def allowed(name, conf=None):
+    conf = settings()[0] if conf is None else conf
+    if offline(conf):
+        return False, "offline mode is on"
+    if not enabled(name, conf):
+        return False, "%s is off (turn it on with: sudo vorwatch cloud on %s)" % (name, name)
+    return True, ""
+
+
+def set_value(key, value):
+    path = conf_path()
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = [l for l in f.read().splitlines() if not re.match(r"^\s*%s=" % key, l)]
+    except FileNotFoundError:
+        lines = ["# Vorwatch outside-service switches. Changed by: vorwatch-cloud on|off"]
+    folder = os.path.dirname(os.path.abspath(path))
+    if not os.path.isdir(folder):
+        os.makedirs(folder, exist_ok=True)
+        os.chmod(folder, 0o755)
+    with open(path + ".tmp", "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(lines + ["%s=%s" % (key, value)]) + "\n")
+    # switches only, never secrets: cron and other users must be able to read them, whatever the umask
+    os.chmod(path + ".tmp", 0o644)
+    os.replace(path + ".tmp", path)
+
+
+def record(service, to, sent):
+    """written before the call; if it cannot be written the call is not made"""
+    path = ledger_path()
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    if os.path.exists(path) and os.path.getsize(path) > 2 * 1024 * 1024:
+        os.replace(path, path + ".1")
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "service": service,
+                            "to": to, "sent": sent}) + "\n")
+
+
+def ledger():
+    rows = []
+    for path in (ledger_path() + ".1", ledger_path()):
+        try:
+            with open(path, encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        rows.append(json.loads(line))
+                    except ValueError:
+                        pass
+        except FileNotFoundError:
+            pass
+    return rows
+
+
+def _http():
+    """urllib.request is loaded on the first call out: most runs only ask whether a service is on"""
+    importlib.import_module("urllib.request")
+
+
+# secrets only, for the channels that keep addresses and paths: redact() above is for models and strangers
+SECRETS = (
+    (r"-----BEGIN[\s\S]*?(-----END[^-]*-----|$)", "[redacted key]"),
+    (r"(://[^/\s:@\"']*:)[^/\s\"']+@", r"\1[redacted]@"),
+    (r"(https://(?:hooks\.slack\.com/services|discord(?:app)?\.com/api/webhooks)/)[^\s\"']+", r"\1[redacted]"),
+    (r"(?<!\d)\d{6,}:[A-Za-z0-9_\-]{30,}", "[redacted]"),
+    # "basic authentication" is the scheme's name, not a value
+    (r"(?i)\b(bearer|basic)\s+(?!authentication(?![A-Za-z0-9_\-/+=]|\.[A-Za-z0-9]))[A-Za-z0-9_\-./+=]{12,}", r"\1 [redacted]"),
+    # "secrets: file" and "TOKEN-WATCH: ..." are Vorwatch's own words, not a value
+    (r"(?i)((?:passw(?:or)?d|passwd|pwd|(?:_|db|pg|mysql|smtp|redis|root)pass(?![a-z])|secret(?!s\b)|token(?!-WATCH)|api[_-]?key|access[_-]?key)[\w\-]{0,40}[\"']?[ \t]*[:=][ \t]*)(?![\"']?\[redacted)(?!also[ \t]+unset\b)(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s\"',;&]{4,})", r"\1[redacted]"),
+    (r"(?i)(--?(?:password|passwd|secret|token|api-?key)[ \t]+)(?!-)\S{4,}", r"\1[redacted]"),
+    (r"\b(?:(?:AKIA|ASIA)[0-9A-Z]{16}|sq[upa]_[0-9a-f]{40}|hf_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,}|gh[pousr]_\w{20,}|github_pat_\w{20,}|glpat-[\w\-.]{16,}|xox[abprs]-[\w\-]{8,}|[sr]k_live_\w{16,}|sk-[\w\-]{20,}|AIza[\w\-]{30,}|eyJ[\w\-]+\.[\w\-.]+)", "[redacted]"),
+)
+
+
+def _cookie_pairs(m):
+    """each NAME=VALUE of a Cookie or Set-Cookie header loses its value; Set-Cookie's own attributes stay"""
+    return m.group(1) + re.sub(r"(?i)((?:^|[;,][ \t]*)(?!(?:path|domain|expires|max-age|samesite|priority)=)[\w.\-]+=)(?!\[)[^;,\s\\]{6,}",
+                               r"\1[redacted]", _SHORT_COOKIE.sub(r"\1[redacted]", m.group(2)))
+
+
+# a session-like cookie's value is taken out however short; other names keep the 6-character floor
+_SHORT_COOKIE = re.compile(r"(?i)((?:^|[;,])[ \t]*(?=[\w.\-]{0,60}?(?:sess|auth|token|jwt|sid(?![a-z])))[\w.\-]{1,80}=)(?!\[)[^;,\s\\\"']{1,5}(?![^;,\s\\\"'])")
+
+
+def _bare_basic(m):
+    """'Basic dTpwdw==' with no header name: taken out only when it decodes to text:text, which no ordinary word does"""
+    v = m.group(2).rstrip("=")
+    try:
+        raw = base64.b64decode(v + "=" * (-len(v) % 4), validate=True).decode("utf-8")
+    except ValueError:
+        return m.group(0)
+    return m.group(1) + "[redacted]" if ":" in raw and raw.isprintable() else m.group(0)
+
+
+_URL_USER = re.compile(r"://[^/\s:@\"']*:")
+_URL_PORT = re.compile(r"\d+(?:[/?#]|\s|$)")
+
+
+def _url_password(m):
+    """the password of user:password@ in an address: everything up to the last @ that a host follows. As one pattern,
+    each "://x:" in a long run without a space searched to the end of the run for an @, which took minutes"""
+    s = m.group(0)
+    ats = [i for i in range(len(s) - 1) if s[i] == "@" and re.match(r"[\w\[]", s[i + 1])]
+    if not ats:
+        return s
+    p = _URL_USER.match(s)
+    while p and p.end() < ats[-1]:
+        if not _URL_PORT.match(m.string, m.start() + p.end()):
+            return s[:p.end()] + "[redacted]" + s[ats[-1]:]
+        p = _URL_USER.search(s, p.start() + 1)
+    return s
+
+
+# more shapes and naming styles. Run before the older rules, so a value is taken out whole.
+_V = r"(?:[^\s\"'<\\]|\\(?![\"n])|[\"'](?=[^\s,}\]:\\]))"   # one character of an unquoted value
+_NAME = (r"(?<![A-Za-z])(?:passw(?:or)?ds?|passwd|pwd|pass|pw|passphrase|passcode|secrets?|tokens?|credentials?|sig|auth|"
+         r"(?:api|app|secret|private|signing|encryption|jwt|stripe|master|account|shared[_-]?access|access)[_-]?keys?(?:[_-]?base)?|"
+         r"[A-Za-z]*(?:password|passwd|secret|token|apikey)s?|redis(?:cli)?_auth)(?:[_-][A-Za-z0-9]{1,20}){0,3}")
+MIN_CHANGES = 18    # of 39 neighbours; random text averages about 25
+MORE = (
+    # an HTTP Digest answer, only on a line that says Digest
+    (r"(?i)(\bDigest[ \t][^\n]{0,600}?(?<![\w\-])response[ \t]*=[ \t]*(?:\\?[\"'])?)[0-9a-f]{16,128}(?![0-9a-z])", r"\1[redacted]"),
+    # Python auth=('user', 'pw'): the quoted password. Before the name=value rule, which stops at the user name
+    (r"((?<![A-Za-z0-9])auth[ \t]*=[ \t]*\([ \t]*(?:[bur]?\"[^\"\n]{0,200}\"|[bur]?'[^'\n]{0,200}'|[A-Za-z_][\w.]{0,80})[ \t]*,[ \t]*[bur]?([\"']))"
+     r"(?!\[redacted)(?:\\[^\n]|(?!\2)[^\\\n]){1,200}(?=\2)", r"\1[redacted]"),
+    (r"(\b[Bb](?:asic|ASIC)[ \t]+)([A-Za-z0-9+/]{4,2000}={0,2})(?![A-Za-z0-9+/=])", _bare_basic),
+    (r"-----BEGIN[^\n-]*KEY[^\n-]*-----[\s\S]*?(?:-----END[^\n-]*-----|\Z)", "[redacted key]"),
+    (r"\$(?:1|2[abxy]|5|6|7|y|gy|argon2(?:id|i|d))\$[^\s:\"']{16,}", "[redacted]"),
+    # a URL-encoded subscript, as a form or query string sends it: user%5Bpassword%5D=value. The %5B before the name
+    # stopped the rule below, which wants no letter before it
+    (r"(?i)(%(?:25){0,3}5B" + _NAME[len("(?<![A-Za-z])"):] + r"%(?:25){0,3}5D(?:%(?:25){0,3}5B[^\s&=%]{0,40}%(?:25){0,3}5D){0,3}"
+     r"[ \t]*(?:=|%(?:25){0,3}3D))(?!\[)[^\s&\"']{3,}", r"\1[redacted]"),
+    # "name": value, name=value, name := value, name => value, name%3Dvalue, with or without escaped quotes.
+    # A quoted value runs to its own closing quote: an escaped quote inside it does not end it.
+    (r"(?i)(" + _NAME + r"(?:\\?[\"'])?(?:[ \t]{0,3}\])?[ \t]*(?:=>|:=|\+=|=|\uff1d|%(?:25){0,3}3D)[ \t]*)(?!\[|(?:false|true|null|none)\b)"
+     r"(?:(\\\")(?:\\\\\\\"|\\\\\\\\|\\[^\"\\\n]|[^\"\\\n]){3,}"
+     r"|(\")(?:\\[^\n]|[^\"\\\n]){3,}"
+     r"|(')(?:'\\''|''(?=\w)|\\[^\n]|[^'\\\n]){3,}"
+     r"|" + _V + r"{4,})", r"\1\2\3\4[redacted]"),
+    # URL-encoded "name: value" and {"name":"value"}, and the password of an encoded address
+    (r"(?i)(" + _NAME + r"(?:%(?:25){0,3}2[27])?%(?:25){0,3}3A(?:%(?:25){0,3}20|\+)?(?:%(?:25){0,3}2[27])?)(?!\[|%)(?:(?!%(?:25){0,3}2[267])[^\s&\"'\\]){4,}", r"\1[redacted]"),
+    (r"(?i)(%3A%2F%2F[^\s%/&\"']{0,200}%3A)(?!\[)(?:(?!%40)[^\s/&\"']){3,200}(?=%40)", r"\1[redacted]"),
+    # an AWS secret key has no shape of its own: taken out only right after its key ID (same or next line)
+    (r"(\b(?:AKIA|ASIA)[0-9A-Z]{16}\b[^\n]{0,60}?(?:\n[^\n]{0,60}?)?)(?<![A-Za-z0-9/+=])(?!/)"
+     r"(?=[A-Za-z0-9/+]{0,39}[a-z])(?=[A-Za-z0-9/+]{0,39}[A-Z])(?=[A-Za-z0-9/+]{0,39}[0-9])[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+=])",
+     r"\1[redacted]"),
+    # the same after a colon, only when the quoted value does hold an escaped quote
+    (r"(?i)(" + _NAME + r"(?:\\?[\"'])?[ \t]*:[ \t]*([\"']))(?=(?:(?!\2)[^\\\n])*\\\2)(?=[^\n]*?\d)(?:\\[^\n]|(?!\2)[^\\\n]){6,}(?=\2)", r"\1[redacted]"),
+    # round 26: a YAML block mark and the value on the same line (password_name: | value)
+    (r"(?im)(" + _NAME + r"(?:\\?[\"'])?[ \t]*:[ \t]*[|>][+-]?\d?[+-]?[ \t]+)(?!\[|/dev/|\$\{)[^\s|]{4,}(?=[ \t]*\r?$)", r"\1[redacted]"),
+    # after a colon or "is", only a value with a digit in it: "secrets: file" is our own wording
+    (r"(?i)(" + _NAME + r"(?:\\?[\"'])?(?:[ \t]*[:\uff1a][ \t]*|[ \t]+is[ \t]+))(?!\[|/[\w.\-]+/|[A-Za-z]:[\\/])(\\?\"|')?(?=[^\s\"',;]{0,200}\d)" + _V + r"{6,}", r"\1\2[redacted]"),
+    (r"(?i)(<([\w.\-]{0,30}?" + _NAME + r")>)[^<\n]{3,}(?=</\2>)", r"\1[redacted]"),
+    # round 21: bounded, and only where a flag starts. An unbounded [\w-]* tried every dash of a long run of them (a
+    # request path an attacker chose, in an SSRF alert that joins every hit) and took minutes per alert
+    (r"(?i)((?<![\w-])--[\w-]{0,60}?(?:password|passwd|secret|token|api-?key)[ \t]+)(?![-\[])" + _V + r"{4,}", r"\1[redacted]"),
+    (r"(\b(?:sshpass[ \t]+-p|redis-cli\b[^\n|;]*?[ \t]-a|docker[ \t]+login\b[^\n|;]*?[ \t]-p)[ \t]*)(?![-\[]|[\"']\[redacted)(?:\"[^\"\n]*\"|'[^'\n]*'|" + _V + r"{3,})", r"\1[redacted]"),
+    (r"((?:^|\s)(?:-u|--user)[ \t=]+[^\s:\"']+:)(?!\[|\d+\b)" + _V + r"{3,}", r"\1[redacted]"),
+    # round 23: any scheme's value, however short (Basic YTpi is u:p), quoted or not: every output runs this list, not
+    # only redact() for chat and models, which had the round 22 rule alone
+    (r"(?i)(\bauthorization[\"']?[ \t]*[:=][ \t]*[\"']?(?:token|apikey|api-key|bearer|basic|negotiate)[ \t]+)(?![\[\s])"
+     # "Basic realm" names the challenge, not a value
+     r"(?!realm(?:[ \t\"',.;)\n]|=[\"'\\]|$))" + _V + r"{3,}", r"\1[redacted]"),
+    (r"(?i)((?<![\w-])bearer(?:[_-]?token)?[\"']?[ \t]*[:=][ \t]*[\"']?)(?!\[)(?=[^\s\"']{0,200}\d)" + _V + r"{6,}", r"\1[redacted]"),
+    (r"(?i)(\b(?:x-api-key|x-auth-token|private-token|x-gitlab-token|x-gotify-key)[ \t]*:[ \t]*)(?!\[)" + _V + r"{6,}", r"\1[redacted]"),
+    # round 23: every pair of the header, not only the first (Cookie: theme=dark; sessionid=VALUE)
+    (r"(?i)(\b(?:set-)?cookie[\"']?[ \t]*:[ \t]*[\"']?)([^\n\"']{1,4000})", _cookie_pairs),
+    (r"(?i)([?&](?:key|sig|signature|apikey|api_key|token|access_token|auth|password)=)(?!\[)[^&\s\"'\\]{8,}", r"\1[redacted]"),
+    # a password with @ or / in it, and a token in the user place
+    (r"://[^/\s:@\"']*:[^\s\"']*", _url_password),
+    (r"(://)[A-Za-z0-9_\-]{16,}@", r"\1[redacted]@"),
+    (r"(https://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/api/webhooks/|https://[\w.\-]+\.webhook\.office\.com/|https://chat\.googleapis\.com/|https://hooks\.slack\.com/(?:services|triggers|workflows)/)(?!\[)[^\s\"'\\]+", r"\1[redacted]"),
+    # Mattermost webhooks, Healthchecks pings and Uptime Kuma push addresses, on any server; Matrix access tokens
+    (r"(/hooks/)(?=[a-z]*\d)[a-z0-9]{26}(?![\w.\-])", r"\1[redacted]"),
+    (r"(//hc-ping\.com/)(?!\[)[^\s\"'\\]+", r"\1[redacted]"),
+    (r"(/ping/)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", r"\1[redacted]"),
+    (r"(//[^\s/\"']{1,253}/api/push/)(?=[a-z]*[A-Z0-9])[A-Za-z0-9]{10,64}(?![\w.\-])", r"\1[redacted]"),
+    (r"\bsyt_[A-Za-z0-9_\-=]{16,}|\bmct_[A-Za-z0-9_\-]{16,}", "[redacted]"),
+    (r"(?<!\d)\d{8,}:AA[A-Za-z0-9_\-]{30,}", "[redacted]"),
+    (r"(\bbot)\d{6,}:[A-Za-z0-9_\-]{30,}", r"\1[redacted]"),
+    (r"(?<![A-Za-z0-9])(?:(?:gl(?:pat|dt|ptt|soat|agent|oas|rtr?|cbt|imt|ft|ffct)-|xapp-|whsec_|[sr]k_(?:live|test)_|gh[pousr]_|shp(?:at|ss|ca|pa)_|dop_v1_|pypi-AgE|dckr_pat_|gsk_|xai-|r8_|sq0(?:atp|csp)-|lin_api_|PMAK-|ATATT3|hvs\.|NRAK-|dp\.(?:pt|st|sa)\.)[A-Za-z0-9_\-=.]{16,}"
+     r"|ya29\.[\w\-]{20,}|SG\.[\w\-]{16,}\.[\w\-]{16,}|AGE-SECRET-KEY-1[0-9A-Z]{50,}|re_[A-Za-z0-9]{8,}_[A-Za-z0-9]{16,}|(?:SK|dapi|key-)[0-9a-f]{32}|sbp_[0-9a-f]{40})", "[redacted]"),
+    # a .pgpass line, host:port:database:user:password: the password only
+    (r"(?m)((?:^|(?<=[\s\"'`])|(?<=\\n))(?=[\w\-]{0,63}[A-Za-z.]|\*)(?:[\w.\-]+|\*):(?:\d{2,5}|\*):(?:[A-Za-z_][\w\-]*|\*):(?:[A-Za-z_][\w.@\-]*|\*):)"
+     r"(?!\[)(?:\\[:\\]|[^\s:\\\"'`])+(?=[ \t\r]*$|[\"'`]|\\[nr])", r"\1[redacted]"),
+    # 40 random-looking letters and digits with no name beside them: an AWS secret key, or a token of that shape
+    (r"(?:(?<![A-Za-z0-9/+_\-])|(?<=\\[nrt]))"
+     # the short last line of a certificate or MIME block is not a key
+     r"(?<![A-Za-z0-9+/]{64}\n)(?<![A-Za-z0-9+/]{64}\r\n)(?<![A-Za-z0-9+/]{76}\n)(?<![A-Za-z0-9+/]{76}\r\n)"
+     r"(?!/)[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+=_\-])", lambda m: _bare40(m.group(0))),
+)
+
+
+def _bare40(v):
+    """hashes, commit and object ids are one case; names and paths change kind of character far less often"""
+    kinds = ["u" if c.isupper() else "l" if c.islower() else "d" if c.isdigit() else "s" for c in v]
+    random = ({"u", "l", "d"} <= set(kinds) and sum(a != b for a, b in zip(kinds, kinds[1:])) >= MIN_CHANGES
+              and not re.search(r"[a-z]{9}|[A-Z]{9}", v))
+    return "[redacted]" if random else v
+
+
+# a quoted value written over several lines: the one-line rules stop at the line end and would print the rest
+_OVER_LINES = re.compile(r"(?i)(" + _NAME + r"(?:\\?[\"'])?\]?[ \t]*(?:=>|:=|=|:)[ \t]*(?:\r?\n[ \t]*)?)"
+                         r"(\"\"\"|'''|\"|'|`)((?:\\[\s\S]|(?!\2)[^\\])*?)(\2|\Z)")
+
+
+def _over_lines(m):
+    value = m.group(3)
+    # one word on one line is for the rules below. With a space or a line break they stop part way, and several
+    # callers have already turned line breaks into spaces
+    if "\n" not in value and (len(value.strip()) < 4 or not re.search(r"\s", value) or value.startswith("[")):
+        return m.group(0)
+    # the line count stays, so line numbers still point at the same place
+    return m.group(1) + m.group(2) + "[redacted]" + "\n" * m.group(3).count("\n") + m.group(4)
+
+
+# values written over several lines, or after the name on the next line: YAML block scalars ("name: |" and
+# "name: >"), a deeper next line ("password:" then the value), a line ended by a backslash, a Kubernetes env entry
+# (name, then value), a string joined to a redacted one, .netrc lines and XML elements over lines
+# round 21: a prefix joined by _ . or - (client_secret, db_password, app.secret) is the same key
+_KEY_LINE = re.compile(r"(?i)^([ \t]*)(?:-[ \t]+)?[\"']?(?:[\w.\-]{0,40}?[_.\-])?" + _NAME + r"[\"']?[ \t]*[:=][ \t]*(?:([|>][+-]?\d?[+-]?)[ \t]*(?:#.*)?)?$")
+_NOT_SCALAR = re.compile(r"^[ \t]*(?:-(?:[ \t]|$)|[\w.\-\"' ]{1,60}:(?:[ \t]|$)|[{\[]|#|\[redacted)")
+_CONTINUED = re.compile(r"(?i)(" + _NAME + r"[\"']?[ \t]*(?:=|:)[ \t]*)[^\s\\]{0,2000}\\(\r?\n)[ \t]*(?!\[)\S+")
+_ENV_PAIR = re.compile(r"(?i)(\bname[\"']?[ \t]*:[ \t]*[\"']?[\w.\-]{0,60}?(?:passw|passwd|pwd|secret|token|api_?key|apikey|private_?key|"
+                       r"access_?key|credential|auth)[\w.\-]{0,60}[\"']?[ \t]*,?[ \t]*(?:\r?\n[ \t]*)?(?:-[ \t]*)?[\"']?value[\"']?[ \t]*:[ \t]*)"
+                       r"(?!\[)(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s\"',}]+)")
+_JSON_ESC = re.compile(r"(?i)(" + _NAME + r"\\?[\"'][ \t]*:[ \t]*\\?\")((?:\\[^\n]|[^\"\\\n])*)(?=\\?\")")
+_CONCAT = re.compile(r"(\[redacted\][\"'`])([ \t]*(?:[+.&][ \t]*)?(?:\\?\r?\n[ \t]*(?:[+.&][ \t]*)?)?)([\"'`])((?:\\[^\n]|(?!\3)[^\\\n]){3,})(\3)")
+# a quote escaped more than once (JSON inside a string inside a string): the value runs to the next such quote
+_ESCAPED_TWICE = re.compile(r"(?i)(" + _NAME + r"\\{2,16}[\"'][ \t]*(?:=>|[:=])[ \t]*\\{2,16}[\"'])(?!\[)(?:(?!\\{2,16}[\"'])[^\n]){3,}")
+# NAME= at the end of a line, and one word with letters and digits alone on the next: the value was wrapped there
+_NEXT_LINE = re.compile(r"(?im)^([ \t]*(?:export[ \t]+)?[\w.\-]{0,40}?" + _NAME + r"[ \t]*=[ \t]*\r?\n[ \t]*)"
+                        r"(?=[^\s]{0,200}\d)(?=[^\s]{0,200}[A-Za-z])(?![\[/#<{(]|\w+://)[^\s=:]{8,}(?=[ \t]*\r?$)")
+# "abc"def is one word to a shell: what follows the closing quote of a redacted value is the rest of it
+_REST = re.compile(r"([:=][ \t]*([\"'])\[redacted\]\2)(?!\[)[\w+/.\-@$!%^&*#~]{3,}")
+# words that follow "password" in a sentence or a PAM line, and are not one
+_PROSE = (r"(?:is|are|was|be|must|should|can|cannot|may|will|not|for|to|in|on|of|and|or|the|a|an|has|have|with|from|by|at"
+          r"|policy|policies|required|requisite|sufficient|optional|include|substack|field|reset|authentication|auth|file|files"
+          r"|manager|expired|expires|expiry|expiration|protected|protection|protect|strength|length|change|changed|changes"
+          r"|hash|hashes|hashing|rotation|complexity|prompt|based|login|check|checks|history|aging|ageing|rules|settings"
+          r"|storage|store|stored|missing|empty|unset|set|disabled|enabled|directive|option|value|leak|leaked|found)")
+_LATE = (
+    (re.compile(r"(?i)(\b(?:login|user(?:name)?|account)[ \t]+\S+[ \t]+(?:password|passwd)[ \t]+)(?!\[)[^\s\"']{3,}"), r"\1[redacted]"),
+    # "password X" with a space. Alone on a line, or in a device or server setting, X is a secret unless it is a word
+    # of a sentence ("password policy"); anywhere else only when it is shaped like one (letters and digits together)
+    (re.compile(r"(?im)^([ \t]*(?:(?:password|passwd|requirepass|masterauth|wpa_passphrase|config[ \t]+set[ \t]+requirepass"
+                r"|enable[ \t]+(?:secret|password)|[a-z]\w{0,30}_(?:password|passwd))"
+                r"|(?:username[ \t]+\S{1,64}(?:[ \t]+privilege[ \t]+\d+)?|neighbor[ \t]+\S{1,64}|ppp[ \t]+(?:chap|pap[ \t]+sent-username[ \t]+\S{1,64}))"
+                r"[ \t]+(?:secret|password))(?:[ \t]+\d(?=[ \t]))?[ \t]+)"
+                r"(?!\[|" + _PROSE + r"(?![\w\-]))[^\s\"']{4,}(?=;?(?:[ \t]+[#!][^\n]*)?[ \t]*\r?$)"), r"\1[redacted]"),
+    # words of no sentence: also after a prefix such as "ALERT: ", where the value ends the line or the field
+    (re.compile(r"(?im)((?<![\w\-])(?:requirepass|masterauth|wpa_passphrase)[ \t]+)(?!\[|" + _PROSE + r"(?![\w\-]))"
+                r"[^\s\"',;]{4,}(?=;?(?:[ \t]+[#!]|[ \t]*[\"',\t\r]|[ \t]*$))"), r"\1[redacted]"),
+    (re.compile(r"(?i)((?<![A-Za-z\-])(?:pass(?:word|wd|phrase)|requirepass|masterauth)(?:[ \t]+\d(?=[ \t]))?[ \t]+[\"']?)"
+                r"(?!\[|(?:sha|md|pbkdf|argon|bcrypt|scrypt|utf|oauth|base|cve|ghsa)[\-_]?\d)(?=[^\s\"',;]{0,100}\d)(?=[^\s\"',;]{0,100}[A-Za-z])"
+                r"(?![^\s\"',;]{0,100}(?:[/\\(=\[]|\.[A-Za-z]{1,5}(?:[.:)]\d*)?(?![^\s\"',;])))[^\s\"',;<>{}]{8,}"), r"\1[redacted]"),
+    # password['x'] = value, config["secret"]["a"] => "value": quoted, or bare with a digit (else it is a variable)
+    (re.compile(r"(?i)(" + _NAME + r"\w{0,30}(?:\\?[\"'][ \t]{0,3}\])?(?:[ \t]{0,3}\[[^\]\n]{0,80}\]){1,8}[ \t]*(?:\+=|\.=|:=|=>|=(?!=))[ \t]*)"
+                r"(?:([\"'`])(?!\[redacted)(?:\\[^\n]|(?!\2)[^\\\n]){3,}(?=\2)"
+                r"|(?![\[\"'`$])(?=[^\s;,()\[\]\"'.]{0,200}\d)[^\s;,()\[\]\"'.]{4,}(?![\w(\[.]))"),
+     lambda m: m.group(1) + (m.group(2) or "") + "[redacted]"),
+    (re.compile(r"(?i)(<([\w.\-]{0,30}?" + _NAME + r")>)\s*<!\[CDATA\[(?:(?!<!\[CDATA\[)[\s\S])*?\]\]>\s*(?=</\2>)"),
+     lambda m: m.group(1) + "[redacted]" + "\n" * m.group(0).count("\n")),
+    (re.compile(r"(?i)(<([\w.\-]{0,30}?" + _NAME + r")>)([^<]*)(?=</\2>)"),
+     lambda m: m.group(0) if "\n" not in m.group(3) else m.group(1) + ("[redacted]" if m.group(3).strip() else "") + "\n" * m.group(3).count("\n")),
+)
+_ARG = r"(?:\"[^\"\n]*\"|'[^'\n]*'|(?!\[redacted)[^\s\"'|;&)]+)"
+# run before the rules above: they would take only the first word of a quoted value
+CMD_FIRST = (
+    (re.compile(r"(<\([ \t]*(?:echo|printf)\b)[^)\n]*"), r"\1 [redacted]"),
+    # a default given where the value is read: os.getenv('X', 'value'), getenv_docker('X', 'value'), ENV.fetch, x || 'value'.
+    # The rules below took the call for the value and printed the default
+    (re.compile(r"(?i)(" + _NAME + r"[\w\-]{0,40}(?:[\\]?[\"']\]?)?[ \t]*(?:=>|:=|=(?!=)|:|,)[^\n;]{0,160}?"
+                r"(?:\b(?:get\w{0,20}|fetch|env\w{0,10}|default)[ \t]*\([ \t]*([\"'])[^\"'\n]{0,120}\2[ \t]*,[ \t]*|(?:\|\||\?\?|\?:|\bor\b)[ \t]*)"
+                r"([\"'`]))(?!\[redacted)(?:\\[^\n]|(?!\3)[^\\\n]){4,}(?=\3)"), r"\1[redacted]"),
+    # an XML setting named in one attribute and given in another: <add key="DbPassword" value="x"/>, <property
+    # name="password" value="x"/>; or between the tags: <entry key="password">x</entry>, <setting name="Password"><value>x
+    (re.compile(r"(?i)(<[\w:.\-]{1,40}\b[^<>\n]{0,200}?\b(?:key|name)[ \t]*=[ \t]*([\"'])(?:[\w:\-]{0,40}[._:\-])?" + _NAME + r"\2"
+                r"[^<>\n]{0,200}?\bvalue[ \t]*=[ \t]*([\"']))(?!\[redacted)(?:(?!\3)[^\n]){1,2000}(?=\3)"), r"\1[redacted]"),
+    (re.compile(r"(?i)(<[\w:.\-]{1,40}\b[^<>\n]{0,200}?\b(?:key|name)[ \t]*=[ \t]*([\"'])(?:[\w:\-]{0,40}[._:\-])?" + _NAME + r"\2"
+                r"[^<>\n]{0,200}?(?<!/)>[ \t]*(?:<value>[ \t]*)?)(?!\[redacted)[^<\s][^<\n]{0,2000}"), r"\1[redacted]"),
+    (re.compile(r"(<<<[ \t]*)" + _ARG), r"\1[redacted]"),
+    # a flag that names a secret, its value quoted (spaces kept inside) or bare; not --password-stdin or --token-file
+    (re.compile(r"(?i)((?:^|[\s\"'(])--?[\w-]*(?:pass(?:word|wd|phrase)?|pwd|pw|secret|token|key|auth|credential|body)"
+                r"(?<!stdin)(?<!file)(?<!env)(?<!fd)(?<!path)(?:=|[ \t]+))(?!-)" + _ARG), r"\1[redacted]"),
+)
+# bounded, as a long line repeating a command name would otherwise take minutes
+# secrets on command lines (Tracee alerts, logs) and in other tools' messages, in shapes the rules above miss
+CMD_SECRETS = (
+    (re.compile(r"(\b(?:zip|unzip|7z|7za|7zr|ssh-keygen|sqlcmd|bcp|osql|isql|az)\b[^|;&\n]{0,300}?\s-(?:P|p|N|password)[ \t]*)(?!-)" + _ARG), r"\1[redacted]"),
+    # the password in account SQL: IDENTIFIED BY, CREATE/ALTER USER, ROLE or LOGIN ... PASSWORD, SET PASSWORD [FOR who] =
+    # and PASSWORD('...'). A command line or a log quotes it. '' and a backslash keep the value going; \" opens and
+    # closes it inside a double-quoted command; '\'' is a shell's quote; E'..', N'..' and U&'..' are SQL's. A value cut
+    # off (a log or a message keeps the first part) is taken out to the end of the line
+    (re.compile(r"(?i)((?:(?:\bidentified(?:[ \t]+with[ \t]+(?:[\w$]+|'[\w$]+'|\"[\w$]+\"|`[\w$]+`))?[ \t]+by(?:[ \t]+password)?|\b(?:create|alter)[ \t]+(?:user|role|login)\b"
+                r"[^\n;]{0,120}?\bpassword)[ \t]*=?|\bset[ \t]+password\b(?:[ \t]+for\b[^=\n;]{1,120})?[ \t]*=|\b(?:old_)?password[ \t]*\()"
+                r"[ \t]*(?:'\\'(?=')|[en](?=')|u&(?='))?(\\?)(['\"]))(?!\[redacted)(?:(?!\2\3)[^\\\n]|(?!\2\3)\\[^\n]|''(?=\w))+(?=\2\3|\r?\n|\Z)"), r"\1[redacted]"),
+    # PostgreSQL's dollar quoting: PASSWORD $$...$$ or $tag$...$tag$
+    (re.compile(r"(?i)(\b(?:create|alter)[ \t]+(?:user|role)\b[^\n;]{0,120}?\bpassword[ \t]+(\$\w{0,30}\$))(?!\[redacted)(?:(?!\2)[^\n])+(?=\2|\r?\n|\Z)"), r"\1[redacted]"),
+    # Oracle's IDENTIFIED BY with no quotes (CREATE or ALTER USER, GRANT ... TO who IDENTIFIED BY)
+    (re.compile(r"(?i)(\b(?:(?:create|alter)[ \t]+user\b|grant\b[^\n;]{0,200}?\bto\b)[^\n;]{0,200}?\bidentified[ \t]+by[ \t]+)(?!(?:password|values)\b|\[redacted|['\"\\$])[^\s;'\"]+"), r"\1[redacted]"),
+    (re.compile(r"(\b(?:echo|printf)[ \t]+(?:-[ne]+[ \t]+)?(?:'%s\\n'[ \t]+|\"%s\\n\"[ \t]+)?)" + _ARG +
+                r"(?=[ \t]*\|[^|;&\n]*?(?:\s-S\b|--password-stdin|--stdin\b|\bsqlplus\b|\bsshpass\b|\bchpasswd\b))"), r"\1[redacted]"),
+    (re.compile(r"(\bgh[ \t]+secret[ \t]+set\b[^|;&\n]{0,300}?\s-b(?:=|[ \t]+))" + _ARG), r"\1[redacted]"),
+    (re.compile(r"(?i)(\b_(?:auth(?:token)?|password)[ \t]+)" + _ARG), r"\1[redacted]"),
+    (re.compile(r"(\buser-secrets[ \t]+set[ \t]+\S+[ \t]+)" + _ARG), r"\1[redacted]"),
+    (re.compile(r"(?i)(\brclone[ \t]+config[ \t]+(?:create|update)\b[^|;&\n]{0,300}?\b\w{0,40}?(?:secret|pass|key|token)\w{0,40}[ \t]+)" + _ARG), r"\1[redacted]"),
+    (re.compile(r"(\bmc[ \t]+alias[ \t]+set[ \t]+\S+[ \t]+\S+[ \t]+\S+[ \t]+)" + _ARG), r"\1[redacted]"),
+    (re.compile(r"(\b(?:vault|bao)[ \t]+(?:kv[ \t]+(?:put|patch)|write)\b(?:[ \t]+-\S+)*[ \t]+[^\s=]+)((?:[ \t]+[\w.-]+=\S+)+)"), r"\1 [redacted]"),
+    # round 14: tools that take the secret by position or in their own short flag. vorwatch-tracee had these; the
+    # report, web page, export, evidence bundle and every channel go through this list, so they live here now
+    # htpasswd -b FILE USER PASSWORD: the password is the last word of the command
+    (re.compile(r"(\bhtpasswd\b[ \t]+-(?=[A-Za-z]{0,8}b)\w{1,12}\b[^|;&\n]{0,300}[ \t])(?!-|\[redacted)" + _ARG + r"(?=[ \t]*(?:[|;&\n\"'<]|\\n|$))"), r"\1[redacted]"),
+    (re.compile(r"(\bopenssl\b[^|;&\n]{0,300}?[ \t]-(?:k|pass|password)[ \t]+)(?!-)" + _ARG), r"\1[redacted]"),
+    (re.compile(r"(?i)(\baws[ \t]+configure[ \t]+set[ \t]+(?=\S{0,120}(?:secret|key|token|password))\S{1,200}[ \t]+)" + _ARG), r"\1[redacted]"),
+    (re.compile(r"(\bldap\w*\b[^|;&\n]{0,300}?[ \t]-w[ \t]+)(?!-)" + _ARG), r"\1[redacted]"),
+    (re.compile(r"(\b(?:smbclient|rpcclient|smbmap|smbcacls|net)\b[^|;&\n]{0,300}?(?:[ \t]-U[ \t]*|[ \t]--user[= \t])[\"']?[^\s%\"']+%)" + _ARG), r"\1[redacted]"),
+    (re.compile(r"(\b(?:SSHPASS|[A-Z][A-Z0-9]*_(?:PASS|PWD|PW|PASSPHRASE))=)(?!\[redacted)[^\s\"']+"), r"\1[redacted]"),
+    # a secret passed as an argument: define('DB_PASSWORD', 'x'), setPassword("x")
+    # WordPress keeps its keys and salts this way: define('AUTH_KEY', 'x'), define('NONCE_SALT', 'x'), define('DB_PASS', 'x')
+    (re.compile(r"(?i)((?:\bdefine[ \t]*\([ \t]*[\"'](?:\w{0,40}?(?:passw|pwd|secret|token|api_?key|private_?key)\w{0,40}|\w{0,40}?(?:key|salt|pass))[\"'][ \t]*,"
+                r"|\bset_?\w{0,30}?(?:password|passwd|secret|token|api_?key)[ \t]*\()[ \t]*([\"'`]))(?!\[redacted)(?:\\.|(?!\2)[^\\\n]){4,}(?=\2)"), r"\1[redacted]"),
+    # https://TOKEN@host (a token as the user name, no colon): git clone, pip --index-url
+    (re.compile(r"(\b(?:https?|git|ssh)://)(?=[A-Za-z0-9_]*\d)(?=[A-Za-z0-9_]*[A-Z])[A-Za-z0-9_]{12,}@"), r"\1[redacted]@"),
+    # query values that sign someone in
+    (re.compile(r"(?i)([?&;](?:code|[\w-]*session[\w-]*|sid|jwt|id_token|refresh_token|access_token|token|sig|signature|auth)=)[^&\s#\"'<>]+"),
+     r"\1[redacted]"),
+    # more tools that take a password as a word of the command
+    (re.compile(r"(\b(?:useradd|usermod|mongosh?)\b[^|;&\n]{0,300}?[ \t]-p[ \t]+)(?!-|\[redacted)" + _ARG), r"\1[redacted]"),
+    (re.compile(r"(\b(?:vault|bao)[ \t]+login[ \t]+(?:-\S+[ \t]+){0,8})(?!-|\[redacted|[\w.\-]+=)" + _ARG + r"(?=[ \t]*(?:[;&|\"'\n]|$))"), r"\1[redacted]"),
+    (re.compile(r"(?i)(\bnet(?:\.exe)?[ \t]+user[ \t]+[^\s/]+[ \t]+)(?![/*]|\[redacted)" + _ARG + r"(?=[ \t]+/)"), r"\1[redacted]"),
+    (re.compile(r"(?i)(\bnet(?:\.exe)?[ \t]+use\b[^|;&\n]{0,200}?[ \t]\\\\\S+[ \t]+)(?![/*]|\[redacted)" + _ARG + r"(?=[ \t]+/user)"), r"\1[redacted]"),
+    (re.compile(r"(\bopenssl[ \t]+passwd[ \t]+(?:(?:-salt[ \t]+\S+|-\w+)[ \t]+){0,8})(?!-|\[redacted)" + _ARG), r"\1[redacted]"),
+    (re.compile(r"(?i)(\bConvertTo-SecureString[ \t]+(?:-String[ \t]+)?)(?![-$(]|\[redacted|[\"']\[redacted|[\"']?\$)(\"[^\"\n]*\"|'[^'\n]*')"), r"\1[redacted]"),
+    (re.compile(r"(--password-command(?:=|[ \t]+)[\"']?(?:echo|printf)[ \t]+)(?!\[redacted)[^\s\"'|;&]+"), r"\1[redacted]"),
+    # "token value X", "DB_PASSWORD contains "X"", "key material: X": a value named in a tool's own words
+    (re.compile(r"(?i)((?:secret|token|passw(?:or)?d|passwd|credential|api[-_ ]?key|private[ _-]?key)\w{0,40}"
+                r"(?:[ \t]+(?:value|material|contains|was|of|found|is))+[ \t]*[:=]?[ \t]*)"
+                r"(\"[^\"\n]{4,}\"|'[^'\n]{4,}'|(?=[^\s\"']*\d)(?=[^\s\"']*[A-Za-z])[^\s\"',;]{8,})"), r"\1[redacted]"),
+)
+
+
+# a literal in code beside a name that says secret: a fallback, a keyed call, a comparison, a typed declaration. The
+# value needs a digit, so field names and words stay. Bounded, as these run on every line
+_KW = r"(?:passw(?:or)?d|passwd|pwd|secret(?:_?(?:key|token))?|_token|\btoken|api_?key|auth_?key)"
+_LIT = r"(?!\[redacted|https?://|/)(?=[^\"'`\s]{0,200}\d)[^\"'`\s]{4,}(?=[\"'`])"
+_IN_CODE = tuple((re.compile(r"(?i)(" + before + r")" + _LIT), r"\1[redacted]") for before in (
+    # password = ( "x" ), password = f() or ( "x" ), with the value on its own line
+    _KW + r"\w{0,30}[\"']?[ \t]*=(?:[^\n;=(]{0,80}(?:\([^()\n]{0,80}\))?[ \t]*(?:\|\||\bor\b))?[ \t]*\(\s{0,80}(?:(?:#|//)[^\n]{0,80}\n\s{0,80})?[\"']",
+    # getenv("PASSWORD", "x"), props.setProperty("password", "x"), config.set('secret_key', 'x')
+    # also over lines, as a formatter writes it, and DB_PASS
+    r"\(\s{0,80}[\"'][\w.\-]{0,60}?(?:" + _KW + r"|(?:_|db|pg|mysql|smtp|redis|root)(?:pass|pw))[\"'][ \t]*,(?:[ \t]{0,8}(?:#|//)[^\n]{0,80}\n)?\s{0,80}(?:default(?:_value)?[ \t]*=[ \t]*)?[\"']",
+    # process.env.PASSWORD || "x", getenv('DB_PASSWORD') ?: 'x', ENV['SECRET_TOKEN'] ||= 'x', password == "x"
+    _KW + r"(?:[\"']?[ \t]{0,3}[\])]){0,3}[ \t]*(?:\|\|=?|\?\?=?|\?:|[=!]==?)[ \t]*[\"'`]",
+    # let secret: &str = "x", val token: String = "x", var password string = "x", password = new String("x")
+    _KW + r"(?:[ \t]*:[ \t]*&?(?:'static[ \t]+)?(?:str|String)\??|[ \t]+string)[ \t]*=[ \t]*[\"'`]",
+    _KW + r"[ \t]*=[ \t]*new[ \t]+\w{1,30}\([ \t]*[\"']",
+    # <add key="Password" value="x" />
+    r"\b(?:key|name)=\"[\w.:\-]{0,60}?" + _KW + r"\"[ \t]+value=\"",
+    r"\bjwt\.(?:sign|verify|encode|decode)\([^,\n\"']{1,80},[ \t]*[\"'`]",
+    r"\bwith_?(?:password|secret|token|api_?key)[ \t]*\([ \t]*[\"'`]",
+    # password.equals("x"), strcmp(password, "x"), hash_equals($secret, 'x'): a comparison by call
+    _KW + r"\w{0,30}(?:[\"']?[ \t]{0,3}[\])]){0,3}[ \t]*\.(?:equals(?:IgnoreCase)?|contentEquals|eql?\??|equal\??)[ \t]*\([ \t]*[\"'`]",
+    # the name may sit in a quoted subscript: strcmp($_POST['password'], 'x'), compare_digest(headers["token"], "x")
+    r"\b(?:str(?:n|case|ncase)?cmp|hash_equals|compare_digest|constant_time_compare|safe_str_cmp|secure_compare|timingSafeEqual)[ \t]*\(\s{0,80}[^,\n]{0,60}?" + _KW
+    + r"\w{0,30}(?:[\"']?[ \t]{0,3}[\])]){0,3}(?:\.\w{1,20}\((?:[ \t]*[\"'][\w.\-]{1,20}[\"'][ \t]*)?\))?(?:[\"']?,[ \t]*[\"'][\w\-]{0,12}[\"']\))?(?:[ \t]*(?:\|\||\?\?)[ \t]*[\"'][\w\-]{0,12}[\"'])?(?:[ \t]{0,3}\))?"
+    + r"(?:\.\w{1,20}\([^()\n]{0,20}\))?[ \t]*,\s{0,80}(?:Buffer\.from\([ \t]*)?b?[\"']",
+    # cfg.get('db', 'password', fallback='x'), ENV.fetch('DB_PASSWORD') { 'x' }: a default given by keyword or in a block
+    # (the block's value may stand on the next line, as do ... end is usually written)
+    r"[\"'][\w.\-]{0,60}?" + _KW + r"\w{0,30}[\"'][^\n()]{0,80}?\b(?:fallback|default(?:_?value)?)[ \t]*[=:][ \t]*[\"'`]",
+    r"\bfetch[ \t]*\(?[ \t]*[\"'][\w.\-]{0,60}?" + _KW + r"\w{0,30}[\"'][ \t]*\)?[ \t]*(?:\{|do\b)[ \t]*(?:\|\w*\|[ \t]*)?(?:\r?\n[ \t]*)?[\"']",
+)) + (
+    # "x" == password, 'x'.equals(token): the literal before the name
+    (re.compile(r"(?i)([\"'`])(?!\[redacted)(?=[^\"'`\s]{0,200}\d)[^\"'`\s]{4,200}(\1[ \t]*(?:[=!]==?|\.equals(?:IgnoreCase)?\()"
+                r"[ \t]*[\w.$>\-\[\]\"']{0,60}?" + _KW + r")"), r"\1[redacted]\2"),
+    # hash_equals('x', $secret), compare_digest("x", token): the literal first, as hash_equals wants the known string
+    (re.compile(r"(?i)(\b(?:str(?:n|case|ncase)?cmp|hash_equals|compare_digest|constant_time_compare|safe_str_cmp|secure_compare|timingSafeEqual)[ \t]*\([ \t]*(?:Buffer\.from\([ \t]*)?b?"
+                r"([\"']))(?!\[redacted)(?=[^\"'`\s]{0,200}\d)[^\"'`\s]{4,200}(\2(?:(?:,[ \t]*[\"'][\w\-]{1,12}[\"'])?\))?[ \t]*,[ \t]*(?:Buffer\.from\([ \t]*)?[\w.$:>\-\[\]\"'()]{0,60}?" + _KW + r")"),
+     r"\1[redacted]\3"),
+    # password: ["x", "y"] and "password": ["x"]: every item of a list, on one line or over lines (JSON as printed);
+    # a "[" ends it, so a run of keys is read once
+    (re.compile(r"(?i)((?<![\w.\-])[\"']?[\w.\-]{0,40}?(?:password|passwd|pwd|passphrase|secret(?:_?key)?|token|api_?key)s?[\"']?"
+                r"[ \t]*(?::?=|:)[ \t]*(?:\[\]string\{|\[))((?:\"[^\"\n]{0,300}\"|'[^'\n]{0,300}'|`[^`\n]{0,300}`|[^\]\[{}\"'`]){1,2000})(?=[\]}])"),
+     lambda m: m.group(1) + _items(m.group(2))),
+    # the same written as a tuple or a list-making call; a "(" or ")" outside quotes ends it
+    (re.compile(r"(?i)((?<![\w.\-])[\"']?[\w.\-]{0,40}?(?:password|passwd|pwd|passphrase|secret(?:_?key)?|token|api_?key)s?[\"']?"
+                r"[ \t]*(?::?=|:)[ \t]*(?:\(|(?:List|Set)\.of\(|(?:list|set|array)Of\(|array\(|new[ \t]+\w{1,20}\[\][ \t]*\{|&\[))"
+                r"((?:\"[^\"\n]{0,300}\"|'[^'\n]{0,300}'|`[^`\n]{0,300}`|[^\]\[{}()\"'`]){1,2000})(?=[)\]}])"),
+     lambda m: m.group(1) + _items(m.group(2))),
+)
+
+
+def _items(inside):
+    """every quoted item with a digit in it"""
+    return re.sub(r"([\"'`])(?!\[redacted)(?=[^\"'`\n]{0,200}\d)[^\"'`\n]{4,200}\1",
+                  lambda q: q.group(1) + "[redacted]" + q.group(1), inside)
+
+
+# password arguments, per tool: (command names, flag patterns). Every match in one command is taken out; a command ends
+# at | ; & unless that sits inside quotes or inside a word (-pab&cd)
+_SET = r"(?<=[ \t\"'])"    # where a flag starts
+_PW = r"(?!\[redacted|[\"']\[redacted)(?:\"[^\"\n]*\"|'[^'\n]*'|" + _V + r"+)"
+_USER = _SET + r"(?:-[\w#:]{0,8}?[uU](?:=|[ \t]*)|--(?:proxy-)?user(?:=|[ \t]+))"
+
+
+def _tool(names, *flags):
+    return (re.compile(r"(?<![\w.\-])(?:" + names + r")(?:\.exe)?(?![\w./\-]|://)"
+                       r"(?:(?:[^|;&\n\"'\\]|\\(?!\r?\n))+|\\\r?\n|\"[^\"\n]*\"|'[^'\n]*'|[\"']|(?<=\S)[|;&](?=[^\s|;&]))*"),
+            tuple(re.compile(f) for f in flags))
+
+
+TOOL_ARGS = (
+    # -u user:password (:TOKEN with no user), not docker -u 1000:1000; a client certificate's file:password
+    _tool(r"curl|wget|lftp|svn|http",
+          r"(" + _USER + r"\$?([\"'])[^:\"'\n]{0,100}:)(?!\[redacted)(?:(?!\2)[^\n])+(?=\2)",
+          r"(" + _USER + r"(?:\$?[\"'])?[^\s:\"']*:)" + _PW,
+          r"(" + _SET + r"(?:-[\w#]{0,8}?E[ \t]*|--(?:proxy-)?cert(?:=|[ \t]+))(?:\$?[\"'])?(?![A-Za-z]:\\)[^\s:\"']+:)" + _PW,
+          r"(--oauth2-bearer(?:=|[ \t]+))" + _PW),
+    # lftp -u user,password (open -u inside -e or -c too)
+    _tool(r"lftp", r"(" + _SET + r"-u[ \t]+(?:\$?[\"'])?[^\s,\"']*,)" + _PW),
+    # -pPASSWORD, attached only (a space means "ask me"); -p3306:3306 is a port mapping
+    _tool(r"mysql(?:dump|admin|import|check|pump|sh|show|slap)?|mariadb(?:-(?:dump|admin|import|check|show|slap))?|mycli",
+          r"(" + _SET + r"-[ABCEfNnrsv]{0,8}p)(?!\d+:\d)" + _PW),
+    # mysqladmin password NEW
+    _tool(r"mysqladmin|mariadb-admin", r"((?<=[ \t])password[ \t]+)(?![-\[])(?=[\"']|[a-z]*[^a-z\s])" + _PW),
+    # their -p is the port
+    _tool(r"mosquitto_(?:pub|sub|rr|ctrl)", r"(" + _SET + r"-P[ \t]*)(?!-)" + _PW),
+    # mosquitto_passwd -b FILE USER PASSWORD
+    _tool(r"mosquitto_passwd", r"((?<=[ \t])-[cD]{0,4}b[ \t]+(?:-[A-Za-z]+[ \t]+(?:(?:sha|\d)\S*[ \t]+)?){0,4}[^\s-]\S*[ \t]+\S+[ \t]+)(?!-)" + _PW),
+    _tool(r"sqlplus", r"(\Asqlplus(?:\.exe)?[ \t]+(?:-\S+[ \t]+)*[\"']?[\w.$#\-]+/)(?!\[)(?:\\?\"[^\"\n]*\"|[^\s@\"']+)"),
+)
+
+
+def _mask_tool_args(text):
+    for command, flags in TOOL_ARGS:
+        def mask(m, flags=flags):
+            part = m.group(0)
+            for flag in flags:
+                part = flag.sub(r"\1[redacted]", part)
+            return part
+        text = command.sub(mask, text)
+    return text
+
+
+# Markdown, setx and a bare -p: shapes where no "name = value" sign stands between. A value needs a digit
+_MD = r"(?:\*\*|__|\*|`)"
+_MDVAL = (r"(?!\[|https?://|/|(?:sha|md|utf|base|oauth|pbkdf|argon|bcrypt|scrypt)[\-_]?\d)(?=[^\s`\"'|]{0,200}\d)"
+          r"(?:(?!\*\*|__)[^\s`\"'|]){4,}")
+_MARKDOWN = (
+    # **Password:** x, **password**: x, __Token__ = x, `api_key`: x
+    (re.compile(r"(?i)(" + _MD + r"(?:[\w.\-]{1,20}[ \t])?" + _NAME + r"(?:[ \t]*[:=]" + _MD + r"|" + _MD + r"[ \t]*[:=]?)[ \t]*" + _MD + r"?)" + _MDVAL),
+     r"\1[redacted]"),
+    # | password | x |
+    (re.compile(r"(?i)(\|[ \t]*(?![ \t])" + _MD + r"?(?:[\w.\- ]{0,30}?[_. \-])?" + _MD + r"?" + _NAME + _MD + r"?:?[ \t]*\|[ \t]*" + _MD + r"?)"
+                r"(?=[^\s|]{0,200}[A-Za-z!@#$%^&*])" + _MDVAL + r"(?=" + _MD + r"?[ \t]*(?:\||$))", re.M), r"\1[redacted]"),
+    # setx DB_PASSWORD x, setx /M API_KEY "x"
+    (re.compile(r"(?i)(\bsetx(?:\.exe)?[ \t]+(?:/m[ \t]+)?[\"']?\w{0,40}?(?:passw|pwd|pass(?![a-z])|secret|token|api_?key|_key|salt)"
+                r"\w{0,40}(?<!_path)(?<!_file)(?<!_dir)(?<!_url)(?<!_ttl)(?<!_days)(?<!_length)[\"']?[ \t]+(?:/m[ \t]+)?)"
+                r"(?![/%$]|\\?[\"'][%$]|(?:\\?[\"'])?\[redacted|[A-Za-z]:\\)(?:\\\"[^\"\n]*?\\\"|\"[^\"\n]+\"|'[^'\n]+'|(?:[^\s\"'|;&\\]|\\(?![\"nr]))+)"), r"\1[redacted]"),
+    # -pX with no tool named: only a value with small and capital letters and a digit, so -pthread and -p8080:80 stay
+    (re.compile(r"((?<![^\s\"'])-p)(?=[^\s\"']{0,100}[a-z])(?=[^\s\"']{0,100}[A-Z])(?=[^\s\"']{0,100}\d)"
+                r"[^\s\"'|;&=:/\\.,()\[\]<>]{8,}(?![^\s\"'|;&,)])"), r"\1[redacted]"),
+)
+
+
+def _table_columns(text):
+    """a Markdown table with a password column: its cells below the header"""
+    if "|" not in text or "\n" not in text:
+        return text
+    lines, columns = text.split("\n"), ()
+    for i, line in enumerate(lines):
+        if "|" not in line:
+            columns = ()
+        elif columns and not _TABLE_RULE.match(line):
+            cells = re.split(r"(?<!\\)(\|)", line)
+            for n in columns:
+                if 2 * n < len(cells):
+                    cells[2 * n] = _CELL.sub(r"\1[redacted]\2", cells[2 * n])
+            lines[i] = "".join(cells)
+        elif i + 1 < len(lines) and _TABLE_RULE.match(lines[i + 1]):
+            columns = tuple(n for n, c in enumerate(re.split(r"(?<!\\)\|", line)) if _SECRET_HEAD.match(c))
+    return "\n".join(lines)
+
+
+_TABLE_RULE = re.compile(r"^[ \t]*\|?(?:[ \t]*:?-{2,}:?[ \t]*\|)+(?:[ \t]*:?-{2,}:?)?[ \t]*\r?$")
+_SECRET_HEAD = re.compile(r"(?i)^[ \t]*(?:\*\*|__|`)?(?:\w{0,20}[ _\-])?(?:password|passwd|pwd|passphrase|secret|token|api[ _\-]?key)(?:\*\*|__|`)?[ \t\r]*$")
+_CELL = re.compile(r"^([ \t]*(?:\*\*|__|`)?)(?!\[redacted)(?=[^\s|]{0,200}\d)(?:(?!\*\*|__|`)[^\s|]){4,}((?:\*\*|__|`)?[ \t\r]*)$")
+
+# a YAML list under password:. An item with no digit is taken too, unless it is a word of a schema or a form
+_PASSWORD_KEY = re.compile(r"(?i)^[ \t]*(?:-[ \t]+)?[\"']?([\w.\-]{0,40}?)(?:password|passwd|pwd|passphrase)s?[\"']?[ \t]*:[ \t]*\r?$")
+_ITEM = re.compile(r"^([ \t]*-[ \t]+)([\"']?)(?![\[{*&!<$#]|\[redacted)([^\s\"']{4,})\2([ \t]*(?:#.*)?\r?)$")
+_SCHEMA_WORDS = frozenset("required optional string boolean integer number object array true false null none nullable present "
+                          "confirmed sometimes email password uppercase lowercase letters numbers symbols digits special".split())
+
+
+def _list_items(lines, i, indent, prefixed):
+    while i < len(lines):
+        line = lines[i]
+        if line.strip():
+            here = len(line) - len(line.lstrip(" \t"))
+            # a key of its own ("- password:") starts its own list: going on past it read every later item once per key
+            if here < indent or not line.lstrip(" \t").startswith("- ") or _PASSWORD_KEY.match(line):
+                break
+            m = _ITEM.match(line)
+            if m and not m.group(3).endswith(":") and (re.search(r"\d", m.group(3)) or
+                                                       not prefixed and m.group(3).lower() not in _SCHEMA_WORDS):
+                lines[i] = m.group(1) + m.group(2) + "[redacted]" + m.group(2) + m.group(4)
+        i += 1
+    return i
+
+
+def _value_lines(text):
+    if "\n" not in text:
+        return text
+    lines, i = text.split("\n"), 0
+    while i < len(lines):
+        m = _KEY_LINE.match(lines[i].rstrip("\r"))
+        i += 1
+        key = _PASSWORD_KEY.match(lines[i - 1])
+        if key:
+            _list_items(lines, i, len(lines[i - 1]) - len(lines[i - 1].lstrip(" \t")), bool(key.group(1)))
+        if not m:
+            continue
+        indent, block, j = len(m.group(1).expandtabs()), m.group(2) is not None, i
+        while j < len(lines):
+            line = lines[j]
+            if not line.strip():
+                j += 1
+                continue
+            deeper = len(line) - len(line.lstrip(" \t")) > indent
+            if not deeper or (not block and _NOT_SCALAR.match(line)):
+                break
+            first = line.lstrip(" \t")[:1]
+            if not block and first in "\"'`" and line.rstrip("\r").count(first) < 2:
+                break   # a quoted value that goes on over lines: the quoted-value rule below takes it whole
+            lines[j] = line[:len(line) - len(line.lstrip(" \t"))] + "[redacted]" + ("\r" if line.endswith("\r") else "")
+            j += 1
+            if not block:
+                break
+        i = j
+    return "\n".join(lines)
+
+
+def _joined(text):
+    for _ in range(20):
+        new = _CONCAT.sub(lambda m: m.group(1) + m.group(2) + m.group(3) + "[redacted]" + m.group(5), text)
+        if new == text:
+            break
+        text = new
+    return text
+
+
+# a zero-width character inside a token cuts it in two for every rule below, and half of it was printed
+_ZERO_WIDTH = re.compile(r"(?<=[ -~])[\u200b-\u200d\u2060\ufeff]+(?=[!-~])")
+
+
+# the structural rule: after a secret name, read the whole statement (brackets, quotes and continued lines balanced,
+# at most _SPAN characters) and mask its string literals, whatever the shape. The rules above know shapes one by one
+_SPAN = 2000
+_SECRET_WORD = re.compile(r"(?i)(?:passw(?:or)?d|passwd|passphrase|pwd|secret|token|api[_\-]?key|access[_\-]?key|private[_\-]?key"
+                          r"|credential|(?<=_)pass(?![a-z])|(?<![a-z])db_?pass(?![a-z]))")
+# password_field, token_url, secret_name: the name of a thing about a secret, not the secret
+_ABOUT = re.compile(r"(?:[_\-](?i:field|input|url|uri|name|path|file|dir|type|regex|re|pattern|len|length|policy|label|column|header"
+                    r"|prompt|message|msg|error|endpoint|expiry|ttl|id)|Field|Input|Url|URL|Name|Path|File|Type|Regex|Pattern|Length|Policy"
+                    r"|Label|Column|Header|Prompt|Message|Error|Endpoint|Id|ID)[sS]?$")
+_TOKEN = re.compile(r"(?P<join>\\\r?\n)|(?P<nl>\r?\n)|(?P<skip>[ \t\r]+|/\*(?:(?!\*/)[\s\S])*\*/|(?:#|//)[^\n]*)"
+                    r"|(?P<str>\"\"\"(?:(?!\"\"\")[\s\S])*\"\"\"|\'\'\'(?:(?!\'\'\')[\s\S])*\'\'\'"
+                    r"|\"(?:\\[\s\S]|[^\"\\\n])*\"|\'(?:\\[\s\S]|[^\'\\\n])*\'|`(?:\\[\s\S]|[^`\\])*`)"
+                    r"|(?P<word>\w+)|(?P<op>\|\|=?|&&|\?\?=?|\?:|[=!]==?|:=|=>|->|::|\+=|\.=|[\s\S])")
+_STARTS = frozenset("= := => : == != === !== || ||= ?? ??= ?: += .= ( [ or".split())
+_OPEN_END = frozenset("= := => == != === !== || ||= && ?? ??= ?: += .= + . ? & or and".split())
+_NEXT_GOES_ON = re.compile(r"[ \t\r\n]{0,200}(?:\|\||&&|\?\?|\?:|[=!]=|[+.?]|(?:or|and)\b)")
+_JOINING = frozenset("or and not new await return in if else as is mut static const".split())
+_PLAIN_KEYS = frozenset("name id type kind label field url path file description message title".split())
+
+
+def _not_a_secret(v):
+    """empty and short strings, names, placeholders, addresses with no sign-in, sentences, and anything with no digit"""
+    return (len(v) < 4 or not re.search(r"\d", v) or "[redacted" in v or v.count(" ") > 2
+            or v[0] in "<$%{),+" or v[0].isspace()
+            or re.fullmatch(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|[xX*.\-_0]+|v\d+(?:/[\w.\-]*)*|(?:sha|md|utf|oauth|base)[\-_]?\d+", v)
+            or re.match(r"\.{0,2}/|[a-z][a-z0-9+.\-]{1,20}://(?![^/\s]*@)", v)
+            or (re.fullmatch(r"[a-z0-9]+(?:[_.\-][a-z0-9]+)+", v) and _SECRET_WORD.search(v)))
+
+
+def _statement(text, start, quoted):
+    """(end, [(from, to) of each literal to mask]) for the statement that follows a secret name at start"""
+    stop = min(len(text), start + _SPAN)
+    found, stack, seen, words, pos = [], [], [], 0, start
+    while pos < stop:
+        t = _TOKEN.match(text, pos, stop)
+        kind, tok, pos = t.lastgroup, t.group(), t.end()
+        if kind in ("skip", "join"):
+            continue
+        last = seen[-1] if seen else ""
+        if kind == "nl":
+            if not seen or stack or last in _OPEN_END or _NEXT_GOES_ON.match(text, pos, stop):
+                continue
+            break
+        if not seen and tok not in _STARTS and not (tok == "," and quoted):
+            if not (tok == "." and re.compile(r"(?:equals|contentEquals|eql|equal)\w{0,12}[?]?\(").match(text, pos, stop)):
+                break
+        words = words + 1 if kind == "word" and tok not in _JOINING else 0
+        if words > 2:       # three plain words in a row: a sentence, not code
+            break
+        if kind == "str":
+            n = 3 if tok[:3] in ('"""', "\'\'\'") else 1
+            key = (last in ("{", ",") and re.compile(r"[ \t]*(?::(?!:)|=>)").match(text, pos, stop))
+            plain = last in (":", "=>") and len(seen) > 1 and seen[-2][1:-1].lower() in _PLAIN_KEYS
+            subscript = stack and stack[-1] == "sub"
+            if not (key or plain or subscript or _not_a_secret(tok[n:-n])):
+                found.append((t.start() + n, pos - n))
+        elif tok in ("(", "[", "{"):
+            if tok == "{" and not stack and last == ")":
+                break
+            stack.append("sub" if tok == "[" and (last[-1:].isalnum() or last[-1:] in ("_", "]", ")", '"', "\'")) else tok)
+        elif tok in (")", "]", "}"):
+            if not stack:
+                break
+            stack.pop()
+        elif not stack and (tok == ";" or tok == "," and seen and not (quoted and len(seen) == 0)):
+            if not (quoted and seen[0] == "," ):
+                break
+        seen.append(tok)
+    return pos, found
+
+
+def _mask_statements(text):
+    """one pass: a name inside a statement already read is not read again, so the time grows with the length"""
+    spans, done = [], 0
+    for m in _SECRET_WORD.finditer(text):
+        if m.start() < done:
+            continue
+        end = m.end() + len(re.compile(r"[\w\-]{0,40}").match(text, m.end()).group())
+        if _ABOUT.search(text[m.end():end]):
+            continue
+        # the name may be quoted: "DB_PASSWORD", cfg["password]x"], f"token_{env}"
+        quote = re.search(r"([\"\'])[\w.\-\[\]{} ]{0,40}$", text[max(0, m.start() - 42):m.start()])
+        closing = quote and re.compile(r"[\w.\-\[\]{} ]{0,40}" + quote.group(1)).match(text, end)
+        if closing:
+            end = closing.end()
+        end = re.compile(r"(?:[ \t]{0,3}\]){0,4}").match(text, end).end()
+        # password.value = "x", password, user = "x", "y": the assignment still follows
+        end = re.compile(r"(?:\.\w{1,40}(?![\w(])){0,3}(?:(?:[ \t]{0,3},[ \t]{0,3}\w{1,40}){1,4}(?=[ \t]{0,3}:?=(?!=)))?").match(text, end).end()
+        done, found = _statement(text, end, bool(closing))
+        spans += found
+    out, at = [], 0
+    for a, b in spans:
+        out += (text[at:a], "[redacted]", "\n" * text.count("\n", a, b))
+        at = b
+    return "".join(out) + text[at:]
+
+
+# the same texts (why, fix, a path) come back on thousands of findings; the answer depends on the text alone
+@functools.lru_cache(maxsize=8192)
+def redact_more(text):
+    text = _mask_statements(_ZERO_WIDTH.sub("", text))
+    for pattern, repl in _IN_CODE + CMD_FIRST:
+        text = pattern.sub(repl, text)
+    text = _mask_tool_args(text)
+    text = _value_lines(text)
+    for pattern, repl in _MARKDOWN:
+        text = pattern.sub(repl, text)
+    text = _table_columns(text)
+    text = _CONTINUED.sub(lambda m: m.group(1) + "[redacted]\\" + m.group(2) + "[redacted]", text)
+    text = _ENV_PAIR.sub(r"\1[redacted]", text)
+    text = _JSON_ESC.sub(lambda m: m.group(1) + "[redacted]" if re.search(r"\\[nr]", m.group(2)) else m.group(0), text)
+    text = _ESCAPED_TWICE.sub(r"\1[redacted]", text)
+    text = _OVER_LINES.sub(_over_lines, text)
+    # after the quoted values: one that opens on that line may go on over the next ones
+    text = _NEXT_LINE.sub(r"\1[redacted]", text)
+    for pattern, repl in MORE:
+        text = re.sub(pattern, repl, text)
+    for pattern, repl in _LATE:
+        text = pattern.sub(repl, text)
+    for pattern, repl in CMD_SECRETS:
+        text = pattern.sub(repl, text)
+    return _joined(_REST.sub(r"\1[redacted]", text))
+
+
+@functools.lru_cache(maxsize=8192)
+def redact_secrets(text):
+    text = redact_more(text)
+    for pattern, repl in SECRETS:
+        text = re.sub(pattern, repl, text)
+    return text
+
+
+class Setup(ValueError):
+    """a settings mistake; the message is ours and holds no address or value"""
+
+
+def failure(e):
+    """only the kind of error: library messages can quote the address, which holds a secret"""
+    if isinstance(e, Setup):
+        return str(e)
+    code = getattr(e, "code", None)
+    return "HTTP %d" % code if isinstance(code, int) else type(e).__name__
+
+
+def note(service, why):
+    """the last send of each channel, for 'vorwatch status': a file while it fails, none once it works"""
+    folder = os.path.join(os.environ.get("VORWATCH_DIR") or os.path.dirname(os.path.abspath(ledger_path())), "notify-state")
+    path = os.path.join(folder, service)
+    try:
+        if why is None:
+            os.remove(path)
+        else:
+            os.makedirs(folder, exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("%s %s\n" % (time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime()), why))
+    except OSError:
+        pass   # nothing to remove, or a folder we may not write: the send result stands
+
+
+def delivered(service, url, answer, none="accepted"):
+    """a delivery log line, after the receiver said yes: when, which channel, which host, and the message id it gave
+    back (or "accepted" when it gives none; "sent" for syslog, which gets no answer). Never the address's path, the text or a token. Cannot stop a send."""
+    found = None
+    try:
+        data = json.loads(answer.decode("utf-8")) if isinstance(answer, bytes) else answer
+        if isinstance(data, dict):
+            inner = data.get("result") if isinstance(data.get("result"), dict) else {}
+            found = next((v for v in (data.get("id"), data.get("ts"), data.get("message_id"), data.get("dedup_key"),
+                                      inner.get("message_id"), data.get("event_id"), data.get("key"), data.get("number"))
+                          if isinstance(v, (str, int)) and not isinstance(v, bool)), None)
+    except (ValueError, UnicodeDecodeError, AttributeError, RecursionError):
+        pass
+    found = str(found) if found is not None and re.fullmatch(r"[\w.:\-]{1,100}", str(found)) else none
+    path = os.path.join(os.path.dirname(os.path.abspath(ledger_path())), "deliveries.jsonl")
+    try:
+        if os.path.exists(path) and os.path.getsize(path) > 1024 * 1024:
+            os.replace(path, path + ".1")
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "service": service,
+                                "to": urllib.parse.urlsplit(url).hostname or "?", "id": found}) + "\n")
+    except OSError:
+        pass
+    return found
+
+
+def retry_waits():
+    try:
+        return [min(float(w), 60) for w in os.environ.get("VORWATCH_RETRY_WAITS", "1 5 20").split()][:5]
+    except ValueError:
+        return [1, 5, 20]
+
+
+def deliver(service, url, sent, headers=None, body=None, **options):
+    """call(), tried again after a dropped connection, a timeout, HTTP 429 or HTTP 5xx"""
+    import http.client
+    _http()
+    waits = retry_waits()
+    while True:
+        try:
+            return call(service, url, sent, headers, body, **options)
+        except PermissionError:
+            raise
+        except (OSError, http.client.HTTPException) as e:
+            code = getattr(e, "code", None)
+            if not waits or (isinstance(code, int) and code != 429 and code < 500):
+                raise
+            time.sleep(waits.pop(0))
+
+
+MAX_ANSWER = 8 * 1024 * 1024
+
+
+def call(service, url, sent, headers=None, body=None, timeout=20, raw=False, opted=False, method=None, limit=None):
+    """the only way this helper reaches the network over HTTP. limit: for a whole file that may be larger than 8 MB;
+    one that stops short of the length the server gave is then an error"""
+    _http()
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k):
+            return None   # a redirect must not carry a token or data to another host
+
+    conf = settings()[0]
+    if opted and switch_key(service) not in conf:     # asked for on this command line; "off" and offline still block
+        conf = dict(conf, **{switch_key(service): "on"})
+    ok, why = allowed(service, conf)
+    if not ok:
+        raise PermissionError(why)
+    u = urllib.parse.urlsplit(url)
+    local = u.hostname in LOOPBACK
+    if u.scheme != "https" and not (u.scheme == "http" and (local or service == "ai-remote")):
+        raise ValueError("only https addresses are used outside this machine")
+    handlers = [NoRedirect] + ([urllib.request.ProxyHandler({})] if local else [])
+    req = urllib.request.Request(url, data=body if body is None or isinstance(body, bytes) else json.dumps(body).encode(),
+                                 # some providers refuse a request that names no client
+                                 headers=dict({"User-Agent": "vorwatch"}, **(headers or {})), method=method)
+    record(service, u.hostname or "?", sent)
+    with urllib.request.build_opener(*handlers).open(req, timeout=timeout) as r:
+        most = limit or MAX_ANSWER
+        data = r.read(most + 1)
+        length = (r.headers.get("Content-Length") or "") if limit else ""
+    if len(data) > most:
+        raise ValueError("the answer was larger than %d MB" % (most >> 20))
+    if length.isdigit() and len(data) < int(length):     # read() with a size does not say so itself
+        raise ConnectionResetError("the download stopped after %d of %s bytes" % (len(data), length))
+    return data if raw else json.loads(data.decode("utf-8"))   # raw: some receivers answer "ok", not JSON
+
+
+def why_failed(e):
+    if isinstance(e, urllib.error.HTTPError):
+        return "HTTP %d" % e.code
+    if isinstance(e, urllib.error.URLError):
+        return ("no connection: %s" % (getattr(e.reason, "strerror", None) or e.reason))[:100]
+    return str(e)[:100]
+
+
+# ---------------------------------------------------------------- Cloudflare, read only
+
+def check_cloudflare(run):
+    token, zone = os.environ.get("VORWATCH_CF_API_TOKEN", ""), os.environ.get("VORWATCH_CF_ZONE_ID", "")
+    if not token or not re.match(r"^\w+$", zone):
+        run.err("cloud", "set VORWATCH_CF_API_TOKEN (read-only) and VORWATCH_CF_ZONE_ID")
+        return
+    base = os.environ.get("VORWATCH_CF_API_BASE") or "https://api.cloudflare.com/client/v4"
+    if urllib.parse.urlsplit(base).hostname not in LOOPBACK + ("api.cloudflare.com",):
+        run.err("cloud", "the Cloudflare address was changed to another host, so the token was not sent")
+        return
+
+    def get(path, label, missing_ok=False, kind=dict, whole=False):
+        """the answer's result, or None after saying that it was not checked"""
+        try:
+            d = call("cf-posture", "%s/zones/%s/%s" % (base, zone, path), "token and zone id, to read " + label,
+                     {"Authorization": "Bearer " + token})
+            if not d.get("success"):
+                raise ValueError("Cloudflare refused the request")
+            if not isinstance(d["result"], kind):
+                raise ValueError("the answer was not in the expected form")
+            return d if whole else d["result"]
+        except urllib.error.HTTPError as e:
+            if missing_ok and e.code == 404:
+                return kind()
+            unread(label, why_failed(e))
+        except (OSError, ValueError, KeyError, AttributeError) as e:
+            unread(label, why_failed(e))
+
+    def unread(label, why="the answer did not say"):
+        run.err("cloud", "%s could not be read, so it was not checked (%s)" % (label, why))
+
+    def field(path, label, name, kind=str):
+        r = get(path, label)
+        if r is None:
+            return None
+        if not isinstance(r.get(name), kind):
+            unread(label)
+            return None
+        return r[name]
+
+    def setting(name, kind=str):
+        return field("settings/" + name, name, "value", kind)
+
+    def rules(phase, label):
+        """the rules that are on in a phase; [] when the zone has none there (404)"""
+        r = get("rulesets/phases/%s/entrypoint" % phase, label, missing_ok=True)
+        if r is None:
+            return None
+        found = r.get("rules") or []
+        if not isinstance(found, list) or not all(isinstance(x, dict) for x in found):
+            unread(label)
+            return None
+        return [x for x in found if x.get("enabled", True)]
+
+    where = "cloudflare zone " + zone[:8]
+
+    def weak(severity, what, why, fix, at=None):
+        run.find("cloud", severity, at or where, what, why, fix)
+
+    mode = setting("ssl")
+    if mode in ("off", "flexible"):
+        weak("HIGH", "SSL mode is %s" % mode, "traffic to your server is not encrypted", "set SSL/TLS to Full (strict)")
+    elif mode == "full":
+        weak("LOW", "SSL mode is full, not strict", "the server certificate is not verified", "set SSL/TLS to Full (strict)")
+    if setting("min_tls_version") in ("1.0", "1.1"):
+        weak("MEDIUM", "old TLS versions are allowed", "they have known weaknesses", "set the minimum TLS version to 1.2")
+    if setting("always_use_https") == "off":
+        weak("MEDIUM", "plain HTTP is not redirected", "visitors can be read on the way", "turn on Always Use HTTPS")
+    if setting("tls_1_3") == "off":
+        weak("LOW", "TLS 1.3 is off", "visitors cannot use the newest protocol", "turn on TLS 1.3")
+    if setting("automatic_https_rewrites") == "off":
+        weak("LOW", "Automatic HTTPS Rewrites is off", "pages may load parts over plain HTTP", "turn on Automatic HTTPS Rewrites")
+    header = setting("security_header", dict)
+    if header is not None:
+        hsts = header.get("strict_transport_security")
+        age = hsts.get("max_age") if isinstance(hsts, dict) else None
+        if not isinstance(hsts, dict) or not isinstance(hsts.get("enabled"), bool) or hsts["enabled"] and not isinstance(age, int):
+            unread("security_header")
+        elif not hsts["enabled"] or age < 15552000:
+            weak("LOW", "HSTS is off" if not hsts["enabled"] or not age else "HSTS lasts less than 180 days",
+                 "a browser may still try plain HTTP", "turn on HSTS once every name works over HTTPS")
+    if setting("browser_check") == "off":
+        weak("LOW", "Browser Integrity Check is off", "requests with forged browser headers are not stopped", "turn on Browser Integrity Check")
+    level = setting("security_level")
+    if level in ("off", "essentially_off"):
+        weak("LOW", "security level is %s" % level, "visitors with a bad reputation are not challenged", "set the security level to Medium")
+    if setting("development_mode") == "on":
+        weak("LOW", "development mode is on", "the cache is bypassed and your server takes every request", "turn development mode off")
+    signed = field("dnssec", "DNSSEC", "status")
+    if signed is not None and signed != "active":
+        weak("LOW", "DNSSEC is not active (%s)" % vwp.clean(signed)[:30], "DNS answers for your domain can be forged",
+             "enable DNSSEC and add the DS record at your registrar")
+    if field("ssl/universal/settings", "Universal SSL", "enabled", bool) is False:
+        weak("LOW", "Universal SSL is off", "names without another certificate have no HTTPS",
+             "turn it on, unless your own certificates cover every name")
+
+    on = rules("http_request_firewall_custom", "firewall rules")
+    if on is not None:
+        if not [r for r in on if r.get("action") not in ("log", "skip")]:
+            weak("LOW", "no custom firewall rule is on", "admin paths and bad traffic reach your server",
+                 "add rules for login and admin addresses")
+        if [r for r in on if r.get("action") == "skip" and str(r.get("expression", "")).strip().strip("()").strip() == "true"]:
+            weak("MEDIUM", "a firewall rule skips protection for all traffic", "the protections it names do not run",
+                 "limit the rule to the requests that need it")
+    on = rules("http_ratelimit", "rate limiting rules")
+    if on is not None and not [r for r in on if r.get("action") != "log"]:
+        weak("LOW", "no rate limiting rule is on", "password guessing and floods are not slowed down", "add a rate limit for login addresses")
+    on = rules("http_request_firewall_managed", "managed firewall rulesets")
+    if on is not None and not [r for r in on if r.get("action") == "execute"]:
+        weak("LOW", "your zone deploys no managed firewall ruleset", "known attacks are left to your server",
+             "deploy the Cloudflare Managed Ruleset (paid plans; the free one runs by itself and is not listed)")
+
+    bots = get("bot_management", "bot protection")
+    if bots is not None:
+        if bots.get("fight_mode") is False:
+            weak("LOW", "Bot Fight Mode is off", "simple bots are not challenged", "turn on Bot Fight Mode")
+        elif bots.get("sbfm_definitely_automated") == "allow":
+            weak("LOW", "definitely automated traffic is allowed", "plain bots are not stopped", "challenge or block it")
+        elif bots.get("fight_mode") is not True and bots.get("sbfm_definitely_automated") not in ("block", "managed_challenge"):
+            run.stats.append("bot protection was not checked: the answer named no setting this check knows")
+
+    records, page, complete = [], 1, False
+    while True:
+        d = get("dns_records?per_page=100" + ("&page=%d" % page if page > 1 else ""), "DNS records", kind=list, whole=True)
+        if d is None:
+            break
+        records += [r for r in d["result"] if isinstance(r, dict)]
+        info = d.get("result_info")
+        pages = info.get("total_pages") if isinstance(info, dict) else None
+        if not isinstance(pages, int):
+            complete = len(d["result"]) < 100
+            if not complete:
+                unread("DNS records after the first 100")
+            break
+        if page >= pages:
+            complete = True
+            break
+        if page >= 20:
+            run.err("cloud", "only the first %d DNS records were read, so the rest were not checked" % len(records))
+            break
+        page += 1
+    for r in records:
+        kind, name = r.get("type"), str(r.get("name"))
+        if kind not in ("A", "AAAA", "CNAME"):
+            continue
+        if r.get("proxiable") and not r.get("proxied"):
+            weak("LOW", "DNS record is not proxied", "it shows your server address and skips the firewall",
+                 "turn on the proxy unless the name must be direct", at=name)
+        if name.startswith("*."):
+            weak("LOW", "wildcard DNS record", "every made-up name under it answers", "name only the hosts you use", at=name)
+        try:
+            private = kind != "CNAME" and not r.get("proxied") and ipaddress.ip_address(str(r.get("content"))).is_private
+        except ValueError:
+            private = False
+        if private:
+            weak("LOW", "public DNS record holds a private address", "it tells strangers about your internal network",
+                 "move it to internal DNS", at=name)
+    if complete and not [r for r in records if r.get("type") == "CAA"]:
+        weak("LOW", "no CAA record", "any certificate authority may issue for your domain", "add a CAA record naming the ones you use")
+    rights = cloudflare_token_rights(base, token)
+    if rights is None:
+        run.stats.append("whether the token can also change settings was not checked: it could not read its own rights")
+    else:
+        writes = sorted({r for r in rights if re.search(r"(?i)\b(?:edit|write|admin)\b", r)})
+        if writes:
+            run.find("cloud", "MEDIUM", "cloudflare token", "the token can also change settings: %s" % ", ".join(writes)[:200],
+                     "a leaked copy could change your zone or DNS", "make a token with read permissions only for this check")
+    run.stats.append("Cloudflare zone settings, DNSSEC, firewall, rate limit and managed rules, bot protection and DNS records")
+
+
+def cloudflare_token_rights(base, token):
+    """the permission names of the token, or None when it may not read them (reads only, like the rest)"""
+    head = {"Authorization": "Bearer " + token}
+    try:
+        v = call("cf-posture", base + "/user/tokens/verify", "token, to read its own id", head)
+        tid = v.get("result", {}).get("id") if isinstance(v, dict) and v.get("success") else None
+        if not isinstance(tid, str) or not re.fullmatch(r"\w{1,64}", tid):
+            return None
+        d = call("cf-posture", "%s/user/tokens/%s" % (base, tid), "token, to read its own permissions", head)
+        policies = d.get("result", {}).get("policies") if isinstance(d, dict) and d.get("success") else None
+        if not isinstance(policies, list):
+            return None
+        return [str(g.get("name", "")) for p in policies if isinstance(p, dict)
+                for g in p.get("permission_groups") or [] if isinstance(g, dict)]
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):
+        return None
+
+
+# ---------------------------------------------------------------- certificate transparency
+
+def domains(run, variable):
+    found = []
+    for d in os.environ.get(variable, "").replace(",", " ").split():
+        if re.match(r"^(?=.{4,253}$)([a-z0-9\-]{1,63}\.)+[a-z]{2,63}$", d.lower()):
+            found.append(d.lower())
+        else:
+            run.err("cloud", "%s is not a domain name" % vwp.clean(d)[:60])
+    if not found:
+        run.err("cloud", "set %s to your domain name(s)" % variable)
+    return found
+
+
+CT_PAGES = 20
+
+
+def check_ct(run):
+    base = os.environ.get("VORWATCH_CT_BASE") or "https://crt.sh/"
+    # a test or a mirror that replaces the first source does not get the second one added behind its back
+    second = os.environ.get("VORWATCH_CT2_BASE") or ("" if os.environ.get("VORWATCH_CT_BASE") else
+                                                    "https://api.certspotter.com/v1/issuances")
+    known = set(os.environ.get("VORWATCH_CT_KNOWN", "").lower().replace(",", " ").split())
+    for domain in domains(run, "VORWATCH_DOMAINS"):
+        asked = [("crt.sh", base + "?" + urllib.parse.urlencode({"q": "%." + domain, "output": "json", "exclude": "expired"}))]
+        if second:
+            asked.append(("Cert Spotter", second + "?" + urllib.parse.urlencode(
+                {"domain": domain, "include_subdomains": "true", "expand": "dns_names"})))
+        names, answered = set(), []
+        for source, url in asked:
+            try:
+                rows = call("ct", url, "domain name " + domain, timeout=40)
+                if not isinstance(rows, list):
+                    raise ValueError("not a list")
+                if source == "crt.sh":
+                    got = {n.strip().lower() for r in rows for n in str(r.get("name_value", "")).split("\n")}
+                else:
+                    got, pages = set(), 1
+                    while rows:      # the answer comes in pages; an empty one is the end
+                        got |= {str(n).strip().lower() for r in rows for n in r.get("dns_names") or []}
+                        if pages >= CT_PAGES:
+                            run.err("cloud", "Cert Spotter has more certificates for %s than were read, so the list is not complete" % domain)
+                            break
+                        pages += 1
+                        try:
+                            rows = call("ct", url + "&" + urllib.parse.urlencode({"after": rows[-1]["id"]}), "domain name " + domain, timeout=40)
+                            if not isinstance(rows, list):
+                                raise ValueError("not a list")
+                        except (OSError, ValueError, KeyError, TypeError) as e:
+                            run.err("cloud", "Cert Spotter stopped part way for %s (%s), so the list is not complete" % (domain, why_failed(e)))
+                            break
+            except (OSError, ValueError, AttributeError, TypeError) as e:
+                run.err("cloud", "certificates for %s could not be looked up at %s (%s)" % (domain, source, why_failed(e)))
+                continue
+            names |= got
+            answered.append(source)
+        if not answered:
+            continue
+        for name in sorted(names):
+            if (name == domain or name.endswith("." + domain)) and name not in known | {domain, "www." + domain}:
+                run.find("cloud", "LOW", name, "a certificate exists for a name you did not list",
+                         "a forgotten or unexpected host can be found by anyone",
+                         "add it to VORWATCH_CT_KNOWN if it is yours, else find out who made it")
+        run.stats.append("certificates for %s: %d name(s) from %s" % (domain, len(names), " and ".join(answered)))
+
+
+# ---------------------------------------------------------------- DNS mail records
+
+def resolver():
+    """(address, port) of the DNS server to ask: VORWATCH_DNS_SERVER (1.2.3.4, 1.2.3.4:53, ::1 or [::1]:53), else the system's"""
+    cfg = os.environ.get("VORWATCH_DNS_SERVER", "").strip()
+    if cfg:
+        m = re.fullmatch(r"\[([0-9A-Fa-f:.]+)\](?::(\d{1,5}))?|([^\s:]+)(?::(\d{1,5}))?|([0-9A-Fa-f:.]+)", cfg)
+        if not m:
+            raise OSError("VORWATCH_DNS_SERVER is not an address")
+        port = int(m.group(2) or m.group(4) or 53)
+        if not 0 < port < 65536:
+            raise OSError("VORWATCH_DNS_SERVER has a port that does not exist")
+        return m.group(1) or m.group(3) or m.group(5), port
+    with open("/etc/resolv.conf") as f:
+        for line in f:
+            m = re.match(r"^nameserver\s+([0-9A-Fa-f:.]+)\s*(?:$|[#;])", line)
+            if m:
+                return m.group(1), 53
+    raise OSError("no DNS server found (set VORWATCH_DNS_SERVER)")
+
+
+def txt_records(name):
+    """TXT strings for name; [] when there are none; OSError when the question could not be answered"""
+    return vwp.load("vorwatch-dnsq").ask(resolver(), name, "TXT").records
+
+
+def check_dns(run):
+    vwp.load("vorwatch-domain").check_mail(run)      # SPF, DMARC and MX live with the other domain checks
+
+
+# ---------------------------------------------------------------- AI explanation
+
+LONG_TOKEN = 300
+LONG_RUN = re.compile(r"\S{%d,}" % LONG_TOKEN)
+
+
+def redact(text):
+    """remove secrets, addresses and folder names before anything goes to a model"""
+    # a run of LONG_TOKEN or more characters with no space is left out whole: the patterns below try every place in it,
+    # so a long one (a request path made of "a.a.a.", a word with no digit) took minutes, and held up the chat alerts
+    text = LONG_RUN.sub("[long value]", str(text))
+    text = redact_more(text)
+    for pattern, repl in (
+            (r"-----BEGIN[\s\S]*?(-----END[^-]*-----|$)", "[key]"),
+            (r"(?i)\b(?:[a-z][a-z0-9+.\-]*)://[^\s\"']+", "[url]"),
+            # a sign-in header's value, however short: the long-value rule below only starts at 24 characters
+            (r"(?i)(\bauthorization[\"']?[ \t]*[:=][ \t]*[\"']?(?:basic|bearer)[ \t]+)(?!\[)[A-Za-z0-9_\-./+=]{6,}", r"\1[secret]"),
+            # NAME=value, "name": "value", --name=value: the name may sit inside a longer one (DB_PASSWORD)
+            (r"(?i)((?:passw(?:or)?d|passwd|pwd|(?:_|db|pg|mysql|smtp|redis|root)pass(?![a-z])|secret|token|api[_-]?key)[\w\-]{0,40}[\"']?[ \t]*[:=][ \t]*)(?!also[ \t]+unset\b)(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s\"',;]+)", r"\1[secret]"),
+            (r"(?i)\b(authorization|bearer|password|passwd|secret|token|api[_-]?key)(\s*[:=]\s*|\s+)(?=\S*\d)\S{6,}", r"\1 [secret]"),
+            (r"\b(?:AKIA[0-9A-Z]{16}|hf_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,}|gh[pousr]_\w{20,}|github_pat_\w{20,}|glpat-[\w\-.]{16,}|xox[baprs]-[\w\-]{8,}|[sr]k_live_\w{16,}|sk-[\w\-]{20,}|AIza[\w\-]{30,}|eyJ[\w\-]+\.[\w\-.]+)", "[secret]"),
+            (r"[\w.+\-]+@[\w\-]+\.[\w.\-]+", "[email]"),
+            (r"\b\d{1,3}(?:\.\d{1,3}){3}\b|\b(?:[0-9a-fA-F]{1,4}:){4,7}[0-9a-fA-F]{1,4}\b", "[ip]"),
+            (r"(?:[A-Za-z]:)?(?:[\\/][\w.@\-]+){2,}[\\/]?", "[path]"),
+            (r"\b(?:[\w\-]+\.)+(?:com|net|org|io|dev|app|co|uk|au|de|local|internal|lan|home|corp|intranet|localdomain|cloud|ai|info|xyz|"
+             r"tech|online|site|host|biz|eu|nz|ca|us|fr|nl|jp|ch|se|edu|gov)(?:\.[a-z]{2})?\b", "[host]"),
+            (r"\b(?=[\w+\-]*\d)(?=[\w+\-]*[A-Za-z])[\w+\-]{24,}={0,2}", "[long value]")):
+        text = re.sub(pattern, repl, text)
+    return LABELLED_V6.sub(_v6, SHORT_V6.sub(_v6, text))
+
+
+# IPv6 written with "::" (2001:db8::1). A shortened network (2001:db8::x) is not an address and stays
+SHORT_V6 = re.compile(r"(?<![\w:])(?=[0-9a-fA-F:]{0,39}::)[0-9a-fA-F:]{3,39}(?<![^:]:)(?!\w|:[\w:])(?:%[\w\-]+)?")
+
+# the same after a label and a colon, as logs write it: client:2001:db8::1, IP:::1
+LABELLED_V6 = re.compile(r"(?<=[A-Za-z_]:)" + SHORT_V6.pattern[len(r"(?<![\w:])"):])
+
+
+def _v6(m):
+    try:
+        ipaddress.ip_address(m.group().split("%")[0])
+    except ValueError:
+        return m.group()
+    if hex_name(m.group()):
+        return m.group()
+    return "[ip]"
+
+
+def hex_name(text):
+    """Cafe::Face, Face::dead, C::D, a::b: a class or module name made of hex letters, not an address. With no digit, an
+    address is written in one case and has a group longer than one letter; dead::beef stays an address"""
+    if re.search(r"\d|%", text):
+        return False
+    letters = re.sub(r"[^A-Za-z]", "", text)
+    groups = [g for g in text.split(":") if g]
+    return letters != letters.lower() and letters != letters.upper() or bool(groups) and all(len(g) == 1 for g in groups)
+
+
+def prompt_for(path, number):
+    with open(path, encoding="utf-8", errors="replace") as f:
+        rows = [l.rstrip("\n").split("\t") for l in f if l.startswith("FIND\t")]
+    if not 1 <= number <= len(rows) or len(rows[number - 1]) < 7:
+        raise ValueError("there is no finding number %d that can be explained" % number)
+    r = rows[number - 1]   # check, severity, where (never sent), what, why, fix
+    fields = (("check", r[1]), ("severity", r[2]), ("finding", r[4]), ("why", r[5]), ("suggested fix", r[6]))
+    return "Explain this server security finding in plain words and give safe fix steps.\n" + \
+        "\n".join("%s: %s" % (k, redact(v)) for k, v in fields)
+
+
+REPLY_TOKENS = 4000    # reply limit for explain and opinion, thinking included; without one, some servers stop at 256
+
+
+def ai_said(e):
+    """why a request to the model failed, with the server's own words: "HTTP 429: Rate limit reached ..." """
+    why = why_failed(e)
+    if not isinstance(e, urllib.error.HTTPError):
+        return why
+    try:
+        raw = e.read(4000).decode("utf-8", "replace")
+    except (OSError, AttributeError, ValueError, KeyError):
+        return why
+    try:
+        d = json.loads(raw)
+        d = d[0] if isinstance(d, list) and d else d
+        first = d.get("error") or (d.get("errors") or [None])[0] or d.get("detail") or d.get("message")
+        raw = first.get("message") if isinstance(first, dict) else first
+    except (ValueError, AttributeError, TypeError, KeyError, IndexError):
+        pass
+    key = os.environ.get("VORWATCH_AI_KEY", "")
+    text = str(raw or "").replace(key, "[redacted]") if key else str(raw or "")
+    text = " ".join(re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", redact(text)).split())[:200]
+    return "%s: %s" % (why, text) if text else why
+
+
+def paced(send):
+    """send(), and again after HTTP 429 or 503: the server's Retry-After when it gives one, else 5, 20 and 60 seconds.
+    A wait of more than two minutes (a daily limit) is not sat out."""
+    waits = retry_waits() if os.environ.get("VORWATCH_RETRY_WAITS") is not None else [5, 20, 60]
+    while True:
+        try:
+            return send()
+        except urllib.error.HTTPError as e:
+            if e.code not in (429, 503) or not waits:
+                raise
+            try:
+                asked = float(e.headers.get("Retry-After") or 0)
+            except (ValueError, AttributeError):
+                asked = 0
+            if asked > 120:
+                raise
+            time.sleep(max(waits.pop(0), asked))
+
+
+def ai_call(service, url, sent, headers, body):
+    """one question to your model, waiting VORWATCH_AI_TIMEOUT seconds (default 600) for the answer"""
+    value = os.environ.get("VORWATCH_AI_TIMEOUT", "").strip() or "600"
+    if not re.fullmatch(r"[1-9][0-9]{0,4}", value):
+        raise ValueError("VORWATCH_AI_TIMEOUT must be a whole number of seconds from 1 to 99999")
+    def send(body):
+        return paced(lambda: call(service, url, sent, headers, body, timeout=int(value)))
+
+    try:
+        try:
+            return send(body)
+        except urllib.error.HTTPError as e:
+            if e.code != 400 or "max_tokens" not in body:
+                raise
+            return send({k: v for k, v in body.items() if k != "max_tokens"})     # a server that wants another name
+    except urllib.error.HTTPError as e:
+        raise OSError(ai_said(e)) from None
+    except OSError as e:
+        if not isinstance(getattr(e, "reason", e), (TimeoutError, socket.timeout)):
+            raise
+        raise OSError("no answer from the model within %s seconds. Set VORWATCH_AI_TIMEOUT higher, "
+                      "or use a smaller model" % value) from None
+
+
+def ai_text(d):
+    """(the model's answer, whether it was cut off at the reply limit)"""
+    choice = d["choices"][0]
+    text, cut = choice["message"].get("content"), choice.get("finish_reason") == "length"
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("the model sent no answer" + (": the whole reply limit went on thinking" if cut else ""))
+    return text, cut
+
+
+CUT_OFF = "\n\n[The reply was cut off at the limit, so this is not the whole answer.]"
+
+
+def explain(path, number, dry):
+    prompt = prompt_for(path, number)
+    if dry:
+        print(prompt)
+        return
+    url = os.environ.get("VORWATCH_AI_URL") or "http://127.0.0.1:11434/v1/chat/completions"
+    local = urllib.parse.urlsplit(url).hostname in LOOPBACK
+    conf = settings()[0]
+    for name in ["ai"] + ([] if local else ["ai-remote"]):
+        ok, why = allowed(name, conf)
+        if not ok:
+            raise PermissionError(why)
+    headers = {"Content-Type": "application/json"}
+    if os.environ.get("VORWATCH_AI_KEY"):
+        headers["Authorization"] = "Bearer " + os.environ["VORWATCH_AI_KEY"]
+    d = ai_call("ai" if local else "ai-remote", url, "one redacted finding (%d characters)" % len(prompt), headers,
+                {"model": os.environ.get("VORWATCH_AI_MODEL", "llama3.2"), "messages": [{"role": "user", "content": prompt}],
+                 "stream": False, "max_tokens": REPLY_TOKENS})
+    text, cut = ai_text(d)
+    print("Written by your model, so check it before acting:")
+    print(re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", text)[:6000] + (CUT_OFF if cut else ""))   # no terminal control codes
+
+
+# ---------------------------------------------------------------- commands
+
+def registry(conf):
+    return [{"service": n, "on": enabled(n, conf), "effective": allowed(n, conf)[0], "new": v[1], "to": v[2], "sends": v[3], "when": v[4],
+             "enforced": "by vorwatch before each call, and recorded"}
+            for n, v in SERVICES.items()]
+
+
+def env_lines(conf):
+    return ["%s=%s" % (k, shlex.quote(v)) for n, s in SERVICES.items() if not allowed(n, conf)[0] for k, v in s[5].items()]
+
+
+def self_test():
+    off = {"VORWATCH_OFFLINE": "true", "VORWATCH_CLOUD_CT": "on"}
+    if allowed("ct", off)[0] or allowed("os-cve", off)[0]:
+        return "offline mode did not block a call"
+    if any(v[0] for v in SERVICES.values() if v[1]):
+        return "a new service is on by default"
+    fake = "tok" + "en=abc123def456 at 10.1.2.3 in /srv/app/x.js for a@b.com"
+    if re.search(r"abc123|10\.1\.2\.3|/srv|a@b", redact(fake)):
+        return "redaction let something through"
+
+
+CHECKS = {"cloudflare": ("cf-posture", check_cloudflare), "ct": ("ct", check_ct), "dns": ("dns-mail", check_dns)}
+
+
+def main(argv):
+    for stream in (sys.stdout, sys.stderr):   # a model's answer may hold characters this terminal or pipe cannot
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
+    cmd, rest = (argv[0], argv[1:]) if argv else ("list", [])
+    conf, problem = settings()
+    if problem:
+        sys.stderr.write(problem + "\n")
+    as_json = "--json" in rest
+    if cmd == "list":
+        rows = registry(conf)
+        if as_json:
+            print(json.dumps({"offline": offline(conf), "services": rows}, indent=1))
+        else:
+            print("offline mode: %s" % ("on (nothing goes out)" if offline(conf) else "off"))
+            for r in rows:
+                print("  %-15s %-3s to %s; sends %s; %s%s" % (r["service"], "on" if r["on"] else "off", r["to"], r["sends"], r["when"],
+                                                          "  (new, off unless you turn it on)" if r["new"] else ""))
+    elif cmd in ("on", "off") and len(rest) == 1 and rest[0] in SERVICES or cmd == "offline" and rest[:1] in (["on"], ["off"]):
+        key, value = (switch_key(rest[0]), cmd) if cmd != "offline" else ("VORWATCH_OFFLINE", "true" if rest[0] == "on" else "false")
+        try:
+            set_value(key, value)
+        except (OSError, UnicodeDecodeError) as e:
+            sys.stderr.write("could not change %s, so nothing was changed (%s). Run it with sudo.\n" % (conf_path(), e))
+            return 1
+        print("offline mode is now " + rest[0] if cmd == "offline" else "%s is now %s" % (rest[0], cmd))
+    elif cmd == "scrub":
+        # round 23: NUL bytes out first. A state file in UTF-16 holds one after each letter, and no rule matches that text
+        sys.stdout.buffer.write(redact_secrets(sys.stdin.buffer.read().replace(b"\0", b"").decode("utf-8", "replace")).encode("utf-8"))
+    elif cmd == "ledger":
+        rows = ledger()
+        print(json.dumps(rows, indent=1) if as_json else
+              "\n".join("%s  %-12s %s  sent: %s" % (r["time"], r["service"], r["to"], r["sent"]) for r in rows) or "no calls recorded")
+    elif cmd == "is-offline":
+        return 0 if offline(conf) else 3
+    elif cmd == "env":
+        print("\n".join(env_lines(conf)))
+    elif cmd == "allowed" and len(rest) == 1 and rest[0] in SERVICES:
+        return 0 if allowed(rest[0], conf)[0] else 3
+    elif cmd == "gate" and len(rest) == 1 and rest[0] in SERVICES:
+        if not allowed(rest[0], conf)[0]:
+            return 3
+        record(rest[0], SERVICES[rest[0]][2], SERVICES[rest[0]][3])
+    elif cmd in CHECKS:
+        def scan(run):
+            ok, why = allowed(CHECKS[cmd][0])
+            if ok:
+                CHECKS[cmd][1](run)
+            else:   # switched off is a choice, not a failure
+                run.stats.append("not run: " + why)
+        vwp.main("cloud", self_test, scan)
+    elif cmd == "explain" and rest:
+        try:
+            explain(rest[0], int(rest[rest.index("--number") + 1]) if "--number" in rest[:-1] else 1, "--dry-run" in rest)
+        except (OSError, ValueError, KeyError, IndexError, TypeError) as e:
+            sys.stderr.write("could not explain: %s\n" % str(e)[:300])
+            return 1
+    else:
+        wrong = "%s needs one service name from the list that `vorwatch cloud` prints" % cmd if cmd in ("on", "off") else "unknown command or arguments: %s" % cmd
+        sys.stderr.write("vorwatch cloud: %s\n\n%s\n" % (redact(wrong)[:200], __doc__))
+        return 2
+    return 0
+
+
+# vorwatch-engines: a scanner you installed may download Terraform modules; off until turned on
+SERVICES["engine-modules"] = (False, True, "the module sources named in your Terraform files",
+                              "requests for the remote modules, made by your Trivy", "when a check reads Terraform with remote modules", {})
+
+# vorwatch-backup: a repository elsewhere is read by your own restic, borg, kopia or tarsnap; off until turned on
+SERVICES["backup-read"] = (False, True, "your backup repository or tarsnap.com, through your own backup tool",
+                           "your tool's own sign-in; the list of backups is only read (test-restore also fetches a few files)",
+                           "during check when backup checks are on, or when you run it", {})
+
+# vorwatch-keycheck: sends a found key to its own provider; off until turned on
+SERVICES["key-check"] = (False, True, "the provider that issued each key", "a key found in your files, to its own provider only",
+                         "only when you run vorwatch-keycheck", {})
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

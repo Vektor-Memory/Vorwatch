@@ -1,0 +1,913 @@
+#!/usr/bin/env python3
+"""vorwatch-triage: one ranked list from many scans, and one record of what you have judged.
+
+  vorwatch-triage SCAN [...] [--base FOLDER] [--decisions F] [--json] [--fail-on SEV] [--top N] [--kev F] [--epss-file F]
+  vorwatch-triage ignore ID --days N --reason "why" [--base FOLDER] [SCAN...]
+  vorwatch-triage false-alarm ID --reason "why" [--report FILE] [--base FOLDER] [SCAN...]
+      mark it a false alarm; --report also writes a redacted report you can read and send yourself (never sent for you)
+  vorwatch-triage decide ID PACKAGE STATE [--version V] [--justification J] --detail TEXT [--expires YYYY-MM-DD]
+  vorwatch-triage import-vex VEX.cdx.json | VEX.openvex.json
+  vorwatch-triage filter SCAN        print the scan without the findings you set aside (used before alerting)
+
+SCAN is Vorwatch scan output or a SARIF file from another tool. The same problem seen twice is listed once.
+Decisions are one JSON file (--decisions, else VORWATCH_DECISIONS, else decisions.json in VORWATCH_DIR).
+ID is the v... id from the list, or an advisory id together with PACKAGE (ecosystem:name, such as npm:lodash).
+A verdict on a code or file finding is kept with its statement and the function around it: edits elsewhere in the
+file do not bring it back; a change to either, or a copy of the statement in the same function, does.
+STATE: not_affected, false_positive, resolved, accepted (these set a finding aside; it is still listed),
+in_triage, exploitable (these only label it). accepted needs an end date within a year.
+Order: severity and evidence, known exploited (KEV), likely exploited (EPSS, after `vorwatch cloud on epss`).
+Alert only: nothing on the server is changed. Exit: 0 fine, 1 at or above --fail-on, 2 an input was incomplete.
+"""
+import ast
+import contextlib
+import datetime
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import sys
+import time
+import urllib.parse
+
+sys.dont_write_bytecode = True
+_p = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-gcommon")
+_l = importlib.machinery.SourceFileLoader("vwg", _p)
+vwg = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwg", _l))
+_l.exec_module(vwg)
+
+vwp = vwg.vwp   # also used by vorwatch-inventory
+SEV = {"CRITICAL": 4, "HIGH": 3, "MODERATE": 2, "MEDIUM": 2, "LOW": 1}
+RANK = {"LOW": 0, "MEDIUM": 1, "HIGH": 2, "CRITICAL": 3}
+WEIGHT = {"LOW": 15, "MEDIUM": 40, "HIGH": 70, "CRITICAL": 100}
+FAMILIES = (("command", r"command|shell|exec"), ("sql", r"sql|database query|built into a database"),
+            ("path", r"path traversal|chooses a file"), ("xss", r"cross.?site script|sent back as html"),
+            ("root-user", r"runs? as root|running as root|user should not be root|non-root"), ("privileged", r"privileged"),
+            ("debug", r"debugger|--inspect"), ("tls", r"\btls\b"), ("socket", r"docker socket|docker\.sock"))
+
+
+def relpath(path, base):
+    if base and os.path.isabs(path):
+        try:
+            rel = os.path.relpath(path, base)
+            if not rel.startswith(".."):
+                path = rel
+        except ValueError:
+            pass
+    return re.sub(r"^\./", "", path.replace("\\", "/"))
+
+
+def category(f):
+    if f["ids"]:
+        return "vuln"
+    if f["check"] in ("secrets", "git") or re.search(r"(?i)\bsecret\b|looks like it contains|private key|api key", f["what"]):
+        return "secret"
+    return "other"
+
+
+def family(f):
+    return next((name for name, rx in FAMILIES if re.search(rx, f["what"], re.I)), "")
+
+
+def title_key(f):
+    return re.sub(r"\d+", "N", f["what"].lower())
+
+
+def same(a, b):
+    """conservative: two things are only one when the place and the kind both match"""
+    ca, cb = category(a), category(b)
+    if ca != cb or a["path"] != b["path"]:
+        return False
+    if ca == "vuln":
+        if a["package"] and b["package"] and (a["package"] != b["package"] or
+                                              (a["version"] and b["version"] and a["version"] != b["version"])):
+            return False
+        return bool(set(a["ids"]) & set(b["ids"]))
+    if ca == "secret":
+        if a["tool"] == b["tool"]:
+            # two checks of one tool on one line (compose's "a secret is written" and the secret search's guess): one
+            return a["line"] == b["line"] and (title_key(a) == title_key(b) or a["line"] > 0 and a["check"] != b["check"])
+        return a["line"] == b["line"] or not a["line"] or not b["line"]
+    if a["line"] != b["line"]:
+        return False
+    return title_key(a) == title_key(b) or (a["tool"] != b["tool"] and a["line"] > 0 and family(a) != "" and family(a) == family(b))
+
+
+def fingerprint(f):
+    cat = category(f)
+    if cat == "vuln":
+        ident = f["package"] + "|" + (sorted(f["ids"], key=lambda i: (not i.startswith("CVE-"), i)) or [""])[0]
+    else:
+        ident = "%s|%d" % (title_key(f), f["line"])
+    return "v" + hashlib.sha256(("%s|%s|%s" % (cat, f["path"], ident)).encode("utf-8", "replace")).hexdigest()[:11]
+
+
+# A verdict from the list also saves an anchor: the flagged statement and the function around it, so it survives
+# edits elsewhere in the file. The id holds the line number and is kept: verdicts saved without an anchor use it.
+MAX_SOURCE = 4 * 1024 * 1024
+BRACES = (".js", ".mjs", ".cjs", ".ts", ".jsx", ".tsx", ".java", ".kt", ".scala", ".c", ".h", ".cc", ".cpp", ".hpp",
+          ".cs", ".go", ".rs", ".php", ".swift")
+QUOTED = r""""(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`"""
+LITERAL = re.compile(r"""("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)""")
+NOT_CODE = re.compile(r"//[^\n]*|/\*.*?\*/|" + QUOTED, re.S)
+FUNCTION = re.compile(r"\b(?:function|func|fn|fun|def)\b|=>|\)\s*(?:(?:throws|const|override|where|->|:)[^;={}]*)?$")
+CONTROL = re.compile(r"^\W*(?:else\s+)?(?:if|for|foreach|while|switch|catch|synchronized|using|lock|with)\b")
+
+
+def normal(line):
+    """one line with runs of spaces outside quotes made one; what a string holds is never changed"""
+    parts = LITERAL.split(line.strip())
+    return "".join(x if i % 2 else re.sub(r"\s+", " ", x) for i, x in enumerate(parts))
+
+
+def _python_functions(text):
+    """[(first line, last line, what it is)] of each outermost function, or None"""
+    try:
+        out, todo = [], [(ast.parse(text), "")]
+        while todo:
+            node, inside = todo.pop()
+            for n in ast.iter_child_nodes(node):
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    first = min([n.lineno] + [d.lineno for d in n.decorator_list])
+                    out.append((first, n.end_lineno, inside + ast.dump(n)))
+                elif isinstance(n, ast.ClassDef):
+                    head = "%s %s %s;" % (n.name, [ast.dump(x) for x in n.bases], [ast.dump(x) for x in n.decorator_list])
+                    todo.append((n, inside + head))
+                else:
+                    todo.append((n, inside))
+        return out
+    except (SyntaxError, ValueError, RecursionError, MemoryError, TypeError):
+        return None
+
+
+ANNOTATION = re.compile(r"^\s*(?:@|#\[|\[)")
+
+
+HEADER_REACH = 300   # lines a header may reach upwards; past that the scan was quadratic on crafted source
+
+
+def _header_start(code, first, before):
+    """the first line of a function's header: a parameter list over several lines and the annotations above it
+    (@GetMapping, #[get], [HttpGet]) belong to the function, so a change there ends a verdict on its body.
+    Blank and comment-only lines between an annotation and what it marks are crossed."""
+    depth, low = before.count(")") - before.count("("), max(1, first - HEADER_REACH)
+    while depth > 0 and first > 1:
+        if first <= low:   # no opening parenthesis near: not read as a function, so the whole file outside
+            return None    # functions holds the verdict (a scan to the top for each one was quadratic)
+        first -= 1
+        depth += code[first - 1].count(")") - code[first - 1].count("(")
+    while first > low:
+        top, depth = first - 1, 0
+        while top > low and not code[top - 1].strip():   # a comment or blank line between annotation and header
+            top -= 1
+        while True:   # an annotation may itself span lines: @RequestMapping(\n  value = "/x"\n)
+            depth += code[top - 1].count(")") - code[top - 1].count("(")
+            if depth <= 0 or top <= low:
+                break
+            top -= 1
+        if depth > 0 or not ANNOTATION.match(code[top - 1]):
+            break
+        first = top
+    return first
+
+
+def _brace_functions(text, lines):
+    """the same for languages with braces, or None when the braces do not pair up"""
+    code = NOT_CODE.sub(lambda m: re.sub(r"[^\n]", " ", m.group()), text).split("\n")
+    out, opened = [], []   # opened: (first line, header, is a function, first line of its header)
+    for n, line in enumerate(code, 1):
+        for m in re.finditer(r"[{}]", line):
+            if m.group() == "{":
+                first, head = n, line[:m.start()]
+                while not head.strip() and first > 1:   # the brace is on a line of its own
+                    first -= 1
+                    head = code[first - 1]
+                head = re.split(r"[;{}]", head.rstrip())[-1].strip()
+                function = bool(FUNCTION.search(head)) and not CONTROL.match(head)
+                start = _header_start(code, first, line[:m.start()] if first == n else code[first - 1])
+                function, start = (function, start) if start else (False, first)
+                # a class's or object's annotations (@RestController, @Controller("/x")) are part of what it holds
+                header = "\n".join(normal(x) for x in lines[start - 1:first] if x.strip())
+                opened.append((first, header, function, start if function else first))
+            elif not opened:
+                return None
+            else:
+                _, _, function, first = opened.pop()
+                if function and not any(o[2] for o in opened):
+                    body = "\n".join(normal(x) for x in lines[first - 1:n] if x.strip())
+                    out.append((first, n, "\n".join([o[1] for o in opened] + [body])))
+    return None if opened else out
+
+
+def source_index(path):
+    """(statements, scope of each line) or None. The scope is the outermost function around the line, else the code
+    outside every function, else (a language not read here) the whole file."""
+    try:
+        with open(vwg.plain_file(path), "rb") as f:
+            raw = f.read(MAX_SOURCE + 1)
+    except (OSError, ValueError):
+        return None
+    if len(raw) > MAX_SOURCE:
+        return None
+    text = raw.decode("utf-8-sig", "replace").replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.split("\n")
+    ext = os.path.splitext(path)[1].lower()
+    functions = _python_functions(text) if ext == ".py" else _brace_functions(text, lines) if ext in BRACES else None
+    inside = {}
+    for first, last, what in functions or ():
+        scope = hashlib.sha256(what.encode("utf-8", "replace")).hexdigest()
+        for n in range(first, last + 1):
+            inside[n] = scope
+    rest = "\n".join(x.rstrip() for n, x in enumerate(lines, 1) if x.strip() and n not in inside)
+    rest = hashlib.sha256(rest.encode("utf-8", "replace")).hexdigest()
+    return [normal(x) for x in lines], [inside.get(n, rest) for n in range(1, len(lines) + 1)]
+
+
+def anchor_of(f, base="", cache=None):
+    """"" when there is nothing to hold on to (an advisory, no line, no readable source)"""
+    cat = category(f)
+    if cat == "vuln" or f["line"] < 1:
+        return ""
+    cache = {} if cache is None else cache
+    path = relpath(f["path"], base)
+    full = path if os.path.isabs(path) or not base else os.path.join(base, path)
+    if full not in cache:
+        cache[full] = source_index(full)
+    if cache[full] is None or f["line"] > len(cache[full][0]):
+        return ""
+    statements, scopes = cache[full]
+    i = f["line"] - 1
+    if not statements[i]:
+        return ""
+    # the same statement in the same scope: which one of how many, so a new copy ends the verdict instead of sharing it.
+    # Indexed once per file: a scan of every line for each finding took minutes with thousands of findings in a file
+    alike = cache.setdefault((full, "alike"), {})
+    if not alike:
+        for n, key in enumerate(zip(statements, scopes)):
+            alike.setdefault(key, []).append(n)
+    twins = alike[(statements[i], scopes[i])]
+    ident = "\0".join((cat, path, title_key(f), statements[i], scopes[i], "%d/%d" % (twins.index(i) + 1, len(twins))))
+    return "a" + hashlib.sha256(ident.encode("utf-8", "replace")).hexdigest()[:32]
+
+
+def set_anchors(decisions, finds, base="", cache=None):
+    if any(d.get("anchor") for d in decisions):
+        cache = {} if cache is None else cache
+        for f in finds:
+            f["anchor"] = anchor_of(f, base, cache)
+
+
+def _keys(f, cat):
+    """where a finding is filed so that only groups it could be the same as are compared (see same())"""
+    if cat == "vuln":
+        return [("vuln", i) for i in f["ids"]]
+    if cat == "secret":
+        return [("secret", f["line"]), ("secret", "*")] + ([("secret", 0)] if not f["line"] else [])
+    return [("other", f["line"])]
+
+
+def clash(a, b):
+    """two that must stay apart, even when a third with less detail (no line, no package) matches both"""
+    cat = category(a)
+    if cat == "vuln":
+        return any(a[k] and b[k] and a[k] != b[k] for k in ("package", "version"))
+    return cat == "secret" and a["tool"] == b["tool"] and bool(a["line"] and b["line"]) and a["line"] != b["line"]
+
+
+def merge(finds):
+    """Each finding joins the first group of its file that holds one the same, else starts its own. Groups are
+    found by kind and line, not by comparing with every group: 4000 findings in one file took minutes that way."""
+    groups, by_path = [], {}
+    for f in sorted(finds, key=lambda f: (-RANK[f["sev"]], f["tool"] != "vorwatch", f["path"], f["line"], f["what"])):
+        listed, index = by_path.setdefault(f["path"], ([], {}))
+        cat = category(f)
+        if cat == "vuln":
+            near = [i for k in _keys(f, cat) for i in index.get(k, ())]
+        elif cat == "secret":
+            near = index.get(("secret", "*"), []) if not f["line"] else index.get(("secret", f["line"]), []) + index.get(("secret", 0), [])
+        else:
+            near = index.get(("other", f["line"]), [])
+        for n in sorted(set(near)):
+            if any(same(f, m) for m in listed[n]) and not any(clash(f, m) for m in listed[n]):
+                listed[n].append(f)
+                break
+        else:
+            n = len(listed)
+            listed.append([f])
+            groups.append(listed[-1])
+        for k in _keys(f, cat):
+            spot = index.setdefault(k, [])
+            if not spot or spot[-1] != n:
+                spot.append(n)
+    return groups
+
+
+def confidence(group):
+    """(0..1, the evidence in words). A judgement from the kind of evidence, not a measured rate."""
+    f = group[0]
+    if any("PROVEN" in m["note"] for m in group):
+        value, why = 0.97, "the web server was asked and handed it out"
+    elif category(f) == "vuln":
+        value, why = 0.85, "published advisory for the installed version; use in your code is not checked"
+    elif f["check"] in ("iam", "runtime", "cloud-iam", "k8s-live"):
+        value, why = 0.9, "read from the system or the export itself"
+    elif re.search(r"(?i)looks like|resembles|similar to|may ", f["what"]):
+        value, why = 0.5, "pattern match that needs a look"
+    elif f["check"] == "code":
+        value, why = 0.6, "text rule on source code"
+    else:
+        value, why = 0.75, "rule on a configuration or file"
+    tools = sorted({m["tool"] for m in group})
+    if len(tools) > 1:
+        value = min(0.98, value + 0.1 * (len(tools) - 1))
+        why += "; %s agree" % " and ".join(tools)
+    return round(value, 2), why
+
+
+def exposure(group, live, base):
+    """(factor, words) from what vorwatch-runtime saw running, else from the scan notes"""
+    if any("PROVEN" in m["note"] for m in group):
+        return 1.5, "reachable now"
+    path = group[0]["path"]
+    hits = []
+    for folder, state, root in live:
+        short = relpath(folder, base).rstrip("/")
+        if path == short or path.startswith(short + "/") or (base and short == "." and not os.path.isabs(path)):
+            hits.append((state, root))
+    if not hits:
+        return 1.0, ""
+    public, root = any(s == "public" for s, _ in hits), any(r for _, r in hits)
+    words = "a program here listens %s" % ("beyond this machine" if public else "on this machine only")
+    return (1.3 if public else 1.0) * (1.1 if root else 1.0), words + (" and runs as root" if root else "")
+
+
+ASIDE = ("not_affected", "false_positive", "resolved", "accepted")
+STATES = ASIDE + ("in_triage", "exploitable")
+JUSTIFY = ("code_not_present", "code_not_reachable", "requires_configuration", "requires_dependency",
+           "requires_environment", "protected_by_compiler", "protected_at_runtime", "protected_at_perimeter",
+           "protected_by_mitigating_control")
+ECO = {"npm": "npm", "pypi": "PyPI", "golang": "Go", "cargo": "crates.io", "composer": "Packagist",
+       "gem": "RubyGems", "maven": "Maven", "nuget": "NuGet",
+       "pub": "Pub", "hex": "Hex", "swift": "SwiftURL", "conan": "ConanCenter", "julia": "Julia", "cran": "CRAN"}
+EPSS_LIKELY = 0.1
+CVE = re.compile(r"CVE-\d{4}-\d{4,}")
+FINDING_ID = re.compile(r"^v[0-9a-f]{11}$")
+
+
+def home():
+    return os.environ.get("VORWATCH_DIR") or os.path.expanduser("~/.vorwatch")
+
+
+def package_key(text):
+    eco, _, name = str(text).partition(":")
+    eco = {e.lower(): e for e in ECO.values()}.get(eco.lower(), eco)
+    if eco == "PyPI":
+        name = re.sub(r"[-_.]+", "-", name).lower()
+    return "%s:%s" % (eco, name)
+
+
+def from_purl(ref):
+    """(package, version) or None"""
+    m = re.match(r"^pkg:([a-z]+)/([^?#]+?)@([^?#]+)", str(ref))
+    if not m or m.group(1) not in ECO:
+        return None
+    name = urllib.parse.unquote(m.group(2))
+    if m.group(1) == "maven":
+        name = name.replace("/", ":", 1)
+    return package_key("%s:%s" % (ECO[m.group(1)], name)), urllib.parse.unquote(m.group(3))
+
+
+def problem_with(d):
+    """why a decision must not be used, or None"""
+    if not isinstance(d, dict) or not d.get("id"):
+        return "it needs an id"
+    if not isinstance(d["id"], str):   # a list or object id stopped triage, filter and review with a TypeError
+        return "its id is not text"
+    eco, _, name = str(d.get("package", "")).partition(":")
+    if not FINDING_ID.match(str(d["id"])) and not (eco and name):   # "lodash" became "lodash:", which never matched
+        return "an advisory id needs an ecosystem:name package, such as npm:lodash or PyPI:flask"
+    if "anchor" in d and not (isinstance(d["anchor"], str) and d["anchor"]):
+        return "its anchor is not text"
+    if d.get("state") not in STATES:
+        return "unknown state %r" % d.get("state")
+    if d.get("justification") and d["justification"] not in JUSTIFY:
+        return "unknown justification %r" % d["justification"]
+    if d["state"] == "not_affected" and not d.get("justification"):
+        return "not_affected needs a justification: " + ", ".join(JUSTIFY)
+    # text only, as the dashboard reads them: a null detail read as "None" was a reason
+    if d["state"] in ASIDE and not (isinstance(d.get("detail"), str) and d["detail"].strip()):
+        return "setting a finding aside needs a reason in detail"
+    if "version" in d and not isinstance(d["version"], (str, type(None))):
+        return "its version is not text"
+    if d["state"] == "resolved" and not d.get("version"):
+        return "resolved needs the version it applies to"
+    if d["state"] == "accepted" and not d.get("expires"):
+        return "accepted needs an end date"
+    if d.get("expires"):
+        try:   # fromisoformat also takes 20261201 and 2026W48, which the text comparison with today misreads
+            if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", d["expires"]):
+                raise ValueError
+            day = datetime.date.fromisoformat(d["expires"])
+        except (ValueError, TypeError):
+            return "expires must be YYYY-MM-DD"
+        if d["state"] == "accepted" and (day - datetime.date.today()).days > 366:
+            return "accepted can last at most a year"
+    return None
+
+
+def load_decisions(path, errors):
+    """None means the file is there but unusable"""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, list):
+            raise ValueError("not a list")
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, RecursionError) as e:
+        errors.append("decisions file %s could not be read, so nothing was set aside (%s)" % (path, e))
+        return None
+    return data
+
+
+def save(path, text):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    os.replace(path + ".tmp", path)
+
+
+@contextlib.contextmanager
+def locked(path, wait=30):
+    """one writer of the decisions file at a time, the dashboard (ui/src/triage.rs) included. The system lock on
+    <file>.lock ends with its process, so a lock file left behind stops nobody; it is never removed."""
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    fd = os.open(path + ".lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        if os.name == "nt":
+            import msvcrt
+            take = lambda: msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)   # the first byte, as the dashboard does
+        else:
+            import fcntl
+            take = lambda: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        end = time.monotonic() + wait
+        while True:
+            try:
+                take()
+                break
+            except OSError:
+                if time.monotonic() >= end:
+                    raise OSError("%s is being written by another program, so nothing was recorded" % path)
+                time.sleep(0.02)
+        yield
+    finally:
+        os.close(fd)   # closing releases the lock
+
+
+def default_decisions():
+    return os.environ.get("VORWATCH_DECISIONS") or os.path.join(home(), "decisions.json")
+
+
+def read_decisions(path, problems):
+    """the usable decisions, oldest first"""
+    out = []
+    for d in (load_decisions(path, problems) or []) if path else []:
+        why = problem_with(d)
+        if why:
+            problems.append("a decision has no effect: %s" % why)
+        else:
+            out.append(d)
+    return out
+
+
+def applies(d, finding, ids):
+    if d.get("anchor"):   # the id is not looked at: another statement may have moved to that line
+        return finding.get("anchor") == d["anchor"]
+    if d["id"] in ids:
+        return True
+    if d["id"] not in finding["ids"] or not finding["package"]:
+        return False
+    eco, _, name = package_key(d["package"]).partition(":")
+    mine = package_key("%s:%s" % (finding.get("eco") or eco, finding["package"])).partition(":")
+    return mine[0] == eco and mine[2].lower() == name.lower() and d.get("version") in (None, "", finding["version"])
+
+
+def candidates(decisions, group, ids, cache=None):
+    """the decisions that could apply to a group, in their order: those filed under one of its ids or anchors.
+    Trying every decision on every finding took minutes with thousands of each"""
+    cache = {} if cache is None else cache
+    held = cache.get("\0decisions")
+    if not held or held[0] is not decisions or held[1] != len(decisions):
+        by_id, by_anchor = {}, {}
+        for n, d in enumerate(decisions):
+            if d.get("anchor"):
+                by_anchor.setdefault(d["anchor"], []).append(n)
+            else:
+                by_id.setdefault(d["id"], []).append(n)
+        held = cache["\0decisions"] = (decisions, len(decisions), by_id, by_anchor)
+    _, _, by_id, by_anchor = held
+    near = {n for k in ids.union(*[m["ids"] for m in group]) for n in by_id.get(k, ())}
+    if by_anchor:
+        near.update(n for m in group for n in by_anchor.get(m.get("anchor") or "", ()))
+    return [decisions[n] for n in sorted(near)]
+
+
+def decide(decisions, group, today, base="", cache=None):
+    """(decision or None, expired date or None); the last matching one wins"""
+    cache = {} if cache is None else cache
+    candidates(decisions, [], set(), cache)   # builds the index
+    if cache["\0decisions"][3]:   # a decision holds an anchor
+        set_anchors(decisions, group, base, cache)
+    ids, out, old = {fingerprint(m) for m in group}, None, None
+    for d in candidates(decisions, group, ids, cache):
+        if any(applies(d, m, ids) for m in group):
+            if d.get("expires") and d["expires"] < today.isoformat():
+                out, old = None, d["expires"]
+            else:
+                out, old = d, None
+    return out, old
+
+
+def import_vex(doc):
+    """(decisions, problems) from a CycloneDX VEX document. A statement without a named package is never applied."""
+    out, bad = [], []
+    if not isinstance(doc, dict) or doc.get("bomFormat") != "CycloneDX":
+        return out, ["not a CycloneDX JSON document"]
+    comps = list(doc.get("components") or [])
+    comps.append((doc.get("metadata") or {}).get("component") or {})
+    refs = {c.get("bom-ref"): c.get("purl") for c in comps if isinstance(c, dict)}
+    for v in doc.get("vulnerabilities") or []:
+        a = v.get("analysis") or {}
+        state = {"resolved_with_pedigree": "resolved"}.get(a.get("state"), a.get("state"))
+        if not state:
+            continue
+        hit = False
+        for x in v.get("affects") or []:
+            ref = str(x.get("ref", ""))
+            p = from_purl(refs.get(ref) or ref.split("#")[-1])
+            if not p:
+                continue
+            hit = True
+            d = {"id": v.get("id"), "package": p[0], "version": p[1], "state": state,
+                 "detail": vwg.vwp.clean(a.get("detail") or "")[:500], "source": "vex"}
+            if a.get("justification"):
+                d["justification"] = a["justification"]
+            why = problem_with(d)
+            if why:
+                bad.append("%s %s: %s" % (d["id"], p[0], why))
+            else:
+                out.append(d)
+        if not hit:
+            bad.append("%s names no package that could be identified, so it was not imported" % v.get("id"))
+    return out, bad
+
+
+def epss_scores(cves, path, notes):
+    """{cve: score}; from a file, else the cache, else api.first.org if switched on"""
+    cache_path = os.path.join(home(), "epss-cache.json")
+    if path:
+        try:
+            with open(path, encoding="utf-8") as f:
+                return {r[0]: float(r[1]) for r in (l.split(",") for l in f) if r[0].startswith("CVE-")}
+        except (OSError, ValueError, IndexError) as e:
+            notes.append("the EPSS file could not be read (%s)" % e)
+            return {}
+    try:
+        with open(cache_path, encoding="utf-8") as f:
+            cache = {k: v for k, v in json.load(f).items() if time.time() - v[1] < 86400}
+    except (OSError, ValueError, AttributeError, TypeError, IndexError, RecursionError):
+        cache = {}
+    want = sorted(c for c in cves if c not in cache)
+    if want:
+        try:
+            cloud = vwg.load("vorwatch-cloud")
+            ok, why = cloud.allowed("epss")
+            if not ok:
+                notes.append("EPSS scores were not fetched: %s" % why)
+            else:
+                url = os.environ.get("VORWATCH_EPSS_URL") or "https://api.first.org/data/v1/epss"
+                if urllib.parse.urlsplit(url).hostname not in cloud.LOOPBACK + ("api.first.org",):
+                    raise ValueError("VORWATCH_EPSS_URL names another host")
+                for i in range(0, len(want), 100):
+                    chunk = want[i:i + 100]
+                    data = cloud.call("epss", url + "?limit=100&cve=" + ",".join(chunk), "%d CVE id(s)" % len(chunk))["data"]
+                    got = {x["cve"]: float(x["epss"]) for x in data}
+                    for c in chunk:
+                        cache[c] = [got.get(c), time.time()]
+                save(cache_path, json.dumps(cache))
+        except Exception as e:
+            notes.append("EPSS scores could not be fetched (%s)" % vwg.vwp.clean(e)[:80])
+    return {k: v[0] for k, v in cache.items() if v[0] is not None}
+
+
+def exploited(entries, kev_path, epss_path, notes):
+    """raise advisories that are being, or are likely to be, exploited"""
+    cves = {i for e in entries for i in e["vuln_ids"] if i.startswith("CVE-")}
+    if not cves:
+        return
+    kev = set()
+    try:
+        with open(kev_path, encoding="utf-8") as f:
+            kev = set(CVE.findall(f.read()))
+    except OSError:
+        pass
+    if not kev:
+        notes.append("no KEV list at %s, so known exploited ones are not marked" % kev_path)
+    scores = epss_scores(cves, epss_path, notes)
+    for e in entries:
+        mine = cves.intersection(e["vuln_ids"])
+        best = max((scores.get(c, 0) for c in mine), default=0)
+        if kev & mine:
+            e["score"], e["ranked"] = round(e["score"] + 200, 1), "known exploited (CISA KEV); " + e["ranked"]
+        elif best >= EPSS_LIKELY:
+            e["score"], e["ranked"] = round(e["score"] + 100, 1), "likely exploited (EPSS %.0f%%); %s" % (best * 100, e["ranked"])
+    entries.sort(key=lambda e: (-e["score"], -RANK[e["sev"]], e["path"], e["line"], e["id"]))
+
+
+def triage(finds, live=(), base="", decisions_file="", today=None):
+    today = today or datetime.date.today()
+    for f in finds:
+        f["path"] = relpath(f["path"], base)
+    problems = []
+    decisions = read_decisions(decisions_file, problems)
+    used, out, cache = set(), [], {}
+    for group in merge(finds):
+        first = group[0]
+        ids = [fingerprint(m) for m in group]
+        conf, why_conf = confidence(group)
+        factor, where_words = exposure(group, live, base)
+        sev = max((m["sev"] for m in group), key=RANK.get)
+        entry = {"id": ids[0], "sev": sev, "check": first["check"], "path": first["path"],
+                 "line": next((m["line"] for m in group if m["line"]), 0), "what": first["what"], "why": first["why"],
+                 "fix": next((m["fix"] for m in group if m["fix"]), ""), "category": category(first),
+                 "package": next((m["package"] for m in group if m["package"]), ""),
+                 "version": next((m["version"] for m in group if m["version"]), ""),
+                 "vuln_ids": sorted({i for m in group for i in m["ids"]}),
+                 "tools": sorted({m["tool"] for m in group}), "seen": len(group), "confidence": conf,
+                 "score": round(WEIGHT[sev] * (0.5 + conf / 2) * factor, 1), "ignored": None,
+                 "tier": "extra" if all(vwg.is_extra(m) for m in group) else "default"}
+        entry["ranked"] = "; ".join(x for x in ("%s severity" % sev, "confidence %d%% (%s)" % (round(conf * 100), why_conf),
+                                                where_words) if x)
+        chosen, old = decide(decisions, group, today, base, cache)
+        used.update(d["id"] for d in candidates(decisions, group, set(ids), cache)
+                    if any(applies(d, m, set(ids)) for m in group))
+        if old:
+            entry["ranked"] += "; an ignore ran out on %s, so it is back" % old
+        if chosen and chosen["state"] in ASIDE:
+            entry["ignored"] = {"until": chosen.get("expires") or "changed", "reason": vwg.redact(str(chosen.get("detail", "")).strip()),
+                                "state": chosen["state"]}
+        elif chosen:
+            entry["ranked"] += "; you marked it %s" % chosen["state"]
+        out.append(entry)
+    out.sort(key=lambda e: (-e["score"], -RANK[e["sev"]], e["path"], e["line"], e["id"]))
+    return out, problems, sorted({d["id"] for d in decisions} - used)
+
+
+def add_decision(d, path):
+    if os.path.abspath(path) != os.path.abspath(default_decisions()):
+        d.pop("file", None)   # a shared or committed list must not carry a path from this computer
+        d.pop("file_sha", None)
+    """append one decision; an unusable file is never overwritten"""
+    with locked(path):
+        errors = []
+        current = load_decisions(path, errors)
+        why = errors[0] if current is None else problem_with(d)
+        if why:
+            raise ValueError(why)
+        # round 14: "decide --detail" and an imported VEX statement were saved as written, and a VEX export hands the
+        # detail on; ignore and false-alarm already masked theirs
+        if isinstance(d.get("detail"), str):
+            d = dict(d, detail=vwg.redact(d["detail"]))
+        save(path, json.dumps(current + [d], indent=1))
+
+
+def default_scans():
+    return [p for p in (os.path.join(home(), n) for n in ("app-raw.txt", "libs-findings.txt", "extra-raw.txt",
+                        "imported-strix.txt")) if os.path.isfile(p) and os.path.getsize(p)]
+
+
+def anchor_for(ident, finds, base=""):
+    """{"anchor": ...} for the listed finding with this id, else {}: the verdict then holds by the id alone"""
+    for f in finds:
+        if fingerprint(dict(f, path=relpath(f["path"], base))) == ident:
+            anchor = anchor_of(f, base)
+            if anchor:
+                full = relpath(f["path"], base)
+                full = os.path.abspath(full if os.path.isabs(full) or not base else os.path.join(base, full))
+                with open(full, "rb") as src:   # the dashboard applies the verdict while the file is byte for byte this one
+                    return {"anchor": anchor, "file": full, "file_sha": hashlib.sha256(src.read()).hexdigest()}
+    return {}
+
+
+def add_ignore(ident, days, reason, path, today=None, scans=(), base=""):
+    today = today or datetime.date.today()
+    reason = vwg.vwp.clean(reason).strip()
+    if not FINDING_ID.match(ident) or not reason or not 0 < days <= 365:
+        raise ValueError("an id from the list, 1 to 365 days and a reason are needed")
+    finds = vwg.read_inputs(list(scans) or default_scans())[0]
+    add_decision(dict({"id": ident, "state": "accepted", "detail": vwg.redact(reason),
+                       "expires": (today + datetime.timedelta(days=days)).isoformat()},
+                      **anchor_for(ident, finds, base)), path)
+
+
+SCRUB = tuple((re.compile(p), r) for p, r in (
+    (r"(?i)\b[a-z][a-z0-9+.-]*://\S+", "[url]"),
+    (r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", "[email]"),
+    (r"\b(?:\d{1,3}\.){3}\d{1,3}\b|(?<![\w:])(?:[0-9a-fA-F]{0,4}:){2,}[0-9a-fA-F]{0,4}", "[address]"),
+    (r"\"[^\"]*\"|(?<!\w)'[^']*'(?!\w)|`[^`]*`", "[quoted]"),
+    (r"(?:[A-Za-z]:)?[^\s,;()]*[/\\][^\s,;()]*", "[path]"),
+    (r"(?<![\w-])(?:[\w-]+\.)+[A-Za-z][\w-]*|(?<![\w.])\.[A-Za-z][\w.-]*", "[name]"),
+    (r"\b\w*(?:_\w|[a-z][A-Z])\w*", "[name]"),
+    (r"\b(?=[A-Za-z+=-]*\d)[A-Za-z0-9+=-]{10,}", "[value]"),
+))
+
+
+def scrub(text):
+    """free text made safe to share; a plain word that names something cannot be recognised"""
+    text = vwg.vwp.clean(vwg.redact(str(text)))   # secrets out before line breaks become spaces
+    for pattern, repl in SCRUB:
+        text = pattern.sub(repl, text)
+    return text[:300]
+
+
+def report_text(entry, reason):
+    """only listed fields: no paths, line numbers, code, scan notes or finding id (it is derived from the path)"""
+    ids = [i for i in entry["vuln_ids"] if re.match(r"^(CVE|GHSA|MAL|PYSEC|GO|RUSTSEC|OSV|DSA|USN)-[\w-]+$", i)]
+    ext = os.path.splitext(entry["path"])[1].lower()
+    d = {"report": "vorwatch false alarm", "format": 1, "check": entry["check"], "severity": entry["sev"],
+         "category": entry["category"], "found_by": entry["tools"], "confidence": entry["confidence"],
+         "file_type": ext if re.match(r"^\.(py|js|mjs|cjs|ts|jsx|tsx|java|go|rb|php|c|h|cpp|cs|sh|tf|yml|yaml|json|xml|toml|conf|env|txt|lock)$", ext) else "other",
+         "what": "published advisory for an installed package" if ids else scrub(entry["what"]),
+         "why_flagged": scrub(entry["why"]), "advisories": ids, "reason_given": scrub(reason)}
+    if ids:   # a package with a published advisory is a public one
+        d.update(package=entry["package"], version=entry["version"])
+    return json.dumps(d, indent=1) + "\n"
+
+
+def false_alarm(ident, reason, scans, decisions_file, report="", base=""):
+    """record the judgement; write the report only when asked. Nothing is sent anywhere."""
+    reason = vwg.vwp.clean(reason).strip()
+    if not FINDING_ID.match(ident) or not reason:
+        raise ValueError('an id from the list and --reason "why" are needed')
+    errors = []
+    if load_decisions(decisions_file, errors) is None:
+        raise ValueError(errors[0])
+    scans = scans or default_scans()
+    finds = vwg.read_inputs(scans)[0]
+    entry = next((e for e in triage(finds, base=base)[0] if e["id"] == ident), None)
+    if entry is None and (scans or report):
+        raise ValueError("%s is not in the scan results, so nothing was recorded (if the list was made with --base, "
+                         "name the same scan files)" % ident)
+    if report:
+        text = report_text(entry, reason)
+        fd = os.open(report, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)   # never overwrites, never follows a link
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+    add_decision(dict({"id": ident, "state": "false_positive", "detail": vwg.redact(reason)},
+                      **anchor_for(ident, finds, base)), decisions_file)
+    return text if report else ""
+
+
+def set_aside(path, decisions_file):
+    """the lines of a scan file, without FIND lines for findings that are set aside"""
+    with open(vwg.plain_file(path), encoding="utf-8", errors="replace", newline="") as f:
+        lines = f.read().split("\n")
+    decisions, today = read_decisions(decisions_file, []), datetime.date.today()
+    out, cache = [], {}   # one read of each source file, not one per FIND line
+    for line in lines:
+        finds = vwg.parse_lines(line)[0] if decisions else []
+        for f in finds:
+            f["path"] = relpath(f["path"], "")
+        chosen = decide(decisions, finds, today, "", cache)[0] if finds else None
+        if not (chosen and chosen["state"] in ASIDE):
+            out.append(line)
+    return "\n".join(out)
+
+
+def render(entries, problems, stale, top=0, extra=False):
+    held = [] if extra or vwg.show_extra() else [e for e in entries if e.get("tier") == "extra" and not e["ignored"]]
+    entries = [e for e in entries if e not in held]
+    shown = [e for e in entries if not e["ignored"]]
+    ignored = [e for e in entries if e["ignored"]]
+    out = ["%d problem(s), %d ignored, %d repeat(s) merged" % (len(shown), len(ignored), sum(e["seen"] - 1 for e in entries))]
+    for n, e in enumerate(shown[:top or None], 1):
+        out.append("%3d. %s %s  %s%s  [%s]" % (n, e["sev"], e["what"], e["path"], ":%d" % e["line"] if e["line"] else "", e["id"]))
+        out.append("     why ranked here: %s" % e["ranked"])
+        if e["fix"]:
+            out.append("     fix: %s" % e["fix"])
+    if top and len(shown) > top:
+        out.append("  ... %d more not shown" % (len(shown) - top))
+    if ignored:
+        out.append("Ignored (still found):")
+        out += ["  [%s] %s %s  %s  until %s: %s" % (e["id"], e["sev"], e["what"], e["path"], e["ignored"]["until"],
+                                                    e["ignored"]["reason"]) for e in ignored]
+    out += ["decision %s matched nothing this time" % i for i in stale]
+    out += ["not checked: %s" % p for p in problems]
+    if held:
+        out.append(vwg.extra_line(len(held), "vorwatch triage --extra-tier"))
+    # each entry is one line; a file name must not move the cursor or erase what is above it
+    return "\n".join(vwg.vwp.clean(line) for line in out)
+
+
+def option(args, name, default=None):
+    if name in args[:-1]:
+        i = args.index(name)
+        value = args[i + 1]
+        del args[i:i + 2]
+        return value
+    return default
+
+
+def main(argv):
+    args, opts, flags = [], {}, set()
+    it = iter(argv)
+    for a in it:
+        if a in ("--base", "--decisions", "--fail-on", "--top", "--days", "--reason", "--kev", "--epss-file",
+                 "--version", "--justification", "--detail", "--expires", "--report"):
+            opts[a] = next(it, "")
+        elif a in ("--json", "--extra-tier"):
+            flags.add(a)
+        else:
+            args.append(a)
+    path = opts.get("--decisions") or default_decisions()
+    try:
+        if args[:1] == ["ignore"] and len(args) >= 2:
+            add_ignore(args[1], int(opts.get("--days") or 0), opts.get("--reason", ""), path,
+                       scans=args[2:], base=opts.get("--base", ""))
+            print("added to %s" % path)
+            return 0
+        if args[:1] == ["false-alarm"] and len(args) >= 2:
+            if "--report" in opts and not opts["--report"]:
+                raise ValueError("--report needs a file name")
+            text = false_alarm(args[1], opts.get("--reason", ""), args[2:], path, opts.get("--report", ""),
+                               opts.get("--base", ""))
+            print("marked as a false alarm in %s" % path)
+            if text:
+                print("%s\nReport written to %s. Nothing was sent. Read it before you send it: a name written as a "
+                      "plain word cannot be recognised." % (text, opts["--report"]))
+            return 0
+        if args[:1] == ["decide"] and len(args) == 4:
+            d = {k: opts["--" + k] for k in ("version", "justification", "detail", "expires") if opts.get("--" + k)}
+            d.update(id=args[1], package=package_key(args[2]), state=args[3])
+            if FINDING_ID.match(args[1]):
+                d.update(anchor_for(args[1], vwg.read_inputs(default_scans())[0], opts.get("--base", "")))
+            add_decision(d, path)
+            print("added to %s" % path)
+            return 0
+        if args[:1] == ["import-vex"] and len(args) == 2:
+            with open(vwg.plain_file(args[1]), "rb") as f:
+                raw = f.read(20 * 1024 * 1024 + 1)
+            if len(raw) > 20 * 1024 * 1024:
+                raise ValueError("%s is larger than 20 MB, so it is not read" % args[1])
+            doc = json.loads(raw)
+            read = import_vex
+            if isinstance(doc, dict) and "openvex.dev" in str(doc.get("@context")):
+                l = importlib.machinery.SourceFileLoader("vwov", os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-openvex"))
+                m = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwov", l))
+                l.exec_module(m)
+                read = m.import_openvex
+            new, bad = read(doc)
+            for d in new:
+                add_decision(d, path)
+                print("added: %s %s %s" % (vwg.vwp.clean(d["id"]), vwg.vwp.clean(d["package"]), d["state"]))
+            for b in bad:
+                print("ERR\ttriage\t%s" % vwg.vwp.clean(b))
+            return 1 if bad else 0
+        if args[:1] == ["filter"] and len(args) == 2:
+            sys.stdout.write(set_aside(args[1], path))
+            return 0
+        if opts.get("--top") and not opts["--top"].isdigit():
+            raise ValueError("--top needs a whole number")
+        top = int(opts.get("--top") or 0)
+    except (ValueError, OSError, AttributeError, TypeError, RecursionError) as e:
+        sys.stderr.write("%s\n" % ("could not read it: nested too deeply" if isinstance(e, RecursionError) else e))
+        return 2
+    fail = opts.get("--fail-on", "").upper()
+    if not args or args[0] in ("ignore", "false-alarm", "decide", "import-vex", "filter") or (fail and fail not in RANK):
+        sys.stderr.write(__doc__)
+        return 2
+    finds, problems, live = vwg.read_inputs([a for a in args if not vwg.empty_result(a)])
+    if vwg.own_results(args, home()):
+        problems = problems + vwg.state_gaps(home())
+    entries, more, stale = triage(finds, live, opts.get("--base", ""), path)
+    problems += more
+    notes = []
+    exploited(entries, opts.get("--kev") or os.path.join(home(), "kev-cache.txt"), opts.get("--epss-file"), notes)
+    if "--json" in flags:
+        print(json.dumps({"findings": entries, "not_checked": problems, "notes": notes, "unused_ignores": stale}, indent=1))
+    else:
+        print("\n".join([render(entries, problems, stale, top, "--extra-tier" in flags)] + ["note: %s" % n for n in notes]))
+    counted = "--extra-tier" in flags or vwg.show_extra()
+    if fail and any(not e["ignored"] and (counted or e["tier"] != "extra") and RANK[e["sev"]] >= RANK[fail] for e in entries):
+        return 1
+    return 2 if problems else 0
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # file, advisory and model text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

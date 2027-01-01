@@ -1,0 +1,398 @@
+#!/usr/bin/env python3
+"""vorwatch-ktflow: follows request input through Kotlin code (Spring, Ktor, Javalin, servlets, Android), with vorwatch-blockflow."""
+import importlib.machinery
+import importlib.util
+import os
+import re
+import sys
+
+sys.dont_write_bytecode = True
+_l = importlib.machinery.SourceFileLoader("blockflow", os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-blockflow"))
+bf = importlib.util.module_from_spec(importlib.util.spec_from_loader("blockflow", _l))
+_l.exec_module(bf)
+fc = bf.fc
+
+COVERS = frozenset()     # replaces none of the line rules
+INFO = fc.INFO
+ALL = fc.RULES
+Project = fc.Project
+_r = bf._r
+
+
+ANNOTATED = re.compile(r"@(?:RequestParam|PathVariable|RequestBody|RequestHeader|CookieValue|MatrixVariable|RequestPart|ModelAttribute|"
+                       r"QueryParam|PathParam|FormParam|HeaderParam)\b")
+
+
+THIS = re.compile(r"(?<![\w.@])this\b(?!@)")
+# fun String.slug(..): a function called on a value of another type, the value being "this" inside it
+EXTENSION = re.compile(r"(?:(?<=\n)|^)[ \t]*(?:@[\w.:]+(?:\([^()\n]*\))?\s*)*(?:(?:private|public|internal|protected|inline|infix|operator|suspend|override)\s+)*"
+                       r"fun\s+(?:<[^<>\n]*>\s*)?[A-Z][\w.]*(?:<[^<>\n]*>)?\??\.(\w+)\s*\(")
+# the same, searched for line by line: what stands on the lines before "fun" is not needed, and reading it from each of them is slow
+EXTENSION_LINE = re.compile(r"(?:(?<=\n)|^)[ \t]*(?:@[\w.:]+(?:\([^()\n]*\))?[ \t]*)*(?:(?:private|public|internal|protected|inline|infix|operator|suspend|override)[ \t]+)*"
+                       r"fun\s+(?:<[^<>\n]*>\s*)?[A-Z][\w.]*(?:<[^<>\n]*>)?\??\.(\w+)\s*\(")
+
+
+# @GetMapping(.., produces = [MediaType.TEXT_HTML_VALUE]): what the handler returns is the page
+PRODUCES = re.compile(r"@\w*Mapping\((?:[^()\n]|\([^()\n]*\))*\bproduces\s*=\s*\[?\s*(?:\w+\.)*(?:TEXT_HTML(?:_VALUE)?\b|\"text/html)")
+
+
+def produced_html(text):
+    """the value a handler that produces HTML gives back is marked vwhtml(..), which is reported like a page that is written"""
+    masked = fc.mask(text, "kotlin")
+    edits = []
+    for m in PRODUCES.finditer(masked):
+        head = Kotlin.head.search(masked, m.end(), min(len(masked), m.end() + 600))
+        if not head or masked[m.end():head.start()].count("\n") > 6:
+            continue
+        end = fc.closing(masked, head.end() - 1) + 1
+        body = re.match(r"\s*(?::\s*[\w.<>?, ]{1,200}?)?\s*(=|\{)", masked[end:end + 400])
+        if not body:
+            continue
+        start = end + body.end()
+        if body.group(1) == "=":
+            stop = bf._statement_end(masked, start)
+            if stop > start:
+                edits += [(start, " vwhtml("), (stop, ")")]
+            continue
+        close = fc.closing(masked, start - 1)
+        for r in re.finditer(r"\breturn[ \t]+(?=\S)", masked[start:close]):
+            at = start + r.end()
+            stop = bf._statement_end(masked, at)
+            if 0 < stop <= close:
+                edits += [(at, "vwhtml("), (stop, ")")]
+    out, last = [], 0
+    for at, put in sorted(edits):
+        out.append(text[last:at] + put)
+        last = at
+    return "".join(out) + text[last:]
+
+
+# Idioms read from the source before it is cut into statements. Each is kept on its line, so line numbers hold.
+# (masked pattern, raw pattern tried at the same place, what is put there)
+_LETTERS = r"it\.(?:isDigit|isLetter|isLetterOrDigit)\(\)"
+_FIXED_LIST = r"(?:[A-Z][A-Z0-9_]+|(?:allow|valid|safe|known|permitted)\w*)"
+_TAKEIF = re.compile(r"(?:\bit[ \t]+in[ \t]+(\w+)|(\w+)\.contains)")
+_LITERALS = re.compile(r"(?:listOf|setOf|arrayOf|mapOf)\((?:\s|,|\bto\b|\d|\"[^\"$\\\n]*\")*\)")
+
+
+def _fixed_list(text, name):
+    """every value given to this name here is a list written out; a CONSTANT_NAME may come from another file"""
+    given = [m.end() for m in re.finditer(r"\b(?:va[lr][ \t]+%s\b(?:[ \t]*:[ \t]*[\w<>, ?]+)?[ \t]*=|%s[ \t]*=(?!=))\s*" % (name, name), text)]
+    if not given:
+        return name.isupper() and not re.search(r"\b%s[ \t]*:" % name, text)
+    return all(_LITERALS.match(text, at) for at in given)
+IDIOMS = (
+    # x.filter { it.isDigit() }, x.replace(Regex("[^a-z0-9]"), ""): only letters and digits are left
+    (re.compile(r"\.filter[ \t]*\{"), re.compile(r"\.filter[ \t]*\{[ \t]*%s[ \t]*\}" % _LETTERS), ".vwclean()"),
+    (re.compile(r"\.replace\("), re.compile(r"\.replace\([ \t]*(?:Regex\([ \t]*)?\"\[\^(?:a-z|A-Z|0-9|\\\\d|\\\\w|_|-){1,8}\]\+?\""
+                                            r"(?:[ \t]*\)|\.toRegex\(\))[ \t]*,[ \t]*\"[_-]?\"[ \t]*\)"), ".vwclean()"),
+    # x.takeIf { it in ALLOWED }: one of the list, or nothing
+    (re.compile(r"\.takeIf[ \t]*\{"), re.compile(r"\.takeIf[ \t]*\{[ \t]*(?:it[ \t]+in[ \t]+%s|%s\.contains\([ \t]*it[ \t]*\))[ \t]*\}" % (_FIXED_LIST, _FIXED_LIST)), ".vwclean()"),
+    # ids.joinToString(",") { "?" }: the block gives the same text for every item
+    (re.compile(r"\.joinToString\("), re.compile(r"\.joinToString\([ \t]*\"[^\"$\\\n]{0,20}\"[ \t]*\)[ \t]*\{[ \t]*\"[^\"$\\\n]{0,40}\"[ \t]*\}"), ".vwclean()"),
+    (re.compile(r"\.all[ \t]*\{"), re.compile(r"\.all[ \t]*\{[ \t]*%s[ \t]*\}" % _LETTERS), ".vwall()"),
+)
+DELEGATED = re.compile(r"\b(va[lr][ \t]+(\w+)(?:[ \t]*:[ \t]*[\w?]+)?)[ \t]+by[ \t]+(call\.(?:parameters|pathParameters|request\.queryParameters))\b(?![\[.])")
+REQUIRE = re.compile(r"(?m)^([ \t]*)(?:require|check)\(")
+ONE_LINE_IF = re.compile(r"(?m)^[ \t]*if[ \t]*\(")
+ADDS = re.compile(r"[ \t]+(?=[a-z_]\w*[ \t]*\+=)")
+BUILDS = re.compile(r"(?m)^([ \t]*)va[lr][ \t]+([a-z_]\w*)[ \t]*=[ \t]*(?:buildString|StringBuilder\(\)[ \t]*\.apply)[ \t]*\{[ \t]*$")
+APPENDS = re.compile(r"(?m)^[ \t]*(?=append(?:Line)?\()")
+
+
+def _close(masked, at, limit=600):
+    """the bracket that closes the one at "at", when it is near and on the same line; else -1"""
+    part = masked[at:at + limit].split("\n", 1)[0]
+    end = fc.closing(part, 0)
+    return at + end if 0 < end < len(part) and part[end] == ")" else -1
+
+
+def idioms(text):
+    masked = fc.mask(text, "kotlin")
+    edits = []      # (start, end, put)
+    for seen, raw, put in IDIOMS:
+        for m in seen.finditer(masked):
+            got = raw.match(text, m.start())
+            if got and got.group(0).startswith(".takeIf"):
+                used = _TAKEIF.search(got.group(0))
+                if not _fixed_list(text, used.group(1) or used.group(2)):
+                    got = None
+            if got:
+                edits.append((m.start(), got.end(), put))
+    # val n by call.parameters
+    for m in DELEGATED.finditer(masked):
+        edits.append((m.start(), m.end(), '%s = %s["%s"]' % (m.group(1), m.group(3), m.group(2))))
+    # require(x) leaves the function when x is false
+    for m in REQUIRE.finditer(masked):
+        end = _close(masked, m.end() - 1)
+        if end > 0 and "||" not in masked[m.end():end] and "," not in masked[m.end():end]:
+            parts = masked[m.end():end].split("&&")
+            if all(p.lstrip().startswith("!") and p.count("(") == p.count(")") for p in parts):
+                # require(!a && !b): leaves when a || b
+                edits.append((m.end(1), m.end(), "if ("))
+                at = m.end()
+                for part in parts:
+                    bang = at + part.index("!")
+                    edits.append((bang, bang + 1, ""))
+                    at += len(part)
+                    if at < end:
+                        edits.append((at, at + 2, "||"))
+                        at += 2
+                edits.append((end, end + 1, ") throw IllegalStateException()"))
+            else:
+                edits += [(m.end(1), m.end(), "if (!("), (end, end + 1, ")) throw IllegalStateException()")]
+    # if (c) s += x
+    for m in ONE_LINE_IF.finditer(masked):
+        end = _close(masked, m.end() - 1)
+        body = ADDS.match(masked, end + 1) if end > 0 else None
+        if body:
+            stop = masked.find("\n", body.end())
+            stop = len(masked) if stop < 0 else stop
+            if "{" not in masked[body.end():stop].replace("${", "") and not re.search(r"\belse\b", masked[body.end():stop]):
+                edits += [(body.end(), body.end(), "{ "), (len(text[:stop].rstrip()), len(text[:stop].rstrip()), " }")]
+    # val s = buildString { append(x) }, StringBuilder().apply { .. }: appends to s
+    pairs = None
+    for m in BUILDS.finditer(masked):
+        brace = masked.rfind("{", m.start(), m.end())
+        pairs = bf._pairs(masked) if pairs is None else pairs
+        end = min(pairs.get(brace, brace), brace + 4000)       # not closed, or very long: only its start is read
+        edits.append((m.end(1), brace, 'var %s = ""; run ' % m.group(2)))
+        edits += [(a.end(), a.end(), m.group(2) + ".") for a in APPENDS.finditer(masked, m.end(), end)]
+    out, last = [], 0
+    for start, end, put in sorted(edits, key=lambda e: e[:2]):
+        if start < last:
+            continue
+        out.append(text[last:start] + put)
+        last = end
+    return "".join(out) + text[last:]
+
+
+class Kotlin(bf.Block):
+    name = "kotlin"
+    extensions = (".kt", ".kts")
+    arrow = "->"
+    given = ANNOTATED
+    token = re.compile(r"//|/\*|\"\"\"|\"|'|`|[{}()]")
+    source = re.compile(r"(?<![\w.])(?:call\.(?:parameters\b|pathParameters\b|queryParameters\b|receive(?:Text|Parameters|Nullable|Stream|Multipart)?\b|"
+                        r"request\.(?:queryParameters|rawQueryParameters|headers|cookies|uri|path\(|queryString\(|header\())|"
+                        r"(?:request|req|httpRequest|servletRequest)\.(?:getParameter(?:Values|Map)?\(|getHeaders?\(|getQueryString\(|"
+                        r"getRequestURI\(|getPathInfo\(|getCookies\(|getInputStream\(|getReader\(|queryString\b|cookies\b|inputStream\b|reader\b|"
+                        r"queryParams?\(|pathVariable\(|bodyTo\w+\()|"
+                        r"(?:ctx|context)\.(?:queryParam(?:Map|s|AsClass)?|pathParam|formParams?|body|header|cookie|queryString)\(|"
+                        r"intent\.(?:get\w*Extra\(|data\b|dataString\b|extras\b)|\w*[Uu]ri\.getQueryParameter\()|"
+                        r"\.original(?:Filename|FileName)\b")
+    variable = re.compile(r"(?<![\w.@:])[a-z_]\w*(?![\w(:]|\s*=(?!=))")
+    defines = re.compile(r"\b(?:fun\s+(?:<[^<>\n]*>\s*)?(?:[\w.?<>]+\.)?|(?:data|value)\s+class\s+)(\w+)\s*\(")
+    fields = re.compile(r"\bva[lr]\s+(\w+)\s*:\s*([\w.<>?]+)")
+    head = re.compile(r"\s*(?:@[\w.:]+(?:\([^()\n]*\))?\s*)*(?:(?:private|public|internal|protected|override|open|final|abstract|suspend|inline|"
+                      r"operator|infix|tailrec)\s+)*fun\s+(?:<[^<>\n]*>\s*)?(?:[\w.?<>]+\.)?(\w+)\s*\(")
+    classes = re.compile(r"\s*(?:@[\w.:]+(?:\([^()\n]*\))?\s*)*(?:(?:private|public|internal|open|abstract|final|data|sealed|inner|enum|companion|value)\s+)*"
+                         r"(?:class|object|interface)\s+(\w+)")
+    keywords = frozenset("""as break class continue do else false for fun if in interface is null object package return super this
+throw true try typealias typeof val var when while catch finally private public protected internal override suspend
+abstract const lateinit""".split())
+    named = re.compile(r"([a-z_]\w*)\s*=(?!=)\s*")
+    lambda_head = re.compile(r"\s*(?:\([\w\s,:.<>?]*\)|[\w\s,:.<>?]+)\s*->")
+    default_name = "it"
+    closures = ((re.compile(r"(?m)^[ \t]*va[lr][ \t]+(?P<name>[a-z_]\w*)[ \t]*=[ \t]*\{[ \t]*(?P<params>\w+(?:[ \t]*:[ \t]*[\w.?]+)?"
+                            r"(?:[ \t]*,[ \t]*\w+(?:[ \t]*:[ \t]*[\w.?]+)?){0,7})[ \t]*->"), "fun %s(%s) = run {", False),)
+    transforms = r"map|flatMap|mapNotNull|fold|runCatching"
+    cleaners = bf.FIXED_STARTS + (
+        (re.compile(r"\.(?:toInt|toLong|toShort|toDouble|toFloat|toBoolean|toBigInteger|toBigDecimal)(?:OrNull|Strict|StrictOrNull)?\(|"
+                    r"\b(?:Integer\.parseInt|Integer\.valueOf|Long\.parseLong|UUID\.fromString)\(|\.(?:length|size|count\(\))(?!\w)|"
+                    r"\.(?:isEmpty|isBlank|isNullOrEmpty|isNullOrBlank|hashCode)\(|\b[A-Z][A-Z0-9_]{2,}\.(?:get|getValue|getOrDefault)\(|"
+                    r"\b[A-Z]\w+\.valueOf\("), ALL),
+        (re.compile(r"\b(?:HtmlUtils\.htmlEscape|StringEscapeUtils\.escapeHtml[34]?|Encode\.forHtml\w*)\(|\.(?:escapeHTML|htmlEncode)\("), _r("xss")),
+        (re.compile(r"\.vwclean\("), ALL),
+        (re.compile(r"(?<![\w.])(?:java\.io\.)?File\([^()]*\)\.(?:name|extension|nameWithoutExtension|getName)\b"), _r("file")),
+        (re.compile(r"\bFilenameUtils\.getName\("), _r("file")),
+        (re.compile(r"\b(?:URLEncoder\.encode|UriUtils\.encode\w*)\(|\.encodeURL\w+\("), _r("xss", "redirect", "ssrf", "file")),
+    )
+    guards = bf.constants() + (
+        (re.compile(r"(?<![\w.])(?P<x>[a-z_]\w*)\.vwall\(\)"), ALL),
+        (re.compile(r"\bRegex\(\s*\"\^?(?:\[(?:a-z|A-Z|0-9|\\\\d|\\\\w|_|-)+\]|\\\\\\\\[dw])(?:[+*]|\{[\d,]+\})(?:\\?\$)?\"\s*\)\.matches\(\s*(?P<x>[a-z_]\w*)\s*\)"), ALL),
+        # an address that starts with a folder of this site cannot name another host
+        (re.compile(r"(?<![\w.])(?P<x>[a-z_]\w*)\.startsWith\(\s*\"/[A-Za-z0-9_\-]+/"), _r("redirect")),
+        (re.compile(r"(?<![\w.])(?<!for \()(?<!for\()(?P<x>[a-z_]\w*)\s+!?in\s+(?=[A-Za-z_])"), ALL),
+        (re.compile(r"(?<![\w.])(?P<x>[a-z_]\w*)\.matches\(\s*(?:Regex\(\s*)?\"\^?(?:\[(?:a-z|A-Z|0-9|\\\\d|\\\\w|_|-)+\]|\\\\\\\\[dw])(?:[+*]|\{[\d,]+\})(?:\\?\$)?\"(?:\.toRegex\(\))?\s*\)"), ALL),
+    )
+
+    def tidy(self, code):
+        code = code.replace("!!", "").replace("?.", ".")
+        code = re.sub(r"(?<=\w)<[\w.,?\s*]{1,300}(?:<[\w.,?\s*<>]{0,300}>)?>(?=\s*[({])", "", code)
+        code = re.sub(r"(?<=[\w>])\?(?=\s*(?:[=,)>{]|$))", "", code)
+        return re.sub(r"(?<![\w.])this\.(?=\w)", "", code)
+
+    def braces(self, text):
+        """text put into a page as it is: kotlinx.html's unsafe { } and the lambda form of respondText"""
+        text = re.sub(r"(?<=\w)<[\w.,?\s*]{1,300}(?:<[\w.,?\s*<>]{0,300}>)?>(?=\s*[({])", "", text)      # get<String>(..)
+        text = re.sub(r"(\(\s*)urlString\s*=\s*", r"\1", text)      # Ktor: get(urlString = x)
+        text = re.sub(r"(\bunsafe\s*\{\s*)(?:\+|raw(?=\s*\())", r"\1vwraw+ ", text)
+        return re.sub(r"(\brespondText\([^(){}\n]*Text\.Html[^(){}\n]*\)\s*\{\s*)(?=\")", r"\1vwraw+ ", text)
+
+    def split(self, text):
+        return bf.Block.split(self, self.receivers(text) if "this" in text else text)
+
+    def receivers(self, text):
+        """what "this" stands for inside an extension function or a run/apply block: its receiver, named vwthis.
+        The block of x.run { } and x.apply { } takes x as a lambda takes it; an extension function takes it as a
+        first parameter (see parameters())"""
+        masked = fc.mask(text, "kotlin")
+        spans = []
+        for m in EXTENSION_LINE.finditer(masked):
+            at = fc.closing(masked, m.end() - 1) + 1
+            body = re.match(r"\s*(?::\s*[\w.<>?, ]+?)?\s*(=|\{)", masked[at:])
+            if not body:
+                continue
+            start = at + body.start(1)
+            end = fc.closing(masked, start) + 1 if body.group(1) == "{" else (masked.find("\n", start) + 1 or len(masked))
+            spans.append((start, end, ""))
+        for m in re.finditer(r"\.(?:run|apply)\s*\{(?!\s*[\w, ]+->)|\bwith\s*\([^(){}\n]*\)\s*\{", masked):
+            spans.append((m.end(), fc.closing(masked, m.end() - 1), " vwthis -> " if m.group(0).startswith(".") else ""))
+        if not spans:
+            return text
+        heads = {start: head for start, _, head in spans if head}
+        marks = [(m.start(), m.end(), "vwthis") for m in THIS.finditer(text) if any(a <= m.start() < b for a, b, _ in spans)]
+        marks += [(at, at, head) for at, head in heads.items()]
+        out, last = [], 0
+        for start, end, put in sorted(marks):
+            out.append(text[last:start] + put)
+            last = end
+        return "".join(out) + text[last:]
+
+    def rewrite(self, text):
+        text = idioms(bf.Block.rewrite(self, text))
+        return produced_html(text) if "produces" in text and re.search(r"TEXT_HTML|text/html", text) else text
+
+    def string(self, m, before):
+        triple = m.group(0) == '"""'
+        return "", m.group(0), triple, "$", not triple
+
+    def prepare(self, reader, text):
+        bf.Block.prepare(self, reader, text)
+        self.named_clients = self.clients(text)
+        if re.search(r"\b(?:canonicalPath|canonicalFile|normalize\(\)|toRealPath\()", text):
+            self.guards, self.resolves = self.guards + (bf.rooted(),), True
+        else:
+            self.cleaners = self.cleaners + (bf.paths(r"File|Paths\.get|Path\.of"),)
+
+    def gives_result(self, masked):
+        return self.body_start(masked) is not None
+
+    def clients(self, text):
+        """names this file gives a Ktor HttpClient: val http = HttpClient(CIO)"""
+        return frozenset(re.findall(r"\bva[lr]\s+(\w+)\s*(?::\s*HttpClient\s*)?=\s*HttpClient\s*\(", text)) if "HttpClient" in text else frozenset()
+
+    def parameters(self, reader, code, masked):
+        m = self.head.match(masked)
+        if not m or self.opens(masked) < 0 and self.body_start(masked) is None:
+            return None
+        end = fc.closing(masked, m.end() - 1)
+        names = [("vwthis", fc.UNKNOWN)] if EXTENSION.match(masked) else []      # an extension function's receiver, given first
+        for text, part in fc.split_args(code[m.end():end], masked[m.end():end]):
+            w = re.search(r"(?<![\w@.])(\w+)\s*:\s*([^=]*)", re.sub(r"@[\w.:]+(?:\([^()]*\))?", " ", part))
+            if w:
+                given = ANNOTATED.search(part)
+                if given:
+                    self.learn(self.type_name(w.group(2)))
+                names.append((w.group(1), fc.FIXED_VALUE if bf.SAFE_TYPE.match(w.group(2)) else fc.USER if given else fc.UNKNOWN))
+        return m.group(1), names
+
+
+LANG = Kotlin()
+
+
+def _html(reader, unit, code, masked, m):
+    parts = fc._args(code, masked, m)
+    return parts[:1] if any("Text.Html" in p[1] for p in parts[1:]) else []
+
+
+def _location(reader, unit, code, masked, m):
+    """.header(HttpHeaders.LOCATION, x) or .header("Location", x): the address sent back"""
+    parts = fc._args(code, masked, m)
+    return parts[1:2] if len(parts) == 2 and re.match(r"\s*(?:(?:\w+\.)*LOCATION|\"(?i:location)\")\s*$", parts[0][0]) else []
+
+
+def _named_client(reader, unit, code, masked, m):
+    """a Ktor HttpClient kept under another name in this file"""
+    return fc.arg(0)(reader, unit, code, masked, m) if m.group(1) in getattr(reader.lang, "named_clients", ()) else []
+
+
+def _raw(reader, unit, code, masked, m):
+    end = masked.find("}", m.end())
+    end = end if end >= 0 else len(masked)
+    return [(code[m.end():end], masked[m.end():end])]
+
+
+def _statement_text(reader, unit, code, masked, m):
+    """exec("SELECT ...") of Exposed: a bare exec of a query written here"""
+    parts = fc._args(code, masked, m)[:1]
+    return [p for p in parts if re.match(r"\s*\"(?:\"\")?\s*(?i:select|insert|update|delete|create|drop|alter|with)\b", p[0])]
+
+
+def _view(reader, unit, code, masked, m):
+    """Spring's "redirect:..." view name, when what is put in is the start of the address"""
+    text = code[m.end():]
+    return [(text, masked[m.end():])] if re.match(r"\"redirect:(?:\$|\"\s*\+)", text) else []
+
+
+Kotlin.sinks = (
+    ("xss", re.compile(r"\bvwraw\+"), _raw, "user"),
+    ("xss", re.compile(r"(?<![\w.])vwhtml\("), fc.arg(0), "user"),
+    ("sql", re.compile(r"(?<![\w.])exec\("), _statement_text, "user"),
+    ("redirect", re.compile(r"(?:\breturn\b|=|\bModelAndView\()\s*(?=\")"), _view, "user"),
+    ("ssrf", re.compile(r"\b\w*[Rr]est(?:Template|Client|Operations)?\.(?:getForObject|getForEntity|postForObject|postForEntity|postForLocation|exchange)\("), fc.arg(0), "user"),
+    ("file", re.compile(r"\.resolve\("), bf.when(re.compile(r"\bFiles\.|\bPaths\.get\(|\bPath\.of\(|\bFile\("), bf.unless_rooted(fc.arg(0))), "user"),
+    ("command", re.compile(r"\bRuntime\.getRuntime\(\)\.exec\("), bf.program, "user"),
+    ("command", re.compile(r"\bProcessBuilder\("), bf.program, "user"),
+    ("sql", re.compile(r"\.\s*(?:executeQuery|executeUpdate|execute|executeLargeUpdate|addBatch|prepareStatement|prepareCall|createQuery|"
+                       r"createNativeQuery|createStatement|createUpdate|createScript|rawQuery|execSQL|queryForList|queryForObject|queryForMap|batchUpdate|query)\("),
+     fc.arg(0), "user"),
+    ("sql", re.compile(r"(?i)\b\w*(?:jdbc|template|db|database|conn|connection|handle|session|statement|stmt)\w*\.update\("), fc.arg(0), "user"),
+    ("sql", re.compile(r"\bTransactionManager\.current\(\)\.exec\("), fc.arg(0), "user"),
+    ("file", re.compile(r"(?<![\w.])(?:java\.io\.)?(?:File|FileInputStream|FileOutputStream|FileReader|FileWriter|RandomAccessFile|FileSystemResource)\("), bf.unless_rooted(fc.every), "user"),
+    ("file", re.compile(r"\b(?:Paths\.get|Path\.of|Path)\("), bf.unless_rooted(fc.every), "user"),
+    ("redirect", re.compile(r"\b(?:sendRedirect|respondRedirect|RedirectView)\(|\bctx\.redirect\("), fc.arg(0), "user"),
+    # an address put in a Location header is a redirect, not something this program fetches
+    ("redirect", re.compile(r"\.location\(\s*(?:java\.net\.)?(?:URI\.create|URI)\("), fc.arg(0), "user"),
+    ("ssrf", re.compile(r"(?<![\w.])(?<!\.location\()(?:java\.net\.)?(?:URL|URI)\("), fc.arg(0), "user"),
+    ("ssrf", re.compile(r"(?<!\.location\()\bURI\.create\("), fc.arg(0), "user"),
+    ("ssrf", re.compile(r"\bHttpClient\((?:[^()\n]|\([^()\n]*\))*\)\s*\.(?:get|post|put|delete|head|request)\("), fc.arg(0), "user"),   # Ktor
+    # Spring: a body sent as HTML
+    ("xss", re.compile(r"\.body\("), bf.when(re.compile(r"TEXT_HTML|text/html"), fc.arg(0)), "user"),
+    # expression and script text that is run (CodeQL java SpelInjection, GroovyInjection)
+    ("code", re.compile(r"\.parseExpression\("), fc.arg(0), "user"),
+    ("code", re.compile(r"\bGroovyShell\([^()\n]*\)\s*\.(?:evaluate|parse)\("), fc.arg(0), "user"),
+    ("ssrf", re.compile(r"\bRequest\.Builder\(\)\s*\.url\("), fc.arg(0), "user"),                                  # OkHttp
+    ("ssrf", re.compile(r"\b(?:client|httpClient)\.(?:get|post|put|delete|head|request)\("), fc.arg(0), "user"),
+    ("ssrf", re.compile(r"(?<![\w.])(?!(?:client|httpClient)\b)(\w+)\.(?:get|post|put|delete|head|patch|request)\("), _named_client, "user"),
+    # Spring WebClient: client.get().uri(x)
+    ("ssrf", re.compile(r"\b(?:get|post|put|patch|delete|head)\(\)\s*\.uri\("), fc.arg(0), "user"),
+    ("redirect", re.compile(r"\.header\("), _location, "user"),
+    ("xss", re.compile(r"\b(?:writer|getWriter\(\))\.(?:write|print|println|append)\("), fc.arg(0), "user"),
+    ("xss", re.compile(r"\brespondText\("), _html, "user"),
+    ("xss", re.compile(r"\bctx\.html\("), fc.arg(0), "user"),
+    ("code", re.compile(r"\b(?:engine|scriptEngine)\.eval\("), fc.arg(0), "user"),
+    ("unsafe-load", re.compile(r"\bObjectInputStream\("), fc.arg(0), "user"),
+)
+
+Flow, scan_text = bf.flow(__name__, LANG)
+
+
+_H = "fun h(request: HttpServletRequest) {\n    val a = request.getParameter(\"a\")\n"
+SAMPLES = (
+    ("sql", _H + "    val q = \"select $a\"\n    st.executeQuery(q)\n}", _H + "    st.executeQuery(\"select ?\", a)\n}", "sql"),
+    ("command", _H + "    Runtime.getRuntime().exec(\"ping \" + a)\n}", _H + "    ProcessBuilder(\"ping\", a).start()\n}", "command"),
+    ("call", _H + "    load(a)\n}\nfun load(p: String) {\n    File(p).readText()\n}",
+     _H + "    load(a.toInt())\n}\nfun load(p: Int) {\n    File(\"/srv/$p\").readText()\n}", "file"),
+    ("lambda", _H + "    val q = a?.trim()?.let { \"select $it\" }\n    st.executeQuery(q)\n}",
+     _H + "    val q = a?.trim()?.let { it.toInt() }\n    st.executeQuery(\"select $q\")\n}", "sql"),
+)
+
+
+def self_test():
+    return fc.check(LANG, SAMPLES)
+
+
+if __name__ == "__main__":
+    sys.exit(bf.main(sys.modules[__name__], ".kt"))

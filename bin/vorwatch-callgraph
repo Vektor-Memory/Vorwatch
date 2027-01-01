@@ -1,0 +1,1825 @@
+#!/usr/bin/env python3
+"""vorwatch-callgraph: is there a chain of calls from your own code into a function an advisory is about?
+
+Used by vorwatch-reach. Python and JavaScript/TypeScript are read here; Go, Rust and Ruby in vorwatch-callgraph-more, Java in
+vorwatch-callgraph-java. The project and its installed libraries are parsed, never imported or run. Two kinds of step are kept apart:
+  sure      the called function is known: a name, an import, a method of a class that is written down
+  by name   only the method name is known, or a function is handed around and may be called later
+A chain of sure steps is a call path. A chain that needs a step by name is only a possible one.
+Not followed: names computed at run time, compiled extensions, code made from strings."""
+import ast
+import glob
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import sys
+import time
+import types
+import warnings
+from collections import Counter, deque
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.realpath(__file__))
+SECONDS = float(os.environ.get("VORWATCH_REACH_SECONDS") or 60)     # for one project and language
+MAX_MODULES, MAX_SOURCE, MAX_OWN = 4000, 2 * 1024 * 1024, 5000
+MAX_CHANGED = 25                # a commit that changes more functions than this says little about the weakness
+MAX_COMMITS, MAX_FETCH = 4, 60
+OWN_SKIP = {"node_modules", ".git", "vendor", "venv", ".venv", "env", "site-packages", "dist-packages", "dist", "build", ".tox",
+            "__pycache__", ".next", "coverage"}
+JS_EXT = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".vue", ".svelte")
+TESTS = re.compile(r"(?i)(?:^|/)(?:tests?|testing|spec|specs|__tests__|docs?|examples?|benchmarks?|changelog\w*|fixtures)/"
+                   r"|(?:^|/)(?:test_[^/]*|[^/]*_test|conftest|setup|noxfile)\.py$|[.-](?:test|spec)\.[cm]?[jt]sx?$|(?:^|/)test\.[cm]?js$")
+MODULE = "<module>"
+
+
+def helper(name, **given):
+    loader = importlib.machinery.SourceFileLoader("cg_" + name.replace("-", "_"), os.path.join(HERE, name))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    vars(mod).update(given)
+    loader.exec_module(mod)
+    return mod
+
+
+class TooMuch(Exception):
+    pass
+
+
+def read(path):
+    if not os.path.isfile(path) or os.path.getsize(path) > MAX_SOURCE:
+        raise OSError("not a readable source file")
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return f.read(MAX_SOURCE + 1)
+
+
+class Edges:
+    """what one function does: sure calls, functions it only mentions, and member names whose owner is not known"""
+    __slots__ = ("sure", "maybe", "names", "dynamic")
+
+    def __init__(self):
+        self.sure, self.maybe, self.names, self.dynamic = {}, {}, set(), 0
+
+
+class Graph:
+    """the part all languages share: walk from the project's own functions"""
+    MODULES = MAX_MODULES
+
+    def __init__(self, folder):
+        self.folder, self.stop, self.modules = folder, time.monotonic() + SECONDS, {}
+        self.edges, self.unread, self.missing = {}, set(), set()
+        self.sure_from, self.maybe_seen, self.dynamic, self.reached = None, None, Counter(), {}
+        self.own = self.own_files()
+
+    def is_test(self, path):
+        return bool(TESTS.search(os.path.relpath(path, os.path.realpath(self.folder)).replace("\\", "/")))
+
+    def tick(self):
+        if time.monotonic() > self.stop:
+            raise TooMuch("the time limit was reached")
+
+    def own_files(self):
+        out = []
+        for d, dirs, files in os.walk(self.folder):
+            dirs[:] = sorted(x for x in dirs if x not in OWN_SKIP and not os.path.islink(os.path.join(d, x))
+                             and not os.path.isfile(os.path.join(d, x, "pyvenv.cfg")))
+            for f in sorted(files):
+                if f.lower().endswith(self.EXT) and not f.endswith((".min.js", ".d.ts")):
+                    out.append(os.path.join(d, f))
+                    if len(out) > MAX_OWN:
+                        raise TooMuch("too many source files")
+        out.sort(key=lambda p: bool(TESTS.search(os.path.relpath(p, self.folder).replace("\\", "/"))))
+        return [os.path.realpath(p) for p in out]
+
+    def load(self, path):
+        path = os.path.realpath(path)
+        if path not in self.modules:
+            self.tick()
+            if len(self.modules) >= self.MODULES:
+                raise TooMuch("too many modules")
+            try:
+                self.modules[path] = self.parse(path, read(path))
+            except (OSError, SyntaxError, ValueError, RecursionError):
+                self.modules[path] = None
+                self.unread.add(path)
+        return self.modules[path]
+
+    def of(self, node):
+        if node not in self.edges:
+            self.tick()
+            try:
+                self.edges[node] = self.steps(node)
+            except RecursionError:
+                self.edges[node] = Edges()
+                self.unread.add(node[0])
+        return self.edges[node]
+
+    def entries(self):
+        for path in self.own:
+            mod = self.load(path)
+            for qual in [MODULE] + sorted(mod.functions) if mod else ():
+                yield (mod.path, qual)
+
+    def walk(self):
+        if self.sure_from is None:
+            came = {n: None for n in self.entries()}
+            todo = deque(came)
+            while todo:
+                node = todo.popleft()
+                for to in self.of(node).sure:
+                    if to not in came:
+                        came[to] = node
+                        todo.append(to)
+            self.sure_from = came
+            for node in came:
+                self.reached.setdefault(node[:2], node)
+        return self.sure_from
+
+    def walk_by_name(self):
+        """everything that could run when a member name is matched with every function of that name in a loaded module"""
+        if self.maybe_seen is None:
+            came, wanted, by_name, indexed = dict(self.walk()), {}, {}, set()
+            todo, dynamic = deque(came), Counter()
+
+            def add(to, node):
+                if to not in came:
+                    came[to] = node
+                    todo.append(to)
+
+            def index(path):
+                indexed.add(path)
+                mod = self.modules[path]
+                for name, quals in mod.members().items():
+                    for q in quals:
+                        by_name.setdefault(name, []).append((mod.path, q))
+                        if name in wanted:
+                            add((mod.path, q), wanted[name])
+            for path in self.always():
+                index(path)
+            while todo:
+                node = todo.popleft()
+                e = self.of(node)
+                dynamic[node[0]] += e.dynamic
+                if node[0] not in indexed:
+                    index(node[0])
+                for to in list(e.sure) + list(e.maybe):
+                    add(to, node)
+                for name in e.names:
+                    if name not in wanted:
+                        wanted[name] = node
+                        for to in by_name.get(name, ()):
+                            add(to, node)
+            self.maybe_from, self.maybe_seen, self.dynamic = came, {n[:2] for n in came}, dynamic
+        return self.maybe_seen
+
+    def unread_near(self):
+        """files that could not be read and could hold a step"""
+        return self.unread
+
+    def gaps(self):
+        """reasons of the language itself why a missing path says little"""
+        return []
+
+    def always(self):
+        """files whose functions can be met by name, whether or not a sure step leads into them"""
+        return ()
+
+    def show(self, node):
+        path = node[0].replace("\\", "/")
+        for part in ("/site-packages/", "/dist-packages/", "/node_modules/", "/pkg/mod/", "/registry/src/", "/gems/", "/vendor/"):
+            if part in path:
+                path = path.rsplit(part, 1)[1]
+                path = path.split("/", 1)[-1] if part == "/registry/src/" else path
+                break
+        else:
+            path = os.path.relpath(node[0], os.path.realpath(self.folder)).replace("\\", "/")
+        return path if node[1] == MODULE else "%s:%s" % (path, node[1].split("#")[0])
+
+    def chain(self, target):
+        steps, came = [], self.walk()
+        target = self.reached[target]
+        while target is not None:
+            steps.append(self.show(target))
+            target = came[target]
+        steps.reverse()
+        return " > ".join(steps if len(steps) <= 7 else steps[:3] + ["..."] + steps[-3:])
+
+
+# ---------------------------------------------------------------- Python
+
+class PyModule:
+    def __init__(self, path, name, tree, is_package):
+        self.path, self.name, self.tree, self.is_package = path, name, tree, is_package
+        self.binds, self.stars, self.functions, self.classes, self.parents = {}, [], {}, {}, {}
+        self.body = []
+        self.collect(tree.body, "")
+
+    def collect(self, body, prefix):
+        """functions and classes by name; everything else runs when the module is imported"""
+        for n in body:
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                self.functions.setdefault(prefix + n.name, n)
+                if not prefix:
+                    self.binds.setdefault(n.name, []).append(("func", self, n.name))
+                self.body += n.decorator_list + n.args.defaults + [d for d in n.args.kw_defaults if d]
+            elif isinstance(n, ast.ClassDef):
+                self.classes.setdefault(prefix + n.name, n)
+                if not prefix:
+                    self.binds.setdefault(n.name, []).append(("class", self, n.name))
+                self.body += n.decorator_list + n.bases + [k.value for k in n.keywords]
+                self.collect(n.body, prefix + n.name + ".")
+            elif isinstance(n, (ast.If, ast.Try, ast.With, ast.For, ast.While)) or type(n).__name__ in ("TryStar", "AsyncWith"):
+                self.body += [x for x in (getattr(n, "test", None), getattr(n, "iter", None)) if x is not None]
+                self.body += [i.context_expr for i in getattr(n, "items", ())]
+                for part in ("body", "orelse", "finalbody"):
+                    self.collect(getattr(n, part, None) or [], prefix)
+                for h in getattr(n, "handlers", ()):
+                    self.collect(h.body, prefix)
+            else:
+                self.body.append(n)
+                if not prefix:
+                    self.bind(n, self.binds)
+
+    def absolute(self, node):
+        if not node.level:
+            return node.module or ""
+        parts = self.name.split(".")
+        parts = parts[:len(parts) - node.level + (1 if self.is_package else 0)]
+        return ".".join(parts + ([node.module] if node.module else []))
+
+    def bind(self, n, into):
+        if isinstance(n, ast.Import):
+            for a in n.names:
+                into.setdefault(a.asname or a.name.split(".")[0], []).append(("dotted", a.name if a.asname else a.name.split(".")[0], None))
+        elif isinstance(n, ast.ImportFrom):
+            for a in n.names:
+                if a.name == "*":
+                    self.stars.append(self.absolute(n))
+                else:
+                    into.setdefault(a.asname or a.name, []).append(("dotted", self.absolute(n), a.name))
+        elif isinstance(n, ast.Assign):
+            for t in n.targets:
+                if isinstance(t, ast.Name):
+                    into.setdefault(t.id, []).append(("value", n.value, None))
+        elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and n.value is not None:
+            into.setdefault(n.target.id, []).append(("value", n.value, None))
+
+    def members(self):
+        out = {}
+        for q in self.functions:
+            out.setdefault(q.split(".")[-1], []).append(q)
+        return out
+
+
+class Python(Graph):
+    EXT = (".py",)
+
+    def __init__(self, folder, sites):
+        self.sites, self.found, self.guard, self.answers, self.mros, self.values = sites, {}, set(), {}, {}, {}
+        super().__init__(folder)
+        real = os.path.realpath(folder)
+        self.roots = [real, os.path.join(real, "src")]
+        self.installed = tuple(os.path.realpath(s) + os.sep for s in sites)
+
+    def parse(self, path, text):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tree = ast.parse(text)
+        base = max((r for r in [s[:-1] for s in self.installed] + self.roots if path.startswith(r + os.sep)),
+                   key=len, default=os.path.dirname(path))
+        parts = os.path.relpath(path, base)[:-3].replace("\\", "/").split("/")
+        package = parts[-1] == "__init__"
+        return PyModule(path, ".".join(parts[:-1] if package else parts), tree, package)
+
+    def find(self, dotted, near=""):
+        """the module of that name, or None: installed nowhere here, compiled, or of the standard library"""
+        key = (dotted, near)
+        if key not in self.found:
+            self.found[key] = None
+            tail = dotted.split(".")
+            if all(re.match(r"\w+$", p) for p in tail):
+                for root in [r for r in (near, *self.roots) if r] + self.sites:
+                    for end in (os.path.join(*tail, "__init__.py"), os.path.join(*tail) + ".py"):
+                        if os.path.isfile(os.path.join(root, end)):
+                            self.found[key] = self.load(os.path.join(root, end))
+                            return self.found[key]
+                if len(tail) == 1 and not any(glob.glob(os.path.join(glob.escape(s), tail[0] + "*.so")) for s in self.sites) \
+                        and tail[0] not in getattr(sys, "stdlib_module_names", ()) and not self.is_test(near + "/x.py"):
+                    self.missing.add(dotted)
+        return self.found[key]
+
+    def near(self, mod):
+        return "" if mod.path.startswith(self.installed) else os.path.dirname(mod.path)
+
+    def once(self, key, make):
+        """a cached answer; a question asked while it is being answered has none"""
+        if key in self.answers:
+            return self.answers[key]
+        if key in self.guard or len(self.guard) > 60:
+            return []
+        self.guard.add(key)
+        try:
+            got = make()
+        finally:
+            self.guard.discard(key)
+        self.answers[key] = got[:4]
+        return self.answers[key]
+
+    def settle(self, binding, mod, scope=None):
+        kind, a, b = binding
+        if kind == "dotted":
+            target = self.find(a, self.near(mod))
+            if b is None:
+                return [("mod", target, a)] if target else []
+            if target:
+                got = self.name_in(target, b)
+                if got:
+                    return got
+            sub = self.find(a + "." + b, self.near(mod)) if a else self.find(b, self.near(mod))
+            return [("mod", sub, a + "." + b)] if sub else []
+        if kind == "value":
+            return self.kinds(a, mod, scope or {})
+        return [binding]
+
+    def name_in(self, mod, name):
+        def make():
+            got = []
+            for binding in mod.binds.get(name, ())[-3:]:
+                got += [g for g in self.settle(binding, mod) if g not in got]
+            for star in () if got else mod.stars[:20]:
+                target = self.find(star, self.near(mod))
+                if target:
+                    got += self.name_in(target, name)
+            if not got and mod.is_package:
+                sub = self.find(mod.name + "." + name)
+                got = [("mod", sub, sub.name)] if sub else []
+            return got
+        return self.once((mod.path, name), make)
+
+    def mro(self, mod, qual):
+        key = (mod.path, qual)
+        if key not in self.mros:
+            self.mros[key] = [(mod, qual)]
+            node = mod.classes.get(qual)
+            for base in node.bases if node else ():
+                for k in self.kinds(base, mod, {}):
+                    if k[0] == "class":
+                        self.mros[key] += [x for x in self.mro(k[1], k[2]) if x not in self.mros[key]]
+        return self.mros[key][:40]
+
+    def method(self, mod, qual, name, after=None):
+        """the method an object of that class runs, with the class kept, so that self.x() inside it finds the subclass's own x"""
+        line = self.mro(mod, qual)
+        for m, q in line[line.index(after) + 1 if after in line else 0:]:
+            if q + "." + name in m.functions:
+                return ("func", m, q + "." + name) + (((mod, qual),) if (m, q) != (mod, qual) else ())
+        return None
+
+    def attribute(self, base, name):
+        kind, mod, qual = base[:3]
+        if kind == "mod":
+            return self.name_in(mod, name)
+        if kind not in ("class", "inst"):
+            return []
+        f = self.method(mod, qual, name)
+        if f:
+            return [f]
+
+        def make():
+            for m, q in self.mro(mod, qual):
+                node, got = m.classes.get(q), []
+                for n in node.body if node else ():
+                    if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in n.targets):
+                        got += self.kinds(n.value, m, {})
+                    elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and n.target.id == name:
+                        got += self.annotated(n.annotation, m)
+                for value, method in self.own_values(m, q).get(name, ())[:4]:
+                    got += self.kinds(value, m, self.scope(m, method))
+                if got:
+                    return got
+            return []
+        return self.once((mod.path, qual, "." + name), make)
+
+    def own_values(self, mod, qual):
+        """{x: [(value, method)]} for each  self.x = value  in the methods of a class"""
+        key = (mod.path, qual)
+        if key not in self.values:
+            out = self.values[key] = {}
+            for n in mod.classes[qual].body if qual in mod.classes else ():
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and qual + "." + n.name in mod.functions:
+                    for x in ast.walk(n):
+                        for t in x.targets if isinstance(x, ast.Assign) else ():
+                            if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self":
+                                out.setdefault(t.attr, []).append((x.value, qual + "." + n.name))
+        return self.values[key]
+
+    def annotated(self, node, mod):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            try:
+                node = ast.parse(node.value, mode="eval").body
+            except (SyntaxError, ValueError):
+                return []
+        if isinstance(node, ast.Subscript):       # Optional[X]
+            node = node.slice if getattr(node.value, "id", getattr(node.value, "attr", "")) == "Optional" else node.value
+        if isinstance(node, ast.BinOp):
+            return self.annotated(node.left, mod) + self.annotated(node.right, mod)
+        return [("inst", k[1], k[2]) for k in self.kinds(node, mod, {}) if k[0] == "class"] if isinstance(node, (ast.Name, ast.Attribute)) else []
+
+    def returns(self, mod, qual, holder=None):
+        def make():
+            f, got = mod.functions[qual], []
+            if f.returns is not None:
+                got = self.annotated(f.returns, mod)
+            if not got:
+                scope = self.scope(mod, qual, holder)
+                for n in ast.walk(f):
+                    if isinstance(n, ast.Return) and n.value is not None:
+                        got += [k for k in self.kinds(n.value, mod, scope) if k not in got]
+            return got
+        return self.once((mod.path, qual, "()", holder and (holder[0].path, holder[1])), make)
+
+    def scope(self, mod, qual, holder=None):
+        """local names of a function -> what is bound to them"""
+        key = (mod.path, qual, "scope", holder and (holder[0].path, holder[1]))
+        if key in self.answers:
+            return self.answers[key]
+        f, local = mod.functions[qual], {}
+        self.answers[key] = local
+        args = f.args.posonlyargs + f.args.args
+        owner = qual.rpartition(".")[0]
+        static = any(getattr(d, "id", "") == "staticmethod" for d in f.decorator_list)
+        for i, a in enumerate(args + f.args.kwonlyargs):
+            local[a.arg] = []
+            if owner in mod.classes and i == 0 and not static:
+                local[a.arg] = [("known", ("class" if any(getattr(d, "id", "") == "classmethod" for d in f.decorator_list) else "inst",
+                                           *(holder or (mod, owner))), None), ("owner", (mod, owner), None)]
+            elif a.annotation is not None:
+                local[a.arg] = [("note", a.annotation, None)]
+        for n in ast.walk(f):
+            if isinstance(n, (ast.Import, ast.ImportFrom, ast.Assign, ast.AnnAssign)):
+                mod.bind(n, local)
+            elif isinstance(n, (ast.With, ast.AsyncWith)):
+                for i in n.items:
+                    if isinstance(i.optional_vars, ast.Name):
+                        local.setdefault(i.optional_vars.id, []).append(("value", i.context_expr, None))
+            elif isinstance(n, ast.NamedExpr) and isinstance(n.target, ast.Name):
+                local.setdefault(n.target.id, []).append(("value", n.value, None))
+            elif isinstance(n, (ast.For, ast.AsyncFor, ast.comprehension)):
+                for t in ast.walk(n.target):
+                    if isinstance(t, ast.Name):
+                        local.setdefault(t.id, [])
+            elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n is not f:
+                local.setdefault(n.name, [])
+        return local
+
+    def kinds(self, node, mod, scope, depth=0):
+        """what an expression stands for: [(func|class|inst|mod, module, name)]; empty when not known"""
+        if depth > 12:
+            return []
+        if isinstance(node, ast.Name):
+            if node.id in scope:
+                out = []
+                for i, b in enumerate(scope[node.id][-4:]):
+                    if b[0] == "known":
+                        out.append(b[1])
+                    elif b[0] == "note":
+                        out += self.annotated(b[1], mod)
+                    elif b[0] == "value":
+                        me = [x[1] for x in scope.get("self", ()) if x[0] == "known"]
+                        out += self.once(("local", id(b[1]), mod.path, (me[0][1].path, me[0][2]) if me else None), lambda: self.kinds(b[1], mod, scope, depth + 1))
+                    elif b[0] != "owner":
+                        out += self.settle(b, mod, scope)
+                return out[:4]
+            return self.name_in(mod, node.id)
+        if isinstance(node, ast.Attribute):
+            out = []
+            for k in self.kinds(node.value, mod, scope, depth + 1):
+                for got in self.attribute(k, node.attr):
+                    if got[0] == "func" and k[0] == "inst" and self.is_property(got):
+                        out += self.returns(*got[1:])
+                    else:
+                        out.append(got)
+            return out[:4]
+        if isinstance(node, ast.Call):
+            out = []
+            if isinstance(node.func, ast.Name) and node.func.id == "super":
+                me = [b[1] for b in scope.get("self", scope.get("cls", ())) if b[0] in ("known", "owner")]
+                return [("super",) + me[0][1:] + (me[1],)] if len(me) == 2 else []
+            for k in self.kinds(node.func, mod, scope, depth + 1):
+                if k[0] == "class":
+                    out.append(("inst", k[1], k[2]))
+                elif k[0] == "func":
+                    out += self.returns(*k[1:])
+            return out[:4]
+        if isinstance(node, ast.Await):
+            return self.kinds(node.value, mod, scope, depth + 1)
+        if isinstance(node, ast.IfExp):
+            return self.kinds(node.body, mod, scope, depth + 1) + self.kinds(node.orelse, mod, scope, depth + 1)
+        if isinstance(node, ast.BoolOp):
+            return [k for v in node.values for k in self.kinds(v, mod, scope, depth + 1)][:4]
+        return []
+
+    @staticmethod
+    def is_property(k):
+        return any(getattr(d, "id", getattr(d, "attr", "")) in ("property", "cached_property", "getter")
+                   for d in k[1].functions[k[2]].decorator_list)
+
+    def steps(self, node):
+        mod, e = self.modules[node[0]], Edges()
+        if node[1] == MODULE:
+            body, scope, owner = mod.body, {}, ""
+        else:
+            f = mod.functions[node[1]]
+            holder = (self.modules[node[2][0]], node[2][1]) if len(node) > 2 else None
+            body, scope, owner = f.body, self.scope(mod, node[1], holder), node[1].rpartition(".")[0]
+        called, bases = set(), set()
+
+        def run(k, sure):
+            into = e.sure if sure else e.maybe
+            if k[0] == "func":
+                into[(k[1].path, k[2]) + (((k[3][0].path, k[3][1]),) if len(k) > 3 else ())] = 1
+            elif k[0] == "mod" and not sure:        # the module itself is handed around
+                for name in list(k[1].binds):
+                    for x in self.name_in(k[1], name):
+                        if x[0] in ("func", "class"):
+                            run(x, False)
+            elif k[0] == "class":
+                for m, q in self.mro(k[1], k[2]):
+                    for name in m.functions:
+                        head, _, tail = name.rpartition(".")
+                        if head == q and tail.startswith("__") and tail.endswith("__"):
+                            made = self.method(k[1], k[2], tail)
+                            if tail in ("__init__", "__new__", "__post_init__") and made[1:3] == (m, name):
+                                run(made, sure)
+                            else:
+                                e.maybe[(m.path, name)] = 1
+
+        def imports(dotted):
+            for i in range(1, dotted.count(".") + 2):
+                target = self.find(".".join(dotted.split(".")[:i]), self.near(mod))
+                if target:
+                    e.sure[(target.path, MODULE)] = 1
+        for top in body:
+            for n in ast.walk(top):
+                if isinstance(n, ast.Attribute):
+                    bases.add(id(n.value))
+                if isinstance(n, ast.Import):
+                    for a in n.names:
+                        imports(a.name)
+                elif isinstance(n, ast.ImportFrom):
+                    base = mod.absolute(n)
+                    imports(base)
+                    for a in n.names:
+                        target = self.find(base + "." + a.name) if base and a.name != "*" else None
+                        if target:
+                            e.sure[(target.path, MODULE)] = 1
+                elif isinstance(n, ast.Call):
+                    called.add(id(n.func))
+                    name = getattr(n.func, "id", "")
+                    if name in ("getattr", "import_module", "__import__", "eval", "exec") or getattr(n.func, "attr", "") == "import_module":
+                        text = n.args[1 if name == "getattr" else 0] if len(n.args) > (name == "getattr") else None
+                        if isinstance(text, ast.Constant) and isinstance(text.value, str):
+                            if name == "getattr":
+                                e.names.add(text.value)
+                            elif name not in ("eval", "exec"):
+                                imports(text.value)
+                        else:
+                            e.dynamic += 1
+                    if isinstance(n.func, ast.Attribute):
+                        got = []
+                        for base in self.kinds(n.func.value, mod, scope):
+                            if base[0] == "super":
+                                f = self.method(base[1], base[2], n.func.attr, after=base[3])
+                                got += [f] if f else []
+                            else:
+                                got += self.attribute(base, n.func.attr)
+                            if base[0] in ("inst", "super"):
+                                e.names.add(n.func.attr)       # a subclass may bring its own
+                    else:
+                        got = self.kinds(n.func, mod, scope)
+                    for k in got:
+                        if k[0] == "inst":
+                            f = self.method(k[1], k[2], "__call__")
+                            got = got + [f] if f and f not in got else got
+                    for k in got:
+                        run(k, True)
+                    if not got and isinstance(n.func, ast.Attribute):
+                        e.names.add(n.func.attr)
+                elif isinstance(n, (ast.With, ast.AsyncWith)):
+                    for i in n.items:
+                        for k in self.kinds(i.context_expr, mod, scope):
+                            for name in ("__enter__", "__exit__", "__aenter__", "__aexit__") if k[0] == "inst" else ():
+                                f = self.method(k[1], k[2], name)
+                                if f:
+                                    run(f, True)
+                elif isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Load) and id(n) not in called:
+                    got = [(b, k) for b in self.kinds(n.value, mod, scope) if b[0] != "super" for k in self.attribute(b, n.attr)]
+                    for b, k in got:
+                        if k[0] == "mod" and id(n) in bases:
+                            continue
+                        run(k, k[0] == "func" and b[0] == "inst" and self.is_property(k))
+                    if not got:
+                        e.names.add(n.attr)
+                elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and id(n) not in called and id(n) not in bases:
+                    for k in self.kinds(n, mod, scope):
+                        run(k, False)
+        if owner and mod.classes.get(owner) is None:
+            e.dynamic += 1
+        return e
+
+    def spans(self, mod):
+        """[(first line, last line, function)]"""
+        out = []
+        for q, f in mod.functions.items():
+            out.append((min([f.lineno] + [d.lineno for d in f.decorator_list]), f.end_lineno, q))
+        return out
+
+    def docs(self, mod):
+        """lines of text that is only documentation"""
+        return {line for n in ast.walk(mod.tree) if isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant) and isinstance(n.value.value, str)
+                for line in range(n.lineno, n.end_lineno + 1)}
+
+    def users_of(self, mod, line):
+        """functions that use the module or class value written at that line; None when the line is not such a value"""
+        names = set()
+        for n in ast.walk(mod.tree):
+            if isinstance(n, (ast.Assign, ast.AnnAssign)) and n.lineno <= line <= n.end_lineno:
+                for t in n.targets if isinstance(n, ast.Assign) else [n.target]:
+                    names.update(x.id for x in ast.walk(t) if isinstance(x, ast.Name))
+        if not names:
+            return None
+        for _ in range(3):       # a value built from the value
+            for n in ast.walk(mod.tree):
+                if isinstance(n, ast.Assign) and any(isinstance(x, ast.Name) and x.id in names for x in ast.walk(n.value)):
+                    names.update(t.id for t in n.targets if isinstance(t, ast.Name) and t.id.isupper() or isinstance(t, ast.Name) and t.id.startswith("_"))
+        return {q for q, f in mod.functions.items() if any(getattr(x, "id", getattr(x, "attr", None)) in names for x in ast.walk(f)
+                                                           if isinstance(x, (ast.Name, ast.Attribute)))}
+
+
+# ---------------------------------------------------------------- JavaScript and TypeScript
+
+class JsModule:
+    """one file: its named functions, what it imports and what it exports. A function without a name belongs to the one around it."""
+
+    def __init__(self, graph, path, text):
+        js = graph.js
+        if path.lower().endswith((".vue", ".svelte")):
+            text = "\n;".join(re.findall(r"(?is)<script\b[^>]*>(.*?)</script[^>]*>", text))
+        self.path = path
+        try:
+            flow = js.Flow(text)
+        except js.Spent:
+            raise ValueError("too long")
+        if isinstance(flow.t, js.Cut):
+            raise ValueError("too long")
+        self.t, self.m, self.n = flow.t, flow.m, flow.n
+        held = {name: {what for _, kind, what in seen if kind == "class"} for name, seen in flow.typed_at.items()}
+        self.types = {name: min(kinds) if len(kinds) == 1 else "" for name, kinds in held.items()}      # two classes: not known
+        self.functions, self.spans, self.by_name = {}, {}, {}
+        self.binds, self.exports, self.props, self.stars, self.takes = {}, {}, {}, [], {}
+        self.alias, self.objects, self.inline, self.later, self.back, self.gives = {}, {}, set(), set(), set(), {}
+        self.given = set()      # places where a function is only exported or stored under a name
+        v = self.v
+        for start, f in sorted(flow.by_start.items()):
+            head = flow.starts.get(start)
+            head = min(flow.heads.get(start, start), start) if head is None else head
+            name = f.name
+            if not name and v(head) == "(" and v(head - 1) in ("get", "set", "of", "from", "as", "static", "delete", "in", "default") \
+                    and (v(head - 2) in ("function", "*") or v(self.m.get(head, head) + 1) == "{"):
+                name = v(head - 1)              # words that are also names
+            if not name and head > 1 and v(head - 1) in ("default", "function", "async") and "default" in (v(head - 1), v(head - 2), v(head - 3)):
+                name = "default"
+            wrapped = None if name else self.wrapped(head)
+            k = head - 1
+            while v(k) in ("function", "*", "async") or name and v(k) == name and v(k - 1) in ("function", "*"):
+                k -= 1
+            back = not wrapped and v(k) in ("return", "=>") and any(a < head < f2.end for a, f2 in flow.by_start.items() if a != start)
+            if name or wrapped or back:
+                name = name or wrapped or "returned"
+                qual = str(name) if name not in self.functions else "%s#%d" % (name, self.t[min(start, self.n - 1)].line)
+                self.functions[qual] = (head, f.end)
+                self.spans[qual] = (self.t[head].line, self.t[min(f.end, self.n - 1)].line)
+                self.by_name.setdefault(str(name), []).append(qual)
+                names = {x for names, _, _ in f.params for x in names}
+                self.takes[qual] = names
+                if wrapped:
+                    self.later.add(qual)
+                if back:
+                    self.back.add(qual)
+                if v(k) in ("=", ":") and self.word(k - 1) and v(k - 1) != name:      # parseKeys = function parseStringKeys (
+                    self.by_name.setdefault(v(k - 1), []).append(qual)
+                elif v(k) in ("(", ",", "||", "&&", "?") and v(head - 2) == "function":
+                    if not wrapped:
+                        self.inline.add(qual)   # written where it is used, like a function without a name
+        order, self.owner, stack = sorted((a, -b, q) for q, (a, b) in self.functions.items()), [MODULE] * self.n, []
+        at = 0
+        for i in range(self.n):
+            while stack and i >= stack[-1][0]:
+                stack.pop()
+            while at < len(order) and order[at][0] == i:
+                stack.append((-order[at][1], order[at][2]))
+                at += 1
+            if stack:
+                self.owner[i] = stack[-1][1]
+        self.outer = {q: self.owner[a - 1] if a else MODULE for q, (a, b) in self.functions.items()}
+        for q in sorted(self.back):
+            self.gives.setdefault(self.outer[q], []).append(q)
+        for i in range(1, self.n - 2):
+            if v(i) == "=" and self.word(i - 1) and self.word(i + 1) and v(i + 2) == "(" and v(i - 1) not in self.by_name:
+                for q in self.by_name.get(v(i + 1), ())[:1]:            # var gt = makeCompare(...): gt is what makeCompare gives back
+                    self.by_name[v(i - 1)] = list(self.gives.get(q, ()))[:1]
+            if v(i) == "=" and self.word(i - 1) and v(i - 2) in ("var", "let", "const", ","):
+                if self.word(i + 1) and v(i + 2) in (";", ",") or self.word(i + 1) and i + 2 < self.n and self.t[i + 2].nl and v(i + 2) not in (".", "("):
+                    self.alias.setdefault(v(i - 1), v(i + 1))
+                    self.given.add(i + 1)
+                elif v(i + 1) == "{" and self.owner[i] == MODULE:
+                    self.objects.setdefault(v(i - 1), i + 1)
+        self.links()
+
+    def v(self, i):
+        return self.t[i].v if 0 <= i < self.n else ""
+
+    def text(self, i):
+        return self.t[i].v[1:-1] if 0 <= i < self.n and self.t[i].k == "str" else None
+
+    def word(self, i):
+        return 0 <= i < self.n and self.t[i].k == "id"
+
+    def wrapped(self, head):
+        """x for  x = wrap(function () {}) : what runs when x is called later, not now"""
+        i, steps = head - 1, 0
+        while self.v(i) in ("function", "async", "*"):
+            i -= 1
+        while i > 0 and self.v(i) == "," and steps < 6:             # an earlier argument
+            i, steps = i - 1, steps + 1
+            while i > 0 and self.v(i) not in (",", "("):
+                i = self.m[i] - 1 if self.v(i) in (")", "]", "}") and i in self.m else i - 1
+        if self.v(i) != "(" or not self.word(i - 1) or self.v(i - 1) in AT_ONCE:
+            return None
+        i -= 1
+        while self.v(i - 1) == "." and self.word(i - 2):
+            i -= 2
+        return self.v(i - 2) if self.v(i - 1) == "=" and self.word(i - 2) else None
+
+    def required(self, i):
+        """(module named, member, index after) for require('x') or wrapper(require('x')) at i"""
+        wrapped = 0
+        while wrapped < 2 and self.word(i) and self.v(i) != "require" and self.v(i + 1) == "(":
+            i, wrapped = i + 2, wrapped + 1
+        if self.v(i) != "require" or self.v(i + 1) != "(" or self.text(i + 2) is None or self.v(i + 3) != ")":
+            return None
+        spec, i = self.text(i + 2), i + 4
+        while wrapped and i < self.n and self.v(i) != ")":
+            i += 1
+        i += wrapped
+        if self.v(i) == "." and self.word(i + 1):
+            return spec, self.v(i + 1), i + 2
+        return spec, None, i
+
+    def inside(self, a):
+        """[(key, index of its value)] of the object or import list that opens at a"""
+        out, i, end = [], a + 1, self.m.get(a, a)
+        while i < end:
+            if self.v(i) == "..." or self.v(i) in ("async", "get", "set", "type") and self.word(i + 1):
+                i += 1
+                continue
+            key = self.text(i) if self.t[i].k == "str" else self.v(i)
+            out.append((key, i + 2 if self.v(i + 1) in (":", "as") else i))
+            while i < end and self.v(i) != ",":
+                i = self.m[i] + 1 if self.v(i) in ("(", "[", "{") and i in self.m else i + 1
+            i += 1
+        return out
+
+    def value(self, i):
+        """what an exported value is: ('here', name) | ('there', module, member) | ('object', index) | None"""
+        got = self.required(i)
+        if got:
+            return ("there", got[0], got[1])
+        if self.v(i) == "{":
+            return ("object", i)
+        if self.v(i) == "new":
+            i += 1
+        if self.v(i) in ("async", "function", "class", "*", "("):
+            for j in range(i, min(self.n, i + 4)):
+                quals = [q for q, (a, b) in self.functions.items() if a in (j, j + 1)]
+                if quals:
+                    return ("here", quals[0])
+            i += 1
+        return ("here", self.v(i)) if self.word(i) else None
+
+    def links(self):
+        v = self.v
+        for i, t in enumerate(self.t):
+            if t.k != "id" and v(i) != "}":
+                continue
+            before = v(i - 1)
+            if t.v == "import" and before != ".":
+                if self.text(i + 1) is not None:
+                    continue
+                j, names = i + 1, []
+                while j < min(self.n, i + 400) and v(j) != "from" and v(j) not in (";", "("):
+                    if v(j) == "{" and j in self.m:
+                        names += [(v(at), key) for key, at in self.inside(j)]
+                        j = self.m[j]
+                    elif v(j) == "*" and v(j + 1) == "as":
+                        names.append((v(j + 2), None))
+                        j += 2
+                    elif self.word(j) and v(j) != "type":
+                        names.append((v(j), "default"))
+                    j += 1
+                self.given.update(range(i, j))
+                if v(j) == "from" and self.text(j + 1) is not None:
+                    for name, member in names:
+                        self.binds[name] = (self.text(j + 1), member)
+            elif t.v == "export" and before != ".":
+                j = i + 1
+                if v(j) == "*":
+                    at = j + 1 if v(j + 1) == "from" else j + 3
+                    if self.text(at + 1) is not None:
+                        if at == j + 1:
+                            self.stars.append(self.text(at + 1))
+                        else:
+                            self.exports[v(j + 2)] = ("there", self.text(at + 1), None)
+                elif v(j) == "{" and j in self.m:
+                    end = self.m[j]
+                    source = self.text(end + 2) if v(end + 1) == "from" else None
+                    for key, at in self.inside(j):
+                        self.exports[v(at)] = ("there", source, key) if source else ("here", key)
+                    self.given.update(range(j, end))
+                elif v(j) == "default":
+                    self.given.add(j + 1)
+                    got = self.exports["default"] = ("here", "default") if "default" in self.functions else self.value(j + 1)
+                    if got and got[0] == "here" and got[1] in self.objects:
+                        for key, at in self.inside(self.objects[got[1]]):
+                            self.props.setdefault(key, v(at))
+                            self.given.add(at)
+                else:
+                    while v(j) in ("async", "function", "const", "let", "var", "class", "*", "abstract"):
+                        j += 1
+                    if self.word(j):
+                        self.exports[v(j)] = ("here", v(j))
+            elif v(i + 1) == "=" and t.k == "id" and before != ".":
+                got = self.required(i + 2)
+                if got:
+                    self.binds[t.v] = got[:2]
+            elif t.v == "}" and v(i + 1) == "=" and i in self.m:
+                got = self.required(i + 2)
+                if got and got[1] is None:
+                    self.given.update(range(self.m[i], i))
+                    for key, at in self.inside(self.m[i]):
+                        self.binds[v(at)] = (got[0], key)
+            elif t.v == "exports" and before == "." and v(i - 2) == "module" or t.v == "exports" and before != ".":
+                if v(i + 1) == "=" and (before == "."):
+                    j = i + 2
+                    while v(j) in ("exports", "module", ".") or v(j) == "=":          # module.exports = exports = x
+                        j += 1
+                    got = self.value(j)
+                    self.given.add(j)
+                    if got and got[0] == "here" and got[1] in self.objects and got[1] not in self.by_name:
+                        got = ("object", self.objects[got[1]])
+                    if got and got[0] == "object":
+                        self.given.update(at for _, at in self.inside(got[1]))
+                        for key, at in self.inside(got[1]):
+                            quals = [q for q in self.by_name.get(key, ()) if self.functions[q][0] in range(at - 1, at + 4)]
+                            self.exports[key] = ("here", quals[0]) if quals else self.value(at)
+                    elif got:
+                        self.exports["default"] = got
+                elif v(i + 1) == "." and self.word(i + 2) and v(i + 3) == "=":
+                    j = i + 4
+                    while v(j) == "exports" and v(j + 1) == "." and v(j + 3) == "=":
+                        j += 4
+                    self.given.add(j)
+                    self.exports.setdefault(v(i + 2), self.value(j)) if v(j) != "void" else None
+                elif v(i + 1) == "," and self.text(i + 2) is not None and v(i + 4) == "{":      # defineProperty(exports, "a", { ... return x.y })
+                    for j in range(i + 4, self.m.get(i + 4, i)):
+                        if v(j) == "return" and self.word(j + 1):
+                            self.exports[self.text(i + 2)] = ("member", v(j + 1), v(j + 3) if v(j + 2) == "." else None)
+                elif before == "," and v(i - 2) == ")" and self.m.get(i - 2) and v(self.m[i - 2] - 1) == "require":
+                    self.stars.append(self.text(self.m[i - 2] + 1) or "")       # __exportStar(require("./x"), exports)
+            if t.k == "id" and before == "." and v(i + 1) == "=" and v(i - 2) not in ("exports", "module"):
+                got = self.value(i + 2)
+                if got and got[0] == "here":
+                    self.given.add(i + 2)
+                    self.props.setdefault(t.v, got[1])
+
+    def members(self):
+        out = {k: list(q) for k, q in self.by_name.items()}
+        for name, target in self.props.items():
+            for q in self.by_name.get(target.split("#")[0], ()):
+                out.setdefault(name, []).append(q)
+        for name, target in self.exports.items():
+            for q in self.by_name.get(target[1].split("#")[0], ()) if target and target[0] == "here" else ():
+                if q not in out.get(name, ()):
+                    out.setdefault(name, []).append(q)
+        return out
+
+    def hidden(self, name, caller):
+        """a parameter of a function around the caller has that name"""
+        while caller != MODULE:
+            if name in self.takes[caller]:
+                return True
+            caller = self.outer[caller]
+        return False
+
+    def lookup(self, name, caller, depth=0):
+        """the function of that name a caller can see: the innermost one around it"""
+        if name in self.functions and "#" in name:
+            return name
+        quals, scope = self.by_name.get(name, ()), caller
+        while quals:
+            here = [q for q in quals if self.outer[q] == scope or q in self.back]
+            if here:
+                return here[0]
+            if scope == MODULE:
+                break
+            if name in self.takes.get(scope, ()):
+                return None             # a parameter hides it
+            scope = self.outer[scope]
+        if quals or depth > 4 or name not in self.alias or name in self.binds:
+            return None
+        return self.lookup(self.alias[name], caller, depth + 1)
+
+
+class Js(Graph):
+    EXT = JS_EXT
+
+    def __init__(self, folder, js):
+        self.js, self.at, self.busy = js, {}, set()
+        super().__init__(folder)
+
+    def parse(self, path, text):
+        return JsModule(self, path, text)
+
+    def file(self, base):
+        base = os.path.normpath(base)
+        stem = re.sub(r"\.[cm]?jsx?$", "", base)
+        for path in [base] + [b + x for b in (base, stem) for x in JS_EXT] + [os.path.join(base, "index" + x) for x in JS_EXT]:
+            if path.lower().endswith(JS_EXT) and os.path.isfile(path):
+                return path
+        return None
+
+    def package_dir(self, here, name):
+        d = os.path.dirname(here)
+        while True:
+            path = os.path.join(d, "node_modules", *name.split("/"))
+            if os.path.isdir(path):
+                return os.path.realpath(path)
+            if os.path.dirname(d) == d:
+                return None
+            d = os.path.dirname(d)
+
+    def main_of(self, folder, sub):
+        try:
+            data = json.loads(read(os.path.join(folder, "package.json")))
+        except (OSError, ValueError, RecursionError):
+            data = {}
+        data = data if isinstance(data, dict) else {}
+
+        def pick(entry, depth=0):
+            if isinstance(entry, str):
+                return entry
+            if isinstance(entry, list):
+                return next((p for p in (pick(x, depth + 1) for x in entry[:5]) if p), None) if depth < 6 else None
+            if isinstance(entry, dict) and depth < 6:
+                return next((p for p in (pick(entry.get(k), depth + 1) for k in ("node", "require", "import", "module", "default")) if p), None)
+            return None
+        exports, choices = data.get("exports"), []
+        if isinstance(exports, dict) and any(k.startswith(".") for k in exports):
+            choices.append(pick(exports.get("./" + sub if sub else ".")))
+            for k, entry in exports.items() if sub else ():
+                a, star, b = k.partition("*")
+                if star and ("./" + sub).startswith(a) and ("./" + sub).endswith(b):
+                    choices.append((pick(entry) or "").replace("*", ("./" + sub)[len(a):len("./" + sub) - len(b)]))
+        elif exports and not sub:
+            choices.append(pick(exports))
+        choices += [sub] if sub else [data.get("main"), data.get("module"), "index"]
+        for c in choices:
+            if isinstance(c, str) and c and ".." not in c.split("/"):
+                path = self.file(os.path.join(folder, c))
+                if path:
+                    return path
+        return None
+
+    def find(self, spec, here):
+        key = (spec, os.path.dirname(here))
+        if key not in self.at:
+            path = None
+            if not spec or "\0" in spec or spec.startswith("node:"):
+                pass
+            elif re.match(r"\.{1,2}(?:/|$)", spec):
+                path = self.file(os.path.join(os.path.dirname(here), spec))
+            else:
+                parts = spec.split("/")
+                name = "/".join(parts[:2 if spec.startswith("@") else 1])
+                folder = self.package_dir(here, name) if re.match(r"^(?:@[\w.~-]+/)?[\w~-][\w.~-]*$", name) else None
+                if folder:
+                    path = self.main_of(folder, spec[len(name) + 1:])
+                elif "node_modules" not in here:
+                    path = self.js.resolve_import(here, spec, self.folder)         # tsconfig paths
+                    if not path and spec not in NODE and not self.is_test(here):
+                        self.missing.add(name)
+            self.at[key] = path
+        return self.load(self.at[key]) if self.at[key] else None
+
+    def exported(self, mod, member):
+        """the functions behind an export: [(path, name)]"""
+        key = (mod.path, member)
+        if key in self.busy:
+            return []
+        self.busy.add(key)
+        try:
+            name = member or "default"
+            got = mod.exports.get(name)
+            if got is None and member == "default":        # import x from a CommonJS file
+                return []
+            if got is None:
+                out = []
+                whole = mod.exports.get("default")
+                if member and whole and whole[0] == "there":
+                    far = self.find(whole[1], mod.path)
+                    out = self.exported(far, member) if far and not whole[2] else []
+                if not out and member in mod.props:
+                    q = mod.lookup(mod.props[member], MODULE) or next(iter(mod.by_name.get(mod.props[member].split("#")[0], ())), None)
+                    out = [(mod.path, q)] if q else []
+                for spec in () if out else mod.stars:
+                    far = self.find(spec, mod.path)
+                    out = out or (self.exported(far, member) if far else [])
+                return out
+            if got[0] == "there":
+                far = self.find(got[1], mod.path)
+                return self.exported(far, got[2]) if far else []
+            if got[0] == "member":
+                return self.behind(mod, got[1], got[2])
+            if got[0] == "here":
+                return self.behind(mod, got[1], None)
+            return []
+        finally:
+            self.busy.discard(key)
+
+    def behind(self, mod, name, member):
+        """the functions a name of the file stands for"""
+        if name not in mod.binds and mod.alias.get(name) in mod.binds:
+            name = mod.alias[name]
+        if name not in mod.binds and name in mod.objects and member:
+            for key, at in mod.inside(mod.objects[name]):
+                if key == member:
+                    q = [q for q in mod.by_name.get(key, ()) if mod.functions[q][0] in range(at - 1, at + 4)]
+                    return [(mod.path, q[0])] if q else self.behind(mod, mod.v(at), None) if mod.word(at) and mod.v(at) != name else []
+            return []
+        if name in mod.binds:
+            spec, inner = mod.binds[name]
+            far = self.find(spec, mod.path)
+            if not far:
+                return []
+            if member in (None, "default"):
+                return self.exported(far, inner)
+            return self.exported(far, member) if inner in (None, "default") else []
+        q = mod.lookup(name, MODULE) or (mod.by_name.get(name.split("#")[0]) or [None])[0]
+        return [(mod.path, q)] if q and member is None else []
+
+    def class_method(self, mod, cls, name):
+        """a method of a class written in this file or in the file it is imported from"""
+        if cls in mod.binds:
+            spec, inner = mod.binds[cls]
+            mod, cls = self.find(spec, mod.path), inner or cls
+            if not mod:
+                return None
+        for i in range(mod.n - 1):
+            if mod.v(i) == "class" and (mod.v(i + 1) == cls or cls == "default"):
+                j = i + 1
+                while j < mod.n and mod.v(j) != "{":
+                    j += 1
+                for q in mod.by_name.get(name, ()):
+                    if j < mod.functions[q][0] < mod.m.get(j, j):
+                        return (mod.path, q)
+        return None
+
+    def gives(self, node, into):
+        """the functions a called function gives back, taken to run too"""
+        mod, todo = self.modules[node[0]], [node[1]]
+        for q in todo[:20]:
+            for inner in mod.gives.get(q, ()):
+                into[(mod.path, inner)] = 1
+                todo += mod.gives.get(inner, ())
+                into.update(((mod.path, x), 1) for x in mod.gives.get(inner, ()))
+
+    def steps(self, node):
+        mod, me, e = self.modules[node[0]], node[1], Edges()
+        a, b = mod.functions[me] if me != MODULE else (0, mod.n)
+        v = mod.v
+        for q in list(mod.later) + mod.gives.get(me, []):
+            if mod.outer[q] == me:
+                e.maybe[(mod.path, q)] = 1
+        for q in mod.inline:
+            if mod.outer[q] == me:
+                e.sure[(mod.path, q)] = 1
+        for i in range(a, min(b, mod.n)):
+            t = mod.t[i]
+            for part in t.parts or ():             # ${...}
+                for x in part:
+                    if x.k == "id":
+                        e.names.add(x.v)
+                        q = mod.lookup(x.v, me)
+                        if q:
+                            e.maybe[(mod.path, q)] = 1
+            if mod.owner[i] != me:
+                continue
+            if t.v == "(" and i and v(i - 1) == "]" and mod.word(mod.m.get(i - 1, 0) - 1):
+                e.dynamic += 1
+            if t.k != "id":
+                if t.k == "str" and me == MODULE and v(i - 1) in ("import", "from"):
+                    far = self.find(t.v[1:-1], mod.path)
+                    if far:
+                        e.sure[(far.path, MODULE)] = 1
+                continue
+            before, after = v(i - 1), v(i + 1)
+            if t.v in ("require", "import") and after == "(" and before != ".":
+                spec = mod.text(i + 2)
+                far = self.find(spec, mod.path) if spec is not None and v(i + 3) in (")", ",") else None
+                if far:
+                    e.sure[(far.path, MODULE)] = 1
+                    if v(i + 4) == "(":
+                        for x in self.exported(far, None):
+                            e.sure[x] = 1
+                            self.gives(x, e.sure)
+                    elif v(i + 4) == "." and mod.word(i + 5):
+                        (e.sure if v(i + 6) == "(" else e.maybe).update((x, 1) for x in self.exported(far, v(i + 5)))
+                elif spec is None:
+                    e.dynamic += 1
+                continue
+            if before in (".", "?."):
+                owner = v(i - 2)
+                if after == "=" and v(i + 2) != "=":
+                    continue
+                first = v(i - 3) not in (".", "?.") and not mod.hidden(owner, me)
+                far = self.behind(mod, owner, t.v) if first and (owner in mod.binds or owner in mod.objects or mod.alias.get(owner) in mod.binds) else []
+                if owner == "exports" and (first or v(i - 4) == "module"):
+                    far = self.exported(mod, t.v)
+                if not far and owner == "this" and len(mod.by_name.get(t.v, ())) == 1 and t.v not in mod.props:
+                    q = mod.by_name[t.v][0]             # the only method of that name here; a plain function is none
+                    at = mod.functions[q][0]
+                    far = [(mod.path, q)] if v(at - 2) != "function" or v(at - 3) in ("=", ":") else []
+                if not far and mod.types.get(owner):
+                    got = self.class_method(mod, mod.types[owner], t.v)
+                    far = [got] if got else []
+                runs = after == "(" or after == ")" and v(i + 2) == "(" and v(i - 3) == "," and v(i - 4) == "0" \
+                    or after == "." and v(i + 2) in ("call", "apply") and v(i + 3) == "("
+                for x in far:
+                    (e.sure if runs else e.maybe)[x] = 1
+                    if runs:
+                        self.gives(x, e.sure)
+                if not far or owner == "this":
+                    e.names.add(t.v)
+                continue
+            if t.v in ("eval", "Function") and after == "(" and not mod.lookup(t.v, me):
+                e.dynamic += 1
+            if before in ("function", "class") or after == ":" and before in ("{", ","):
+                continue
+            if any(mod.functions[q][0] in (i + 1, i) for q in mod.by_name.get(t.v, ())) and after == "(" and v(mod.m.get(i + 1, i) + 1) in ("{", ":"):
+                continue                # the head of a method, not a call
+            q = mod.lookup(t.v, me)
+            bound = not q and t.v in mod.binds and not mod.hidden(t.v, me)
+            far = [(mod.path, q)] if q else self.behind(mod, t.v, None) if bound else []
+            if i in mod.given and after not in ("(", ".") or after == "=":
+                continue
+            if bound and after not in (".", "?.", "(", "=", "from", "}", ",") or bound and before in ("(", ",") and after in (",", ")"):
+                there = self.find(mod.binds[t.v][0], mod.path) if mod.binds[t.v][1] in (None, "default") else None
+                for name in there.exports if there else ():         # the module itself is handed around
+                    e.maybe.update((x, 1) for x in self.exported(there, name))
+            runs = after == "(" or before == "new" or after == "." and v(i + 2) in ("call", "apply") and v(i + 3) == "("
+            for x in far:
+                if x != node:
+                    (e.sure if runs else e.maybe)[x] = 1
+                if runs:
+                    self.gives(x, e.maybe if x[0] == mod.path and before in ("=", ":") else e.sure)
+            if before == "new":
+                got = self.class_method(mod, t.v, "constructor")
+                if got:
+                    e.sure[got] = 1
+        return e
+
+    def spans(self, mod):
+        return [(x, y, q) for q, (x, y) in mod.spans.items()]
+
+    def docs(self, mod):
+        return ()
+
+    def users_of(self, mod, line):
+        """functions that use the value of the file itself written at that line"""
+        name = None
+        for i in range(1, mod.n):
+            if mod.t[i].line > line:
+                break
+            if mod.v(i) == "=" and mod.owner[i] == MODULE and mod.word(i - 1) and mod.v(i - 2) in ("var", "let", "const", ",", ".", ";", "}"):
+                name = mod.v(i - 1)
+        if not name:
+            return None
+        return {mod.owner[i] for i in range(mod.n) if mod.t[i].k == "id" and mod.t[i].v == name and mod.owner[i] != MODULE}
+
+
+# calls that run the function they are given before they return
+AT_ONCE = set("""map filter reduce reduceRight forEach some every find findIndex flatMap sort replace from Promise then catch finally
+defineProperty call apply require function""".split())
+NODE = set("""assert async_hooks buffer child_process cluster console constants crypto dgram diagnostics_channel dns domain events fs
+fs/promises http http2 https inspector module net os path perf_hooks process punycode querystring readline repl stream string_decoder
+timers tls tty url util v8 vm wasi worker_threads zlib""".split())
+
+
+# the languages in vorwatch-callgraph-more and -java: their class there, and how their lines are read in a patch
+LATER = {"Go": ("Go", "go"), "crates.io": ("Rust", "rs"), "RubyGems": ("Ruby", "rb"), "Maven": ("Java", "java")}
+
+
+# ---------------------------------------------------------------- where the libraries are
+
+def site_dirs(folder):
+    """site-packages of virtual environments in the project folder, two levels down, or beside it"""
+    out = []
+    for base in (folder, os.path.dirname(folder)):
+        b = glob.escape(base)
+        for cfg in sorted(glob.glob(b + "/*/pyvenv.cfg") + glob.glob(b + "/.*/pyvenv.cfg") +
+                          (glob.glob(b + "/*/*/pyvenv.cfg") if base == folder else [])):
+            e = glob.escape(os.path.dirname(cfg))
+            out += [d for d in glob.glob(e + "/lib/python3*/site-packages") + glob.glob(e + "/Lib/site-packages") if d not in out]
+        if out:
+            break
+    return out
+
+
+def norm(name):
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def python_files(sites, name, version):
+    """(files of the installed package, reason there are none)"""
+    other = None
+    for site in sites:
+        for info in glob.glob(os.path.join(glob.escape(site), "*-info")):
+            m = re.match(r"(.+?)-(\d[^-]*)(?:-.*)?\.(?:dist|egg)-info$", os.path.basename(info))
+            if not m or norm(m.group(1)) != norm(name):
+                continue
+            if re.sub(r"(?:\.0)+$", "", m.group(2)) != re.sub(r"(?:\.0)+$", "", version):
+                other = m.group(2)
+                continue
+            files = []
+            for listing in ("RECORD", "installed-files.txt"):
+                try:
+                    rows = read(os.path.join(info, listing)).splitlines()
+                except OSError:
+                    continue
+                files = [r.split(",")[0] for r in rows]
+                files = [os.path.join(info if listing != "RECORD" else site, f) for f in files if f.endswith(".py")]
+                break
+            if not files:
+                try:
+                    tops = read(os.path.join(info, "top_level.txt")).split()
+                except OSError:
+                    tops = [name.replace("-", "_").lower()]
+                for top in tops:
+                    files += glob.glob(os.path.join(glob.escape(site), top + ".py")) + \
+                        glob.glob(os.path.join(glob.escape(site), top, "**", "*.py"), recursive=True)
+            root = os.path.realpath(site) + os.sep
+            files = sorted({f for f in map(os.path.realpath, files) if f.startswith(root) and os.path.isfile(f)})
+            return files, "" if files else "no Python source in the installed package"
+    return [], "version %s is installed, not this one" % other if other else "the library is not installed beside the project"
+
+
+def js_files(folder, name, version):
+    dirs, d, other = [], folder, None
+    tail = name.split("/")
+    while True:
+        nm = os.path.join(glob.escape(d), "node_modules")
+        if os.path.isdir(os.path.join(d, "node_modules")):
+            for mid in ((), ("*", "node_modules"), ("@*", "*", "node_modules"), ("*", "node_modules", "*", "node_modules"),
+                        (".pnpm", glob.escape("+".join(tail)) + "@*", "node_modules")):
+                dirs += glob.glob(os.path.join(nm, *mid, *map(glob.escape, tail)))
+        if os.path.dirname(d) == d:
+            break
+        d = os.path.dirname(d)
+    files = []
+    for at in sorted(set(map(os.path.realpath, dirs))):
+        try:
+            data = json.loads(read(os.path.join(at, "package.json")))
+        except (OSError, ValueError, RecursionError):
+            continue
+        if not isinstance(data, dict) or data.get("version") != version:
+            other = data.get("version") if isinstance(data, dict) else other
+            continue
+        for d, inner, names in os.walk(at):
+            inner[:] = [x for x in inner if x not in ("node_modules", "test", "tests") and not os.path.islink(os.path.join(d, x))]
+            files += [os.path.join(d, f) for f in names if f.lower().endswith(JS_EXT) and not f.endswith((".min.js", ".d.ts"))]
+    if files:
+        return sorted(files)[:2000], ""
+    return [], "version %s is installed, not this one" % str(other)[:30] if other else "the library is not installed beside the project"
+
+
+# ---------------------------------------------------------------- the functions a fix changes
+
+COMMIT = re.compile(r"^https://github\.com/([\w.-]{1,100})/([\w.-]{1,100})/(?:pull/\d+/)?commits?/([0-9a-f]{7,40})(?:[/?#.].*)?$")
+ALIAS = re.compile(r"^(?:CVE|PYSEC|GHSA)-[\w-]{1,40}$")
+MAX_ALIASES = 3
+PULL = re.compile(r"^https://github\.com/([\w.-]{1,100})/([\w.-]{1,100})/pull/(\d{1,7})(?:[/?#].*)?$")
+
+
+def fix_links(advisory):
+    """[(file name, address)]: commits first; a pull request only when no commit is named"""
+    refs = [r for r in (advisory or {}).get("references") or [] if isinstance(r, dict) and isinstance(r.get("url"), str)]
+    commits, pulls = {}, {}
+    for r in sorted(refs, key=lambda r: r.get("type") != "FIX"):
+        m, p = COMMIT.match(r["url"]), PULL.match(r["url"])
+        if m:
+            commits.setdefault(m.group(3)[:12], ("%s-%s-%s.patch" % m.groups(), "https://github.com/%s/%s/commit/%s.patch" % m.groups()))
+        elif p:
+            pulls["%s/%s/%s" % p.groups()] = ("%s-%s-pull-%s.patch" % p.groups(),
+                                              "https://patch-diff.githubusercontent.com/raw/%s/%s/pull/%s.patch" % p.groups())
+    return list((commits or pulls).values())[:MAX_COMMITS]
+
+
+def range_links(advisory):
+    """fix commits given as the "fixed" point of a GIT range. It may be a later commit that only holds the fix"""
+    urls = []
+    for a in (advisory or {}).get("affected") or []:
+        for r in (a.get("ranges") or []) if isinstance(a, dict) else []:
+            if not isinstance(r, dict) or r.get("type") != "GIT":
+                continue
+            repo = REPO.match(str(r.get("repo")))
+            for e in r.get("events") or [] if repo else []:
+                sha = e.get("fixed") if isinstance(e, dict) else None
+                if isinstance(sha, str) and re.match(r"[0-9a-f]{7,40}\Z", sha):
+                    urls.append("https://github.com/%s/commit/%s" % (repo.group(1), sha))
+    return fix_links({"references": [{"url": u} for u in urls]})
+
+
+TEXT_COMMIT = re.compile(r"https://github\.com/[\w.-]{1,100}/[\w.-]{1,100}/(?:pull/\d{1,7}/)?commits?/[0-9a-f]{7,40}")
+SAID_COMMIT = re.compile(r"(?i)\b(?:fix(?:ed)?|patch(?:ed)?|addressed|resolved)\b[^.\n]{0,60}?\bcommit\s+`?([0-9a-f]{7,40})\b")
+CAUSE = re.compile(r"(?i)introduc|regress|caused by|first appeared")
+REPO = re.compile(r"^https://github\.com/(?!advisories/)([\w.-]{1,100}/[\w.-]{1,100}?)(?:\.git|/security/advisories/[\w-]+|/releases/[\w./-]+)?/?$")
+
+
+def text_links(advisory):
+    """fix commits named in the advisory's own words: an address, or "fixed in commit <hash>" when its references name
+    one repository. A line or sentence that says where the weakness came from is left out"""
+    text = "\n".join(v for v in ((advisory or {}).get(k) for k in ("summary", "details")) if isinstance(v, str))[:20000]
+    repos = {m.group(1) for r in (advisory or {}).get("references") or [] if isinstance(r, dict)
+             for m in [REPO.match(str(r.get("url")))] if m and not m.group(1).startswith("rubysec/")}
+    urls = []
+    for part in re.split(r"\n|(?<=[.!?])\s", text):
+        if CAUSE.search(part):
+            continue
+        urls += TEXT_COMMIT.findall(part)
+        if len(repos) == 1:
+            urls += ["https://github.com/%s/commit/%s" % (min(repos), sha) for sha in SAID_COMMIT.findall(part)]
+    return fix_links({"references": [{"url": u} for u in urls]})
+
+
+class Fixes:
+    """patches of fix commits: from a folder, or from GitHub when that service is on"""
+
+    def __init__(self, libscan):
+        self.folder = os.environ.get("VORWATCH_FIX_DIR") or os.path.join(os.path.dirname(os.path.abspath(libscan.CACHE)), "vorwatch-fixes")
+        self.libscan, self.asked, self.why = libscan, 0, ""
+
+    def links(self, advisory):
+        """(commit links, borrowed): the advisory's own references; or else commits its text names; or else those the
+        references of the same weakness's other records (CVE, PYSEC) in OSV.dev name, asked only when commits can be read
+        at all; or else the fixed commits of the GIT ranges of any of these records. borrowed is False, or says where the
+        links came from: enough to show a path, not to rule one out"""
+        own = fix_links(advisory)
+        if own:
+            return own, False
+        said = text_links(advisory)
+        if said:
+            return said, "the commit is named in the advisory text, not listed as its fix"
+        aliases = sorted((a for a in (advisory or {}).get("aliases") or [] if isinstance(a, str) and ALIAS.match(a)),
+                         key=lambda a: (not a.startswith("PYSEC-"), a))[:MAX_ALIASES]
+        found, ranged = {}, dict(range_links(advisory))
+        if aliases and not os.environ.get("VORWATCH_OSV_DB") and self.libscan._cloud().allowed("fix-commits")[0]:
+            for alias in aliases:
+                try:
+                    record = self.libscan.get("/vulns/" + alias)
+                    found.update(fix_links(record))
+                    ranged.update(range_links(record))
+                except Exception:
+                    continue
+        if found:
+            return list(found.items())[:MAX_COMMITS], "the commit is named by another record of the same CVE"
+        return list(ranged.items())[:MAX_COMMITS], bool(ranged) and "the commit is where a record's version range ends"
+
+    def text(self, name, url):
+        path = os.path.join(self.folder, name)
+        if os.path.isfile(path) and not os.path.islink(path):
+            return read(path)
+        cloud = self.libscan._cloud()
+        ok, why = cloud.allowed("fix-commits")
+        if not ok or self.asked >= MAX_FETCH:
+            self.why = "the fix commit was not read (turn on fix-commits)" if not ok else "the limit of %d commits a run was reached" % MAX_FETCH
+            return None
+        self.asked += 1
+        said = "the address of a public fix commit"
+        try:
+            try:
+                data = cloud.call("fix-commits", url, said, raw=True, timeout=30)
+            except OSError as e:        # a renamed repository: once, and only to another commit on github.com
+                moved = (getattr(e, "headers", None) or {}).get("Location") or ""
+                if getattr(e, "code", 0) not in (301, 302, 307, 308) or not COMMIT.match(moved) or not moved.endswith(".patch"):
+                    raise
+                data = cloud.call("fix-commits", moved, said, raw=True, timeout=30)
+        except Exception as e:
+            self.why = "the fix commit could not be read (%s)" % cloud.why_failed(e)[:60]
+            return None
+        if len(data) > MAX_SOURCE:
+            self.why = "the fix commit is too large"
+            return None
+        try:
+            os.makedirs(self.folder, mode=0o700, exist_ok=True)
+            temp = "%s.%d" % (path, os.getpid())
+            with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+                f.write(data)
+            os.replace(temp, path)
+        except OSError:
+            pass
+        return data.decode("utf-8", "replace")
+
+
+def hunks(patch, ext):
+    """[(path, first old line, heading, [(mark, text)])] of the source files a patch changes, tests left out"""
+    out, path, left, body = [], None, [0, 0], None
+    for line in patch.splitlines():
+        if body is not None and (left[0] > 0 or left[1] > 0):
+            mark = line[:1] or " "
+            if mark in " -+":
+                body.append((mark, line[1:]))
+                left[0] -= mark != "+"
+                left[1] -= mark != "-"
+                continue
+            if mark == "\\":
+                continue
+        body = None
+        if line.startswith("--- "):
+            path = line[6:].split("\t")[0] if line.startswith("--- a/") else None
+        m = re.match(r"@@ -(\d+)(?:,(\d+))? \+\d+(?:,(\d+))? @@ ?(.*)", line)
+        if m and path and path.lower().endswith(ext) and not TESTS.search(path) \
+                and not re.search(r"\.min\.|\.d\.[cm]?ts$|__(?:about|version)__\.py$", path):
+            left, body = [int(m.group(2) or 1), int(m.group(3) or 1)], []
+            out.append((path, int(m.group(1)), m.group(4), body))
+    return out
+
+
+JS_WORDS = r"(?:(?:export|default|public|private|protected|static|readonly|override|async|get|set)\s+)*"
+NAMED = {"py": re.compile(r"^\s*(?:async\s+)?def\s+(\w+)"),
+         "js": re.compile(r"^\s*" + JS_WORDS + r"(?:function\*?\s+([\w$]+)|(?:const|let|var)\s+([\w$]+)\s*=\s*(?:async\s*)?(?:function|\([^)]*\)\s*=>)"
+                          r"|(?:[\w$]+\.)+([\w$]+)\s*=\s*(?:async\s*)?(?:function|\([^)]*\)\s*=>)|(?!(?:if|for|while|switch|catch|return)\b)([\w$]+)\s*(?:<[^()]*>)?\s*\([^)]*\)\s*(?::[^=;{}()]*)?\{\s*$)"),
+         "go": re.compile(r"^func\s+(?:\([^)]*\)\s*)?(\w+)"),
+         "rs": re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:(?:const|async|unsafe|extern\s+\"\w+\")\s+)*fn\s+(\w+)"),
+         "rb": re.compile(r"^\s*(?:private\s+)?def\s+(?:self\.)?([\w]+[?!=]?)")}
+
+
+def quiet(text, lang):
+    s = text.strip()
+    if lang == "rb":
+        return not s or s.startswith(("#", "require ", "require_relative ")) or s == "end"
+    if lang in ("go", "rs", "java"):
+        return not s or s.startswith(("//", "/*", "*", "import ", "use ", "package ", "#[")) or bool(re.match(r"[)\]};,]+$", s))
+    if lang == "py":
+        return not s or s.startswith(("#", "import ", "from ", "@", '"""', "'''")) or bool(re.match(r"__\w+__\s*=|[)\]}]+,?$", s))
+    return not s or s.startswith(("//", "/*", "*", "import ", "'use strict'", '"use strict"')) or bool(re.match(r"[)\]};,]+$|(?:const|let|var)\s+[\w${}, ]+=\s*require\(", s))
+
+
+def squeeze(text):
+    return re.sub(r"[\s;,]+", "", text).replace('"', "'")
+
+
+def only_moved(body):
+    """places in a hunk where a line is taken out and put back the same but for spaces, quotes or a comma"""
+    gone, back = {}, {}
+    for i, (mark, text) in enumerate(body):
+        if mark in "-+":
+            (gone if mark == "-" else back).setdefault(squeeze(text), []).append(i)
+    return {i for k in gone if k in back for i in gone[k] + back[k]}
+
+
+def text_of(graph, node):
+    mod = graph.load(node[0])
+    a, b = next((s[0], s[1]) for s in graph.spans(mod) if s[2] == node[1])
+    return [squeeze(x) for x in read(mod.path).splitlines()[a - 1:b]]
+
+
+def twins(graph, targets, files):
+    """the same function in other files of the package, as in builds that ship one file and many"""
+    out = Counter(targets)
+    names = {}
+    for f in files if len(files) < 1500 else ():
+        mod = graph.load(f)
+        for name, quals in mod.members().items() if mod else ():
+            names.setdefault(name, []).extend((mod.path, q) for q in quals)
+    for node, weight in targets.items():
+        mine = None
+        for other in names.get(node[1].split("#")[0].split(".")[-1], ()):
+            if other[0] != node[0] and other not in out:
+                mine = mine or set(text_of(graph, node))
+                theirs = set(text_of(graph, other))
+                if len(mine & theirs) * 10 >= 6 * max(len(mine), len(theirs)):
+                    out[other] = weight
+    return out
+
+
+def place(old, start, lines):
+    """the index in the installed file where the old lines of a hunk are, nearest to where the patch has them"""
+    want = [x.rstrip() for x in old]
+    if not any(want):
+        return None
+    first = next(i for i, x in enumerate(want) if x)
+    found = [i - first for i, x in enumerate(lines) if x == want[first] and i >= first and lines[i - first:i - first + len(want)] == want]
+    return min(found, key=lambda i: abs(i + 1 - start)) if found else None
+
+
+OTHER_SOURCE = (".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".rs", ".go", ".java", ".kt", ".scala", ".swift", ".m", ".cs", ".rb", ".php", ".pyx", ".pxd",
+                ".py") + JS_EXT
+
+
+def other_source(patch, ext):
+    """does the fix also change code in a language that is not read here? Then what is read is not the whole fix"""
+    for path in re.findall(r"(?m)^(?:--- a|\+\+\+ b)/([^\t\r\n]+)", patch):
+        low = path.lower()
+        if low.endswith(OTHER_SOURCE) and not low.endswith(ext) and not TESTS.search(path) and not re.search(r"\.min\.|\.d\.[cm]?ts$", low):
+            return True
+    return False
+
+
+def built_functions(graph, path, body, edits, same, files):
+    """a file that is built into another (TypeScript into JavaScript): the functions of the built files that hold lines standing
+    next to a change. Only a line found once in a file counts, and a function needs the line taken out, or two such lines"""
+    parts = os.path.splitext(path)[0].split("/")
+    near = [j for j, (mark, text) in enumerate(body) if mark != "+" and j not in same and len(squeeze(text)) >= 16
+            and not quiet(text, "js") and any(abs(j - i) <= 3 for i in edits)]
+    hit = Counter()
+    built = [f for f in files if os.path.splitext(os.path.basename(f))[0] == parts[-1]
+             and (parts[-1] != "index" or len(parts) < 2 or os.path.basename(os.path.dirname(f)) == parts[-2])]
+    for f in built[:8]:
+        mod = graph.load(f)
+        if not mod:
+            continue
+        rows, spans, votes, sure = {}, graph.spans(mod), {}, set()
+        for n, line in enumerate(read(mod.path).splitlines(), 1):
+            rows.setdefault(squeeze(line), []).append(n)
+        for j in near:
+            found = rows.get(squeeze(body[j][1]), ())
+            around = [s for s in spans if len(found) == 1 and s[0] < found[0] <= s[1] and s[2] != MODULE]
+            if around:
+                node = (mod.path, min(around, key=lambda s: s[1] - s[0])[2])
+                votes.setdefault(node, set()).add(j)
+                if body[j][0] == "-":
+                    sure.add(node)
+        hit.update(node for node, seen in votes.items() if node in sure or len(seen) > 1)
+    return hit
+
+
+def changed_functions(graph, patch, files, lang):
+    """({function of the installed files: lines the patch changes in it}, was every change placed)"""
+    hit, whole = Counter(), True
+    for path, start, heading, body in hunks(patch, graph.EXT):
+        same = only_moved(body)
+        edits = [i for i, (mark, text) in enumerate(body) if mark != " " and i not in same and not quiet(text, lang)]
+        if not edits:
+            continue
+        # the installed file: the longest tail of the path both have
+        parts, best = path.split("/"), []
+        for f in files:
+            mine, k = f.replace("\\", "/").split("/"), 0
+            while k < min(len(parts), len(mine)) and parts[-1 - k] == mine[-1 - k]:
+                k += 1
+            if k:
+                best.append((k, f))
+        mod = graph.load(max(best)[1]) if best else None
+        at = None
+        if mod:
+            lines = [x.rstrip() for x in read(mod.path).splitlines()]
+            old = [t for mark, t in body if mark != "+"]
+            at, cut = place(old, start, lines), 0
+            if at is None:            # the file differs around the change: only the lines next to it
+                cut = max(0, sum(1 for mark, _ in body[:edits[0]] if mark != "+") - 1)
+                end = sum(1 for mark, _ in body[:edits[-1] + 1] if mark != "+") + 1
+                at = place(old[cut:end], start + cut, lines) if end - cut > 1 else None
+        if at is not None:
+            spans = graph.spans(mod)
+            row = at + 1 - cut                 # the installed line of the hunk's first old line
+            told = graph.docs(mod)
+            for i, (mark, text) in enumerate(body):
+                if i not in edits or row in told:
+                    row += mark != "+"
+                    continue
+                around = [s for s in spans if s[0] <= row <= s[1]] if mark == "-" else \
+                    [s for s in spans if s[0] < row <= s[1] or lang == "py" and s[1] == row - 1 and text.startswith((" ", "\t"))
+                     and len(text) - len(text.lstrip()) > len(lines[s[0] - 1]) - len(lines[s[0] - 1].lstrip())]
+                if around:
+                    hit[(mod.path, min(around, key=lambda s: s[1] - s[0])[2])] += 1
+                elif mark == "-":
+                    users = graph.users_of(mod, row)
+                    if users:
+                        for q in users:
+                            hit[(mod.path, q)] += 1
+                    elif users is None:
+                        whole = False
+                row += mark != "+"
+            if lang == "js" and mod.path.lower().endswith((".ts", ".tsx", ".mts", ".cts")):
+                # TypeScript shipped beside what was built from it: the built file is what runs, and the source alone rules nothing out
+                hit += built_functions(graph, path, body, edits, same, files)
+                whole = False
+            continue
+        if lang == "js":
+            if not mod:             # the file itself is not installed: what is found is not the whole story
+                whole = False
+            got = built_functions(graph, path, body, edits, same, files)
+            if got:
+                hit += got
+                whole = False
+                continue
+        # no such file or lines here: the function names the patch itself shows
+        name, seen, wanted = None, {}, set()
+        for i, (mark, text) in enumerate([(" ", heading)] + body):
+            m = NAMED[lang].match(text) if mark != "+" else None
+            if m:
+                name = next(g for g in m.groups() if g)
+            elif i - 1 in edits:
+                wanted.add(name)
+            if mark != "+" and len(squeeze(text)) >= 12:
+                seen.setdefault(name, set()).add(squeeze(text))
+        for name in wanted:
+            # the name alone says little: a line of the old code has to be in that function too
+            got = [t for t in find_named(graph, [name], files) if not seen.get(name, set()).isdisjoint(text_of(graph, t)[1:])] if name else []
+            for t in got:
+                hit[t] += 1
+            whole = whole and bool(got)
+    return hit, whole
+
+
+def find_named(graph, symbols, files):
+    """functions of the package that carry a listed name; Class.method and module.function are compared as far as they go"""
+    out = set()
+    for s in symbols:
+        parts = [p for p in re.split(r"[.:#/()\s]+", s) if p and p != "prototype"]
+        while len(parts) > 1 and re.match(r"__\w+__$|constructor$", parts[-1]) and not any(parts[-1] in (graph.load(f).members() if graph.load(f) else ()) for f in files):
+            parts.pop()
+        found = []
+        for f in files:
+            mod = graph.load(f)
+            for q in mod.members().get(parts[-1], ()) if mod and parts else ():
+                full = re.split(r"[/.\\]+", os.path.splitext(f)[0]) + q.split("#")[0].split(".")
+                same = 0
+                while same < min(len(full), len(parts)) and full[-1 - same] == parts[-1 - same]:
+                    same += 1
+                found.append((same, (mod.path, q)))
+        top = max((x[0] for x in found), default=0)
+        out.update(node for same, node in found if same == top)
+    return out
+
+
+# ---------------------------------------------------------------- the answer
+
+PUBLIC = {"go": r"func\s+(?:\([^)]*\)\s*)?([A-Z]\w*)", "rs": r"pub\s+(?:(?:const|unsafe|async)\s+)*fn\s+(\w+)",
+          "java": r"public\s+(?:(?:static|final|synchronized|<[^>]*>)\s+)*[\w.<>\[\], ?]+?\s(\w+)\s*\(", "rb": r"def\s+(?:self\.)?(\w+[?!]?)"}
+
+
+def new_public(patch, ext):
+    """does the fix add a function that callers can use? Then code that keeps calling the old one may stay weak, and the
+    functions the fix changes are not the whole story"""
+    old, new = set(), set()
+    for path, start, heading, body in hunks(patch, "." + ext):
+        for mark, text in body:
+            m = re.match(r"\s*" + PUBLIC[ext], text)
+            if m:
+                (new if mark == "+" else old).add(m.group(1))
+    return bool(new - old)
+
+
+class Reach:
+    """asked by vorwatch-reach: one graph for each project folder and language"""
+
+    def __init__(self, libscan):
+        self.fixes, self.graphs, self.js, self.more = Fixes(libscan), {}, None, {}
+
+        self.libscan = libscan
+
+    def later(self, eco, folder):
+        """the graph of a language that has its own file"""
+        if eco not in self.more:
+            self.more[eco] = helper("vorwatch-callgraph-java" if eco == "Maven" else "vorwatch-callgraph-more", base=types.SimpleNamespace(**globals()))
+        kind = getattr(self.more[eco], LATER[eco][0])
+        return kind(folder, self.libscan) if eco == "Maven" else kind(folder)
+
+    def graph(self, eco, folder):
+        key = (eco, folder)
+        if key not in self.graphs:
+            try:
+                if eco == "PyPI":
+                    self.graphs[key] = Python(folder, site_dirs(folder))
+                elif eco in LATER:
+                    self.graphs[key] = self.later(eco, folder)
+                else:
+                    self.js = self.js or helper("vorwatch-jsflow")
+                    self.graphs[key] = Js(folder, self.js)
+            except (TooMuch, OSError) as e:
+                self.graphs[key] = str(e)[:60]
+        return self.graphs[key]
+
+    def answer(self, eco, folder, name, version, advisory, symbols):
+        """(called | possible | none | unknown, text) for a package of one project"""
+        listed = None
+        if eco in LATER:
+            graph = self.graph(eco, folder)
+            if isinstance(graph, str):
+                return "unknown", graph
+            try:
+                files, why = graph.files(name, version)
+                if files or not why:
+                    listed = graph.listed(name, version, advisory, symbols, files)
+            except TooMuch as e:
+                files, why = [], str(e)
+        else:
+            files, why = python_files(site_dirs(folder), name, version) if eco == "PyPI" else js_files(os.path.realpath(folder), name, version)
+        if not files and not listed:
+            return "unknown", why
+        links, borrowed = ([], False) if symbols or listed else self.fixes.links(advisory)
+        if not symbols and not links and not listed:
+            return "unknown", "the advisory names no function and no fix commit"
+        graph = self.graph(eco, folder)
+        if isinstance(graph, str):
+            return "unknown", graph
+        try:
+            state, text = self.follow(graph, eco, files, links, symbols, listed)
+            if borrowed:        # not the commit this advisory names: enough to show a path, not to rule one out
+                text += "; " + borrowed
+                state = "unknown" if state == "none" else state
+            return state, text
+        except TooMuch as e:
+            self.graphs[(eco, folder)] = str(e)
+            return "unknown", str(e)
+
+    def follow(self, graph, eco, files, links, symbols, listed=None):
+        """listed: ({function: 1}, all found), when the language has its own way to look up what an advisory lists"""
+        whole, note, large, opt_in = True, "", 0, False
+        if listed:
+            targets, whole = Counter(listed[0]), listed[1]
+        elif symbols:
+            targets = Counter(find_named(graph, symbols, files))
+            whole = all(find_named(graph, [s], files) for s in symbols)
+        else:
+            targets, note, self.fixes.why = Counter(), " (changed by the fix commit)", ""
+            for link in links:
+                began = time.monotonic()
+                patch = self.fixes.text(*link)
+                graph.stop += time.monotonic() - began          # waiting for a download is not reading time
+                if patch is None:
+                    whole = False
+                    continue
+                got, all_placed = graph.changed(patch, files) if hasattr(graph, "changed") else \
+                    changed_functions(graph, patch, files, LATER[eco][1] if eco in LATER else "py" if eco == "PyPI" else "js")
+                if len(got) > MAX_CHANGED:       # a release or a large rewrite, not only the fix
+                    whole, large = False, max(large, len(got))
+                    continue
+                targets += got
+                whole = whole and all_placed and not other_source(patch, "." + LATER[eco][1] if eco in LATER else graph.EXT)
+                opt_in = opt_in or eco in LATER and new_public(patch, LATER[eco][1])
+            if not targets and large:
+                return "unknown", "the fix commit changes %d functions, too many to tell" % large
+            if not targets:
+                return "unknown", self.fixes.why or "no function of the installed version could be matched with the fix commit"
+        if not targets:
+            return "unknown", "no function of that name is in the installed library"
+        first = len(targets)
+        targets = targets if listed or eco in LATER else twins(graph, targets, files)
+        graph.walk()
+        sure = [t for t in targets if t in graph.reached]
+        if sure:            # the function the fix changes most, then the shortest path
+            best = min((-targets[t], c.count(" > "), c) for t, c in ((t, graph.chain(t)) for t in sure))[2]
+            return "called", "call path: " + best + (note if first < 2 or not note else " (one of %d functions the fix commit changes)" % first)
+        try:
+            loose = graph.walk_by_name()
+        except TooMuch as e:
+            graph.stop = 0          # asked again, it gives up at once
+            return "unknown", "no sure call path found; the search by name stopped, as " + str(e)
+        names = ", ".join(sorted(graph.show(t) for t in targets)[:3]) + note
+        if any(t in loose for t in targets):
+            return "possible", "possible call path, by method name only, to " + names
+        gaps = []
+        if not whole:
+            gaps.append("some functions the advisory lists are not in this version" if listed or symbols else "part of the fix could not be matched")
+        if opt_in:
+            gaps.append("the fix also adds a public function that callers may have to use instead")
+        if graph.unread_near():
+            gaps.append("%d file(s) could not be read" % len(graph.unread_near()))
+        if graph.missing:
+            gaps.append("not installed here: " + ", ".join(sorted(graph.missing)[:3]))
+        gaps += graph.gaps()
+        near = sum(graph.dynamic[p] for p in {t[0] for t in targets} | set(graph.own) | {os.path.realpath(f) for f in files})
+        if near:
+            gaps.append("%d call(s) there or in your code are picked at run time" % near)
+        if gaps:
+            return "unknown", "no call path found to %s, but %s" % (names, "; ".join(gaps))
+        far = sum(graph.dynamic.values())
+        return "none", "no call path found to %s%s" % (names, "; %d run-time call(s) in other packages not followed" % far if far else "")
+
+
+if __name__ == "__main__":
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
+    print(__doc__)

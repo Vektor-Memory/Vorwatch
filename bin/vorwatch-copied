@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""vorwatch-copied: libraries copied into a project, and CVE records read by version, used by vorwatch-libscan.
+
+Two jobs, no network of its own and nothing run:
+1. judge(): is this version of a repository inside a CVE record from OSV.dev (CC-BY 4.0)? OSV compares by exact tag, so a
+   record that OSV could only half convert is never returned for the versions it is about. The version numbers written in
+   the record are compared here instead. CVE-2023-4863 names libwebp 1.3.2, the version with the fix, as the affected one.
+2. read_copy(): the name and version a copied library states about itself, in a C header or at the top of a browser script.
+
+The ideas are not new, the code is ours: version statements in files (retire.js and OWASP Dependency-Check, Apache-2.0;
+cve-bin-tool, read about only), and asking OSV by repository (OSV-Scanner, Apache-2.0).
+"""
+import re
+
+PRE = re.compile(r"(?i)(?:^|[\d._\-])(?:a|b|rc|alpha|beta|pre|preview|dev|snapshot|git)[\d._\-]*$")
+
+
+def number(text):
+    """the version in a tag as a tuple (v1.2.11, curl-8_4_0, VER-2-13-0), or None for a test release or anything unclear"""
+    s = re.sub(r"(?i)\+.*$|[-_.](?:stable|final|release)$", "", str(text).strip())
+    if PRE.search(s) or re.match(r"(?i)cve\b", s):
+        return None
+    # the digit at the end of a name is not part of the version: libssh2-1.9.0, pcre2-10.36
+    m = re.search(r"(?i)(?:^|[^a-z\d.]|(?:^|[^a-z])(?:v|r|ver|version|rel|release))(\d{1,8}(?:[._\-]\d{1,8}){1,4})$", s)
+    if not m:
+        return None
+    out = [int(x) for x in re.split(r"[._\-]", m.group(1))]
+    while len(out) > 1 and not out[-1]:
+        out.pop()
+    return tuple(out)
+
+
+def repo_key(url):
+    return re.sub(r"(?:\.git)?/*$", "", str(url or "").lower())
+
+
+def spans(record, repo, trust=True):
+    """(ranges [(from, before, up to)], the first fixed version when the record names the fix itself as affected)"""
+    found, singles, tags = [], set(), set()
+    for a in record.get("affected") or []:
+        for rng in a.get("ranges") or []:
+            if repo_key(rng.get("repo")) != repo_key(repo):
+                continue
+            for x in (rng.get("database_specific") or {}).get("extracted_events") or []:
+                events = [e for e in x.get("range") or [] if isinstance(e, dict)]
+                if x.get("source") == "REFERENCES_TAG":
+                    tags.update(number(x.get("original_tag") or "") for e in events if "fixed" in e)
+                    continue
+                low = [e["introduced"] for e in events if "introduced" in e]
+                fixed = [number(e["fixed"]) for e in events if "fixed" in e]
+                last = [number(e["last_affected"]) for e in events if "last_affected" in e]
+                if len(low) != 1 or len(fixed) + len(last) != 1 or None in fixed + last:
+                    continue
+                start = (0,) if str(low[0]) == "0" else number(low[0])
+                if start is None:
+                    continue
+                if last and start == last[0]:
+                    singles.add(start)
+                found.append((str(x.get("source") or ""), start, fixed[0] if fixed else None, last[0] if last else None))
+    wrong = singles & (tags - {None})
+    # only when the fix is all the record names: a list of versions is a real list
+    if wrong and len(singles) == 1 and len(found) == 1:
+        return [], min(wrong)
+    # the ranges NVD checked come first; the ones read from the text or the reporter are used only when there are none
+    checked = [f for f in found if f[0].startswith("CPE_")] if trust else []
+    return [f[1:] for f in checked or found], None
+
+
+def elsewhere(record, repo):
+    """the record is about another project that contains this one: it states versions there, and here only a link to a fix"""
+    mine, theirs = [], []
+    for a in record.get("affected") or []:
+        for rng in a.get("ranges") or []:
+            said = [str(x.get("source") or "") for x in (rng.get("database_specific") or {}).get("extracted_events") or []]
+            (mine if repo_key(rng.get("repo")) == repo_key(repo) else theirs).extend(said)
+    return bool(mine) and all(x.startswith("REFERENCES_") for x in mine) and any(x and not x.startswith("REFERENCES_") for x in theirs)
+
+
+def judge(record, repo, version, trust=True):
+    """True: inside a range the record states. False: outside all of them. None: the record gives no usable versions"""
+    have = number(version)
+    if have is None:
+        return None
+    found, fix = spans(record, repo, trust)
+    if fix:
+        return have < fix
+    if not found:
+        return None
+    return any(have >= start and (have < before if before else have <= last) for start, before, last in found)
+
+
+# ---------------------------------------------------------------- what a copied file says about itself
+HEAD_BYTES = 256 * 1024      # C headers state the version early; sqlite3.h and curlver.h do so in the first lines
+JS_HEAD = 2048
+_V = r"(\d{1,4}(?:\.\d{1,6}){1,3})"
+
+
+def _text(macro):
+    return (r'(?m)^[ \t]*#[ \t]*define[ \t]+%s[ \t]+"([^"\n]{1,40})"' % macro,)
+
+
+def _parts(*macros):
+    return tuple(r'(?m)^[ \t]*#[ \t]*define[ \t]+%s[ \t]+\(?"?(\d{1,6})"?\)?(?![\w.])' % m for m in macros)
+
+
+# file name -> (library, repository its CVE records name, tag, patterns that together give the version)
+HEADERS = {
+    "zlib.h": ("zlib", "madler/zlib", "v%s", _text("ZLIB_VERSION")),
+    "png.h": ("libpng", "pnggroup/libpng", "v%s", _text("PNG_LIBPNG_VER_STRING")),
+    "expat.h": ("expat", "libexpat/libexpat", "R_%s", _parts("XML_MAJOR_VERSION", "XML_MINOR_VERSION", "XML_MICRO_VERSION")),
+    "curlver.h": ("curl", "curl/curl", "curl-%s", _text("LIBCURL_VERSION")),
+    "lz4.h": ("lz4", "lz4/lz4", "v%s", _parts("LZ4_VERSION_MAJOR", "LZ4_VERSION_MINOR", "LZ4_VERSION_RELEASE")),
+    "cJSON.h": ("cJSON", "DaveGamble/cJSON", "v%s", _parts("CJSON_VERSION_MAJOR", "CJSON_VERSION_MINOR", "CJSON_VERSION_PATCH")),
+    "sqlite3.h": ("sqlite", "sqlite/sqlite", "version-%s", _text("SQLITE_VERSION")),
+    "oniguruma.h": ("oniguruma", "kkos/oniguruma", "v%s", _parts("ONIGURUMA_VERSION_MAJOR", "ONIGURUMA_VERSION_MINOR", "ONIGURUMA_VERSION_TEENY")),
+    "lua.h": ("lua", "lua/lua", "v%s", _parts("LUA_VERSION_MAJOR", "LUA_VERSION_MINOR", "LUA_VERSION_RELEASE")),
+    "xmlversion.h": ("libxml2", "GNOME/libxml2", "v%s", _text("LIBXML_DOTTED_VERSION")),
+    "libssh2.h": ("libssh2", "libssh2/libssh2", "libssh2-%s", _text("LIBSSH2_VERSION")),
+    "ares_version.h": ("c-ares", "c-ares/c-ares", "v%s", _text("ARES_VERSION_STR")),
+    "nghttp2ver.h": ("nghttp2", "nghttp2/nghttp2", "v%s", _text("NGHTTP2_VERSION")),
+    "avif.h": ("libavif", "AOMediaCodec/libavif", "v%s", _parts("AVIF_VERSION_MAJOR", "AVIF_VERSION_MINOR", "AVIF_VERSION_PATCH")),
+    "vp8i_dec.h": ("libwebp", "webmproject/libwebp", "v%s", _parts("DEC_MAJ_VERSION", "DEC_MIN_VERSION", "DEC_REV_VERSION")),
+    "archive.h": ("libarchive", "libarchive/libarchive", "v%s", _text("ARCHIVE_VERSION_ONLY_STRING")),
+}
+for _name in ("version.h", "build_info.h"):
+    HEADERS[_name] = ("mbedtls", "Mbed-TLS/mbedtls", "v%s", _text("MBEDTLS_VERSION_STRING"))
+HEADERS["vp8i.h"] = HEADERS["vp8i_dec.h"]      # the same file before libwebp 0.5
+UNDERSCORES = ("expat", "curl")
+
+# start of the file name -> (npm package, its own words at the top)
+SCRIPTS = {
+    "jquery": ("jquery", r"jQuery (?:JavaScript Library )?v" + _V),
+    "jquery-ui": ("jquery-ui", r"jQuery UI (?:- )?v?" + _V),
+    "jquery.validate": ("jquery-validation", r"jQuery Validation Plugin (?:- )?v?" + _V),
+    "bootstrap": ("bootstrap", r"\bBootstrap (?:JS )?v" + _V),
+    "angular": ("angular", r"AngularJS v" + _V),
+    "moment": ("moment", r"//!? version : " + _V),
+    "handlebars": ("handlebars", r"handlebars v" + _V),
+    "vue": ("vue", r"\b[Vv]ue(?:\.js)? v" + _V),
+    "purify": ("dompurify", r"DOMPurify " + _V),
+    "axios": ("axios", r"\b[Aa]xios v" + _V),
+    "underscore": ("underscore", r"Underscore\.js " + _V),
+    "select2": ("select2", r"Select2 " + _V),
+    "video": ("video.js", r"Video\.js " + _V),
+    "highlight": ("highlight.js", r"Highlight\.js v?" + _V),
+}
+SCRIPT_NAME = re.compile(r"^(jquery-ui|jquery\.validate|[a-z0-9]+)(?:[.\-]v?\d[\d.]*)?(?:\.js)?(?:[.\-](?:bundle|slim|full|global|prod|pack|all))*(?:[.\-]min)?\.js$")
+INSTALLED = {"node_modules", "bower_components", "site-packages", "dist-packages", "venv", ".venv", ".tox", "sysroot"}
+
+
+def wanted(folder, name):
+    """could this file be a copied library? by name only, nothing is opened"""
+    if name not in HEADERS:
+        m = name.endswith(".js") and SCRIPT_NAME.match(name)
+        if not (m and m.group(1) in SCRIPTS):
+            return False
+    return not INSTALLED & set(folder.replace("\\", "/").split("/"))
+
+
+def read_copy(name, data):
+    """(ecosystem, library, version, repository, tag), a text why its version is not usable, or None when it is something else"""
+    if name in HEADERS:
+        lib, repo, tag, patterns = HEADERS[name]
+        got = [re.search(p, data[:HEAD_BYTES]) for p in patterns]
+        if not all(got):
+            return None
+        # a git copy of curl or libssh2 always says DEV, also at the release itself: read as that release
+        version = re.sub(r"[-_]DEV$", "", ".".join(m.group(1) for m in got))
+        if not re.match(r"^\d{1,4}(\.\d{1,8}){1,3}$", version):
+            return "%s says %s, a changed or unreleased copy" % (lib, said(version))
+        return "C/C++", lib, version, "https://github.com/" + repo, tag % (version.replace(".", "_") if lib in UNDERSCORES else version)
+    package, words = SCRIPTS[SCRIPT_NAME.match(name).group(1)]
+    # the banner opens a comment or a line: "needs jQuery v1.12.4" in a plugin's own comment is not its version
+    m = re.search(BANNER + words + r"(?![\w.\-]*(?:alpha|beta|rc|pre))(?![\d.]*\d)", data[:JS_HEAD])
+    if m:
+        return "npm", package, m.group(1), None, None
+    # a minified copy whose banner was stripped: the version in its file name, as retire.js reads it (jquery-1.8.3.min.js)
+    m = re.match(r"^[a-z.\-]+?[.\-]v?(\d{1,4}\.\d{1,6}(?:\.\d{1,6})?)(?:[.\-][a-z]+)*\.js$", name)
+    if m and not re.search(r"(?i)/\*|//", data[:JS_HEAD][:200]):
+        return "npm", package, m.group(1), None, None
+    return None
+
+
+BANNER = r"(?m)(?:^|/\*!?|\*|//!?|@license)[ \t]*"
+
+
+def said(text):
+    """a version that is not one, shown short: a run of letters and digits as long as a key is never repeated"""
+    return re.sub(r"[A-Za-z0-9_]{12,}", "[...]", re.sub(r"[^\w.\- ]", "?", str(text)))[:40]

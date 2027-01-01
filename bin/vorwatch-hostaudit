@@ -1,0 +1,1623 @@
+#!/usr/bin/env python3
+"""Read-only host checks: who changed a file, general log rules, extra hardening. Prints one finding per line.
+
+usage: vorwatch-hostaudit who|logs|signins|harden [--root DIR] [FILE...]
+       vorwatch-hostaudit exposed [--alerts]   databases and admin panels the internet can reach, from this server's own
+                                               sockets, firewall rules and Docker ports; nothing is contacted
+logs reads auth.log/secure/syslog/messages/kern.log and their newest uncompressed rotation, or the journal when
+there is no text log; it exits 3 when nothing could be read."""
+import datetime
+import functools
+import glob
+import functools
+import ipaddress
+import json
+import os
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+
+TAIL = 4 * 1024 * 1024
+BRUTE = 20
+
+
+def clean(text, limit=120):
+    """log and audit text is untrusted: printable, short"""
+    text = text[:limit]   # most log text is printable already: looked at once, not character by character
+    return text if text.isprintable() else "".join(c if c.isprintable() else "?" for c in text)
+
+
+def tail(path, size=TAIL):
+    """the last part of an ordinary file; nothing for a pipe, device or unreadable file"""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                return []
+            f.seek(max(0, st.st_size - size))
+            return f.read(size).decode("utf-8", "replace").split("\n")
+    except OSError:
+        return []
+
+
+def at(root, path):
+    return os.path.join(root or "/", path.lstrip("/"))
+
+
+# --- who and when -----------------------------------------------------------
+EVENT = re.compile(r"^(?:node=\S+ )?type=(SYSCALL|PATH) msg=audit\((\d+)\.\d+:(\d+)\):(.*)$")
+
+
+def field(text, name):
+    m = re.search(r'(?:^| )%s=("[^"]*"|\S+)' % name, text)
+    return m.group(1).strip('"') if m else ""
+
+
+def audit_records(root, wanted):
+    """the newest audit event for each wanted absolute path (needs auditd with a watch on the file)"""
+    calls, found = {}, {}
+    for line in tail(at(root, "var/log/audit/audit.log.1")) + tail(at(root, "var/log/audit/audit.log")):
+        m = EVENT.match(line)
+        if not m:
+            continue
+        kind, when, serial, rest = m.groups()
+        if kind == "SYSCALL":
+            calls[(when, serial)] = rest
+        elif field(rest, "name") in wanted and (when, serial) in calls:
+            if field(calls[(when, serial)], "success") != "no":
+                found[field(rest, "name")] = (int(when), calls[(when, serial)])
+    return found
+
+
+def account(root, uid):
+    for line in tail(at(root, "etc/passwd")):
+        part = line.split(":")
+        if len(part) > 2 and part[2] == uid:
+            return "%s (uid %s)" % (part[0], uid)
+    return "uid " + uid
+
+
+def utc(seconds):
+    return datetime.datetime.fromtimestamp(seconds, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def who(root, paths):
+    records = audit_records(root, set(paths))
+    for path in paths:
+        bits = []
+        try:
+            st = os.stat(at(root, path))
+            bits.append("content last written %s, file owner %s" % (utc(st.st_mtime), account(root, str(st.st_uid))))
+        except OSError:
+            bits.append("file is gone or cannot be read")
+        if path in records:
+            when, call = records[path]
+            auid = field(call, "auid")
+            login = "no login session" if auid in ("", "unset", "4294967295") else account(root, auid)
+            bits.append("audit log %s: login %s, ran %s" % (utc(when), login, field(call, "exe") or "unknown"))
+        else:
+            bits.append("who: not recorded (no readable audit record)")
+        yield clean(path) + ": " + clean("; ".join(bits), 300)
+
+
+# --- log rules --------------------------------------------------------------
+LOGS_TAIL = 256 * 1024 * 1024   # per file: a flood of failed connections between two checks must not push a sign-in out
+PRI = re.compile(r"^<\d{1,3}>")
+# busybox syslogd (Alpine) writes "facility.priority" between the host and the program
+HEADER = re.compile(r"^((?:[A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d|\d{4}-\d\d-\d\dT\S+)) \S+ (?:[a-z0-9]+\.[a-z]+ )?"
+                    r"([^\s\[:]+)(?:\[\d+\])?: (.*)$")
+# RFC 5424: VERSION TIMESTAMP HOST APP PROCID MSGID [SD] MSG
+R5424 = re.compile(r'^1 (\S+) \S+ (\S+) \S+ \S+ (?:-|(?:\[(?:[^\]"\\]|\\.|"(?:[^"\\]|\\.)*")*\])+) ?(.*)$')
+# the address is taken from the END of the line: the user name before it is chosen by whoever connects
+SSH_END = re.compile(r" from ([0-9a-fA-F.:]+(?:%[\w.-]+)?) port \d+ ssh2(?::.*)?$")
+SSHD = ("sshd", "sshd-session", "sshd-auth")
+PASSWORD = ("password", "keyboard-interactive/pam")   # both are a typed password
+# each reader skips lines that only the other one can use: most of a busy log is one of the two
+RULE_KEYS = re.compile(r"Accepted |Failed |new user|to group|NOT in sudoers|incorrect password|FAILED SU|Out of memory|"
+                       r"segfault at|EXT4-fs error|I/O error|XFS |audit daemon")
+SIGNIN_KEYS = re.compile(r"Accepted |session opened|ROOT LOGIN|root login|COMMAND=|\(to root\)|Executing command|"
+                         r"ran command| \S+:root\s*$")
+RULES = [  # programs, pattern, finding; "@" findings are single events and carry the log's own time
+    (("useradd",), r"^new user: name=([^,]+)", "@Log: new account created: {0}"),
+    (("useradd", "usermod", "gpasswd"), r"(?:add '([^']+)' to group|user (\S+) added by \S+ to group) '?(?:sudo|wheel|root)'?$",
+     "@Log: account added to an administrator group: {0}"),
+    (("sudo",), r"^\s*(\S+) : user NOT in sudoers", "Log: sudo tried by an account with no sudo rights: {0}"),
+    (("sudo",), r"^\s*(\S+) : \d+ incorrect password attempts", "Log: repeated wrong sudo password: {0}"),
+    (("su",), r"^FAILED SU \(to root\) (\S+)", "Log: failed switch to root by: {0}"),
+    (("kernel",), r"Out of memory: Killed process \d+ \(([^)]+)\)", "Log: program killed for lack of memory: {0}"),
+    (("kernel",), r"\b([^\s\[]+)\[\d+\]: segfault at ", "Log: program crashed with a memory fault: {0}"),
+    (("kernel",), r"(EXT4-fs error|I/O error, dev \w+|XFS .*[Cc]orruption)", "Log: disk or file system error: {0}"),
+    (("auditd",), r"^The audit daemon is exiting", "Log: the audit daemon stopped"),
+]
+
+
+CUT = {}   # log file -> bytes before the part read: said as a finding, never a silent gap
+
+
+def log_lines(path, size=None):
+    """the last part of an ordinary file, one line at a time; nothing for a pipe, device or unreadable file"""
+    size = size or LOGS_TAIL
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return
+    with os.fdopen(fd, "rb") as f:
+        try:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                return
+            if st.st_size > size:
+                CUT[path] = st.st_size - size
+            f.seek(max(0, st.st_size - size))
+            for raw in f:
+                yield raw.decode("utf-8", "replace")
+        except OSError:
+            return
+
+
+def is_readable(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return False
+    try:
+        return stat.S_ISREG(os.fstat(fd).st_mode)
+    finally:
+        os.close(fd)
+
+
+def rotated(path):
+    """the newest uncompressed rotated copy: name.1 (Debian) or name-YYYYMMDD (dateext, RHEL)"""
+    best = None
+    for p in [path + ".1"] + glob.glob(glob.escape(path) + "-[0-9]*"):
+        if p.endswith((".gz", ".xz", ".bz2", ".zst")):
+            continue
+        try:
+            t = os.stat(p).st_mtime
+        except OSError:
+            continue
+        if best is None or t > best[0]:
+            best = (t, p)
+    return best[1] if best else None
+
+
+def journal(root):
+    """journald-only hosts (no text log): two days of the journal, on the real system only. None when it
+    cannot be read, or only this account's own part of it can."""
+    if root not in ("", "/") or not shutil.which("journalctl"):
+        return None
+    try:
+        r = subprocess.run(["journalctl", "-q", "--no-pager", "-o", "short-iso", "--since", "-2days",
+                            "-t", "sshd", "-t", "sshd-session", "-t", "sshd-auth", "-t", "sudo", "-t", "su", "-t", "login",
+                            "-t", "pkexec", "-t", "doas", "-t", "run0",
+                            "-t", "useradd", "-t", "usermod", "-t", "gpasswd", "-t", "kernel", "-t", "auditd"],
+                           capture_output=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    err = r.stderr.decode("utf-8", "replace")
+    if r.returncode != 0 or "insufficient permissions" in err or "not seeing messages from other users" in err:
+        return None
+    return [l for l in r.stdout.decode("utf-8", "replace").split("\n") if l and not l.startswith("-- ")]
+
+
+def parse(line):
+    """(time, program, message) or None; CR, NUL and a syslog <PRI> are tolerated"""
+    line = line.replace("\0", "").rstrip("\r\n")
+    if line.startswith("<"):
+        line = PRI.sub("", line)
+    m = HEADER.match(line)
+    if m:
+        return m.groups()
+    m = R5424.match(line)
+    if m:
+        return m.group(1), m.group(2), m.group(3)
+    return None
+
+
+# successful root sign-ins and sudo: "kind<TAB>who<TAB>time"; vorwatch decides what is new
+ROOT_KEY = re.compile(r"^Accepted (publickey|hostbased|gssapi\S*|none) for root from ")   # none: empty password
+KEY_PRINT = re.compile(r" ssh2: (\S+ SHA256:[\w+/=]+)")
+SUDO_OK = re.compile(r"^\s*(\S+) : (?:TTY=\S+ ; )?PWD=.*? ; USER=root ; (?:GROUP=\S+ ; )?(?:TSID=\S+ ; )?(?:ENV=.*? ; )?COMMAND=")
+SU_OK = (re.compile(r"^\(to root\) (\S+) on "),
+         re.compile(r"^\+ \S+ (\S+):root\s*$"))   # busybox su (Alpine)
+# PAM: "by NAME(uid=N)"; NAME is empty when the caller has no login record, uid 0 means root itself (sudo su, cron)
+PAM_ROOT = re.compile(r"^pam_unix\(([\w.-]+):session\): session opened for user root(?:\(uid=0\))? by ([^\s(]*)(?:\(uid=(\d+)\))?")
+PAM_WAYS = {"su": "su", "su-l": "su", "doas": "doas", "polkit-1": "pkexec", "systemd-run0": "run0", "run0": "run0"}
+# util-linux "ROOT LOGIN ON tty1 [FROM host]", shadow "ROOT LOGIN  on '/dev/tty1'", busybox "root login on 'tty1'"
+CONSOLE = re.compile(r"^(?:ROOT LOGIN\s+(?:ON|on)|root login on)\s+'?(?:/dev/)?([\w/.-]+)'?(?: FROM (\S+))?")
+PKEXEC = re.compile(r"^(\S+): Executing command \[USER=root\] ")
+DOAS = re.compile(r"^(\S+) ran command .* as root from ")
+
+
+@functools.lru_cache(maxsize=8192)   # the same message is logged thousands of times
+def signin(prog, text):
+    """(kind, who) for a successful root sign-in or sudo, else None; every pattern starts at the message start"""
+    if prog in SSHD:
+        m, end = ROOT_KEY.match(text), SSH_END.search(text)
+        if m and end:
+            key = KEY_PRINT.search(text, end.start())
+            return "root", "over SSH with %s from %s%s" % (m.group(1), clean(end.group(1)),
+                                                          " (%s)" % clean(key.group(1)) if key else "")
+        return None
+    m = PAM_ROOT.match(text)
+    if m and m.group(1) in PAM_WAYS:
+        way, name, uid = PAM_WAYS[m.group(1)], m.group(2), m.group(3)
+        if name == "root" or (uid == "0" and way != "run0") or not (name or uid):
+            return None
+        who = clean(name) if name else "uid " + uid
+        return ("root", "by su from account %s" % who) if way == "su" else ("sudo", "%s (%s)" % (who, way))
+    if prog == "su":
+        for pattern in SU_OK:
+            m = pattern.match(text)
+            if m and m.group(1) != "root":
+                return "root", "by su from account %s" % clean(m.group(1))
+    elif prog == "login":
+        m = CONSOLE.match(text)
+        if m:
+            return "root", "on the console %s%s" % (clean(m.group(1)), " from %s" % clean(m.group(2)) if m.group(2) else "")
+    elif prog == "sudo":
+        m = SUDO_OK.match(text)
+        if m and m.group(1) != "root":
+            return "sudo", clean(m.group(1))
+    elif prog in ("pkexec", "doas"):
+        m = (PKEXEC if prog == "pkexec" else DOAS).match(text)
+        if m and m.group(1) != "root":
+            return "sudo", "%s (%s)" % (clean(m.group(1)), prog)
+    return None
+
+
+def signins(root):
+    """one line for every successful root sign-in and sudo, or None when no log could be read"""
+    def collect(sources):
+        out = {}
+        for lines in sources:
+            for line in lines:
+                # plain searches first, one of which every SIGNIN_KEYS match holds: far quicker than the pattern
+                parsed = ("Accepted " in line or "session opened" in line or ":root" in line or "COMMAND=" in line
+                          or "ROOT LOGIN" in line or "root login" in line or "(to root)" in line
+                          or "Executing command" in line or "ran command" in line) and SIGNIN_KEYS.search(line) and parse(line)
+                hit = parsed and signin(parsed[1], parsed[2])
+                if hit:
+                    out["%s\t%s\t%s" % (hit + (clean(parsed[0], 40),))] = None
+        return list(out)
+    return logs(root, collect)
+
+
+def logs(root, collect=None):
+    """findings, newest sign-ins first, or None when no log could be read. A sign-in or account change carries
+    its log time, so a second one from the same address is a new finding."""
+    sources, readable, signins = [], False, False
+    CUT.clear()
+    for name in ("auth.log", "secure", "syslog", "messages", "kern.log"):
+        path = at(root, "var/log/" + name)
+        old = rotated(path)   # read first, so a sign-in just before a rotation is still seen
+        sources += ([log_lines(old)] if old else []) + [log_lines(path)]
+        here = is_readable(path) or bool(old and is_readable(old))
+        readable = readable or here
+        signins = signins or (here and name in ("auth.log", "secure"))
+    if not signins:   # journald-only hosts may still have syslog or kern.log
+        lines = journal(root)
+        if lines is not None:
+            sources.append(lines)
+        elif not readable:
+            sys.stderr.write("vorwatch-hostaudit: no readable log under var/log and no journal; log rules not run\n")
+            return None
+    return (collect or rules)(sources)
+
+
+def rules(sources):
+    failed, events, found = {}, [], set()
+    for lines in sources:
+        for line in lines:
+            parsed = RULE_KEYS.search(line) and parse(line)   # most lines name none of the rules: skip them quickly
+            if not parsed:
+                continue
+            when, prog, text = parsed
+            when = clean(when, 40)
+            if prog in SSHD:
+                end = SSH_END.search(text)
+                if not end:
+                    continue
+                ip = end.group(1)
+                if any(text.startswith("Failed %s for " % k) for k in PASSWORD):
+                    failed[ip] = failed.get(ip, 0) + 1
+                    if failed[ip] == BRUTE:
+                        found.add("Log: %d or more failed SSH passwords from %s" % (BRUTE, clean(ip)))
+                elif text.startswith("Accepted "):
+                    if re.match(r"Accepted (?:password|keyboard-interactive\S*) for root ", text):
+                        events.append("Log: root signed in over SSH with a password from %s at %s" % (clean(ip), when))
+                    if failed.get(ip, 0) >= 5:
+                        events.append("Log: SSH sign-in succeeded after repeated failures from %s at %s" % (clean(ip), when))
+                continue
+            for progs, pattern, message in RULES:
+                hit = prog in progs and re.search(pattern, text)
+                if hit:
+                    what = message.lstrip("@").format(clean(next((g for g in hit.groups() if g), "")))
+                    if message.startswith("@"):
+                        events.append("%s at %s" % (what, when))
+                    else:
+                        found.add(what)
+    ordered = list(dict.fromkeys(reversed(events)))   # newest first, so the cut below never drops a new sign-in
+    # root sign-ins, then new or promoted accounts, then other sign-ins (newest first within each): these are
+    # never cut by the limit of 50. Each kind has its own bound of 2000, so other sign-ins, which any local account
+    # can forge with logger, cannot push an account change out; what a bound leaves out is said, never dropped in silence
+    kinds, kept, left = ([], [], []), [], 0
+    for e in ordered:
+        kinds[0 if "root signed in" in e else 2 if "signed in" in e or "succeeded" in e else 1].append(e)
+    for group in kinds:
+        kept += group[:2000]
+        left += max(0, len(group) - 2000)
+    ordered = kept + (["Log: %d more sign-in or account events not listed (older ones of a kind with more than 2000)" % left]
+                      if left else [])
+    # a log written faster than it is read (a flood between two checks) can hold a sign-in before the part read
+    cut = ["Log: %s is larger than %d MB, so only its newest %d MB were read: a sign-in before them may have been missed"
+           % (clean(os.path.basename(p), 60), LOGS_TAIL >> 20, LOGS_TAIL >> 20) for p in sorted(CUT)]
+    # the other findings (sudo misuse, brute force, memory and disk errors) fill the room up to 50, but at least
+    # 10 are always listed and the rest are counted: a sign-in flood must not make them vanish in silence
+    rest = sorted(found)
+    shown = rest[:max(10, 50 - len(ordered))]
+    more = ["Log: %d more log findings not listed" % (len(rest) - len(shown))] if len(rest) > len(shown) else []
+    return cut + ordered + shown + more
+
+
+# --- hardening --------------------------------------------------------------
+SYSCTLS = [  # key, accepted values, finding
+    ("kernel/kptr_restrict", "12", "Kernel addresses are visible to programs (set kernel.kptr_restrict=1)"),
+    ("kernel/unprivileged_bpf_disabled", "12", "Any user can load BPF programs (set kernel.unprivileged_bpf_disabled=1)"),
+    ("fs/protected_fifos", "12", "Named pipe protection is off (set fs.protected_fifos=1)"),
+    ("fs/protected_regular", "12", "Protection for files in shared folders is off (set fs.protected_regular=2)"),
+    ("net/ipv4/icmp_echo_ignore_broadcasts", "1", "Broadcast pings are answered (set net.ipv4.icmp_echo_ignore_broadcasts=1)"),
+    ("net/ipv4/conf/all/send_redirects", "0", "ICMP redirects are sent (set net.ipv4.conf.all.send_redirects=0)"),
+    ("net/ipv6/conf/all/accept_redirects", "0", "IPv6 redirects are accepted (set net.ipv6.conf.all.accept_redirects=0)"),
+]
+MODES = [  # path pattern, permission bits that must be off, finding
+    ("etc/gshadow", 0o037, "Group password file is open to others (chmod 640)"),
+    ("etc/group", 0o022, "Others can change the group list (chmod 644)"),
+    ("etc/passwd", 0o022, "Others can change the account list (chmod 644)"),
+    ("etc/ssh/sshd_config", 0o022, "Others can change the SSH server settings (chmod go-w)"),
+    ("etc/ssh/ssh_host_*_key", 0o037, "SSH host private key is open to others (chmod 600)"),
+    ("root/.ssh", 0o022, "Others can change root's SSH folder (chmod 700)"),
+    ("root/.ssh/authorized_keys", 0o022, "Others can change root's sign-in keys (chmod 600)"),
+    ("etc/profile", 0o022, "Others can change the login script (chmod go-w)"),
+    ("etc/profile.d/*", 0o022, "Others can change a login script (chmod go-w)"),
+    ("etc/systemd/system/*", 0o022, "Others can change a service file (chmod go-w)"),
+]
+
+
+def harden(root):
+    for key, good, message in SYSCTLS:
+        value = "".join(tail(at(root, "proc/sys/" + key), 64)).strip()
+        if value and value not in good:
+            yield message
+    base = at(root, "")
+    for pattern, bad, message in MODES:
+        for path in sorted(glob.glob(os.path.join(glob.escape(base), pattern))):
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            if stat.S_ISCHR(st.st_mode):   # a masked service points at /dev/null
+                continue
+            if st.st_mode & bad:
+                yield "%s: /%s" % (message, clean(os.path.relpath(path, base).replace(os.sep, "/")))
+    yield from sudo_rules(base)
+    try:
+        owner = os.lstat(base).st_uid   # root's on a real host; the test folder's owner under --root
+    except OSError:
+        return
+    # a service drop-in, or a file owned by another account, changes what root runs as much as a writable one
+    for pattern in ("etc/systemd/system/*", "etc/systemd/system/*/*", "etc/profile.d/*", "etc/sudoers.d/*", "etc/cron.d/*"):
+        for path in sorted(glob.glob(os.path.join(glob.escape(base), pattern))):
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            rel = "/" + clean(os.path.relpath(path, base).replace(os.sep, "/"))
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            if pattern.endswith("/*/*") and st.st_mode & 0o022:
+                yield "Others can change a service setting file (chmod go-w): " + rel
+            if st.st_uid != owner:
+                yield "A system start-up or sudo file is owned by another account (chown root): " + rel
+
+
+ROOT_SHELLS = {"sh", "bash", "dash", "zsh", "ksh", "mksh", "fish", "csh", "tcsh", "busybox", "su"}
+
+
+def sudo_rules(base):
+    """NOPASSWD ALL in any form sudo reads: tags (NOPASSWD:SETENV:), continued lines, a command alias of ALL,
+    ALL with exceptions after it, and Defaults !authenticate"""
+    files = [os.path.join(base, "etc/sudoers")] + sorted(glob.glob(os.path.join(glob.escape(base), "etc/sudoers.d/*")))
+    lines = []
+    for path in files + [os.path.join(base, "etc/sudoers.d")]:
+        try:
+            try:
+                os.listdir(path)
+            except NotADirectoryError:
+                os.close(os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)))
+        except PermissionError:   # never read as "no such rule"
+            yield "Sudo rules were not checked (run as root): /" + clean(os.path.relpath(path, base).replace(os.sep, "/"))
+        except OSError:
+            pass
+    for path in files:
+        lines += re.sub(r"\\\r?\n", " ", "\n".join(tail(path))).split("\n")
+    every = {"ALL"}
+    for line in lines:
+        m = re.match(r"\s*Cmnd_Alias\s+(.*)$", line)
+        for part in (m.group(1).split(":") if m else []):
+            name, _, cmds = part.partition("=")
+            if "ALL" in [c.strip() for c in cmds.split("#")[0].split(",")]:
+                every.add(name.strip())
+    for line in lines:
+        text = line.split("#")[0] if not line.lstrip().startswith("#include") else ""
+        word = text.split()[0] if text.split() else ""
+        if word.startswith("Defaults"):
+            if re.search(r"(?:^|[\s,])!\s*authenticate\b", text[len(text) - len(text.lstrip()) + len(word):]):
+                yield "sudo asks no password at all (Defaults !authenticate): " + clean(word)
+            continue
+        if word.endswith("_Alias") or not word:
+            continue
+        m = re.match(r"\s*(\S+)\s+.*?\bNOPASSWD\s*:((?:\s*[A-Z_]+\s*:)*)(.*)$", text)
+        if m and any(c.strip() in every for c in m.group(3).split(",")):
+            yield "Full root without a password through sudo: " + clean(m.group(1))
+        elif m and any(os.path.basename(c.split()[0]) in ROOT_SHELLS for c in m.group(3).split(",") if c.split() and not c.strip().startswith("!")):
+            # a shell, or su, run as root is the same as ALL
+            yield "Full root without a password through sudo (a shell): " + clean(m.group(1))
+
+
+# --- databases and admin panels open to the internet --------------------------
+# service: (severity, usual ports, program names, container images, {container ports}; none = any port of that image)
+SERVICES = {
+    "PostgreSQL": ("HIGH", (5432,), r"postgres|postmaster|pgbouncer", r"postgres|postgresql|postgis|timescaledb|pgbouncer|pgvector", (5432, 6432)),
+    "MySQL or MariaDB": ("HIGH", (3306,), r"mysqld|mariadbd|mysqld_safe", r"mysql|mysql-server|mariadb|percona|percona-server", (3306, 33060)),
+    "Redis": ("HIGH", (6379,), r"redis-server|valkey-server|redis-sentinel", r"redis|redis-stack|redis-stack-server|valkey|keydb", (6379,)),
+    "MongoDB": ("HIGH", (27017,), r"mongod|mongos", r"mongo|mongodb|mongodb-community-server", (27017,)),
+    "Elasticsearch or OpenSearch": ("HIGH", (9200,), "", r"elasticsearch|opensearch", (9200, 9300)),
+    "memcached": ("HIGH", (11211,), r"memcached", r"memcached", (11211,)),
+    "Docker API": ("HIGH", (2375, 2376), r"dockerd", r"docker|dind", (2375,)),
+    "phpMyAdmin": ("MEDIUM", (), "", r"phpmyadmin", ()),
+    "Adminer": ("MEDIUM", (), "", r"adminer", ()),
+    "pgAdmin": ("MEDIUM", (), "", r"pgadmin4?", ()),
+    "mongo-express": ("MEDIUM", (), "", r"mongo-express", ()),
+    "Grafana": ("MEDIUM", (), r"grafana|grafana-server", r"grafana|grafana-oss|grafana-enterprise", ()),
+    "Jenkins": ("MEDIUM", (), "", r"jenkins", (8080, 8443)),
+}
+COMMANDS = {"Jenkins": r"jenkins[\w.-]*\.war", "Elasticsearch or OpenSearch": r"org\.(?:elasticsearch|opensearch)\."}   # programs that run as "java"
+PASSED_ON = re.compile(r"^(?:docker-proxy|rootlessport|conmon|haproxy|socat|systemd|exe|slirp4netns|pasta(?:\.avx2)?|kubectl|ssh|sshd)$")   # hand a port on
+WEB_SERVERS = re.compile(r"^(?:nginx|apache2|httpd|caddy|lighttpd|litespeed|lshttpd|frankenphp)$")
+INNER = re.compile(r"^(?:lo|docker|br-|veth|virbr|cni|flannel|cali|tun|tap|wg|tailscale|podman|lxc|lxd|incus)")
+PANEL_DIR = re.compile(r"(?i)^(?:phpmyadmin|pma|adminer)$")
+LIMITED = re.compile(r"(?im)^\s*(?:Require\s+(?:local|ip|host|not|valid-user|user|group|all\s+denied)|Allow\s+from\s+(?!all)|Deny\s+from\s+all)\b")
+
+
+def run(*args):
+    """a read-only system command: its text, None when it is not installed, False when it failed or was not allowed"""
+    path = shutil.which(args[0], path=os.environ.get("PATH", "") + os.pathsep + os.pathsep.join(("/usr/sbin", "/sbin", "/usr/bin", "/bin")))
+    if not path:
+        return None
+    ways = [(path,) + args[1:]]
+    if os.geteuid() != 0 and shutil.which("sudo"):
+        ways.insert(0, ("sudo", "-n") + ways[0])
+    for way in ways:
+        try:
+            r = subprocess.run(way, capture_output=True, timeout=30, stdin=subprocess.DEVNULL, env=dict(os.environ, LC_ALL="C"))
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if r.returncode == 0:
+            return r.stdout.decode("utf-8", "replace")
+    return False
+
+
+def sockets(text):
+    """[(address, port, [(program, pid)])] from ss -tlnp"""
+    out = []
+    for line in text.split("\n"):
+        part = line.split(None, 5)
+        if len(part) < 5 or part[0] != "LISTEN":
+            continue
+        host, _, port = part[3].rpartition(":")
+        if port.isdigit():
+            out.append((host.split("%")[0].strip("[]") or "*", int(port), re.findall(r'\("([^"]*)",pid=(\d+)', part[5] if len(part) > 5 else "")))
+    return out
+
+
+def families(host):
+    """the IP versions a socket on this address answers from other machines, () for this machine only"""
+    if host in ("*", "::", ""):
+        return ("4", "6")
+    if host == "0.0.0.0":
+        return ("4",)
+    try:
+        a = ipaddress.ip_address(host)
+    except ValueError:
+        return ()
+    a = getattr(a, "ipv4_mapped", None) or a
+    return () if a.is_loopback or a.is_link_local else (str(a.version),)
+
+
+def is_public(host):
+    try:
+        return ipaddress.ip_address(host).is_global
+    except ValueError:
+        return False
+
+
+def covers(ports, port):
+    """whether "80,443", "6000:7000" or "22" holds this port"""
+    for p in ports.split(","):
+        low, _, high = p.partition(":")
+        if low.isdigit() and (high or low).isdigit() and int(low) <= port <= int(high or low):
+            return True
+    return False
+
+
+def ufw_verdict(text, port, family):
+    """open or blocked for a connection from anywhere: the first rule that fits decides, else the default"""
+    default = re.search(r"(?m)^Default: (\w+) \(incoming\)", text)
+    for line in text.split("\n"):
+        # ufw pads the first column to 26 characters, so a longer one is followed by one space only
+        m = re.match(r"^(.+?)\s+(ALLOW|DENY|REJECT|LIMIT)(?: (IN|OUT|FWD))?\s+(.+?)\s*(?:#.*)?$", line)
+        if not m or m.group(3) in ("OUT", "FWD") or not re.match(r"^Anywhere(?: \(v6\))?$", m.group(4)):
+            continue
+        if ("(v6)" in line) != (family == "6"):
+            continue
+        # an app profile is shown with its ports in verbose mode: "80,443/tcp (Nginx Full)", "22/tcp (OpenSSH (v6))"
+        to = re.sub(r"\s*\((?:[^()]|\([^()]*\))*\)", lambda x: "" if x.group().strip() != "(v6)" else " ", m.group(1)).strip()
+        inner = re.search(r" on (\S+)$", to)
+        if inner and INNER.match(inner.group(1)):
+            continue
+        to = re.sub(r" on \S+$", "", to).split(" ")[-1]
+        ports, _, proto = to.partition("/")
+        if proto in ("", "tcp") and (ports == "Anywhere" or covers(ports, port)):
+            return "open" if m.group(2) in ("ALLOW", "LIMIT") else "blocked"
+    return "open" if default and default.group(1) == "allow" else "blocked"
+
+
+@functools.lru_cache(maxsize=8)     # read once, not again for every listening port: long block lists take seconds
+def tables_rules(text):
+    """(policy of INPUT, {chain: [words of each rule]}) from iptables -S"""
+    policy, chains = "ACCEPT", {}
+    for line in text.split("\n"):
+        try:
+            words = shlex.split(line)
+        except ValueError:                  # a rule that cannot be read is kept as one that only perhaps fits
+            words = line.split()
+            words[2:2] = ["--unreadable"]
+        if words[:2] == ["-P", "INPUT"] and len(words) > 2:
+            policy = words[2]
+        elif len(words) > 2 and words[0] == "-A":
+            chains.setdefault(words[1], []).append(words[2:])
+        elif len(words) == 2 and words[0] == "-N":     # a chain with no rules yet: going to it ends the calling chain
+            chains.setdefault(words[1], [])
+    return policy, chains
+
+
+# the options of an iptables rule that are understood, with how many values each takes
+OPTIONS = dict.fromkeys(("-p", "-m", "-i", "-o", "-s", "-d", "--dport", "--dports", "--destination-port", "--destination-ports",
+                         "--ctorigdstport", "--ctstate", "--state", "--dst-type", "--comment", "--limit-burst"), 1)
+OPTIONS.update({"--syn": 0, "--tcp-flags": 2})
+MODULES = ("tcp", "udp", "multiport", "conntrack", "state", "comment", "addrtype")
+
+
+def private(value):
+    try:
+        return ipaddress.ip_network(value, strict=False).is_private
+    except ValueError:
+        return False
+
+
+def prefix(value):
+    """the prefix length of an address block, 128 when it cannot be read"""
+    try:
+        return ipaddress.ip_network(value, strict=False).prefixlen
+    except ValueError:
+        return 128
+
+
+def fits(words, port, outer, forward):
+    """(True, False or None for perhaps, target): does this rule catch a new TCP connection from anywhere to the port"""
+    return rule_fits(words, port, outer, forward)[:2]
+
+
+def rule_fits(words, port, outer, forward):
+    """as fits, with a third value: whether the target is gone to (-g) rather than jumped to (-j)"""
+    sure, target, i, no, goto = True, "", 0, False, False
+    while i < len(words):
+        w = words[i]
+        i += 1
+        if w == "!":
+            no = True
+            continue
+        if w in ("-j", "-g"):     # iptables -S puts the target after every match; what follows are its own options
+            target, goto = (words[i] if i < len(words) else ""), w == "-g"
+            break
+        takes = OPTIONS.get(w)
+        if takes is None:         # not known: it may take no value or several, all of which are passed over
+            takes = 0
+            while i + takes < len(words) and words[i + takes] != "!" and not words[i + takes].startswith("-"):
+                takes += 1
+        values, i = words[i:i + takes], i + takes
+        value = values[0] if values else ""
+        hit = True
+        if w == "--syn":
+            pass
+        elif w == "--tcp-flags":
+            hit = True if values[1:] == ["SYN"] else None
+        elif w == "-m":
+            hit = True if value in MODULES else None
+        elif w in ("--comment", "--limit-burst"):
+            pass
+        elif w == "-p":
+            hit = value in ("tcp", "all")
+        elif w in ("--dport", "--dports", "--destination-port", "--destination-ports"):
+            hit = covers(value, port)
+        elif w == "--ctorigdstport":
+            hit = covers(value, outer)
+        elif w in ("--ctstate", "--state"):
+            states = value.split(",")     # a new connection that was redirected is also DNAT or SNAT
+            hit = True if "NEW" in states else None if {"DNAT", "SNAT"} & set(states) else False
+        elif w == "-i":
+            hit = not INNER.match(value)
+            if no and hit:        # "not from eth1": whether that is the way in from the internet is not known
+                hit = None
+        elif w == "-s":           # one private range left out still lets the rule catch the internet, a public one only part of it
+            hit = True if value.endswith("/0") else None if no and not private(value) else False
+            if hit is False and not no and not private(value) and prefix(value) < 8:
+                hit = None        # 0.0.0.0/1 or 2000::/3: half or all of the internet, not some callers
+        elif w == "-d":
+            hit = True if value.endswith("/0") else False if value.startswith(("127.", "224.", "ff", "255.")) else None
+        elif w == "--dst-type":
+            hit = value == "LOCAL" or (None if forward else False)
+        elif w == "-o":
+            hit = None if forward else False
+        else:
+            hit = None
+        if no and hit is not None:
+            hit = not hit
+        no = False
+        if hit is False:
+            return False, "", False
+        if hit is None:
+            sure = None
+    return sure, target, goto
+
+
+def walk(chains, name, port, outer, forward, doubt, depth=0, memo=None):
+    """ACCEPT or DROP when the chain decides, else "". doubt collects verdicts of rules that only perhaps fit. A chain
+    reached many times is worked out once (else chains that jump to the same chain twice, a few levels deep, take for ever)"""
+    memo = {} if memo is None else memo
+    if (name, depth) not in memo:
+        inside = set()
+        memo[(name, depth)] = (chain_verdict(chains, name, port, outer, forward, inside, depth, memo), inside)
+    got, inside = memo[(name, depth)]
+    doubt |= inside
+    return got
+
+
+def widened(words, port, outer, forward, memo):
+    """a rule that lets in only callers from one address block, as rule_fits. Such rules are added up: many of them
+    (one for each /8, for half the internet) let in so many that the port cannot be called closed"""
+    where = [i for i, w in enumerate(words[:-1]) if w == "-s" and (i == 0 or words[i - 1] != "!")]
+    if len(where) != 1:
+        return False, "", False
+    i = where[0]
+    try:
+        net = ipaddress.ip_network(words[i + 1], strict=False)
+    except ValueError:
+        return False, "", False
+    if net.is_private:
+        return False, "", False
+    hit, target, goto = rule_fits(words[:i] + words[i + 2:], port, outer, forward)
+    if hit is False or target in ("DROP", "REJECT", "RETURN", ""):
+        return False, "", False
+    key = ("\0span", net.version)
+    memo[key] = memo.get(key, 0) + net.num_addresses
+    if memo[key] < 2 ** (net.max_prefixlen - 2):
+        return False, "", False
+    return None, target, goto
+
+
+def chain_verdict(chains, name, port, outer, forward, doubt, depth, memo):
+    if depth >= 12:     # deeper than this is not read: what it holds is not known
+        if chains.get(name):
+            doubt.update(("ACCEPT", "DROP"))
+        return ""
+    for words in chains.get(name, []):
+        hit, target, goto = rule_fits(words, port, outer, forward)
+        if hit is False:
+            hit, target, goto = widened(words, port, outer, forward, memo)
+        if hit is False:
+            continue
+        if target in ("ACCEPT", "DROP", "REJECT", "RETURN"):
+            target = "DROP" if target == "REJECT" else target
+            if hit:
+                return target if target != "RETURN" else ""
+            doubt.add(target)
+        elif target in ("NFQUEUE", "QUEUE"):     # another program decides, and may let it in
+            doubt.add("ACCEPT")
+        elif target in chains:
+            inside = set()
+            got = walk(chains, target, port, outer, forward, inside, depth + 1, memo)
+            doubt |= inside
+            if got and hit:
+                return got
+            if got:
+                doubt.add(got)
+            if goto:       # a chain gone to that ends (or returns) goes back to this chain's caller, not to its next rule
+                if hit:
+                    return ""
+                doubt.add("RETURN")
+    return ""
+
+
+def settled(verdict, doubt):
+    """a rule that drops only some callers (a block list, a rate limit) does not close a port"""
+    if verdict == "DROP":
+        return "unknown" if doubt & {"ACCEPT", "RETURN"} else "blocked"
+    return "unknown" if "DROP" in doubt and "exact" in doubt else "open"
+
+
+def nft_holds(text):
+    """whether nftables rules that iptables does not show hold back incoming traffic (as vorwatch's _nft_blocks_input)"""
+    skip = hook = False
+    for line in text.split("\n"):
+        w = line.split()
+        if w[:1] == ["table"]:
+            skip = len(w) > 2 and (w[2].startswith(("f2b", "crowdsec")) or w[1] in ("ip", "ip6") and w[2] in ("filter", "nat", "mangle", "raw", "security"))
+        elif w[:1] == ["chain"]:
+            hook = False
+        if skip:
+            continue
+        if "hook input" in line:
+            hook = True
+            if "policy drop" in line:
+                return True
+        elif hook and (re.search(r"(?:^|\s)(?:drop|reject)(?:[\s;]|$)", line) or re.search(r"\b(?:jump|goto) (?!f2b|ts-|DOCKER|KUBE|CROWDSEC)", line)):
+            return True
+    return False
+
+
+# --- nftables and firewalld rules, port by port (only what is fully understood; the rest stays "unknown") ---
+NFT_LISTS = ("f2b", "ts-", "DOCKER", "KUBE", "CROWDSEC")     # jumps to block lists and to what other programs manage
+
+
+def both(verdicts):
+    """a drop in any base chain is final, an accept is not: blocked beats unknown beats open"""
+    verdicts = set(verdicts)
+    return "blocked" if "blocked" in verdicts else "unknown" if "unknown" in verdicts else "open"
+
+
+def nft_address(value):
+    try:
+        return ipaddress.ip_address(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def nft_set(left, items, port, family, devices):
+    """True, False or None for "is one of" a literal anonymous set, the {"set": [...]} of the JSON form. One element that
+    is not a plain value, range or address prefix makes the whole set unknown (named sets are "@name", never this form)"""
+    if not isinstance(items, list) or not items:
+        return None
+    pay, meta, ct = left.get("payload"), left.get("meta"), left.get("ct")
+    if isinstance(meta, dict) and meta.get("key") in ("iif", "iifname"):
+        if not all(isinstance(x, str) and x and not x.startswith("@") and "*" not in x for x in items):
+            return None
+        if all(INNER.match(x) for x in items):
+            return False
+        return True if devices and devices <= set(items) else None
+    saddr = isinstance(pay, dict) and pay.get("protocol") in ("ip", "ip6") and pay.get("field") == "saddr"
+    got = []
+    for x in items:
+        kind, value = next(iter(x.items())) if isinstance(x, dict) and len(x) == 1 else (None, x)
+        if kind not in (None, "range", "prefix"):
+            return None
+        if saddr:
+            if kind == "range":     # nft joins neighbouring addresses into ranges
+                ends = [nft_address(v) for v in value] if isinstance(value, list) else []
+                if len(ends) != 2 or None in ends or ends[0].version != ends[1].version \
+                        or not 0 <= int(ends[1]) - int(ends[0]) < 2 ** (ends[0].max_prefixlen - 8):
+                    return None
+                got.append(False)     # some callers only, not anywhere
+                continue
+            if nft_address(value.get("addr") if kind == "prefix" and isinstance(value, dict) else value) is None:
+                return None
+        elif isinstance(ct, dict) and ct.get("key") == "state":
+            if kind or value not in ("new", "established", "related", "invalid", "untracked"):
+                return None
+        elif kind == "prefix" or not (type(value) is int or isinstance(value, (str, list))):
+            return None
+        got.append(nft_match({"op": "==", "left": left, "right": x}, port, family, devices))
+    return None if None in got else any(got)
+
+
+def nft_match(m, port, family, devices):
+    """True, False, or None when it cannot be told: does this match catch a new TCP connection from anywhere"""
+    op, left, right = m.get("op"), m.get("left"), m.get("right")
+    if op not in ("==", "!=", "in") or not isinstance(left, dict):
+        return None
+    hit = None
+    pay, meta, ct = left.get("payload"), left.get("meta"), left.get("ct")
+    anonymous = isinstance(right, dict) and list(right) == ["set"]
+    if isinstance(ct, dict) and ct.get("key") == "state" and not anonymous:
+        if isinstance(right, str) and right.startswith("@"):
+            return None
+        states = [right] if isinstance(right, str) else right
+        if op != "!=" and isinstance(states, list) and all(isinstance(x, str) for x in states):
+            return "new" in states
+        return None
+    key = meta.get("key") if isinstance(meta, dict) else None
+    proto, field = (pay.get("protocol"), pay.get("field")) if isinstance(pay, dict) else (None, None)
+    if proto in ("udp", "udplite", "sctp", "dccp", "icmp", "icmpv6") or proto in ("ip", "ip6") and proto != ("ip" if family == "4" else "ip6"):
+        return False     # the match needs a packet of another kind, whatever its operator
+    if anonymous:
+        hit = nft_set(left, right["set"], port, family, devices)
+        # many address blocks, each "some callers only", can add up to nearly everyone (as for a named set)
+        if hit is False and proto in ("ip", "ip6") and field == "saddr" and nft_wide(right["set"], family):
+            hit = None
+    elif proto in ("tcp", "th") and field == "dport":
+        if type(right) is int:
+            hit = right == port
+        elif isinstance(right, dict) and list(right) == ["range"] and all(type(x) is int for x in right["range"]):
+            hit = right["range"][0] <= port <= right["range"][1]
+    elif key == "l4proto" or (proto, field) in (("ip", "protocol"), ("ip6", "nexthdr")):
+        if isinstance(right, (str, int)) and not str(right).startswith("@"):
+            hit = right in ("tcp", 6)
+    elif key == "nfproto":
+        if right in ("ipv4", "ipv6"):
+            hit = right == ("ipv4" if family == "4" else "ipv6")
+    elif key in ("iif", "iifname"):
+        if isinstance(right, str) and not right.startswith("@") and "*" not in right:
+            hit = False if INNER.match(right) else True if devices == {right} else None
+    elif proto in ("ip", "ip6") and field == "saddr":
+        length = None
+        if isinstance(right, str) and not right.startswith("@"):
+            length = 128
+        elif isinstance(right, dict) and list(right) == ["prefix"]:
+            length = right["prefix"].get("len")
+        if length == 0:
+            hit = True
+        elif type(length) is int and length >= 8:
+            hit = False     # some callers only, not anywhere
+    return None if hit is None else hit if op != "!=" else not hit
+
+
+def nft_elements(found):
+    """the elements of a named set or map as they are now, or None when they cannot be taken as they stand: entries that
+    expire, or that rules add while traffic arrives"""
+    if found is None or {"timeout", "dynamic"} & set(found.get("flags") or []) or "timeout" in found:
+        return None
+    out = []
+    for x in found.get("elem", []):
+        pair = isinstance(x, list) and len(x) == 2
+        key = x[0] if pair else x
+        if isinstance(key, dict) and list(key) == ["elem"]:     # an element with a counter or a comment
+            if not isinstance(key["elem"], dict) or set(key["elem"]) - {"val", "comment", "counter"}:
+                return None
+            key = key["elem"].get("val")
+        out.append([key, x[1]] if pair else key)
+    return out
+
+
+def nft_span(items, family):
+    """how many addresses the address blocks of a set hold"""
+    bits, total = 32 if family == "4" else 128, 0
+    for x in items:
+        if isinstance(x, dict) and "prefix" in x:
+            try:
+                total += 2 ** max(0, bits - int(x["prefix"].get("len", 0)))
+            except (TypeError, ValueError):
+                total += 2 ** bits
+        elif isinstance(x, dict) and "range" in x:
+            ends = [nft_address(v) for v in x["range"]] if isinstance(x["range"], list) else [None]
+            total += 0 if None in ends else int(ends[-1]) - int(ends[0]) + 1
+        elif isinstance(x, str) and nft_address(x):
+            total += 1
+    return total
+
+
+def nft_wide(items, family):
+    """whether the address blocks of a set add up to so much that "only some callers" cannot be said"""
+    return nft_span(items, family) >= 2 ** ((32 if family == "4" else 128) - 2)
+
+
+def nft_from(m, family, sets):
+    """how many addresses a "from these callers only" match lets through (0 when it is no such match)"""
+    left, right = m.get("left"), m.get("right")
+    pay = left.get("payload") if isinstance(left, dict) else None
+    if m.get("op") not in ("==", "in") or not isinstance(pay, dict) or pay.get("field") != "saddr" \
+            or pay.get("protocol") != ("ip" if family == "4" else "ip6"):
+        return 0
+    if isinstance(right, str) and right.startswith("@"):
+        items = nft_elements(sets.get(right[1:])) or []
+    elif isinstance(right, dict) and list(right) == ["set"]:
+        items = right["set"] if isinstance(right["set"], list) else []
+    else:
+        items = [right]
+    return nft_span(items, family)
+
+
+SPAN = ("\0span",)     # in nft_walk's memo: the addresses let in so far by rules for some callers only
+
+
+def nft_named(m, port, family, devices, sets):
+    """as nft_match, with a named set ("@name") looked up"""
+    right = m.get("right")
+    if not (isinstance(right, str) and right.startswith("@")):
+        return nft_match(m, port, family, devices)
+    items = nft_elements(sets.get(right[1:]))
+    if items is None or m.get("op") not in ("==", "!=", "in"):
+        return None
+    left = m.get("left")
+    pay = left.get("payload") if isinstance(left, dict) else None
+    other = "ip6" if family == "4" else "ip"
+    if isinstance(pay, dict) and pay.get("protocol") in ("udp", "udplite", "sctp", "dccp", "icmp", "icmpv6", other):
+        return False
+    if not items:     # nothing is in an empty set
+        return m["op"] == "!="
+    if isinstance(pay, dict) and pay.get("field") == "saddr" and nft_wide(items, family):
+        return None
+    return nft_match(dict(m, right={"set": items}), port, family, devices)
+
+
+def nft_walk(name, chains, port, family, devices, sets, maps, memo, depth=0):
+    """what can happen to the connection in this chain: a set of "accept", "drop", "?" (not known) and "fall" (the chain
+    ends or returns without deciding)"""
+    if name in memo:
+        return memo[name]
+    if name not in chains or depth > 16:
+        return {"?"}
+    memo[name] = {"?"}     # met again while being worked out: a loop
+    out = set()
+    for expr in chains[name]:
+        hit, action, value, narrow = True, "", None, 0
+        for e in expr:
+            kind, value = next(iter(e.items())) if isinstance(e, dict) and len(e) == 1 else ("?", None)
+            if kind == "match":
+                got = nft_named(value, port, family, devices, sets)
+                size = nft_from(value, family, sets) if got is False else 0
+                if size:     # some callers only: weighed below, with the other rules of this kind
+                    narrow, got = narrow + size, True
+                hit = False if got is False or hit is False else None if got is None else hit
+            elif kind in ("limit", "quota"):
+                hit = hit and None
+            elif kind not in ("counter", "log", "comment"):
+                action = kind
+                break
+        if narrow and hit is not False:
+            if action in ("drop", "reject", "return", ""):
+                hit = False
+            else:
+                memo[SPAN] = memo.get(SPAN, 0) + narrow
+                hit = None if memo[SPAN] >= 2 ** ((32 if family == "4" else 128) - 2) else False
+        if hit is False or not action:
+            continue
+        todo = [(hit, action, value)]
+        if action == "vmap":     # one entry per key, each as a rule of its own
+            data = value.get("data")
+            if isinstance(data, str):
+                items = nft_elements(maps.get(data[1:]))
+            else:
+                items = data.get("set") if isinstance(data, dict) else None
+            if items is None:
+                todo = [(hit, "?", None)]
+            else:
+                todo = []
+                for pair in items:
+                    ok = isinstance(pair, list) and len(pair) == 2 and isinstance(pair[1], dict) and len(pair[1]) == 1
+                    if not ok or pair[0] == "*":
+                        todo.append((None, "?", None))
+                        continue
+                    entry = {"op": "==", "left": value.get("key"), "right": pair[0]}
+                    got = nft_named(entry, port, family, devices, sets)
+                    if got is False and next(iter(pair[1])) not in ("drop", "reject", "return"):
+                        memo[SPAN] = memo.get(SPAN, 0) + nft_from(entry, family, sets)
+                    if got is not False:
+                        todo.append((None if got is None else hit, *next(iter(pair[1].items()))))
+                key = value.get("key")
+                pay = key.get("payload") if isinstance(key, dict) else None
+                if not todo and isinstance(pay, dict) and pay.get("field") == "saddr" \
+                        and (nft_wide([x[0] for x in items if isinstance(x, list) and x], family)
+                             or memo.get(SPAN, 0) >= 2 ** ((32 if family == "4" else 128) - 2)):
+                    todo = [(None, "?", None)]     # address blocks that together are nearly everyone
+        stops = False
+        for sure, action, value in todo:
+            ends, goes_on = {"?"}, False
+            if action in ("accept", "drop", "reject"):
+                ends = {"drop" if action == "reject" else action}
+            elif action == "return":
+                ends = {"fall"}
+            elif action == "continue":
+                ends, goes_on = set(), True
+            elif action in ("jump", "goto"):
+                target = str((value or {}).get("target", ""))
+                if target.startswith(NFT_LISTS):
+                    ends, goes_on = {"accept"}, True     # it may let some in, so it cannot be called closed
+                else:
+                    ends = nft_walk(target, chains, port, family, devices, sets, maps, memo, depth + 1)
+                    if action == "jump" and "fall" in ends:
+                        ends, goes_on = ends - {"fall"}, True
+            out |= ends
+            stops = stops or bool(sure) and not goes_on
+        if stops:
+            break
+    else:
+        out.add("fall")
+    memo[name] = out
+    return out
+
+
+def nft_chain(chain, chains, port, family, devices, sets, maps):
+    """open, blocked or unknown: what one input chain, with the chains it jumps to, does with the connection"""
+    got = nft_walk(chain.get("name", ""), chains, port, family, devices, sets, maps, {})
+    got = {chain.get("policy", "accept") if x == "fall" else x for x in got}
+    return "blocked" if got == {"drop"} else "open" if got == {"accept"} else "unknown"
+
+
+def nft_verdict(items, port, family, devices, tables, firewalld):
+    """what native nftables rules do with the port. tables: whether iptables showed its own rules (they are judged there);
+    firewalld: whether firewalld's table is judged by asking firewalld"""
+    chains, rules, dormant, unsure = [], {}, set(), set()
+    named, sets, maps, written = {}, {}, {}, set()
+    for item in items:
+        for kind, store in (("set", sets), ("map", maps)):
+            if isinstance(item.get(kind), dict):
+                x = item[kind]
+                store.setdefault((x.get("family"), x.get("table")), {})[x.get("name")] = x
+        if "table" in item and "flags" in item["table"]:
+            # nft 1.0.6 and 1.0.9 (Debian, Ubuntu) print a stray string, often a table's name, where "dormant" belongs
+            t = item["table"]
+            flags = t["flags"] if isinstance(t["flags"], list) else [t["flags"]]
+            if "dormant" in flags:
+                dormant.add((t.get("family"), t.get("name")))
+            elif any(f not in ("owner", "persist") for f in flags):
+                unsure.add((t.get("family"), t.get("name")))
+        elif "chain" in item:
+            c = item["chain"]
+            named.setdefault((c.get("family"), c.get("table")), {}).setdefault(c.get("name"), [])
+            if "hook" in c:
+                chains.append(c)
+        elif "rule" in item:
+            r = item["rule"]
+            expr = r.get("expr", [])
+            rules.setdefault((r.get("family"), r.get("table"), r.get("chain")), []).append(expr)
+            named.setdefault((r.get("family"), r.get("table")), {}).setdefault(r.get("chain"), []).append(expr)
+            for e in expr:     # a set that a rule adds to is not what it was when it was read
+                if isinstance(e, dict) and isinstance(e.get("set"), dict):
+                    written.add((r.get("family"), r.get("table"), str(e["set"].get("set", "")).lstrip("@")))
+    for fam, table, name in written:
+        sets.get((fam, table), {}).pop(name, None)
+    out = []
+    for c in chains:
+        fam, table, name, hook = c.get("family"), c.get("table", ""), c.get("name", ""), c.get("hook")
+        if fam not in ("inet", "ip" if family == "4" else "ip6", "netdev") or (fam, table) in dormant or \
+                hook not in ("input", "prerouting", "ingress") or table.startswith(("f2b", "crowdsec")):
+            continue
+        if firewalld and (fam, table) == ("inet", "firewalld"):
+            continue
+        if tables and fam in ("ip", "ip6") and table in ("filter", "nat", "mangle", "raw", "security") and name.isupper():
+            continue
+        mine = rules.get((fam, table, name), [])
+        if hook == "input" and c.get("type", "filter") == "filter":
+            got = nft_chain(c, named.get((fam, table), {}), port, family, devices,
+                            sets.get((fam, table), {}), maps.get((fam, table), {}))
+            out.append("unknown" if got == "blocked" and (fam, table) in unsure else got)
+        elif c.get("policy") == "drop" or any(k in e for expr in mine for e in expr for k in ("drop", "reject", "jump", "goto", "vmap", "queue")):
+            out.append("unknown")     # rules before the input chain are not followed
+    return both(out)
+
+
+def zone_fields(text):
+    """{key: value} of one block of firewall-cmd --info-zone, --info-service or --list-all-policies"""
+    out, key = {}, ""
+    for line in text.split("\n"):
+        m = re.match(r"^  ([a-z][a-z -]*):(.*)$", line)
+        if m:
+            key = m.group(1)
+            out[key] = m.group(2).strip()
+        elif key and line.startswith("\t") and line.strip():
+            out[key] = (out[key] + "\n" + line.strip()).strip()
+    return out
+
+
+class Firewalld:
+    """the running firewalld, asked with read-only commands"""
+
+    def __init__(self):
+        self.seen = {}
+
+    def ask(self, *args):
+        if args not in self.seen:
+            got = run("firewall-cmd", *args)
+            self.seen[args] = got if isinstance(got, str) else None
+        return self.seen[args]
+
+    def service(self, name, port, depth=0):
+        text = self.ask("--info-service=" + name)
+        if text is None or depth > 4:
+            return "unknown"
+        f = zone_fields(text)
+        if "ports" not in f or {"tcp", "6"} & set(f.get("protocols", "").split()):     # TCP by name or by number
+            return "unknown"
+        got = ["unknown"] if f.get("source-ports") else []     # lets in whoever connects from that port
+        if firewalld_ports(f["ports"], port):
+            got.append("unknown" if f.get("destination") else "open")
+        got += [self.service(n, port, depth + 1) for n in f.get("includes", "").split()]
+        return "open" if "open" in got else "unknown" if "unknown" in got else "blocked"
+
+    def rich(self, rule, port, family):
+        """(priority, "accept" or "drop", True or None) for a rich rule that can catch a new TCP connection from anywhere to
+        the port, else None. A rule that is not understood may do either"""
+        unread = (None, "?", None)
+        try:
+            words = shlex.split(rule)
+        except ValueError:
+            return unread
+        if words[:1] != ["rule"]:
+            return unread
+        hit, action, priority, part, invert, attrs = True, "", 0, "rule", False, []
+        for w in words[1:]:
+            key, eq, value = w.partition("=")
+            if not eq:
+                if key == "forward-port":     # sends another port's connections to this one, and lets them in (as a zone's forward-ports)
+                    return unread
+                if key in ("source", "destination", "port", "service", "protocol", "icmp-block", "icmp-type", "masquerade",
+                           "source-port", "log", "nflog", "audit", "limit", "mark"):
+                    part, invert = key, False
+                    attrs.append((part, {}))
+                elif key in ("accept", "drop", "reject"):
+                    part, action = key, "accept" if key == "accept" else "drop"
+                elif key in ("NOT", "not") and part in ("source", "destination"):
+                    invert = True
+                else:
+                    return unread
+            elif part == "rule" and key == "priority" and re.match(r"^-?\d+$", value):
+                priority = int(value)
+            elif part == "rule" and key == "family":
+                if family is None:
+                    hit = hit and None
+                elif value != "ipv" + family:
+                    return None
+            elif attrs:
+                attrs[-1][1][key] = value
+                if invert:
+                    attrs[-1][1]["not"] = "yes"
+                if part == "limit" and action:     # a limit on the action, not on the logging
+                    hit = hit and None
+            elif part in ("reject",) and key == "type":
+                pass
+            else:
+                return unread
+        if not action:
+            return None     # it only logs or marks
+        narrow = []     # a source block that keeps it to some callers: added up over all such rules of the zone
+        for part, a in attrs:
+            got = True
+            if part in ("source", "destination"):
+                net = a.get("address", "")
+                try:
+                    length = ipaddress.ip_network(net, strict=False).prefixlen
+                except ValueError:
+                    length = None
+                if part == "destination":
+                    got = True if length == 0 and "not" not in a else None
+                elif "mac" in a:
+                    got = None if "not" in a else False
+                elif length is None:
+                    got = None     # an ipset, which may hold anyone
+                elif "not" in a:
+                    got = True if length and private(net) else None
+                else:
+                    got = True if length == 0 else False if length >= 8 else None
+                    if got is False and action == "accept" and not private(net):
+                        narrow.append(ipaddress.ip_network(net, strict=False))
+                        got = True     # weighed below
+            elif part == "port":
+                got = a.get("protocol") == "tcp" and covers(a.get("port", "").replace("-", ":"), port)
+            elif part == "service":
+                got = {"open": True, "blocked": False}.get(self.service(a.get("name", ""), port))
+            elif part == "protocol":
+                got = a.get("value") in ("tcp", "6")
+            elif part in ("icmp-block", "icmp-type"):
+                got = False
+            elif part not in ("log", "nflog", "audit", "limit", "mark"):
+                got = None
+            if got is False:
+                return None
+            hit = hit and got
+        if narrow:
+            self.span = getattr(self, "span", 0) + sum(n.num_addresses for n in narrow)
+            if self.span < 2 ** (narrow[0].max_prefixlen - 2):
+                return None
+            return priority, action, None
+        return priority, action, True if hit else None
+
+    def zone(self, name, port, family=None):
+        text = self.ask("--info-zone=" + name)
+        f = zone_fields(text or "")
+        target = f.get("target")
+        if target is None or any(f.get(k) for k in ("forward-ports", "source-ports")) or {"tcp", "6"} & set(f.get("protocols", "").split()):
+            return "unknown"
+        if target not in ("default", "ACCEPT", "DROP", "%%REJECT%%", "REJECT"):
+            return "unknown"
+        # firewalld's order: rich rules below priority 0; then at 0 its drops and rejects before everything that lets in
+        # (ports, services, rich accepts); then rules above 0; then the zone's target
+        stages, self.span = {}, 0
+        for line in f.get("rich rules", "").split("\n"):
+            got = self.rich(line, port, family) if line else None
+            if got and got[1] == "?":
+                return "unknown"
+            if got:
+                priority, action, hit = got
+                stages.setdefault((priority, int(priority == 0 and action == "accept")), []).append((action, hit))
+        if firewalld_ports(f.get("ports", ""), port):
+            stages.setdefault((0, 1), []).append(("accept", True))
+        for n in f.get("services", "").split():
+            got = self.service(n, port)
+            if got != "blocked":
+                stages.setdefault((0, 1), []).append(("accept", True if got == "open" else None))
+        out = set()
+        for key in sorted(stages):
+            out |= {action for action, _ in stages[key]}
+            if any(hit for _, hit in stages[key]):
+                break
+        else:
+            out.add("accept" if target == "ACCEPT" else "drop")
+        return "open" if out == {"accept"} else "blocked" if out == {"drop"} else "unknown"
+
+    def port(self, port, devices, family=None):
+        state, default, active = self.ask("--state"), self.ask("--get-default-zone"), self.ask("--get-active-zones")
+        direct = [self.ask("--direct", "--get-all-rules"), self.ask("--direct", "--get-all-passthroughs")]
+        policies = self.ask("--list-all-policies")
+        if (state or "").strip() != "running" or not (default or "").strip() or active is None or policies is None \
+                or any(d is None or d.strip() for d in direct):
+            return "unknown"
+        for block in re.split(r"(?m)^(?=\S)", policies):
+            f = zone_fields(block)
+            if "(active)" not in block.split("\n")[0] or "HOST" not in f.get("egress-zones", "").split():
+                continue
+            if f.get("target") != "CONTINUE" or any(f.get(k) for k in ("services", "ports", "protocols", "forward-ports", "source-ports")) \
+                    or any("icmp" not in r for r in f.get("rich rules", "").split("\n") if r):
+                return "unknown"
+        zones, zone, listed = {}, "", set()
+        for line in active.split("\n"):
+            if line[:1].strip():
+                zone = line.split()[0]
+            elif line.strip().startswith("interfaces:"):
+                for device in line.split(":", 1)[1].split():
+                    zones[device] = zone
+            elif line.strip().startswith("sources:"):
+                # a source this wide (0.0.0.0/1, or a netmask such as /0.0.0.0) may be nearly everyone
+                if re.search(r"/(?:[0-7]|(?:0|128|192|224|240|248|252|254)\.0\.0\.0)(?:\s|$)", line):
+                    return "unknown"
+                if " ipset:" in line:
+                    listed.add(zone)
+        if any("+" in d or "*" in d for d in zones):
+            return "unknown"
+        used = {zones.get(d, default.strip()) for d in devices} or {default.strip()} | {z for d, z in zones.items() if not INNER.match(d)}
+        got = {self.zone(z, port, family) for z in used}
+        # who is in an ipset is not read: it may be everyone, so a zone behind one that lets the port in is not "blocked"
+        if got == {"blocked"} and any(self.zone(z, port, family) != "blocked" for z in listed):
+            return "unknown"
+        return got.pop() if len(got) == 1 else "unknown"
+
+
+def firewalld_ports(text, port):
+    """whether "80/tcp 6000-7000/tcp" holds this TCP port"""
+    return any(covers(p.partition("/")[0].replace("-", ":"), port) for p in text.split() if p.endswith("/tcp"))
+
+
+def internet_devices(text):
+    """the network cards facing outward: those with a public address, else all with a global one"""
+    found = [(d, a) for d, a in re.findall(r"(?m)^\d+:\s+([^\s@]+)\S*\s+inet6?\s+([0-9a-fA-F.:]+)", text) if not INNER.match(d)]
+    return {d for d, a in found if is_public(a)} or {d for d, _ in found}
+
+
+class Firewall:
+    """what this server's own firewall does with a new connection from anywhere: open, blocked or unknown"""
+
+    def __init__(self):
+        self.ufw = run("ufw", "status", "verbose")
+        self.on = isinstance(self.ufw, str) and "Status: active" in self.ufw
+        self.rules = {"4": run("iptables", "-S"), "6": run("ip6tables", "-S")}
+        self.nft, self.items, self.devices, self.firewalld = None, None, set(), None
+        if self.on:
+            return
+        got = run("nft", "-j", "list", "ruleset")
+        try:
+            self.items = [x for x in json.loads(got)["nftables"] if isinstance(x, dict)]
+            self.nft = got
+        except (TypeError, ValueError, KeyError):     # no JSON from this nft: the text says only whether anything is held back
+            self.nft = None if got is None else run("nft", "list", "ruleset")
+        managed = any("-N INPUT_ZONES" in r for r in self.rules.values() if isinstance(r, str)) or \
+            any(x.get("table", {}).get("family") == "inet" and x.get("table", {}).get("name") == "firewalld" for x in self.items or [])
+        if managed:
+            self.firewalld = Firewalld()
+        if managed or self.items:
+            self.devices = internet_devices(run("ip", "-o", "addr", "show", "scope", "global") or "")
+
+    def port(self, port, family):
+        if self.ufw is False:
+            return "unknown"
+        rules = self.rules[family]
+        if self.on:
+            verdict = ufw_verdict(self.ufw, port, family)
+            if verdict != "blocked":
+                return verdict
+            # "ufw status" shows ufw's own rules only: an ACCEPT put straight into iptables, or into ufw's before.rules,
+            # is not in it. The whole rule list (ufw's chains and the policy included) has the last word
+            if rules is False:
+                return "unknown"
+            if rules:
+                policy, chains = tables_rules(rules)
+                doubt = set()
+                got = walk(chains, "INPUT", port, port, False, doubt)
+                if got == "ACCEPT":
+                    return "open"
+                # nothing decides and the policy lets in: IPv6 that ufw does not manage, or flushed chains
+                if "ACCEPT" in doubt or policy == "ACCEPT" and (not got or "RETURN" in doubt):
+                    return "unknown"
+            return verdict
+        if rules is False or self.nft is False:
+            return "unknown"
+        got = ["open"]
+        if rules:
+            policy, chains = tables_rules(rules)
+            doubt = set()
+            got.append(settled("DROP" if (walk(chains, "INPUT", port, port, False, doubt) or policy) != "ACCEPT" else "ACCEPT", doubt))
+        if self.firewalld:
+            got.append(self.firewalld.port(port, self.devices, family))
+        try:
+            if self.items is not None:
+                got.append(nft_verdict(self.items, port, family, self.devices, isinstance(rules, str), bool(self.firewalld)))
+            elif self.nft and nft_holds(self.nft):
+                got.append("unknown")
+        except (AttributeError, TypeError, KeyError, IndexError, ValueError):     # a shape of rule list this does not know
+            got.append("unknown")
+        return both(got)
+
+    def container(self, port, outer, family):
+        """Docker's published ports go around ufw and the INPUT rules: only the DOCKER-USER chain is asked"""
+        rules = self.rules[family]
+        if rules is False:
+            return "unknown"
+        if not rules:
+            return "open"
+        doubt = {"exact"} if re.search(r"(?m)^-A DOCKER-USER\b.* -d ", rules) else set()     # "-d" names container networks here
+        return settled(walk(tables_rules(rules)[1], "DOCKER-USER", port, outer, True, doubt), doubt)
+
+
+def containers(text):
+    """[(name, image without registry and tag, [(address, outer port, inner port)])]"""
+    out = []
+    for line in text.split("\n"):
+        part = line.split("\x1f")
+        if len(part) != 3:
+            continue
+        image = re.sub(r"@.*$|:[^/:]*$", "", part[1]).rsplit("/", 1)[-1].lower()
+        ports = [(h.strip("[]") or "*", int(o), int(i)) for h, o, i in re.findall(r"(\S*):(\d+)->(\d+)/tcp", part[2])]
+        out.append((part[0].lstrip("/"), image, ports))
+    return out
+
+
+def command_of(pid):
+    try:
+        with open("/proc/%d/cmdline" % int(pid), "rb") as f:
+            return f.read(65536).replace(b"\0", b" ").decode("utf-8", "replace")
+    except (OSError, ValueError):
+        return ""
+
+
+def service_of(port, programs):
+    """the service behind a socket: by program name, else by the port when the program is not known or only hands it on"""
+    for name, pid in programs:
+        if name == "dockerd" and port in (2377, 7946, 9323):     # swarm and metrics, not the API
+            return None
+        for service, (_, _, rx, _, _) in SERVICES.items():
+            if rx and re.match(r"(?:%s)$" % rx, name) or name == "java" and service in COMMANDS and re.search(COMMANDS[service], command_of(pid)):
+                return service
+    if all(PASSED_ON.match(n) for n, _ in programs):
+        return next((s for s, v in SERVICES.items() if port in v[1]), None)
+    return None
+
+
+def docker_tls(programs):
+    """whether dockerd asks callers for a certificate; None when its settings cannot be read"""
+    lines = [command_of(pid) for name, pid in programs if name == "dockerd"]
+    try:
+        with open("/etc/docker/daemon.json", encoding="utf-8", errors="replace") as f:
+            lines.append(f.read(65536))
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return None
+    return any(re.search(r"--tlsverify(?!=false)|\"tlsverify\"\s*:\s*true", x) for x in lines) or (None if not any(lines) else False)
+
+
+def web_panels(root, apache=True):
+    """{panel: where} for phpMyAdmin and Adminer files a web server on this machine serves without a limit that can be seen.
+    apache: whether a server that reads .htaccess files serves them (nginx and Caddy never read one)"""
+    base, out = at(root, ""), {}
+
+    def htaccess_limits(folder):
+        if not apache:
+            return False
+        try:
+            return any(LIMITED.search(l) or re.match(r"(?i)^\s*AuthType\s", l) for l in tail(os.path.join(folder, ".htaccess")))
+        except OSError:
+            return False
+
+    def named(text):
+        return "Adminer" if "adminer" in text.lower() else "phpMyAdmin"
+
+    def shown(path):
+        return "/" + clean(os.path.relpath(path, base).replace(os.sep, "/"))
+    for pattern in ("etc/apache2/conf-enabled/*.conf", "etc/httpd/conf.d/*.conf"):
+        for path in sorted(glob.glob(os.path.join(glob.escape(base), pattern))):
+            if not re.search(r"(?i)phpmyadmin|adminer", os.path.basename(path)):
+                continue
+            blocks = re.findall(r"(?is)<(?:Directory|Location)\s+\"?([^\">]+)\"?\s*>(.*?)</(?:Directory|Location)>", "\n".join(tail(path)))
+            main_ = [body for where, body in blocks if re.match(r"(?i)^(?:phpmyadmin|adminer)$", where.strip().rstrip("/").rsplit("/", 1)[-1])]
+            if not any(LIMITED.search(body) for body in main_):
+                out.setdefault(named(os.path.basename(path)), shown(path))
+    # a commented-out limit limits nothing
+    limits = "\n".join(re.sub(r"(?m)#.*$", "", "\n".join(tail(p))) for pattern in ("etc/nginx/nginx.conf", "etc/nginx/*/*")
+                       for p in glob.glob(os.path.join(glob.escape(base), pattern)))
+    for top in ("var/www", "usr/share/nginx/html", "srv/www"):
+        for pattern in ("*", "*/*", "*/*/*"):
+            for path in sorted(glob.glob(os.path.join(glob.escape(base), top, pattern)))[:2000]:
+                name = os.path.basename(path)
+                panel = PANEL_DIR.match(name) and os.path.isfile(os.path.join(path, "index.php")) or \
+                    re.match(r"(?i)^adminer(?:-[\d.]+)?(?:-[a-z]+)*\.php$", name) and os.path.isfile(path)
+                if not panel or os.path.isdir(path) and htaccess_limits(path) or \
+                        re.search(r"(?is)location[^{]*%s[^{]*\{[^}]*\b(?:deny\s+all|auth_basic\s+[^o]|return\s+4)" % re.escape(name.split(".")[0]), limits):
+                    continue
+                out.setdefault(named(name), shown(path))
+    return out
+
+
+def exposed():
+    """([(severity, service, place, sure, what, fix)], [what could not be judged], sockets looked at)"""
+    unread, finds = [], []
+    text = run("ss", "-tlnp")
+    if not isinstance(text, str):
+        return [], ["the list of listening ports could not be read (ss, package iproute2)"], 0
+    # a public address first, then every address: one finding for each service and port, the surest one
+    listening, wall = sorted(sockets(text), key=lambda s: (not is_public(s[0]), s[0] not in ("*", "::", "0.0.0.0"))), Firewall()
+    if os.geteuid() != 0 and any(not ps for _, _, ps in listening):
+        unread.append("the programs behind some ports could not be read, so only well-known ports were judged there (run it with sudo)")
+    addresses = re.findall(r"\sinet6? ([0-9a-fA-F.:]+)", run("ip", "-o", "addr", "show", "scope", "global") or "")
+    # an IPv6 address alone proves little: most home routers give one out and still hold back what comes in
+    here = any(":" not in a and is_public(a) for a in addresses)
+    has = {"4": not addresses or any(":" not in a for a in addresses), "6": not addresses or any(":" in a for a in addresses)}
+    direct = {"4": here, "6": here and any(":" in a and is_public(a) for a in addresses)}
+    inspect = "{{.Name}}\x1f{{.Config.Image}}\x1f{{range $p,$b := .NetworkSettings.Ports}}{{range $b}}{{.HostIp}}:{{.HostPort}}->{{$p}} {{end}}{{end}}"
+    ids = run("docker", "ps", "-q")
+    boxes = run("docker", "inspect", "--format", inspect, *ids.split()) if ids and ids.split() else ""
+    if boxes is False or ids is False and any(n == "docker-proxy" for _, _, ps in listening for n, _ in ps):
+        unread.append("Docker's published ports could not be read (run it with sudo)")
+    boxes = containers(boxes or "")
+    published = {outer for _, _, ports in boxes for _, outer, _ in ports}
+
+    def judge(service, host, port, state, place, bind):
+        """state: family -> verdict"""
+        got = {f: state(f) for f in families(host) if has[f]}
+        if "open" not in got.values():
+            if "unknown" in got.values():
+                unread.append("%s, port %d: whether the firewall lets the internet in could not be told" % (service, port))
+            return
+        sev = SERVICES[service][0]
+        sure = is_public(host) or host in ("*", "::", "0.0.0.0") and any(direct[f] for f in got if got[f] == "open")
+        if service == "Docker API":
+            what = "whoever reaches it controls this server"
+        elif sev == "HIGH":
+            what = "only its own sign-in, if it has one, protects the data"
+        else:
+            what = "only its sign-in page protects it"
+        if sure:
+            text = "%s (port %d%s) can be reached from the internet unless a firewall in front of this server stops it; %s" % (service, port, place, what)
+        else:
+            sev = {"HIGH": "MEDIUM", "MEDIUM": "LOW"}[sev]
+            text = ("%s (port %d%s) is open on every network of this server; it has no public IPv4 address of its own, so a router or cloud "
+                    "firewall decides about the internet; %s" % (service, port, place, what))
+        finds.append((sev, service, "port %d" % port, sure, text, bind))
+
+    seen = set()
+    for host, port, programs in listening:
+        if any(n == "docker-proxy" for n, _ in programs) and boxes or not programs and port in published:
+            continue     # judged below, by the rules that apply to Docker
+        service = service_of(port, programs)
+        if not service or (service, port) in seen or not families(host):
+            continue
+        if service == "Docker API":
+            tls = docker_tls(programs)
+            if tls or tls is None and port == 2376:     # 2376 is the port for callers with a certificate
+                continue
+        proxied = any(n == "docker-proxy" for n, _ in programs)
+        before = len(finds)
+        judge(service, host, port, (lambda f, p=port: wall.container(p, p, f)) if proxied else (lambda f, p=port: wall.port(p, f)), "",
+              "let it listen on 127.0.0.1 only, or allow only your own addresses in the firewall")
+        if len(finds) > before:
+            seen.add((service, port))
+    for name, image, ports in boxes:
+        service = next((s for s, v in SERVICES.items() if re.match(r"(?:%s)$" % v[3], image)), None)
+        for host, outer, inner in ports:
+            mine = service or next((s for s, v in SERVICES.items() if inner in v[1]), None)
+            if not mine or SERVICES[mine][4] and inner not in SERVICES[mine][4] or (name, outer) in seen:
+                continue
+            before = len(finds)
+            judge(mine, host, outer, lambda f, i=inner, o=outer: wall.container(i, o, f), ", Docker container %s" % clean(name, 60),
+                  "publish it as 127.0.0.1:%d:%d, or not at all; Docker's ports go around ufw" % (outer, inner))
+            if len(finds) > before:
+                seen.add((name, outer))
+    # a .htaccess file counts only where Apache or LiteSpeed serves the web ports, or where the program is not known
+    panels = web_panels("", apache=any(not ps or any(re.match(r"^(?:apache2|httpd|litespeed|lshttpd)$", n) for n, _ in ps)
+                                       for _, port, ps in listening if port in (80, 443, 8080, 8443)))
+    if panels:
+        for host, port, programs in listening:
+            if port in (80, 443, 8080, 8443) and any(WEB_SERVERS.match(n) for n, _ in programs) and families(host):
+                for panel in sorted(set(panels) - {f[1] for f in finds}):     # once for each panel, not for each port
+                    judge(panel, host, port, lambda f, p=port: wall.port(p, f), ", from %s" % panels[panel],
+                          "limit it to your own addresses in the web server, or remove it")
+    return finds, list(dict.fromkeys(unread)), len(listening)
+
+
+def exposed_self_test():
+    text = "-P INPUT DROP\n-A INPUT -s 10.0.0.0/8 -p tcp -m tcp --dport 6379 -j ACCEPT\n-A INPUT -p tcp -m tcp --dport 5432 -j ACCEPT\n"
+    policy, chains = tables_rules(text)
+    if [walk(chains, "INPUT", p, p, False, set()) or policy for p in (6379, 5432)] != ["DROP", "ACCEPT"]:
+        return "a firewall rule was misread"
+    if service_of(6379, [("redis-server", "0")]) != "Redis" or families("127.0.0.1") or service_of(5432, [("nginx", "0")]):
+        return "a listening service was misread"
+    return ""
+
+
+def exposed_main(alerts):
+    try:
+        problem = exposed_self_test()
+        if problem:
+            print("ERR\texposed\tself-test failed: " + problem)
+            return 0
+        finds, unread, count = exposed()
+    except Exception as e:   # a crash must never look like "nothing found"
+        print("ERR\texposed\tthe check crashed: %s" % type(e).__name__)
+        return 0
+    print("OK\tself-test")
+    for sev, service, place, sure, what, fix in sorted(finds, key=lambda f: ("HIGH", "MEDIUM", "LOW").index(f[0])):
+        if not alerts:
+            print("\t".join(("FIND", "exposed", sev, place, clean(what, 400), "databases and admin pages on the internet are tried by bots all day", fix)))
+        elif sure:
+            print("ALERT\t%s:%s\t%s (%s)" % (service, place, clean(what, 400), fix))
+    if not alerts:
+        print("STAT\t%d listening ports of this server; nothing was contacted" % count)
+        for text in unread:
+            print("ERR\texposed\t" + clean(text, 300))
+    return 0
+
+
+def main(argv):
+    if argv in (["exposed"], ["exposed", "--alerts"]):
+        return exposed_main(argv[1:] == ["--alerts"])
+    root = ""
+    if "--root" in argv[1:2] and len(argv) > 2:
+        root, argv = argv[2], argv[:1] + argv[3:]
+    if not argv or argv[0] not in ("who", "logs", "signins", "harden"):
+        sys.stderr.write(__doc__)
+        return 2
+    lines = who(root, argv[1:]) if argv[0] == "who" else logs(root) if argv[0] == "logs" else signins(root) if argv[0] == "signins" else harden(root)
+    if lines is None:
+        return 3   # logs: nothing could be read, so the rules did not run
+    for line in lines:
+        print(line)
+    return 0
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # log text and file names may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

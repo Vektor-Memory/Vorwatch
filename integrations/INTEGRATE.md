@@ -1,0 +1,31 @@
+# Integrations: wiring and status
+
+Alert only. Nothing here is published, uploaded or hosted. Test: `python tests/test_integrations.py` (20 tests).
+
+## Status
+
+| Item | Path | Checked | Not tested |
+|---|---|---|---|
+| GitHub composite action | `github-action/` | scan script run locally, YAML parses, syntax against GitHub docs | real runner, SARIF upload |
+| GitLab CI component | `gitlab-component/templates/vorwatch.yml` | YAML parses, inputs match, format against GitLab docs | real pipeline |
+| Docker and compose | `docker/` | YAML settings only | image build, container run (Docker daemon was off) |
+| Ansible role | `ansible/` | YAML parses | any Ansible run |
+| cloud-init | `cloud-init/vorwatch.yaml` | `cloud-init schema` (WSL) | a real first boot |
+| deb | `packaging/build-deb.sh` | built, listed, extracted, `version` run (WSL Ubuntu 24.04) | `dpkg -i`, upgrade, removal |
+| rpm | `packaging/build-rpm.sh` | `--spec-only` | `rpmbuild` (not installed) |
+| Installer | `installer/` | checksum, unsafe archive and http refusal, unpack | root install, https download |
+| Prometheus exporter | `monitoring/vorwatch-exporter` | output format | node_exporter, promtool |
+| Grafana dashboard | `monitoring/grafana-dashboard.json` | metric names match | import into Grafana |
+| Nagios / Zabbix | `monitoring/vorwatch-check`, `zabbix-vorwatch.conf` | exit codes, output | real Nagios or Zabbix |
+| Discord, Teams, ntfy, PagerDuty, Gotify, Mattermost, Matrix, Zulip, Healthchecks, Uptime Kuma | `notify/vorwatch-notify-chat` | local fake server: off by default, offline, redaction, ledger, no redirects | real services |
+| systemd units, logrotate | `systemd/`, `logrotate/` | `systemd-analyze verify`, forced rotation (WSL) | a running timer |
+
+## Monitoring tools
+
+`vorwatch-check`, `vorwatch-exporter`, `vorwatch_state.py` and `vorwatch-notify-chat` are also in `bin`, and `build-deb.sh` / `build-rpm.sh` package them. `vorwatch check` touches `last-check` in the data folder. The monitoring tools need read access to that folder (`--dir`, else `VORWATCH_DIR`, else the config file's `VORWATCH_DIR`, else `~/.vorwatch`, else `/var/lib/vorwatch`; a monitoring user usually needs `--dir`). Run the exporter after each check with `--out`.
+
+## Before anyone publishes
+
+- Action and component need their own repository layout (`action.yml` at a path users can reference; `templates/` at the GitLab project root).
+- Set `VORWATCH_MAINTAINER` for the deb.
+- Replace the `REPLACE_` values in cloud-init.

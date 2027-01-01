@@ -1,0 +1,1081 @@
+#!/usr/bin/env python3
+"""vorwatch-blockflow: what Kotlin, Rust, Swift and Scala share on top of vorwatch-flowcore."""
+import bisect
+import importlib.machinery
+import importlib.util
+import os
+import re
+import sys
+import time
+
+sys.dont_write_bytecode = True
+_l = importlib.machinery.SourceFileLoader("flowcore", os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-flowcore"))
+fc = importlib.util.module_from_spec(importlib.util.spec_from_loader("flowcore", _l))
+_l.exec_module(fc)
+
+ALL = fc.RULES
+MAX_PLAN = 200000        # steps spent on finding which statements give a block its value, per function
+MAX_NEST = 20            # strings inside interpolation inside strings
+STATEMENT_ONLY = 10 ** 6
+PAGING = frozenset("limit offset page per_page page_size pagesize perpage page_num skip take".split())
+WRAPPERS = frozenset("Arc Rc Box Option Optional Data State Mutex RwLock Extension Ref RefCell Vec List Seq Array Lazy Future IO Result Set".split())
+NUMBER_TYPES = (r"(?:[iu](?:8|16|32|64|128|size)|f32|f64|bool|NonZero\w+|Int\d*|UInt\d*|Long|Short|Byte|Boolean|Bool|Double|Float|Uuid|UUID|"
+                r"BigDecimal|BigInteger|BigInt|Decimal|Date|LocalDate|LocalDateTime|Instant|NaiveDate|NaiveDateTime|IpAddr|Ipv4Addr)")
+SAFE_TYPE = re.compile(r"^\s*(?:&\s*)?(?:\w+(?:::|\.))*(?:(?:Option|Optional|Path|Query|Form|Json|Param|Vec|List|Seq|Array)\s*[<\[]\s*)*\(?\s*(?:\w+(?:::|\.))*"
+                       + NUMBER_TYPES + r"(?:\s*,\s*" + NUMBER_TYPES + r")*\s*\)?\s*[>\]?!]*\s*$")
+SHELL = re.compile(r"\"(?:/(?:usr/)?bin/)?(?:ba|z|da)?sh\"|\"cmd(?:\.exe)?\"|\"(?:powershell|pwsh)")
+# what may stand before the written start of an address; the first that fits is taken
+OPENER = re.compile(r"(?:format!\(|String\.format\(|String\(\s*format:|\w+\(string:|(?:to|\w*string):"
+                    r"|(?:Location|Uri|URI|URL|Uri\.unsafeFromString|URI\.create)\(|\(|[a-z]+(?=\"))\s*")
+URL_START = re.compile(r"\"(?:https?|wss?)://[A-Za-z0-9.\-]+(?::\d+)?[/?]")
+PATH_START = re.compile(r"\"/(?:[A-Za-z0-9_.\-]|\$\w+/|\$\{[^{}]*\}/)")      # "/$a/edit" stays here unless a itself starts with "/"
+BASE_START = re.compile(r"\"\$\{?(\w+)[^}/\"]*\}?/")
+
+
+def _r(*names):
+    return frozenset(names)
+
+
+# ---------------------------------------------------------------- one form for the four languages
+
+def _comment_end(text, i):
+    """these languages nest /* */"""
+    depth = 0
+    for m in re.compile(r"/\*|\*/").finditer(text, i):
+        depth += 1 if m.group(0) == "/*" else -1
+        if not depth:
+            return m.end()
+    return len(text)
+
+
+def normal(text, lang, i=0, closer="", deep=0):
+    """(text in the common form, where reading stopped): comments out, every string "..." with ${...} for what is
+    put into it, line breaks kept. With closer, reading stops at the bracket that ends an interpolation"""
+    out, n, depth = [], len(text), 0
+    opener = {"}": "{", ")": "("}.get(closer)
+    while i < n:
+        m = lang.token.search(text, i)
+        if not m:
+            out.append(lang.tidy(text[i:]))
+            return "".join(out), n
+        out.append(lang.tidy(text[i:m.start()]))
+        t, at = m.group(0), m.start()
+        if t in "{}()":
+            i = m.end()
+            if closer and t == opener:
+                depth += 1
+            elif closer and t == closer:
+                if not depth:
+                    return "".join(out), i
+                depth -= 1
+            out.append(t)
+        elif t == "//":
+            i = text.find("\n", at)
+            i = n if i < 0 else i
+        elif t == "/*":
+            i = _comment_end(text, at)
+            out.append("\n" * text.count("\n", at, i) or " ")
+        elif t == "`":
+            end = text.find("`", at + 1, at + 200)
+            i = end + 1 if end > 0 else at + 1
+            out.append(re.sub(r"\W", "_", text[at + 1:end]) if end > 0 else "")
+        elif t.endswith("'"):
+            c = re.compile(r"'(?:\\u\{?\w+\}?|\\x\w\w|\\.|[^'\\\n])'").match(text, m.end() - 1)
+            i = c.end() if c else m.end()       # a character, else the mark of a lifetime or symbol
+            if c:
+                out.append("0")
+            elif lang.name == "rust":
+                i = re.compile(r"\w*\s?").match(text, i).end()
+        else:
+            string, i = _string(text, m, lang, deep, "".join(out[-6:])[-80:])
+            out.append(string)
+    return "".join(out), n
+
+
+_COMMON = {}
+
+
+def common(text, lang):
+    """normal() of a whole file; the last few are kept, because a file is looked at once more when it is worth following"""
+    key = lang.name, text
+    if key not in _COMMON:
+        while len(_COMMON) >= 4:
+            del _COMMON[next(iter(_COMMON))]
+        _COMMON[key] = normal(text, lang)[0]
+    return _COMMON[key]
+
+
+def _string(text, m, lang, deep, before):
+    """(the string in the common form, its end)"""
+    prefix, end, raw, mark, one_line = lang.string(m, before)       # mark: how something is put into the text, or ""
+    out, i, n = ['"'], m.end(), len(text)
+    swift = lang.name == "swift"
+    stop = re.compile(re.escape(end) + r"|\\|\$|[\"{}\n]" + ("|#\\$" if prefix == "splice" else ""))
+    raised = prefix == "splice"
+    spliced = False
+    while i < n:
+        s = stop.search(text, i)
+        if not s:
+            out.append(text[i:].replace("\\", "/"))
+            i = n
+            break
+        out.append(text[i:s.start()])
+        t, at, i = s.group(0), s.start(), s.end()
+        if t == end:
+            if end == '"""':            # a quote just before the closing three belongs to the text
+                while text.startswith('"', i):
+                    i += 1
+            break
+        if t == "\n":
+            if one_line:
+                i = at
+                break
+            out.append("\n")
+        elif t == "\\":
+            if swift and text.startswith(mark, at):
+                if deep >= MAX_NEST:
+                    continue
+                inner, i = normal(text, lang, at + len(mark), ")", deep + 1)
+                label = re.match(r"\s*(\w+):\s*", inner)
+                if label and label.group(1) in ("bind", "literal", "ident", "binds"):
+                    inner = "0" + "\n" * inner.count("\n")
+                out.append("${" + (inner[label.end():] if label and inner[0] != "0" else inner) + "}")
+            elif raw:
+                out.append("\\\\")
+            elif i < n:
+                out.append("\\" + text[i] if text[i] != "\n" else "\n")
+                i += 1
+        elif t in ("$", "#$"):
+            if raised and t == "$" or mark != "$" or deep >= MAX_NEST:
+                # not interpolated here, or bound as a value by the query library
+                out.append("\\$")
+                if raised and text.startswith("{", i):
+                    _, i = normal(text, lang, i + 1, "}", deep + 1)
+                    out[-1] = "?" + "\n" * text.count("\n", at, i)
+                elif raised:
+                    i = re.compile(r"\w*").match(text, i).end()
+                    out[-1] = "?"
+                continue
+            spliced = True
+            if text.startswith("{", i):
+                inner, i = normal(text, lang, i + 1, "}", deep + 1)
+                out.append("${" + inner + "}")
+            else:
+                name = re.compile(r"[A-Za-z_]\w*").match(text, i)
+                out.append("$" + name.group(0) if name else "\\$")
+                i = name.end() if name else i + (text.startswith("$", i))
+        elif t == "{":
+            if mark == "{" and text.startswith("{", i):
+                out.append("(")            # {{ is a plain bracket
+                i += 1
+                continue
+            hole = re.compile(r"([A-Za-z_]\w*)\s*(?::[^{}\n\"]*)?\}").match(text, i) if mark == "{" else None
+            if hole:
+                out.append("${" + hole.group(1) + "}")
+                i = hole.end()
+            else:
+                out.append("{" if not deep else "(")
+        elif t == "}":
+            out.append("}" if not deep else ")")
+        else:
+            out.append("'")            # a quote inside a raw or three-quote string
+    string = "".join(out) + '"'
+    return (" vwsql(" + string + ")" if raised and spliced else string), i
+
+
+def _pairs(masked):
+    """{opening bracket: its closing one}"""
+    out, stack = {}, []
+    for m in re.finditer(r"[()\[\]{}]", masked):
+        if m.group(0) in "([{":
+            stack.append(m.start())
+        elif stack:
+            out[stack.pop()] = m.start()
+    return out
+
+
+class _Block:
+    __slots__ = ("kind", "paren", "arm", "skip")
+
+    def __init__(self, kind, paren, skip):
+        self.kind, self.paren, self.arm, self.skip = kind, paren, False, skip
+
+
+class State:
+    """what one run through a function keeps"""
+
+    def __init__(self):
+        self.scopes = []         # [(indent, name, value before)]: names that end with a block
+        self.brief = []          # the same, for names that end with the statement
+        self.subjects = []       # [(indent, value)]: what the open matches look at
+        self.handed = {}         # indent -> what the last block there was handed
+        self.sums = {}           # statement -> value of the block it opens
+        self.shells = set()      # names that hold a command that starts a shell
+
+
+class Block(fc.Lang):
+    """a language with blocks; the four engines fill in the rest"""
+    token = None                                       # regex: where a comment, string or character starts
+    newline_ends = True                                # a line break ends a statement
+    arrow = "=>"                                       # what follows the pattern of a match arm
+    interpolates = True
+    suffix_cleaners = True
+    declares = r"(?:let|val|var)"
+    modifiers = r"(?:(?:private|protected|internal|public|override|final|lazy|implicit|static|const|lateinit|weak|open|pub)\s+)*"
+    lambda_head = re.compile(r"(?!x)x")                # the names a block takes, after its "{"
+    inline_lambda = re.compile(r"(?!x)x")              # group n: the names of a lambda inside a statement
+    default_name = None                                # the name of a lambda's only value when none is given
+    transforms = r"map|flatMap|mapNotNull|compactMap|fold"
+    head = None                                        # regex: a function's first line up to and with its "("; group 1 the name
+    classes = re.compile(r"\s*(?:[\w@]+\s+)*?(?:class|object|interface|trait|struct|enum|extension|actor)\s+(\w+)")
+    named = None                                       # regex: name of an argument given by name
+    given = None                                       # regex: what else than source makes a name request input
+    continues = re.compile(r"(?:[.+,&|?]|\?:|(?<![=<>!])=|\bin|\bby)$")
+    leads = re.compile(r"(?:\?*\.\w|\?:|:|\+|&&|\|\||\?\s|else\b|\{)")
+    fetched = re.compile(r"\s*(?:\w*(?:[rR]epo(?:sitory|s)?|[dD]ao|[jJ]dbcTemplate|[jJ]dbc)|db|database)\.\w+\(")
+    lookup = ()
+    resolves = False                                   # the file resolves paths before it uses them
+    fields = re.compile(r"(?!x)x")                     # group 1 name, group 2 type of a declared field
+    now = None
+
+    closures = ()                                      # see named_closures
+
+    def rewrite(self, text):
+        """before the text is cut into statements"""
+        return named_closures(text, self.name, self.closures) if self.closures else text
+
+    def tidy(self, code):
+        """small rewrites of plain code between strings"""
+        return code
+
+    def string(self, m, before):
+        """(prefix, closing quote, raw, interpolation mark, ends at the line break) for the string that starts at m"""
+        raise NotImplementedError
+
+    def asks(self, text):
+        """request input can come from this file: without that in it, or in a file its calls lead to, nothing is traced"""
+        flat = re.sub(r"(?<!\s)\s+(?=\.)", "", common(text, self))
+        return bool(self.source.search(flat) or self.given and self.given.search(flat))
+
+    def may_ask(self, text):
+        """asks(), from the text as it is written: enough to pass over most files of a large project"""
+        flat = re.sub(r"(?<!\s)\s+(?=\.)", "", self.tidy(text))
+        return bool(self.source.search(flat) or self.given and (self.given.search(flat) or self.given.search(text)))
+
+    def givers(self, text, test):
+        """the names of the functions with a part that passes the test, and that can hand a value back"""
+        heads, around, out = list(DEFINED.finditer(text)), [], set()
+        for m, after in zip(heads, heads[1:] + [None]):
+            column = m.start() - text.rfind("\n", 0, m.start())
+            around = [a for a in around if a[0] < column][-6:] + [(column, m.group(1))]
+            if test(text[max(0, m.start() - 200) if self.given else m.start():after.start() if after else len(text)]):
+                out.update(name for _, name in around)          # what follows a nested function is the outer one's again
+        return out & self.handers(text) if self.name == "kotlin" and out else out
+
+    def handers(self, text):
+        """the names of the functions that can hand a value back: fun f(x: Int) { ... } gives nothing"""
+        made = set()
+        for m in self.defines.finditer(text):
+            near = text[m.end() - 1:m.end() + 3000] if m.group(0).startswith("fun") else ""
+            after = near[fc.closing(near, 0) + 1:][:80].lstrip()
+            if not re.match(r"\{|:\s*(?:Unit|Nothing)\b", after):
+                made.add(m.group(1))
+        return made
+
+    def literal(self, head):
+        """the bracket after this text opens a value (a struct), not a block"""
+        return False
+
+    def braces(self, text):
+        return text
+
+    # ------------------------------------------------------------ statements
+
+    def split(self, text):
+        text = self.braces(common(text, self))
+        masked = fc.mask(text, self.name)
+        pair, breaks = _pairs(masked), [m.start() for m in re.finditer("\n", text)]
+        out, blocks = [], []
+        start = depth = i = 0
+        n = len(masked)
+
+        def emit(a, b):
+            raw = text[a:b]
+            code = raw.strip().rstrip(";,").rstrip()
+            if not code or blocks and blocks[-1].skip:
+                return
+            a += len(raw) - len(raw.lstrip())
+            case = bool(re.match(r"(?:case|default)\b", code))
+            extra = 2 if blocks and blocks[-1].arm and not case else 0
+            out.append((bisect.bisect_left(breaks, a) + 1, 4 * len(blocks) + extra, code))
+
+        stop = re.compile(r"[()\[\]{};,\n:$#]|=>|->")
+        while i < n:
+            m = stop.search(masked, i)
+            if not m:
+                break
+            c, i = m.group(0), m.start()
+            top = blocks[-1] if blocks else None
+            if c == "$":
+                i = pair.get(i + 1, i) + 1 if masked.startswith("{", i + 1) else i + 1
+                continue
+            if c in "([":
+                depth += 1
+            elif c in ")]":
+                depth = max(0, depth - 1)
+                if c == "]" and not depth and masked.startswith("#", start + len(masked[start:start + 200]) - len(masked[start:start + 200].lstrip())):
+                    emit(start, i + 1)            # an attribute stands on its own
+                    start = i + 1
+            elif c == "{":
+                head = masked[max(start, i - 1000):i]
+                if self.literal(head) and i in pair:
+                    i = pair[i] + 1
+                    continue
+                j = i + 1
+                names = self.lambda_head.match(masked, j, min(n, j + 300))
+                if names:
+                    j = names.end()
+                emit(start, j)
+                blocks.append(_Block(self.kind(head, masked, j), depth, bool(top and top.skip) or bool(re.match(r"\s*mod\s+tests?\s*$", head))))
+                start, depth, i = j, 0, j
+                continue
+            elif c == "}":
+                emit(start, i)
+                if blocks:
+                    depth = blocks.pop().paren
+                    if blocks and self.arrow != ":" and self.name != "scala":
+                        blocks[-1].arm = False
+                after = re.compile(r"\s*(?:[.)\]?!]|(?:else|catch|finally|yield)\b)").match(masked, i + 1)
+                if after:
+                    start = i
+                else:
+                    emit(i, i + 1)
+                    start = i + 1
+            elif depth:
+                pass
+            elif c == ";":
+                emit(start, i)
+                start = i + 1
+                if self.name in ("rust", "kotlin") and top:
+                    top.arm = False
+            elif c == "," and top and top.kind == "match" and self.name == "rust":
+                emit(start, i)
+                start, top.arm = i + 1, False
+            elif c == self.arrow and top and top.kind == "match" and self.arm_starts(masked[start:i]):
+                j = i + len(c)
+                if not re.compile(r"\s*\{").match(masked, j):
+                    emit(start, j)
+                    start, top.arm = j, True
+                i = j
+                continue
+            elif c == "\n" and self.newline_ends:
+                before, after = masked[max(start, i - 80):i].rstrip(), masked[i + 1:i + 120].lstrip()
+                if before.strip() and not self.continues.search(before) and not self.leads.match(after) \
+                        and not self.waits(masked[max(start, i - 1000):i]):
+                    emit(start, i)
+                    start = i + 1
+                    if self.name == "kotlin" and top:
+                        top.arm = False
+            i += len(c)
+        emit(start, n)
+        return out
+
+    def kind(self, head, masked, at):
+        return "match" if re.search(r"\b(?:match|when|switch)\b[^;{}]*$", head) else ""
+
+    def arm_starts(self, text):
+        return True
+
+    def waits(self, statement):
+        """if (...) or else with its one statement on the next line"""
+        s = statement.strip()
+        m = re.match(r"(?:\}\s*)?(?:else\s+)?(?:if|for|while)\s*\(", s)
+        return s.endswith("else") or bool(m) and fc.closing(s, m.end() - 1) == len(s) - 1
+
+    # ------------------------------------------------------------ names and types
+
+    def prepare(self, reader, text):
+        self.reader = reader
+        self.numeric = self.numbers(text)
+        self.attribute = ""
+
+    def numbers(self, text):
+        """fields that hold a number or an identifier type wherever this text declares them"""
+        good, other = set(), set()
+        for m in self.fields.finditer(text):
+            (good if SAFE_TYPE.match(m.group(2)) else other).add(m.group(1))
+        return good - other
+
+    def learn(self, name):
+        """the fields of a type that a handler takes, declared in another file of the project"""
+        project, lang = self.reader.project, self.__class__
+        if not name or re.search(r"\b(?:struct|class)\s+%s\b" % re.escape(name), self.reader.text):
+            return
+        paths = project.index(self).get(name, ())
+        if len(paths) > 1:
+            paths = project.fitting(self.reader.path, self.reader.text, [(p, p) for p in paths], name, self.name)
+        if len(paths) == 1 and paths[0] != self.reader.path:
+            self.numeric |= lang.numbers(self, project.reader(self, paths[0]).text)
+        elif not paths and self.reader.project.root:
+            # a type the project does not declare (it comes from a library, or the file was copied alone): its paging
+            # fields are taken as the numbers they are wherever such a type is written. A name rule, not a type
+            self.numeric |= PAGING
+
+    @staticmethod
+    def type_name(text):
+        names = [n for n in re.findall(r"\b[A-Z]\w*", text) if n not in WRAPPERS]
+        return names[0] if len(names) == 1 else None
+
+    def ready(self, reader):
+        """types written next to names: fields of the class, and parameters"""
+        kept = {}
+        for unit in reader.units[:1]:
+            for _, _, _, masked in unit.body:
+                cls = self.container(masked)
+                if cls:
+                    at = masked.find("(")
+                    for m in re.finditer(r"(\w+)\s*:\s*([^,()=]+)", masked[at:] if at > 0 else ""):
+                        kept.setdefault(cls, {})[m.group(1)] = self.type_name(m.group(2))
+        current = None
+        for _, indent, code, masked in reader.units[0].body:
+            cls = self.container(masked)
+            current = (cls, indent) if cls else current
+            m = re.match(r"\s*(?:[\w()]+\s+)*?(\w+)\s*:\s*([^=,]+)", masked)
+            if current and m and indent > current[1]:
+                kept.setdefault(current[0], {})[m.group(1)] = self.type_name(m.group(2))
+        for m in re.finditer(r"\bstruct\s+(\w+)[^{};]*\{([^{}]*)\}", reader.text):
+            for f in re.finditer(r"(\w+)\s*:\s*([^,\n]+)", m.group(2)):
+                kept.setdefault(m.group(1), {})[f.group(1)] = self.type_name(f.group(2))
+        for unit in reader.units[1:]:
+            types = dict(kept.get(unit.cls, {}))
+            head = self.head.match(unit.body[0][3]) if unit.body else None
+            if head:
+                masked = unit.body[0][3]
+                inside = masked[head.end():fc.closing(masked, head.end() - 1)]
+                for _, part in fc.split_args(inside, inside):
+                    m = re.match(r"(?:.*[\s(])?([a-z_]\w*)\)?\s*:(?!:)\s*(.+)$", part, re.S)
+                    if m:
+                        types[m.group(1)] = self.type_name(m.group(2))
+            unit.declared = {n: (t, None) for n, t in types.items() if t}
+
+    def container(self, masked):
+        m = self.classes.match(masked)
+        return m.group(1) if m else None
+
+    # ------------------------------------------------------------ assignments
+
+    def target(self, masked):
+        """(names, where the value starts, adds, declared here, type) of an assignment, or None"""
+        m = re.match(r"\s*%s%s\s+(?:mut\s+)?(?:(\w+)|([A-Z]?[\w:]*\s*[({][^=]*?[)}]))\s*(?::\s*((?:[^=(){}]|\([^()]*\))+?))?\s*(?<![=!<>])=(?![=>~])\s*" % (self.modifiers, self.declares), masked)
+        if m:
+            names = [m.group(1)] if m.group(1) else re.findall(r"(?<![\w.:])[a-z_]\w*(?!\w|\s*(?::|\())", m.group(2)) or ["_"]
+            return names, m.end(), False, True, m.group(3) or ""
+        m = re.match(r"\s*(?!(?:return|if|while|for|case)\b)([a-z_A-Z]\w*)((?:\.\w+|\[[^\]\n]*\])*)\s*([+]?)=(?![=>~])\s*", masked)
+        if m and m.group(1) not in self.keywords:
+            return [m.group(1)], m.end(), bool(m.group(2) or m.group(3)), False, ""
+        return None
+
+    def fresh(self, masked):
+        t = self.target(masked)
+        return bool(t and t[3])
+
+    def opens(self, masked):
+        """the statement ends by opening a block: where that block's bracket is, or -1"""
+        at = masked.rfind("{")
+        if at < 0:
+            return -1
+        rest = masked[at + 1:]
+        if not rest.strip():
+            return at
+        m = self.lambda_head.match(rest)
+        return at if m and not rest[m.end():].strip() else -1
+
+    def value_block(self, value):
+        """the value of this text is what the block it opens gives back"""
+        return bool(re.match(r"\s*(?:if|match|when|switch|unsafe|try|do|loop|run|with|async(?:\s+move)?)\b|\s*\{\s*$", value)
+                    or re.search(r"\bmatch\s*\{\s*$", value)
+                    or re.search(r"\.(?:let|run|use|%s)\s*(?:\(\s*)?\{[^{}]*$" % self.transforms, value))
+
+    def assignment(self, code, masked):
+        t = self.target(masked)
+        if t:
+            names, at, adds, _, kind = t
+            if kind and SAFE_TYPE.match(kind):
+                return names, ("0", "0"), False
+            if self.opens(masked) >= 0 and self.value_block(masked[at:]):
+                return None                 # set when the block ends
+            return names, (code[at:], masked[at:]), adds
+        m = re.match(r"\s*([a-z_]\w*)\.(?:push_str|push|append|add|addAll|insert|extend|put)\(", masked) \
+            or re.match(r"\s*write(?:ln)?!\(\s*(\w+)\s*,", masked)
+        if m:
+            end = fc.closing(masked, masked.index("(", m.start()))
+            return [m.group(1)], (code[m.end():end], masked[m.end():end]), True
+        return None
+
+    # ------------------------------------------------------------ blocks that give a value
+
+    def gives_result(self, masked):
+        """the last expression of this function is what it returns"""
+        return False
+
+    def plan(self, unit):
+        """which statements give a block its value: heads, {statement: heads}, {last statement: heads}"""
+        body, heads, tails, ends, work = unit.body, {}, {}, {}, [MAX_PLAN]
+
+        def last(group):
+            if not group:
+                return []
+            level = min(body[i][1] for i in group)
+            k = next((i for i in reversed(group) if body[i][1] == level and not body[i][3].startswith("}")), None)
+            if k is None:
+                return []
+            text = re.sub(r"^\s*return\b", "", body[k][3])
+            return find(k)[0] if self.opens(text) >= 0 and self.value_block(text) else [k]
+
+        def find(h):
+            base, group, groups, j = body[h][1], [], [], h + 1
+            while j < len(body) and (body[j][1] > base or body[j][3].startswith("}") and body[j][1] == base):
+                work[0] -= 1
+                if work[0] < 0:
+                    return [], h
+                if body[j][1] > base:
+                    group.append(j)
+                else:
+                    groups.append(group)
+                    group = []
+                    if self.opens(body[j][3]) < 0:
+                        j += 1
+                        break
+                j += 1
+            groups.append(group)
+            out = []
+            for g in groups:
+                arms = [i for i in g if body[i][1] == base + 4 and self.is_arm(body[i][3])]
+                if arms:
+                    for a, b in zip(arms, arms[1:] + [g[-1] + 1]):
+                        out += last([i for i in range(a + 1, b) if body[i][1] > base + 4])
+                else:
+                    out += last(g)
+            return out, j - 1
+
+        for h, (_, _, _, masked) in enumerate(body):
+            if self.opens(masked) < 0 or work[0] < 0:
+                continue
+            t = self.target(masked)
+            if h == 0 and unit.name:
+                if not self.gives_result(masked):
+                    continue
+                heads[h] = None
+            elif t and not t[2] and not (t[4] and SAFE_TYPE.match(t[4])) and self.value_block(masked[t[1]:]):
+                heads[h] = t[0], t[3]
+            elif re.match(r"\s*return\b", masked) and self.value_block(masked.lstrip()[6:]):
+                heads[h] = None
+            else:
+                continue
+            found, end = find(h)
+            for i in found:
+                tails.setdefault(i, []).append(h)
+            ends.setdefault(end, []).append(h)
+        return heads, tails, ends
+
+    def is_arm(self, masked):
+        return bool(re.search(r"%s\s*(?:\{\s*)?$" % self.arrow, masked)) or self.arrow != "->" and bool(re.match(r"(?:case|default)\b", masked))
+
+    # ------------------------------------------------------------ one run
+
+    def begin(self, reader, unit):
+        if not hasattr(unit, "plan"):
+            unit.plan = self.plan(unit)
+        unit.state = State()
+
+    def bind(self, unit, name, value, limit):
+        (unit.state.brief if limit == STATEMENT_ONLY else unit.state.scopes).append((limit, name, unit.env.get(name)))
+        unit.env[name] = value
+
+    def enter(self, reader, unit, indent, code, masked):
+        """before a statement is read: names that ended, and names it binds"""
+        state, env = unit.state, unit.env
+        while state.brief or state.scopes and indent <= state.scopes[-1][0]:
+            _, name, old = (state.brief or state.scopes).pop()
+            if old is None:
+                env.pop(name, None)
+            else:
+                env[name] = old
+        while state.subjects and indent <= state.subjects[-1][0]:
+            state.subjects.pop()
+        opens = self.opens(masked) >= 0
+        if state.subjects and indent == state.subjects[-1][0] + 4 and self.is_arm(masked):
+            self.arm(reader, unit, indent, code, masked, state.subjects[-1][1])
+        self.loops(reader, unit, indent, code, masked)
+        self.tests(reader, unit, indent, code, masked)
+        subject = self.subject(code, masked) if opens else None
+        if subject:
+            state.subjects.append((indent, reader.value(unit, *subject)))
+        self.lambdas(reader, unit, indent, code, masked, opens)
+        m = re.match(r"\s*%s\s+(?:mut\s+)?(\w+)\b" % self.declares, masked)
+        if m and re.search(r"\b(?:Command::new|ProcessBuilder|Process)\(", masked) and SHELL.search(code):
+            state.shells.add(m.group(1))
+
+    def subject(self, code, masked):
+        """the text a match looks at"""
+        m = re.search(r"\b(?:match|when|switch)\b\s*(.*)\{\s*$", masked, re.S)
+        return (code[m.start(1):m.end(1)], m.group(1)) if m and m.group(1).strip() else None
+
+    def arm(self, reader, unit, indent, code, masked, value):
+        pattern = re.split(r"%s\s*(?:\{\s*)?$|\bif\b|\bwhere\b" % self.arrow, masked)[0]
+        for name in self.pattern_names(pattern):
+            self.bind(unit, name, value, indent)
+
+    def pattern_names(self, pattern):
+        pattern = re.sub(r":\s*[A-Z][\w.\[\]]*", "", pattern)
+        return [n for n in re.findall(r"(?<![\w.:$\"])[a-z_]\w*(?![\w(:.])", pattern) if n not in self.keywords and n != "_"]
+
+    def loops(self, reader, unit, indent, code, masked):
+        m = re.match(r"\s*(?:\}\s*)?for\s*\(?\s*(?:val\s+|await\s+)?(\w+|\([^()]*\))\s*(?::\s*\w+\s*)?(?:\bin\b|<-)\s*", masked)
+        if m:
+            at = self.opens(masked)
+            end = at if at >= 0 else len(masked)
+            value = reader.value(unit, code[m.end():end], masked[m.end():end])
+            for name in re.findall(r"\w+", m.group(1)):
+                self.bind(unit, name, value, indent)
+
+    def tests(self, reader, unit, indent, code, masked):
+        """names bound by a test (if let, guard let)"""
+
+    def lambdas(self, reader, unit, indent, code, masked, opens):
+        """what a lambda is handed is what the text before it holds"""
+        t = self.target(masked)
+        head = self.head.match(masked)
+        begin = t[1] if t else 0
+        if head:
+            begin = fc.closing(masked, head.end() - 1) + 1
+        found = []
+        if opens:
+            at = self.opens(masked)
+            names = self.lambda_names(masked[at + 1:])
+            if not names and self.default_name and re.search(r"[\w)]\s*$", masked[begin:at]) and "." in masked[begin:at] \
+                    and not re.match(r"\s*(?:\}\s*)?(?:if|for|while|when|switch|else|do|try|guard|func|fun)\b", masked[begin:]):
+                names = [self.default_name]
+            if names:
+                found.append((at, names, indent))
+        for m in list(self.inline_lambda.finditer(masked, begin))[:20]:
+            inside = opens and m.end() >= len(masked.rstrip()) - 1
+            n = "n" if m.group("n") is not None else "u"
+            found.append((m.start(n), self.lambda_names(m.group(n)) or re.findall(r"\$?\w+", m.group(n)), indent if inside else STATEMENT_ONLY))
+        for at, names, limit in sorted(found, key=lambda f: f[2]):
+            value = reader.value(unit, code[begin:at], masked[begin:at]) if at > begin else fc.UNKNOWN
+            if re.match(r"\}\s*[.)]", masked):        # x.map { ... }.forEach { ... }: the second is handed what the first was
+                value = value | unit.state.handed.get(indent, fc.FIXED_VALUE)
+            if limit == indent:
+                unit.state.handed[indent] = value
+            given = masked[at:at + 300]
+            for name in names:
+                kind = re.search(r"(?<![\w.])%s\s*:\s*([\w.:<>\[\]]+)" % re.escape(name), given)
+                self.bind(unit, name, fc.FIXED_VALUE if kind and SAFE_TYPE.match(kind.group(1)) else value, limit)
+
+    def lambda_names(self, text):
+        m = self.lambda_head.match(text)
+        if not m:
+            return []
+        text = re.sub(r":\s*[\w.<>\[\]?]+", "", re.sub(r"\[[^\]]*\]|->\s*[\w.<>\[\]]+", " ", m.group(0)))
+        return [n for n in re.findall(r"(?<![\w.])[a-z_]\w*", text) if n not in self.keywords and n not in ("in", "async", "throws", "_", "implicit")]
+
+    # a check of the program's own that says by its name that it keeps a path inside a folder
+    CONTAINED = re.compile(r"\b(?:(?:is|check|ensure|guard|validate|assert|verify|require)\w*(?:path|root|contain|inside|within|safe|traversal|filename)\w*|"
+                           r"\w*(?:contained|is_?inside|is_?within|is_?safe)\w*)\(\s*(?:\w+:\s*)?([a-z_]\w*)\b", re.I)
+
+    NOT_A_VALUE = re.compile(r"\s*(?:return|throw|raise|panic!|continue|break|bail!|Err\(|None\b|null\b|nil\b|fatalError)")
+
+    def extra(self, reader, unit, line, indent, code, masked):
+        heads, tails, ends = unit.plan
+        for m in self.CONTAINED.finditer(masked) if not self.head.match(masked) else ():
+            if m.group(1) in unit.env:
+                unit.env[m.group(1)] = unit.env[m.group(1)].without(_r("file"))
+        state, at = unit.state, unit.at
+        for h in tails.get(at, ()):
+            if not self.NOT_A_VALUE.match(masked) and at != h:
+                state.sums[h] = state.sums.get(h, fc.FIXED_VALUE) | reader.value(unit, code, masked)
+        for h in ends.get(at, ()):
+            value = state.sums.pop(h, fc.FIXED_VALUE)
+            if re.match(r"\}\s*\)*\s*\.(?:toInt|toLong|len|count|size)\b", masked):
+                value = fc.FIXED_VALUE
+            if heads[h] is None:
+                unit.returns = unit.returns | value
+                continue
+            names, fresh = heads[h]
+            for name in names:
+                if fresh:
+                    self.bind(unit, name, value, indent - 1)
+                else:
+                    unit.env[name] = value | unit.env.get(name, fc.FIXED_VALUE)
+        if at == 0 and unit.name and self.opens(masked) < 0:
+            end = self.body_start(masked)
+            if end is not None:
+                unit.returns = unit.returns | reader.value(unit, code[end:], masked[end:])
+        t = self.target(masked)
+        if t and t[3] and self.assignment(code, masked):
+            for name in t[0]:
+                state.scopes.append((indent - 1, name, unit.env.get(name)))
+
+    def body_start(self, masked):
+        """where the value of a one-expression function starts: fun f(x) = value"""
+        m = self.head.match(masked)
+        if not m:
+            return None
+        end = fc.closing(masked, m.end() - 1) + 1
+        rest = re.match(r"(?:\s*\([^()]*\))*\s*(?::\s*[\w.<>\[\]?, ]+?)?\s*=(?!=)\s*", masked[end:])
+        return end + rest.end() if rest else None
+
+    # ------------------------------------------------------------ values
+
+    def choose(self, code, masked):
+        for m in reversed(list(re.finditer(r"\s+(?=\.[A-Za-z_])", masked))):       # a chain written over several lines
+            code, masked = code[:m.start()] + code[m.end():], masked[:m.start()] + masked[m.end():]
+        if self.fetched.match(masked) or any(p.search(masked) for p in self.lookup):
+            return "0", "0"                     # what the database holds, not what was asked for
+        m = re.search(r"\bif\s*\(", masked)
+        while m:                                # the test of "if (a) b else c" does not end up in the value
+            end = fc.closing(masked, m.end() - 1) + 1
+            fill = " " * (end - m.start())
+            code, masked = code[:m.start()] + fill + code[end:], masked[:m.start()] + fill + masked[end:]
+            m = re.search(r"\bif\s*\(", masked)
+        m = re.match(r"\s*if\b(.*?)\bthen\b", masked, re.S)
+        if m:
+            code, masked = code[m.end():], masked[m.end():]
+        for m in reversed(list(re.finditer(r"(?<=[\w)])\[(?=[^\[\]]*[a-z])[^\[\]]*\]", masked))):
+            if ".self" not in m.group(0):       # table[key] is what the table holds, not the key
+                fill = "[" + "0" * (len(m.group(0)) - 2) + "]"
+                code, masked = code[:m.start()] + fill + code[m.end():], masked[:m.start()] + fill + masked[m.end():]
+        flat = _flat(masked)
+        if self.name == "swift":
+            m = re.search(r"\s\?\s(?=.*\s:\s)", flat, re.S)
+            if m:
+                code, masked, flat = code[m.end():], masked[m.end():], flat[m.end():]
+        if re.search(r"==|!=|&&|<=|>=", flat) and not re.search(r"\belse\b|\?|\s:\s", flat):
+            return "0", "0"                     # a comparison is true or false
+        safe = self.fixed_start(code, masked)
+        if safe:
+            return "%s(0+%s)" % (safe, code), "%s(0+%s)" % (safe, masked)
+        return code, masked
+
+    def fixed_start(self, code, masked):
+        """the address starts with a host (or a path) that the program writes itself"""
+        end = re.match(r"\s*", code).end()
+        while True:                           # one opener at a time: nothing to backtrack over
+            opener = OPENER.match(code, end)
+            if not opener or opener.end() == end:
+                break
+            end = opener.end()
+        if not code.startswith('"', end):
+            m = re.match(r"\s*([A-Za-z_]\w*(?:\.\w+)*)\s*\+\s*\"/", code)
+            return "vwhost" if m and self.own_name(m.group(1)) else None
+        if URL_START.match(code, end):
+            return "vwhost"
+        if PATH_START.match(code, end):
+            return "vwpath"
+        base = BASE_START.match(code, end)
+        if base:
+            return "vwhost" if self.own_name(base.group(1)) else None
+        hole = re.match(r"\"\{\}/[^\"]*\"\s*,\s*([A-Za-z_]\w*)", code[end:])
+        return "vwhost" if hole and self.own_name(hole.group(1)) else None
+
+    def own_name(self, name):
+        name = name.split(".")[0]
+        unit = self.now
+        held = unit.env.get(name) if unit else None
+        if held is None and unit:
+            held = self.reader.units[0].env.get(name)
+        return not (held and held.user) and not (self.source and self.source.match(name + "."))
+
+    def rewrites(self, reader, code, masked):
+        """a number field of a declared type"""
+        if not self.numeric:
+            return []
+        out = []
+        for m in re.finditer(r"\.([a-z_]\w*)\b(?!\s*\()", masked):
+            if m.group(1) in self.numeric:
+                out.append((fc.receiver_start(masked, m.start()), m.end(), ALL))
+        return out
+
+
+def _statement_end(masked, at):
+    """where an expression that starts at "at" ends: the first ";" outside brackets, or the end of a line outside brackets
+    that does not go on with an operator or a "."; -1 when brackets are left open"""
+    depth, n = 0, len(masked)
+    for i in range(at, min(n, at + 4000)):
+        c = masked[i]
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+            if depth < 0:
+                return i
+        elif depth == 0 and c == ";":
+            return i
+        elif depth == 0 and c == "\n":
+            if not re.match(r"[ \t]*(?:\.|\?\.|&&|\|\||\+(?!\+))", masked[i + 1:i + 200]):
+                return i
+    return -1
+
+
+def named_closures(text, lang_name, heads):
+    """a closure kept in a name (let run = |a| ..., val q = { a -> ... }, val f = (a: T) => ...) is written as a function of
+    that name, so a call of the name is followed like any call of the program's own functions. heads: [(regex over the masked
+    text with groups name and params, how the head is written, whether the body's end has to be marked)]. Lines stay as
+    they are, so findings keep their line numbers."""
+    if not any(h[0].search(text) for h in heads):
+        return text
+    masked = fc.mask(text, lang_name)
+    edits = []
+    for pattern, write, close in heads:
+        for m in pattern.finditer(masked):
+            if any(a <= m.start() < b for a, b, _ in edits):
+                continue
+            params = ", ".join(p if ":" in p else p.strip() + ": Any" for p in
+                               (text[m.start("params"):m.end("params")].split(",") if m.group("params").strip() else []))
+            head = write % (m.group("name"), params)
+            if not close:
+                edits.append((m.start(), m.end(), head))
+                continue
+            rest = re.match(r"\s*\{", masked[m.end():])
+            if rest:                                   # |a| { ... }: the block is the body
+                edits.append((m.start(), m.end(), head))
+                continue
+            end = _statement_end(masked, m.end())
+            if end < 0:
+                continue
+            edits.append((m.start(), m.end(), head + " {"))
+            edits.append((end, end + (masked[end] == ";"), " }" + ("\n" if masked[end] == "\n" else "")))
+    if not edits:
+        return text
+    out, last = [], 0
+    for a, b, put in sorted(edits):
+        if a < last:
+            continue
+        out.append(text[last:a] + put)
+        last = b
+    return "".join(out) + text[last:]
+
+
+def _flat(masked):
+    """the text with everything inside brackets blanked"""
+    out, depth = [], 0
+    for c in masked:
+        if c in ")]}":
+            depth -= 1
+        out.append(c if depth <= 0 or c == "\n" else " ")
+        if c in "([{":
+            depth += 1
+    return "".join(out)
+
+
+def paths(pattern):
+    """a path object made from input is reported where it is made, not again at each use"""
+    return re.compile(r"(?<![\w.])(?:java\.io\.)?(?:%s)\(" % pattern), _r("file")
+
+
+FIXED_STARTS = (
+    (re.compile(r"\bvwhost\("), _r("ssrf", "redirect")),
+    (re.compile(r"\bvwpath\("), _r("redirect")),
+)
+
+
+def constants(name=r"[a-z_]\w*", member=r"contains"):
+    """checks against a fixed list or a fixed word, the same in the four languages"""
+    x = r"(?P<x>%s)(?:\.\w+(?:\(\))?)*" % name
+    return (
+        (re.compile(r"(?<![\w.])(?:\w+(?:\.|::))*(?:[A-Z][A-Z0-9_]+|(?i:allow|valid|safe|known|permitted)\w*)(?:\.\w+\(\))*\.%s\(\s*(?:where:\s*)?%s\s*\)" % (member, x)), ALL),
+        (re.compile(r"(?:\blistOf|\bsetOf|\bSet|\bSeq|\bList|(?<![\w)\]]))[(\[](?:\s*\"[^\"$]*\"\s*,?)+[)\]]\.%s\(\s*%s\s*\)" % (member, x)), ALL),
+        (re.compile(r"(?<![\w.|])%s\s*==\s*\"[^\"$]+\"(?=\s*(?:&&|\)|\{|$))" % x), ALL),
+        (re.compile(r"(?<![\w.])%s\s*(?P<bad>!=)\s*\"[^\"$]+\"(?=\s*(?:\|\||\)|\{|$|&&\s*(?P=x)\s*!=))" % x), ALL),
+        (re.compile(r"(?<![\w.])%s\.(?P<bad>contains)\(\s*\"\.\.[/\\]*\"\s*\)" % x), _r("file")),
+        (re.compile(r"(?<![\w.])%s\.(?:starts_with|startsWith|hasPrefix)\(\s*\"https?://[A-Za-z0-9.\-]+/" % x), _r("ssrf", "redirect")),
+    )
+
+
+def rooted(pattern=r"starts_with|startsWith|hasPrefix"):
+    """a resolved path that starts with the folder"""
+    return (re.compile(r"(?<![\w.])(?P<x>[a-z_]\w*)(?:\.\w+(?:\(\))?)*\.(?:%s)\(\s*(?!\")" % pattern), _r("file"))
+
+
+# ---------------------------------------------------------------- argument pickers
+
+def program(reader, unit, code, masked, m):
+    """the program that is started; with a shell, everything after it"""
+    parts = fc._args(code, masked, m)
+    if parts and re.match(r"(?:listOf|arrayOf|mutableListOf|Seq|List|Array|Vector)\(", parts[0][1]):
+        text, tmask = parts[0]
+        at = tmask.index("(") + 1
+        parts = fc.split_args(text[at:-1], tmask[at:-1]) + parts[1:]
+    if parts and SHELL.match(parts[0][0]):
+        return parts[1:]
+    return parts[:1]
+
+
+def location(reader, unit, code, masked, m):
+    """the value given to a Location header in a list or table of headers"""
+    end = fc.closing(masked, m.end() - 1)
+    out = []
+    for h in re.finditer(r"(?i)\"location\"\s*[:,]\s*", code[m.end():end]):
+        out += fc.split_args(code[m.end() + h.end():end], masked[m.end() + h.end():end])[:1]
+    return out
+
+
+def unless_rooted(picker):
+    """val f = File(base, x), and f is later compared with the folder it must stay in: the path is judged where it is used"""
+    def pick(reader, unit, code, masked, m):
+        if re.match(r"\)\s*\.(?:name|extension|nameWithoutExtension|getName|parent|getParent)\b", masked[fc.closing(masked, m.end() - 1):]):
+            return []                   # only the text of the path is looked at
+        t = reader.lang.target(masked)
+        if t and reader.lang.resolves:
+            check = re.compile(r"(?<![\w.])%s(?:\.\w+(?:\(\))?)*\.(?:startsWith|starts_with|hasPrefix)\(" % re.escape(t[0][0]))
+            depth = unit.body[unit.at][1]
+            for s in unit.body[unit.at + 1:unit.at + 40]:
+                if s[1] < depth:           # past the end of this block: a same-named variable is another one
+                    break
+                if check.search(s[3]):
+                    return []
+        return picker(reader, unit, code, masked, m)
+    return pick
+
+
+def when(test, picker):
+    """the picker, only in a statement that matches"""
+    def pick(reader, unit, code, masked, m):
+        return picker(reader, unit, code, masked, m) if test.search(code) else []
+    return pick
+
+
+ASK_SECONDS = 14
+TOP = re.compile(r"(?m)^(?:(?:public|internal|private|suspend|inline|async|final)[ \t]+)*(?:fun|func|def)[ \t]+(\w+)")      # a function outside any class
+DEFINED = re.compile(r"\b(?:fn|fun|func|def)\s+(?:<[^<>\n]{0,200}>\s*)?(?:[\w.?]+\.)?(\w+)")
+
+
+class Handed:
+    """the functions that may hand out request input, because they ask for it or call one that does. A file can reach one in
+    its own folder by the name; one elsewhere only when it also names the type or the module, as Project.far() asks"""
+
+    def __init__(self, everything=False):
+        self.everything, self.of, self.top = everything, {}, set()
+        self.classes, self.folders = {}, {}
+
+    def add(self, made, kinds, called, top, path, root, direct, index):
+        """direct: these functions ask for it themselves. Those that only call one count within their folder: over a whole
+        project they are nearly all functions there are"""
+        self.of[path] = self.of.get(path, set()) | made
+        pairs = {w + "." + n for w in called for n in made}
+        self.top |= made & top | pairs if direct else set()
+        for kind in kinds if direct else ():
+            self.classes.setdefault(kind, []).append(made)
+        while len(path) > len(root):
+            path = os.path.dirname(path)
+            alone, classes = self.folders.setdefault(path, (set(), {}))
+            inside = os.path.join(path, "")
+            alone |= pairs
+            alone.update(n for n in made if n in alone or sum(p.startswith(inside) for p in index.get(n, ())[:2000]) == 1)
+            for kind in kinds:
+                classes.setdefault(kind, []).append(made)
+
+    def reach(self, words, path):
+        """a file with these words may call one of them"""
+        if self.everything or not self.top.isdisjoint(words):
+            return True
+        alone, classes = self.folders.get(os.path.dirname(path), ((), {}))
+        return bool(alone) and not alone.isdisjoint(words) or any(not made.isdisjoint(words) for each in (self.classes, classes)
+                                                     for kind in each.keys() & words for made in each[kind])
+
+
+# methods nearly every class has: a file that calls one says nothing about whose it is
+ORDINARY = frozenset("""new clone from into default fmt eq ne hash cmp partial_cmp drop deref deref_mut as_ref next main try_from from_str to_string borrow
+toString equals hashCode apply unapply copy get set add main init""".split())
+
+
+def _words(text):
+    """the words of a file, and "users.find" for each users.find or users::find"""
+    return set(re.findall(r"\w+", text)) | {a + "." + b for a, b in re.findall(r"\b(\w+)(?:\(\))?[!?]{0,2}(?:\.|::)(?=(\w+))", text)}
+
+
+def _spelled(kind):
+    """a variable that holds a UserRepo: userRepo, user_repo"""
+    return kind[:1].lower() + kind[1:], re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", kind).lower()
+
+
+def flow(module_name, lang):
+    class Flow(fc.Flow):
+        def __init__(self, project):
+            fc.Flow.__init__(self, project, lang)
+            self.names, self.asked = None, {}
+
+        def asks(self, path, text):
+            key, had = hash(text), self.asked.get(path)
+            if not had or had[0] != key:
+                had = self.asked[path] = key, lang.asks(text)
+            return had[1]
+
+        def handing(self):
+            """the functions request input can come out of, over the whole project; looked for once"""
+            if self.names is not None:
+                return self.names
+            self.names, project = Handed(True), self.project       # kept when the time runs out below, or the caller stops this
+            project.texts = {}
+            index = project.index(lang)
+            texts, project.texts = project.texts, None
+            end, fresh, words = time.monotonic() + ASK_SECONDS, {}, {}
+            for path, text in texts.items():
+                if time.monotonic() > end:
+                    return self.names
+                if lang.may_ask(text) and self.asks(path, text):
+                    fresh[path] = lang.givers(common(text, lang), lambda part: lang.source.search(part) or lang.given and lang.given.search(part))
+            every = {name for made in fresh.values() for name in made}
+            fresh = {path: made - ORDINARY for path, made in fresh.items()}
+            project.hands = {name for made in fresh.values() for name in made}
+            alone = set() if lang.name == "rust" else {n for n, paths in index.items() if len(paths) == 1}
+            names = Handed()
+            for depth in range(fc.MAX_DEPTH):           # no deeper than calls are followed
+                new = set()
+                for path, made in fresh.items():
+                    kinds = {k for kind in project.owned.get(path, ()) for k in {kind} | project.bases.get((lang.name, kind), set())
+                             if (lang.name, k) in project.owners and k not in fc.WRITTEN}
+                    called = {w for k in kinds for w in _spelled(k)}
+                    if lang.name == "rust":         # users::find(): the module is named
+                        stem, folder = os.path.basename(path)[:-3], os.path.dirname(path)
+                        called.add(stem if stem not in ("mod", "lib", "main") else os.path.basename(folder if stem == "mod" else os.path.dirname(folder)).replace("-", "_"))
+                    names.add(made, kinds, called, alone & set(TOP.findall(texts[path])), path, project.root, not depth, index)
+                    new |= made
+                    every |= made
+                fresh = {}
+                for path, text in texts.items() if new else ():
+                    if time.monotonic() > end:          # a very large project: those found so far
+                        fresh = {}
+                        project.partial = project.partial or fc.PARTIAL % (lang.name, len(words))
+                        break
+                    if path not in words:
+                        words[path] = _words(text)
+                    if not new.isdisjoint(words[path]) and names.reach(words[path], path):
+                        made = lang.givers(text, lambda part: not new.isdisjoint(re.findall(r"\w+", part))) - ORDINARY - names.of.get(path, set())
+                        if made:
+                            fresh[path] = made
+                if not fresh:
+                    break
+            self.names, project.makers = names, every
+            return self.names
+
+        def scan_file(self, path, text):
+            if len(text) > fc.MAX_TEXT:
+                return set()
+            names = self.handing()              # before the first file is followed
+            if not self.asks(path, text) and not names.reach(_words(text), path):
+                return set()
+            return {x for x in fc.Flow.scan_file(self, path, text) if not x[0].endswith("-maybe")}
+
+    def scan_text(text):
+        return [x for x in fc.scan_text(text, lang) if not x[0].endswith("-maybe")]
+
+    return Flow, scan_text
+
+
+def main(module, ext):
+    for s in (sys.stdout, sys.stderr):
+        if getattr(s, "errors", "") == "strict" and hasattr(s, "reconfigure"):
+            s.reconfigure(errors="backslashreplace")
+    return fc.main(module, ext)

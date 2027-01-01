@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+"""vorwatch-rsflow: follows request input through Rust code (actix-web, axum, Rocket, warp, hyper), with vorwatch-blockflow."""
+import importlib.machinery
+import importlib.util
+import os
+import re
+import sys
+
+sys.dont_write_bytecode = True
+_l = importlib.machinery.SourceFileLoader("blockflow", os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-blockflow"))
+bf = importlib.util.module_from_spec(importlib.util.spec_from_loader("blockflow", _l))
+_l.exec_module(bf)
+fc = bf.fc
+
+COVERS = frozenset()     # replaces none of the line rules
+INFO = dict(fc.INFO)
+# Paths, redirects and pages are extra tier: file servers and paste apps written in Rust check these in many ways this
+# reader does not know, and three of the four Rust projects it met unseen were noisy. SQL, commands, addresses fetched
+# and code stay in the default tier. The one-line Rust rules are not touched.
+LOWER = ("file", "redirect", "xss")
+for _k in LOWER:
+    INFO[_k + "-maybe"] = INFO[_k]
+ALL = fc.RULES
+Project = fc.Project
+_r = bf._r
+
+
+EXTRACTOR = re.compile(r"^\s*(?:\w+::)*(?:(?:Path|Query|Form|Json|TypedHeader)\s*<|(?:RawQuery|RawForm|Multipart|Payload|HeaderMap|CookieJar|RawBody|TempFile)\b)|^\s*web::Bytes\b")
+ROUTE = re.compile(r"#\[\s*(?:\w+::)?(?:get|post|put|delete|patch|head|options|route)\s*\(")
+NUMBER = r"(?:[iu](?:8|16|32|64|128|size)|f32|f64|bool|(?:\w+::)*(?:Uuid|IpAddr|Ipv4Addr|Ipv6Addr|NaiveDate|Decimal))"
+FORMATS = re.compile(r"\b(?:format|print|println|eprint|eprintln|write|writeln|format_args|panic|bail|anyhow|info|warn|error|debug|trace)!\s*\(\s*(?:[\w.*]+\s*,\s*)?$")
+
+
+CLOSURE_NUMBER = re.compile(r"\.(?:map|and_then|filter_map|flat_map)\(\s*(?:move\s+)?\|\s*(\w+)\s*(?::\s*&?\w+\s*)?\|\s*(?:\*\s*)?\1(?:\.\w+\(\))*"
+                            r"\.(?:to_number|len|is_empty|is_some|is_none|is_ok|is_err|count)\(\)(?:\.(?:unwrap|unwrap_or_default|ok|to_string|into)\(\)|\?)*\s*\)")
+UNTIDY = re.compile(r"[?&]|::<|\.(?:parse|to_number|await)\b|\bself\.|\b(?:ref|mut)\s")      # what tidy() rewrites
+ANGLE = re.compile(r"\.replace\([ \t]*(?:0|'<'|\"<\")[ \t]*,[ \t]*\"&(?:lt|#60|#x3[cC]);\"[ \t]*\)")
+# .filter(|n| n.starts_with('/') && !n.starts_with("//")): only a path on this site is kept
+LOCAL_ONLY = re.compile(r"\.filter\([ \t]*\|[ \t]*(\w+)[ \t]*\|[ \t]*\1\.starts_with\([ \t]*(?:0|'/'|\"/\")[ \t]*\)[ \t]*&&[ \t]*![ \t]*\1\.starts_with\([ \t]*\"//\"[ \t]*\)[ \t]*\)")
+
+
+
+# fn is_x(p: &str) -> bool { .. } with one of these bodies, and nothing else in it
+PREDICATE = re.compile(r"\bfn[ \t]+(is_\w+)[ \t]*\(\s*(\w+)\s*:\s*&(?:'\w+[ \t]+)?(?:str|String)\s*\)\s*->\s*bool\s*\{([^{}]{0,300})\}")
+ONLY_PLAIN = (r"{p}\.(?:chars|bytes)\(\)\.all\(\|(\w+)\|\s*(?:\1\.is_(?:ascii_)?(?:alphanumeric|alphabetic|digit)\(\)|\1\s*==\s*b?'[_-]'|\s|\|\|)+\)")
+THIS_SITE = (r"{p}\.starts_with\('/'\)\s*&&\s*!\s*{p}\.starts_with\(\"//\"\)(?:\s*&&\s*!\s*{p}\.contains\('\\\\'\))?")
+# Regex::new(r"^[a-z0-9_-]+$"): anchored at both ends, one class with no "." "/" or "<"
+PATTERN = re.compile(r"\b(?:static|const|let)[ \t]+(\w+)\b[^;=]{0,120}=[^;\n]{0,80}?(?:\n[^;\n]{0,80}?)?\bRegex::new\(\s*r?\"((?:[^\"\\\n]|\\.){0,200})\"")
+PLAIN = re.compile(r"\^(?:\[(?:a-z|A-Z|0-9|[\\/]{1,2}[dw]|_|-)+\]|[\\/]{1,2}[dw])(?:[+*]|\{\d*,?\d+\})?[\\/]?\$")
+
+
+def sound_checks(text):
+    """is_x(v) and RE.is_match(v) count as a check only when this file shows what they let through"""
+    found = {}
+    if "fn is_" in text:
+        for m in PREDICATE.finditer(text):
+            p, body = re.escape(m.group(2)), m.group(3).strip()
+            kind = next((k for k, form in (("vwsound_all", ONLY_PLAIN), ("vwsound_local", THIS_SITE))
+                         if re.fullmatch(form.replace("{p}", p), body)), None)
+            found.setdefault(m.group(1), set()).add(kind)
+        for name, kinds in found.items():
+            if len(kinds) == 1 and None not in kinds:
+                text = re.sub(r"(?<![\w.])(?<!fn )(?<!::)%s\((?=\s*&?\s*[a-z_])" % name, next(iter(kinds)) + "(", text)
+    if ".is_match(" in text:
+        patterns = {}
+        for m in PATTERN.finditer(text):
+            patterns.setdefault(m.group(1), set()).add(bool(PLAIN.fullmatch(m.group(2))))
+        for name, sound in patterns.items():
+            if sound == {True}:
+                text = re.sub(r"(?<![\w.])%s\.is_match\((?=\s*&?\s*[a-z_])" % name, "vwsound_all(", text)
+    if ".get(" in text:
+        for name in set(re.findall(STATE_NAME, text)):
+            # declared as anything else somewhere in the file: not trusted
+            if not re.search(r"(?<![\w.])%s\s*:(?!:)(?!\s*&?\s*(?:'\w+\s+)?(?:\w+::)*(?:State|Extension|web::Data)\s*<)" % name, text):
+                text = re.sub(r"(?<![\w.])(%s(?:\.(?!\w*(?i:http|client))\w+(?:\(\))?){1,4}\.)get\(" % name, r"\1vwstate(", text)
+    return text
+
+
+STATE_NAME = r"(?<![\w.])(\w+)\)?\s*:\s*&?\s*(?:'\w+\s+)?(?:\w+::)*(?:State|Extension|web::Data)\s*<"
+
+
+class Rust(bf.Block):
+    name = "rust"
+    extensions = (".rs",)
+    newline_ends = False
+    declares = r"let"
+    modifiers = ""
+    token = re.compile(r"//|/\*|\b(?:br|cr|r)(?:#*)\"|\b[bc]\"|\"|\bb'|'|[{}()]")
+    source = re.compile(r"(?<![\w.])(?:req|request|http_request)\.(?:query_string|match_info|headers|uri|path|cookies?|param|query|body|body_mut|into_body|into_parts|"
+                        r"extract|peer_addr_header|body_string|body_json)\(|(?<![\w.])(?:req|request)\.url\b|"
+                        r"\bwarp::(?:path::(?:param|tail|full)|query(?:::raw)?|header(?:::optional)?|body::\w+|cookie::\w+|multipart::form)\(|(?<![\w.])(?:field|part)\.(?:file_name|text|bytes|chunk|content_disposition)\(")
+    given = re.compile(r"(?<!:):\s*(?:\w+::)*(?:(?:Path|Query|Form|Json|TypedHeader)\s*<|(?:RawQuery|RawForm|Multipart|Payload|HeaderMap|CookieJar|RawBody|TempFile|Bytes)\b)|"
+                       r"#\[[^\[\]]*\b(?:get|post|put|delete|patch|head|options|route)\b")
+    variable = re.compile(r"(?<![\w.:])[a-z_]\w*(?![\w(:!])")
+    defines = re.compile(r"\b(?:fn|struct)\s+(\w+)")
+    fields = re.compile(r"(?m)^[ \t]*(?:pub(?:\([\w ]+\))?\s+)?(\w+)\s*:\s*([\w:<>]+)\s*(?:,\s*)?(?=$|\}|//)")
+    head = re.compile(r"\s*(?:pub(?:\([^()]*\))?\s+)?(?:(?:default|const|async|unsafe|extern(?:\s+\"[^\"]*\")?)\s+)*fn\s+(\w+)\s*(?:<[^()]*>)?\s*\(")
+    classes = re.compile(r"\s*(?:pub(?:\([^()]*\))?\s+)?(?:unsafe\s+)?(?:impl\b(?:\s*<[^{}]*?>)?\s+(?:[^{}]*?\bfor\s+)?(?:\w+::)*|trait\s+|struct\s+)(\w+)")
+    keywords = frozenset("""as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod
+move mut pub ref return self static struct super trait true type unsafe use where while""".split())
+    lambda_head = re.compile(r"(?!x)x")
+    closures = ((re.compile(r"(?m)^[ \t]*let[ \t]+(?:mut[ \t]+)?(?P<name>[a-z_]\w*)[ \t]*=[ \t]*(?:move[ \t]+)?\|(?P<params>[^|\n]{0,300})\|"
+                            r"(?:[ \t]*->[ \t]*[\w:<>&]+)?"), "fn %s(%s) -> Any", True),)
+    inline_lambda = re.compile(r"(?<=[(,=])\s*(?:async\s+)?(?:move\s+)?\|(?P<n>[^|\n]+)\|(?:\s*->\s*[\w:<>]+)?(?:\s*(?:async\s+)?(?:move\s+)?\{)?")
+    fetched = re.compile(r"\s*(?:sqlx::)?(?:query\w*!?|sql_query)\(|\s*(?:\w+::)*Entity::|\s*\w+::(?:table|dsl)\b|\s*(?:\w*(?:repo|dao|repository)|db|database|pool|conn|tx)\.\w+\(")
+    failed = re.compile(r"\s*(?:Err\(|None\b)")
+    lookup = (re.compile(r"^\s*(?:\w+::)*(?:fs::read\w*|File::open|read_to_string)\("), re.compile(r"\.(?:fetch_one|fetch_all|fetch_optional|query_row|query_map|get_results?|query_one|query_opt)\("),)
+    cleaners = bf.FIXED_STARTS + (
+        (re.compile(r"\.to_number\(|\.(?:len|count|is_empty|is_some|is_none|is_ok|is_err|contains|contains_key|starts_with|ends_with|eq|as_u64|as_i64|as_f64|as_bool)\(|"
+                    r"\b(?:Uuid::parse_str|Uuid::try_parse|Ipv4Addr::from_str|IpAddr::from_str)\(|\b[A-Z][A-Z0-9_]{2,}\.get\(|"
+                    r"\b(?:Sha\w+|Md5|blake3)::(?:digest|hash)\("), ALL),
+        (re.compile(r"\b(?:\w+::)*(?:encode_(?:text|safe|double_quoted_attribute|quoted_attribute)\w*|escape_html|html_escape|encode_minimal)\(|\bammonia::clean\w*\(|"
+                    r"\bv_htmlescape::escape\(|(?<![\w:.])(?:\w+::)*(?:Html|RawHtml)\("), _r("xss")),      # Html(x) is reported there
+        (re.compile(r"\.(?:render|render_once)\("), _r("xss")),      # askama and sailfish escape what a template is given
+        (re.compile(r"(?<!\bfield)(?<!\bpart)\.file_name\(|\.file_stem\(|\b(?:\w+::)*(?:sanitize_filename|sanitize|secure_filename)\("), _r("file")),
+        (re.compile(r"\b(?:urlencoding::encode|utf8_percent_encode|percent_encode|form_urlencoded::byte_serialize)\("), _r("xss", "redirect", "ssrf", "file")),
+        (re.compile(r"\b(?:shell_escape::escape|shlex::(?:try_)?quote|shell_words::quote)\("), _r("command")),
+        # any function named for escaping counts for pages (CodeQL rust XssExtensions, HeuristicHtmlEncodingBarrier)
+        # not regex::escape or a shell quoter: "<" comes out of them as it went in
+        (re.compile(r"(?<![\w.])(?<!\w::)(?!(?:\w+::)*(?:regex|shell_escape|shell_words|snailquote)::)(?:\w+::)*(?!\w*(?:unescape|unencode))\w*(?:escape|encode)(?:_\w+)?\("), _r("xss")),
+        (re.compile(r"(?<![\w.])(?:\w+::)*slugify\("), _r("file", "redirect", "xss")),
+        (re.compile(r"\.(?:html_escape|escape_html)\(\)"), _r("xss")),      # RawStr's own, or a trait's
+        # only letters and digits are kept, or everything else is replaced
+        (re.compile(r"\.filter\(\s*\|\s*\w+\s*\|\s*\w+\.is_(?:ascii_)?(?:alphanumeric|alphabetic|digit|hexdigit)\(\)"), _r("file", "redirect", "xss")),
+        (re.compile(r"\.replace\(\s*\|\s*\w+(?:\s*:\s*char)?\s*\|\s*!\s*\w+\.is_(?:ascii_)?alphanumeric\(\)"), _r("file", "redirect", "xss")),
+        (re.compile(r"\.extension\(\)"), _r("file")),      # what follows the last dot has no "/" and no ".."
+        (re.compile(r"\.on_this_site\(\)"), _r("redirect")),      # written by braces()
+        # what the server's own state holds under a key is not the key
+        # .vwstate( is .get( on a name declared as the server's state (braces()); request data is not one
+        (re.compile(r"(?<![\w.])\w+(?:\.\w+(?:\(\))?){1,4}\.vwstate\(\s*(?=[a-z_])"), _r("file", "redirect", "xss")),
+    )
+    guards = bf.constants(member=r"(?:contains|contains_key)") + (
+        (re.compile(r"(?<![\w.])matches!\(\s*(?P<x>[a-z_]\w*)(?:\.\w+\(\))*\s*,\s*(?:\"[^\"]*\"\s*(?:\|\s*)?)+\)"), ALL),
+        (re.compile(r"(?<![\w.])(?P<x>[a-z_]\w*)(?:\.\w+)*?\.(?:chars|bytes)\(\)\.all\(\s*(?:char::is_(?:ascii_)?alphanumeric|\|\w+\|\s*(?:\w+\.is_(?:ascii_)?(?:alphanumeric|digit|alphabetic)\([\d]*\)|"
+                    r"\w+\s*==\s*0|\s|\|\|)+)\s*\)"), ALL),
+        # Url::parse(&x) whose host is compared with a fixed name in the same statement: x goes to that host only
+        (re.compile(r"\bUrl::parse\(\s*&?(?P<x>[a-z_]\w*)(?:\.\w+)*\s*\)[^;\n]{0,400}?\.host_str\(\)[^;\n]{0,200}?==\s*(?:Some\(\s*)?\"[^\"\n]+\""),
+         _r("redirect", "ssrf")),
+        # a check by the project's own function: what it accepts is not read
+        (re.compile(r"(?<![\w.])(?:\w+::)*is_(?:valid|safe|allowed)(?:_\w+)?\(\s*(?P<x>[a-z_]\w*)(?:\.\w+)*\s*\)"),
+         _r("file", "redirect", "xss")),
+        # a predicate or pattern of this file that braces() has read and found sound
+        (re.compile(r"(?<![\w.])vwsound_all\(\s*(?P<x>[a-z_]\w*)(?:\.\w+(?:\(\))?)*\s*\)"), ALL),
+        (re.compile(r"(?<![\w.])vwsound_local\(\s*(?P<x>[a-z_]\w*)(?:\.\w+(?:\(\))?)*\s*\)"), _r("redirect")),
+        # a fixed list the value must be in
+        (re.compile(r"(?<![\w.])(?:\w+\.)*(?:[A-Z][A-Z0-9_]+|(?=\w*(?i:allow|whitelist))\w+)\.iter\(\)\.any\(\s*\|\s*\w+\s*\|\s*"
+                    r"(?P<x>[a-z_]\w*)(?:\.\w+(?:\(\))?)*\s*==\s*\*?\w+\s*\)"), ALL),
+        (re.compile(r"(?<![\w.])(?:\w+\.)*(?=\w*(?i:allowlist|allowed|whitelist))\w+\.contains\(\s*(?P<x>[a-z_]\w*)(?:\.\w+(?:\(\))?)*\s*\)"), ALL),
+        (re.compile(r"(?<![\w.])(?P<x>[a-z_]\w*)\.components\(\)\.(?P<bad>any)\([^;]*ParentDir"), _r("file")),
+        # every part of the path must be a plain name
+        (re.compile(r"(?<![\w.])(?P<x>[a-z_]\w*)\.components\(\)\.(?P<bad>any)\(\s*\|\s*\w+\s*\|\s*!\s*matches!\(\s*\w+\s*,\s*(?:\w+::)*Normal\b"), _r("file")),
+        (re.compile(r"(?<![\w.])(?P<x>[a-z_]\w*)\.components\(\)\.all\(\s*\|\s*\w+\s*\|\s*matches!\(\s*\w+\s*,\s*(?:\w+::)*Normal\b"), _r("file")),
+        # a path on this site: it must start with "/" and must not start with "//" (both are needed, in either order);
+        # a character such as '/' reaches here as 0, so any character is taken for "/"
+        (re.compile(r"(?<![\w.])!\s*(?P<x>[a-z_]\w*)(?P<f>(?:\.\w+)*?)\.(?P<bad>starts_with)\(\s*(?:0|\"/\")\s*\)\s*\|\|\s*(?P=x)(?P=f)\.starts_with\(\s*\"//\"\s*\)"), _r("redirect")),
+        (re.compile(r"(?<![\w.])(?P<x>[a-z_]\w*)\.(?P<bad>starts_with)\(\s*\"//\"\s*\)\s*\|\|\s*!\s*(?P=x)\.starts_with\(\s*(?:0|\"/\")\s*\)"), _r("redirect")),
+        (re.compile(r"(?<![\w.!])(?P<x>[a-z_]\w*)(?P<f>(?:\.\w+)*?)\.starts_with\(\s*(?:0|\"/\")\s*\)\s*&&\s*!\s*(?P=x)(?P=f)\.starts_with\(\s*\"//\"\s*\)"),
+         _r("redirect")),
+    )
+
+    def tidy(self, code):
+        if not UNTIDY.search(code):
+            return code
+        code = re.sub(r"\.parse::<\s*%s\s*>\(\)" % NUMBER, ".to_number()", code)
+        code = re.sub(r"\.parse\(\)(?=[\w.()\s]{0,300}\.unwrap_or\(\s*\d+\s*\))", ".to_number()", code)
+        code = re.sub(r"\.(?:map|and_then)\(\s*\|\w+\|\s*\w+(?:\.\w+\(\))*\.to_number\(\)(?:\.\w+\(\))*\s*\)", ".to_number()", code)
+        code = re.sub(r"::<[^;(){}]{0,300}?>(?=\()", "", code)
+        code = re.sub(r"\.await\b", "", code)
+        code = re.sub(r"(?<=[\w)\]])\?(?=\s*(?:[;,.)\]}]|$))", "", code)
+        code = re.sub(r"(?<!&)&(?!&)\s*(?:mut\s+)?", "", code)
+        return re.sub(r"(?<![\w.])self\.(?=\w+[.\[])", "", re.sub(r"\b(?:ref|mut)\s+(?=\w)", "", code))
+
+    def braces(self, text):
+        # query_as::<_, User>(..): tidy() sees the text up to each bracket only, so this is done on the whole
+        if "&lt;" in text:      # .replace('<', "&lt;") by hand; strings are blanked later, so it is named here
+            text = ANGLE.sub(".html_escape()", text)
+        text = sound_checks(text)
+        if "::<" not in text and "|" not in text:
+            return text
+        if "//" in text:
+            text = LOCAL_ONLY.sub(".on_this_site()", text)
+        text = re.sub(r"\.parse::<\s*%s\s*>\(\)" % NUMBER, ".to_number()", text)      # a number read from the text, before the type is dropped
+        if "|" in text:
+            # .map(|s| s.to_number().unwrap().to_string()): what the closure gives back is a number or a count made from
+            # its argument, so the list or option it makes holds no text of the visitor's
+            text = CLOSURE_NUMBER.sub(".to_number()", text)
+        if "::<" not in text:
+            return text
+        return re.sub(r"::<(?:[^;(){}<>\"]|\([^;(){}<>\"]{0,200}\)|<[^;{}<>\"]{0,200}>){0,100}>(?=\()", "", text)
+
+    def may_ask(self, text):
+        for part in ("&", "?", "mut ", "self."):        # what tidy() takes out, without its cost
+            text = text.replace(part, "")
+        if "::<" in text:
+            text = re.sub(r"::<[^;(){}]{0,300}?>(?=\()", "", text)
+        return bool(self.source.search(re.sub(r"(?<!\s)\s+(?=\.)", "", text)) or self.given.search(text))
+
+    def numbers(self, text):
+        """also the fields of a struct written on one line: struct P { id: u64, name: String }"""
+        if "struct" in text:
+            text = re.sub(r"(\bstruct\s+\w+(?:<[^<>{}\n]*>)?\s*\{)([^{}\n]*)(?=\})",
+                          lambda m: m.group(1) + "\n" + re.sub(r",\s*", ",\n", m.group(2)) + "\n", text)
+        return bf.Block.numbers(self, text)
+
+    def string(self, m, before):
+        text = m.group(0)
+        raw = re.match(r"(?:br|cr|r)(#*)\"$", text)
+        return "", '"' + (raw.group(1) if raw else ""), bool(raw), "{" if FORMATS.search(before) else "", False
+
+    def prepare(self, reader, text):
+        bf.Block.prepare(self, reader, text)
+        if re.search(r"\bcanonicalize\(|\bnormalize\w*\(|\bclean\(", text):
+            self.guards = self.guards + (bf.rooted(),)
+
+    def choose(self, code, masked):
+        # what an error says is not the value
+        for m in reversed(list(re.finditer(r"\.(?:map_err|ok_or|ok_or_else|expect|context|with_context)\(", masked))):
+            end = fc.closing(masked, m.end() - 1)
+            if end < len(masked):
+                code, masked = code[:m.end()] + code[end:], masked[:m.end()] + masked[end:]
+        return bf.Block.choose(self, code, masked)
+
+    def begin(self, reader, unit):
+        bf.Block.begin(self, reader, unit)
+        if not hasattr(unit, "walks"):
+            unit.walks = any("Component::" in s[3] for s in unit.body)
+        if unit.walks:              # it goes through the parts of the path it is handed, to refuse or drop ".."
+            for name, _ in unit.params:
+                if name in unit.env:
+                    unit.env[name] = unit.env[name].without(frozenset(("file",)))
+
+    def literal(self, head):
+        head = head.strip()
+        return bool(re.search(r"(?:^|[^\w:])(?:\w+::)*[A-Z]\w*(?:::<[^{}]*>)?$", head)) \
+            and not re.search(r"(?:^|\s)(?:struct|enum|union|impl|trait|mod|fn|for|while)\b[^=]*$|->[^=]*$|\b(?:match|if)\s[^=]*(?:==[^=]*)?$", head)
+
+    def gives_result(self, masked):
+        return bool(re.search(r"->", masked))
+
+    def body_start(self, masked):
+        return None
+
+    def parameters(self, reader, code, masked):
+        if masked.startswith("#"):
+            if ROUTE.match(masked):
+                self.attribute = code
+            return None
+        m = self.head.match(masked)
+        attribute, self.attribute = self.attribute, ""
+        if not m or self.opens(masked) < 0:
+            return None
+        end = fc.closing(masked, m.end() - 1)
+        routed = set(re.findall(r"<(\w+)(?:\.\.)?>", attribute))        # Rocket: names in the route are input
+        names = []
+        for text, part in fc.split_args(code[m.end():end], masked[m.end():end]):
+            w = re.match(r"(.*?[\w)}])\s*:(?!:)\s*(.*)$", re.sub(r"^#\[[^\]]*\]\s*", "", part), re.S)
+            if not w or w.group(1).strip() == "self":
+                continue
+            kind = w.group(2)
+            found = [n for n in re.findall(r"(?<![\w.:])[a-z_]\w*(?!\w|\()", w.group(1)) if n not in self.keywords] or ["_"]
+            given = bool(EXTRACTOR.match(kind)) or bool(routed & set(found)) or \
+                bool(attribute) and not routed and bool(re.match(r"\s*(?:String|str|Vec<u8>)\s*$", kind))
+            if given:
+                self.learn(self.type_name(re.sub(r"^\s*(?:\w+::)*\w+\s*<", "", kind)))
+            each = re.search(r"\(([^()]*)\)", kind)
+            kinds = [k.strip() for k in each.group(1).split(",") if k.strip()] if each else []
+            # Rocket: a PathBuf taken from the rest of the route (<name..>) has had ".." and hidden names refused by Rocket
+            segments = given and re.match(r"\s*(?:std::path::)?PathBuf\s*$", kind) and set(re.findall(r"<(\w+)\.\.>", attribute)) & set(found)
+            for i, n in enumerate(found):
+                one = kinds[i] if len(kinds) == len(found) else kind
+                value = fc.FIXED_VALUE if bf.SAFE_TYPE.match(one) else fc.USER if given else fc.UNKNOWN
+                names.append((n, value.without(frozenset(("file",))) if segments and n in segments else value))
+        return m.group(1), names
+
+    def tests(self, reader, unit, indent, code, masked):
+        m = re.match(r"\s*(?:anyhow::)?ensure!\s*\(", masked)        # ensure!(check(x), ..): as "if !check(x) { return Err }"
+        for name, cats, negated in reader.checks(code[m.end():]) if m else ():
+            if not negated and name in unit.env:
+                unit.env[name] = unit.env[name].without(cats)
+        for m in list(re.finditer(r"(?:\b(?:if|while)\s+|&&\s*)let\s+([^=]+?)\s*=(?!=)\s*", masked))[:10]:
+            rest = re.search(r"&&\s*let\b|&&|\{\s*$", masked[m.end():])
+            end = m.end() + rest.start() if rest else len(masked)
+            value = reader.value(unit, code[m.end():end], masked[m.end():end])
+            for name in self.pattern_names(m.group(1)):
+                self.bind(unit, name, value, indent)
+        m = re.match(r"\s*let\s+([A-Z][\w:]*\s*[({][^=]*[)}])\s*=(?!=)\s*(.*?)\belse\s*\{\s*$", masked, re.S)
+        if m:
+            value = reader.value(unit, code[m.start(2):m.end(2)], m.group(2))
+            for name in self.pattern_names(m.group(1)):
+                self.bind(unit, name, value, indent - 1)
+
+    def target(self, masked):
+        if re.match(r"\s*let\s+[A-Z][^=]*=(?!=).*\belse\s*\{\s*$", masked, re.S):
+            return None                     # let ... else: bound in tests()
+        return bf.Block.target(self, masked)
+
+
+LANG = Rust()
+
+
+def _shell_args(reader, unit, code, masked, m):
+    """.arg(x) and .args([..]) count when the command is a shell"""
+    on = re.match(r"\s*(?:let\s+\w+\s*=\s*)?(\w+)\s*\.", masked)
+    if not SHELL_START.search(code) and not (on and on.group(1) in unit.state.shells):
+        return []
+    return fc._args(code, masked, m)
+
+
+SHELL_START = re.compile(r"\bCommand::new\(\s*(?:%s)" % bf.SHELL.pattern)
+
+
+def _query(reader, unit, code, masked, m):
+    """the query text; a list, a tuple or params! holds placeholder values, and a request object is no query"""
+    parts = fc._args(code, masked, m)[:1]
+    return [p for p in parts if not re.match(r"\s*(?:\[|\(|(?:\w+::)*(?:named_)?params!|(?:\w+_)?req(?:uest)?\b|vec!)", p[1])]
+
+
+def _header(reader, unit, code, masked, m):
+    parts = fc._args(code, masked, m)
+    if len(parts) == 1 and parts[0][1].startswith("("):
+        parts = fc.split_args(parts[0][0][1:-1], parts[0][1][1:-1])
+    return parts[1:2] if len(parts) > 1 and re.search(r"(?i)\blocation\b", parts[0][0]) else []
+
+
+Rust.sinks = (
+    ("command", re.compile(r"\bCommand::new\("), fc.arg(0), "user"),
+    ("command", re.compile(r"\.args?\("), _shell_args, "user"),
+    ("sql", re.compile(r"\b(?:sqlx::)?(?:query|query_as|query_scalar|query_with|raw_sql|sql_query)\((?!\s*\))"), _query, "user"),
+    ("sql", re.compile(r"\.(?:execute|query|query_one|query_opt|query_row|batch_execute|simple_query|execute_batch|execute_unprepared|prepare|prepare_cached)\("), _query, "user"),
+    ("sql", re.compile(r"\bStatement::from_string\("), fc.arg(1), "user"),
+    ("sql", re.compile(r"(?<![\w.])(?:diesel::dsl::)?sql\(|\bQueryBuilder::new\(|\bExpr::cust\("), _query, "user"),
+    ("file", re.compile(r"\bfs::(?:read|read_to_string|write|remove_file|remove_dir|remove_dir_all|create_dir|create_dir_all|read_dir)\("), fc.arg(0), "user"),
+    ("file", re.compile(r"\bfs::(?:copy|rename)\("), fc.arg(0, 1), "user"),
+    ("file", re.compile(r"\b(?:File::(?:open|create)|NamedFile::open(?:_async)?)\("), fc.arg(0), "user"),
+    ("file", re.compile(r"\.open\("), bf.when(re.compile(r"\bOpenOptions::"), fc.arg(0)), "user"),
+    ("redirect", re.compile(r"\bRedirect::(?:to|temporary|permanent|found|see_other|moved)\("), fc.arg(0), "user"),
+    ("redirect", re.compile(r"\.(?:insert_header|append_header|header)\("), _header, "user"),
+    ("ssrf", re.compile(r"\b(?:reqwest|ureq|surf)::(?:blocking::)?(?:get|post|put|delete)\("), fc.arg(0), "user"),
+    ("ssrf", re.compile(r"\b(?:\w*client|http|Client::new\(\))(?:\s*\.get_ref\(\))?\s*\.(?:get|post|put|delete|head|patch)\("), fc.arg(0), "user"),
+    # a client under another name: only an HTTP request is built and then sent with an empty send()
+    ("ssrf", re.compile(r"(?<![\w.:])(?!(?:\w*client|http)\b)[a-z_]\w*\s*\.(?:get|post|put|delete|head|patch)\((?=[^;{}]*\.send\(\s*\))"), fc.arg(0), "user"),
+    ("ssrf", re.compile(r"\b(?:\w*client|http|Client::new\(\))\s*\.request\("), fc.arg(1), "user"),
+    ("xss", re.compile(r"(?<![\w:.])(?:\w+::)*(?:Html|RawHtml|PreEscaped)\("), fc.arg(0), "user"),
+    ("xss", re.compile(r"\.body\("), bf.when(re.compile(r"text/html|ContentType::html|TEXT_HTML"), fc.arg(0)), "user"),
+    ("code", re.compile(r"\b(?:engine|lua)\.(?:eval|load|run)\("), fc.arg(0), "user"),
+)
+
+_Flow, scan_text = bf.flow(__name__, LANG)
+
+
+class Flow(_Flow):
+    def scan_file(self, path, text):
+        return {(rule + "-maybe" if rule in LOWER else rule, where, line) for rule, where, line in _Flow.scan_file(self, path, text)}
+
+
+_H = "async fn h(Query(p): Query<Params>, State(pool): State<PgPool>) -> String {\n"
+SAMPLES = (
+    ("sql", _H + "    let q = format!(\"select * from t where n = '{}'\", p.name);\n    sqlx::query(&q).execute(&pool).await?;\n}",
+     _H + "    sqlx::query(\"select * from t where n = $1\").bind(&p.name).execute(&pool).await?;\n}", "sql"),
+    ("command", _H + "    let mut c = Command::new(\"sh\");\n    c.arg(\"-c\").arg(format!(\"ping {}\", p.host));\n}",
+     _H + "    let mut c = Command::new(\"ping\");\n    c.arg(\"-c1\").arg(&p.host);\n}", "command"),
+    ("call", _H + "    load(&p.name)\n}\nfn load(n: &str) -> String {\n    fs::read_to_string(Path::new(\"/srv\").join(n)).unwrap()\n}",
+     _H + "    let n: u32 = p.name.parse()?;\n    load(&n.to_string())\n}\nfn load(n: &str) -> String {\n    fs::read_to_string(Path::new(\"/srv\").join(n)).unwrap()\n}", "file"),
+    ("match", _H + "    let c = match p.sort.as_deref() {\n        Some(s) => s,\n        None => \"id\",\n    };\n    sqlx::query(&format!(\"select 1 order by {c}\"));\n}",
+     _H + "    let c = match p.sort.as_deref() {\n        Some(\"name\") => \"name\",\n        _ => \"id\",\n    };\n    sqlx::query(&format!(\"select 1 order by {c}\"));\n}", "sql"),
+)
+
+
+def self_test():
+    return fc.check(LANG, SAMPLES)
+
+
+if __name__ == "__main__":
+    sys.exit(bf.main(sys.modules[__name__], ".rs"))

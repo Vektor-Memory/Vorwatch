@@ -1,0 +1,1341 @@
+#!/usr/bin/env python3
+"""vorwatch-backup: are your backups recent, complete and out of an intruder's reach? It checks backups made by your own
+tool. It never makes, changes, prunes or deletes one, and never restores over a file.
+
+  vorwatch backup                          check every backup named in the settings file, now
+  vorwatch backup show                     the saved result of the last check
+  vorwatch backup test-restore NAME [--files N | --file PATH]
+                                           restore up to N (default 3, at most 20) small files into a new private folder,
+                                           compare them with the live files, then delete that folder. Only when you run it.
+
+Settings: /etc/vorwatch/backups.json (VORWATCH_BACKUP_CONFIG), data only. Example:
+  {"max_age_hours": 26, "backups": [
+    {"name": "nightly", "tool": "restic", "repository": "/mnt/usb/restic", "password_file": "/root/.restic", "paths": ["/etc", "/srv"]},
+    {"name": "offsite", "tool": "tarsnap", "key_file": "/root/tarsnap-write.key", "marker": "/var/lib/backup/tarsnap.ok"},
+    {"name": "database", "tool": "folder", "path": "/var/backups/db", "min_size_bytes": 1000},
+    {"name": "anything else", "tool": "marker", "path": "/var/lib/backup/other.ok"}]}
+Tools: restic (also for repositories written by rustic), tarsnap, borg and kopia (age and access only), folder and marker (any other tool).
+No command can be written there: only the installed program of that name is started, with fixed read-only arguments.
+A repository on another machine, and tarsnap, are asked only after: vorwatch cloud on backup-read
+The result is saved for the dashboard as backup-status.json in the data folder. It holds no password or key.
+"""
+import calendar
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import random
+import re
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+sys.dont_write_bytecode = True
+
+
+def _load(name):
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), os.path.join(os.path.dirname(os.path.realpath(__file__)), name))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(mod)
+    return mod
+
+
+vwp = _load("vorwatch-pcommon")
+cloud = _load("vorwatch-cloud")
+
+SERVICE = "backup-read"
+CHECK = "backup"
+STATUS = "backup-status.json"
+COMMON = {"name": str, "tool": str, "max_age_hours": (int, float), "marker": str, "paths": list, "key_copy_elsewhere": bool}
+KEYS = {   # what each tool's entry may hold; anything else is refused, so a "command" is never quietly accepted
+    "restic": {"repository": str, "password_file": str, "env_file": str, "host": str, "append_only": bool},
+    "borg": {"repository": str, "password_file": str, "append_only": bool, "ssh_key_file": str, "known_hosts_file": str},
+    "kopia": {"config_file": str, "password_file": str, "host": str, "append_only": bool},
+    "tarsnap": {"key_file": str},
+    "folder": {"path": str, "min_size_bytes": int},
+    "marker": {"path": str},
+}
+KEYS["rustic"] = KEYS["restic"]
+NEEDED = {"restic": ("repository", "password_file"), "rustic": ("repository", "password_file"), "borg": ("repository",),
+          "kopia": ("config_file", "password_file"),
+          "tarsnap": ("key_file",), "folder": ("path",), "marker": ("path",)}
+FILE_KEYS = ("password_file", "env_file", "key_file", "path", "marker", "config_file", "ssh_key_file", "known_hosts_file")
+SSH_KEYS = ("ssh_key_file", "known_hosts_file")
+# kopia storage kinds that start no other program. rclone does, and so does sftp with externalSSH
+KOPIA_STORAGE = ("s3", "b2", "azureBlob", "gcs", "sftp", "webdav")
+# sign-in settings a restic repository may need. RESTIC_PASSWORD_COMMAND and the like would run a program: refused
+ENV_NAMES = re.compile(r"^(?:AWS_(?:ACCESS_KEY_ID|SECRET_ACCESS_KEY|SESSION_TOKEN|DEFAULT_REGION|REGION)|B2_ACCOUNT_(?:ID|KEY)|"
+                       r"AZURE_(?:ACCOUNT_NAME|ACCOUNT_KEY|ACCOUNT_SAS|ENDPOINT_SUFFIX)|GOOGLE_(?:PROJECT_ID|APPLICATION_CREDENTIALS|ACCESS_TOKEN)|"
+                       r"RESTIC_REST_(?:USERNAME|PASSWORD)|(?:OS|ST)_[A-Z_]{2,40})$")
+# a host that starts with "-" would be read by ssh as an option; rclone starts a further program, so it is not here
+REMOTE = {"restic": re.compile(r"^(?:rest:https?://\S+|s3:\S+|b2:\S+|azure:\S+|gs:\S+|swift:\S+|sftp:(?://)?(?:[\w.][\w.\-]*@)?\[?[A-Za-z0-9][\w.:\-]*\]?[:/]\S+)$"),
+          "borg": re.compile(r"^ssh://(?:[\w.][\w.\-]*@)?[A-Za-z0-9][\w.\-]*(?::\d+)?/\S+$")}
+SECRET_FILE = re.compile(r"(?i)(?:^|/)(?:\.env(?:\.[\w.\-]+)?|id_(?:rsa|dsa|ecdsa|ed25519)|[^/]+\.(?:pem|key|p12|pfx|kdbx|jks)|\.pgpass|\.netrc|"
+                         r"\.git-credentials|g?shadow|credentials(?:\.json)?|\.npmrc|\.my\.cnf|wp-config\.php|tarsnap[^/]*\.key)$")
+SAMPLE_NAME = re.compile(r"(?i)\.(?:example|sample|dist|template)$")
+WEB = ("/var/www", "/srv/www", "/usr/share/nginx/html")
+TEMP = ("/tmp", "/var/tmp", "/dev/shm")
+BIN_DIRS = ("/usr/local/bin", "/usr/bin", "/bin", "/usr/local/sbin", "/usr/sbin")
+MAX_OUT = 64 * 1024 * 1024
+MAX_LINES = 1000000
+MAX_PATHS = 20
+MAX_SAMPLE = 5 * 1024 * 1024
+WALK_FILES = 200000
+FUTURE = 600
+TOTAL = 900      # seconds for one whole check, whatever is listed
+DEADLINE = [None]
+
+
+class Problem(Exception):
+    """something could not be looked at; the text is safe to print"""
+
+
+def day(t):
+    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(t))
+
+
+def under(path, folder):
+    path, folder = os.path.normpath(path), os.path.normpath(folder)
+    return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
+
+
+def others_can_write(st):
+    """as vorwatch does for its own settings: a group counts unless it is root's, or your own when you are not root"""
+    if st.st_mode & 0o002:
+        return True
+    return bool(st.st_mode & 0o020) and st.st_gid != 0 and (os.geteuid() == 0 or st.st_gid != os.getegid())
+
+
+def trusted(path):
+    st = os.stat(path)
+    return st.st_uid in (0, os.geteuid()) and not others_can_write(st)
+
+
+# ---------------------------------------------------------------- settings
+
+def config_path():
+    return os.environ.get("VORWATCH_BACKUP_CONFIG") or "/etc/vorwatch/backups.json"
+
+
+def settings():
+    """[entry]; raises Problem. One bad entry is refused with its reason, in place, and the others are still checked."""
+    path = config_path()
+    try:
+        ok = trusted(path)
+        with open(path, encoding="utf-8") as f:
+            text = f.read(1024 * 1024)
+    except FileNotFoundError:
+        raise Problem("not set up: write %s first (vorwatch backup --help shows an example)" % path)
+    except (OSError, UnicodeDecodeError):
+        raise Problem("%s could not be read" % path)
+    if not ok:
+        raise Problem("%s is not used: it must belong to root or to whoever runs vorwatch, and others must not be able to write it" % path)
+    try:
+        doc = json.loads(text)
+    except (ValueError, RecursionError):
+        raise Problem("%s is not valid JSON" % path)
+    if not isinstance(doc, dict) or not isinstance(doc.get("backups"), list) or not doc["backups"]:
+        raise Problem('%s needs a "backups" list with at least one entry' % path)
+    if set(doc) - {"backups", "max_age_hours"}:
+        raise Problem("%s has a setting that is not known: %s" % (path, vwp.clean(sorted(set(doc) - {"backups", "max_age_hours"})[0])[:40]))
+    out, names = [], set()
+    for i, raw in enumerate(doc["backups"][:50]):
+        e, why = one_entry(raw, doc.get("max_age_hours", 26))
+        e["name"] = e.get("name") or "entry %d" % (i + 1)
+        if e["name"] in names:
+            e["name"], why = "entry %d" % (i + 1), "another entry has the same name"
+        names.add(e["name"])
+        out.append(dict(e, refused=why))
+    if len(doc["backups"]) > 50:
+        out.append({"name": "the rest", "tool": "?", "refused": "only the first 50 entries are read"})
+    return out
+
+
+def one_entry(raw, hours):
+    if not isinstance(raw, dict):
+        return {"tool": "?"}, "it is not an object"
+    name = raw.get("name")
+    name = vwp.clean(cloud.redact_secrets(name)).strip()[:60] if isinstance(name, str) else ""
+    tool = raw.get("tool")
+    e = {"name": name, "tool": tool if isinstance(tool, str) and tool in KEYS else "?"}
+    if not name:
+        return e, "it has no name"
+    if e["tool"] == "?":
+        return e, "its tool is not one of %s; for any other tool use folder or marker" % ", ".join(sorted(KEYS))
+    allowed = dict(COMMON, **KEYS[tool])
+    for k, v in raw.items():
+        if k not in allowed:
+            return e, "the setting \"%s\" is not known for %s (commands are never run from this file)" % (vwp.clean(k)[:40], tool)
+        if not isinstance(v, allowed[k]) or isinstance(v, bool) and allowed[k] is not bool:
+            return e, "the setting \"%s\" has the wrong type" % k
+    for k in NEEDED[tool]:
+        if not raw.get(k):
+            return e, "it needs \"%s\"" % k
+    for k in FILE_KEYS:
+        if k in raw and (not raw[k].startswith("/") or re.search(r"[\x00-\x1f]", raw[k])):
+            return e, "\"%s\" must be a full path" % k
+    for k in SSH_KEYS:     # these go into the ssh command that borg starts, so no character that would split it
+        if k in raw and not re.fullmatch(r"[\w./@+\-]+", raw[k]):
+            return e, "\"%s\" may hold only letters, digits and . _ - + @ /" % k
+    paths = raw.get("paths", [])
+    if len(paths) > MAX_PATHS or not all(isinstance(p, str) and p.startswith("/") and not re.search(r"[\x00-\x1f]", p) for p in paths):
+        return e, "\"paths\" must be at most %d full paths" % MAX_PATHS
+    e.update(raw, name=name, paths=[os.path.normpath(p) for p in paths])
+    hours = raw.get("max_age_hours", hours)
+    if isinstance(hours, bool) or not isinstance(hours, (int, float)) or not 1 <= hours <= 8784:
+        return e, "\"max_age_hours\" must be from 1 to 8784"
+    e["max_age_hours"] = hours
+    if "repository" in raw:
+        family = "restic" if tool == "rustic" else tool
+        repo = raw["repository"]
+        if repo.startswith("local:/"):
+            repo = repo[6:]
+        if re.search(r"[\x00-\x20]", repo) and not repo.startswith("/") or re.search(r"[\x00-\x1f]", repo):
+            return e, "the repository address holds a space or control character"
+        if repo.startswith("/"):
+            e["remote"] = ""
+        elif REMOTE[family].match(repo):
+            e["remote"] = place(repo)
+        else:
+            return e, "this kind of repository address is not supported; use a marker file instead"
+        e["repository"] = repo
+    return e, ""
+
+
+def place(repo):
+    """where a repository is, without a user name, password or path"""
+    kind, _, rest = repo.partition(":")
+    if kind in ("rest", "sftp", "ssh", "s3"):
+        rest = re.sub(r"^(?:https?:)?//", "", rest)
+        rest = rest.split("/")[0] if kind != "sftp" or rest.startswith("[") or ":" not in rest.split("/")[0] else rest.split(":")[0]
+        return "%s %s" % (kind, vwp.clean(rest.rsplit("@", 1)[-1])[:80])
+    return kind
+
+
+# ---------------------------------------------------------------- running the user's own program
+
+def program(name):
+    """the installed program of this fixed name, only if no other account could have replaced it"""
+    dirs = [d for d in os.environ.get("PATH", "").split(os.pathsep) if d.startswith("/")]
+    for d in dict.fromkeys(dirs + list(BIN_DIRS)):
+        path = os.path.join(d, name)
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            real = os.path.realpath(path)
+            # the group of a folder is not judged: Debian gives /usr/local/bin to group staff
+            folders = [os.stat(p) for p in (d, os.path.dirname(real))]
+            if not trusted(real) or any(f.st_mode & 0o002 or f.st_uid not in (0, os.geteuid()) for f in folders):
+                raise Problem("%s was not started: another account could have changed it" % path)
+            return real
+    raise Problem("%s is not installed here" % name)
+
+
+def base_env(**more):
+    env = {"PATH": ":".join(BIN_DIRS), "HOME": os.environ.get("HOME") or "/", "LC_ALL": "C", "TZ": "UTC"}
+    for k in ("http_proxy", "https_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR"):
+        if os.environ.get(k):
+            env[k] = os.environ[k]
+    return dict(env, **more)
+
+
+def lines_of(args, env, seconds, cwd="/"):
+    """the program's output, line by line; raises Problem when it fails, is slow or says too much. Its own error text is
+    never shown: it could quote an address with a password in it. It has no terminal, so it cannot stop and ask."""
+    tool = os.path.basename(args[0])
+    if DEADLINE[0] is not None:
+        seconds = min(seconds, DEADLINE[0] - time.monotonic())
+        if seconds < 1:
+            raise Problem("the time limit of the whole check was reached")
+    try:
+        p = subprocess.Popen(args, env=env, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+    except OSError:
+        raise Problem("%s could not be started" % tool)
+    late = []
+
+    def stop():
+        late.append(1)
+        kill(p)
+    timer = threading.Timer(seconds, stop)
+    timer.start()
+    size, done = 0, False
+    try:
+        for line in iter(lambda: p.stdout.readline(MAX_OUT + 1), b""):
+            size += len(line)
+            if len(line) > MAX_OUT:
+                raise Problem("%s gave more output than is read" % tool)
+            yield line.decode("utf-8", "replace").rstrip("\n")
+        rc = p.wait()
+        done = True
+    finally:
+        timer.cancel()
+        if not done:
+            kill(p)
+        p.stdout.close()
+        p.wait()
+    if late:
+        raise Problem("%s did not finish in %d seconds" % (tool, seconds))
+    if rc:
+        raise Problem({10: "the repository was not found", 11: "the repository is locked", 12: "the password file does not open the repository"}
+                      .get(rc if tool == "restic" else 0, "%s ended with exit code %d; run it by hand to see why" % (tool, rc)))
+
+
+def kill(p):
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except (OSError, AttributeError):
+        pass
+
+
+def seconds():
+    try:
+        return max(5, min(3600, int(os.environ.get("VORWATCH_BACKUP_TIMEOUT") or 120)))
+    except ValueError:
+        return 120
+
+
+def ask_out(e, to):
+    """another machine is contacted only when the switch is on, and the call is recorded first"""
+    ok, why = cloud.allowed(SERVICE)
+    if not ok:
+        raise Problem("not asked: " + why)
+    cloud.record(SERVICE, to, "read requests for the list of backups, made by your own %s" % e["tool"])
+
+
+# ---------------------------------------------------------------- the common record
+
+class Record:
+    """the same shape for every tool. A check is ok, problem, note or unknown; unknown is never shown as good."""
+
+    def __init__(self, e):
+        self.e = e
+        self.checks, self.errors = [], []
+        self.last = self.size = self.copies = self.source = None
+
+    def add(self, cid, state, text, sev="", why="", fix=""):
+        self.checks.append({"id": cid, "state": state, "text": vwp.clean(text), "severity": sev, "why": why, "fix": fix})
+
+    def unknown(self, cid, text, failed=True):
+        """failed: something went wrong now. Otherwise it is a limit of this tool, said but not an error"""
+        self.add(cid, "unknown", text)
+        if failed:
+            self.errors.append(vwp.clean(text))
+
+    def age(self, t, source):
+        self.last, self.source = t, source
+        limit = self.e["max_age_hours"]
+        if t is None:
+            self.add("age", "problem", "no backup was found", "HIGH", "nothing could be restored", "run your backup job and look at its log")
+        elif t > time.time() + FUTURE:
+            self.unknown("age", "the newest backup is dated in the future (%s), so its age is not known; check the clock" % day(t))
+        elif time.time() - t > limit * 3600:
+            self.add("age", "problem", "last backup %s, over the %g hour limit" % (day(t), limit), "HIGH",
+                     "newer files could not be restored", "look at the log of your backup job, then run it")
+        else:
+            self.add("age", "ok", "last backup %s, within %g hours" % (day(t), limit))
+
+    def state(self):
+        if any(c["state"] == "problem" and c["severity"] == "HIGH" for c in self.checks):
+            return "problem"
+        if any(c["id"] == "age" and c["state"] == "ok" for c in self.checks) and not self.errors:
+            return "warning" if any(c["state"] == "problem" and c["severity"] == "MEDIUM" for c in self.checks) else "ok"
+        return "unknown"
+
+    def json(self):
+        return {"name": self.e["name"], "tool": self.e["tool"], "state": self.state(), "last_success": self.last and int(self.last),
+                "last_source": self.source, "max_age_hours": self.e.get("max_age_hours"), "size_bytes": self.size, "copies": self.copies,
+                "checks": self.checks}
+
+
+# ---------------------------------------------------------------- checks shared by the tools
+
+def key_file(rec, path, what, repo=""):
+    try:
+        st = os.stat(path)
+        folder = os.stat(os.path.dirname(os.path.realpath(path)))
+    except FileNotFoundError:
+        rec.unknown("key", "the %s %s was not found" % (what, path))
+        return False
+    except OSError:
+        rec.unknown("key", "the %s %s could not be looked at" % (what, path))
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        rec.unknown("key", "the %s %s is not a file" % (what, path))
+        return False
+    bad = False
+    mode = "%o" % (st.st_mode & 0o777)
+    by_group = st.st_mode & 0o060 and st.st_gid != 0
+    if st.st_mode & 0o006 or by_group:
+        bad = True
+        rec.add("key", "problem", "the %s %s is open to other accounts (mode %s)" % (what, path, mode), "HIGH" if st.st_mode & 0o006 else "MEDIUM",
+                "another account or a broken-into service could open or destroy the backups", "chmod 600 " + path)
+    if folder.st_mode & 0o002 and not folder.st_mode & stat.S_ISVTX:
+        bad = True
+        rec.add("key", "problem", "any account can replace the %s %s: its folder is writable by everyone" % (what, path), "HIGH",
+                "backups could be locked with someone else's key", "move it to a folder only root can write")
+    web = [d for d in os.environ.get("VORWATCH_WEB_ROOTS", "").split() if d.startswith("/") and d != "/"]
+    for real in dict.fromkeys((os.path.normpath(path), os.path.realpath(path))):
+        if any(under(real, d) for d in WEB + tuple(web)):
+            bad = True
+            rec.add("key", "problem", "the %s %s is inside a web folder" % (what, path), "HIGH", "a web server mistake would publish it", "move it out of the web folder")
+        elif repo.startswith("/") and under(real, os.path.realpath(repo)):
+            bad = True
+            rec.add("key", "problem", "the %s %s is stored inside the repository it opens" % (what, path), "HIGH",
+                    "whoever gets the backup gets the key", "move it out of the repository")
+        elif any(under(real, d) for d in TEMP):
+            bad = True
+            rec.add("key", "problem", "the %s %s is in a temporary folder" % (what, path), "MEDIUM", "it can be cleaned away, and the backups with it",
+                    "move it to a folder only root can read")
+        else:
+            continue
+        break
+    if not bad:
+        rec.add("key", "ok", "the %s is closed to other accounts (mode %s)" % (what, mode))
+    return True
+
+
+def key_copy(rec):
+    if rec.e.get("key_copy_elsewhere"):
+        rec.add("key-copy", "note", "you say a copy of the key or password is kept off this server; Vorwatch cannot see it")
+    else:
+        rec.add("key-copy", "problem", "no copy of the key or password off this server is recorded", "LOW", "if this server is lost, the backups cannot be opened",
+                "keep a copy elsewhere, then set \"key_copy_elsewhere\": true")
+
+
+def repo_access(rec):
+    """can someone who controls this server delete its backups? Never tried by deleting anything."""
+    e = rec.e
+    repo = e["repository"]
+    if e["remote"]:
+        if e.get("append_only"):
+            rec.add("delete", "note", "you say the repository is append only; Vorwatch did not try to delete anything")
+        else:
+            rec.add("delete", "problem", "not confirmed as append only", "LOW", "someone who controls this server may be able to delete its backups",
+                    "use an append-only account or server, then set \"append_only\": true")
+        return
+    if not os.path.isdir(repo):
+        return      # the tool says that it is not there
+    if any(os.access(os.path.join(repo, d), os.W_OK) for d in ("", "snapshots", "data") if os.path.isdir(os.path.join(repo, d))):
+        rec.add("delete", "problem", "this server can delete its own backups: the repository is a folder it can write", "MEDIUM",
+                "an intruder or a mistake here can destroy them too", "keep a second copy where this server can only add")
+    else:
+        rec.add("delete", "ok", "this account cannot write the repository folder; root may still be able to")
+    same_disk(rec, repo)
+
+
+def same_disk(rec, where):
+    try:
+        dev = os.stat(where).st_dev
+        same = [p for p in rec.e["paths"] or ["/"] if os.path.exists(p) and os.stat(p).st_dev == dev]
+    except OSError:
+        return
+    if same:
+        rec.add("disk", "problem", "the backup is on the same disk as %s" % same[0], "MEDIUM", "one failed disk loses both", "keep a copy on another disk or machine")
+
+
+def marker(rec):
+    """a file your backup job touches after a run that worked"""
+    path = rec.e.get("marker") or rec.e.get("path")
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        rec.age(None, None)
+        rec.checks[-1]["text"] = "no backup was recorded: the marker file %s is not there" % vwp.clean(path)
+        return
+    except OSError:
+        rec.unknown("age", "the marker file %s could not be looked at" % path)
+        return
+    rec.age(st.st_mtime, "marker file")
+    if others_can_write(st):
+        rec.add("marker", "problem", "other accounts can change the marker file %s" % path, "LOW", "a failed backup could be made to look fine", "chmod 644 " + path)
+
+
+def secrets_noted(rec, count, first, encrypted):
+    if not count:
+        rec.add("secrets", "ok", "no file with a well-known secret name was seen (names only)")
+        return
+    text = "%d file(s) with secret names in the backup (first: %s); names only, contents were not read" % (count, ", ".join(first))
+    if encrypted:
+        rec.add("secrets", "note", text + ". Whoever has the backup password can read them")
+    else:
+        rec.add("secrets", "problem", text, "LOW", "a copied backup gives those secrets away", "encrypt the backup")
+
+
+def secret_name(path):
+    return bool(SECRET_FILE.search(path)) and not SAMPLE_NAME.search(path)
+
+
+# ---------------------------------------------------------------- restic (and repositories written by rustic)
+
+def restic_time(text):
+    m = re.match(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?(Z|[+-]\d\d:\d\d)$", str(text))
+    if not m:
+        raise Problem("a backup has a date that could not be read")
+    t = calendar.timegm(time.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S"))
+    z = m.group(2)
+    return t if z == "Z" else t - (1 if z[0] == "+" else -1) * (int(z[1:3]) * 3600 + int(z[4:]) * 60)
+
+
+class Restic:
+    def __init__(self, e):
+        self.e = e
+        self.bin = program("restic")
+        self.env = base_env(RESTIC_REPOSITORY=e["repository"], RESTIC_PASSWORD_FILE=e["password_file"], **self.extra())
+
+    def extra(self):
+        path, out = self.e.get("env_file"), {}
+        if not path:
+            return out
+        try:
+            with open(path, encoding="utf-8") as f:
+                text = f.read(65536)
+        except (OSError, UnicodeDecodeError):
+            raise Problem("the env file could not be read")
+        for line in text.splitlines():    # read as text, never run as shell code
+            m = re.match(r"^\s*(?:export\s+)?([A-Za-z_]\w*)=(.*)$", line)
+            if m and ENV_NAMES.match(m.group(1)):
+                v = m.group(2).strip()
+                out[m.group(1)] = v[1:-1] if len(v) > 1 and v[0] == v[-1] and v[0] in "\"'" else v
+        return out
+
+    def run(self, *args):
+        # no lock file and no cache: nothing is written to the repository or to this machine
+        return lines_of([self.bin, args[0], "--no-lock", "--no-cache", "--json"] + list(args[1:]), self.env, seconds())
+
+    def snapshots(self):
+        try:
+            doc = json.loads("\n".join(self.run("snapshots"))) or []
+            out = [{"id": s["id"], "time": restic_time(s["time"]), "host": s.get("hostname", ""), "paths": [os.path.normpath(p) for p in s.get("paths") or []],
+                    "size": (s.get("summary") or {}).get("total_bytes_processed"), "files": (s.get("summary") or {}).get("total_files_processed")} for s in doc]
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            raise Problem("the answer of restic was not understood")
+        if not all(re.fullmatch(r"[0-9a-f]{64}", str(s["id"])) for s in out):
+            raise Problem("the answer of restic was not understood")
+        return sorted(out, key=lambda s: s["time"], reverse=True)
+
+    def nodes(self, snap, *paths):
+        n = 0
+        for line in self.run("ls", snap["id"], *paths):
+            n += 1
+            if n > MAX_LINES:
+                raise Problem("the backup holds more than %d files, so its list was not read to the end" % MAX_LINES)
+            try:
+                node = json.loads(line)
+            except ValueError:
+                raise Problem("the answer of restic was not understood")
+            if isinstance(node, dict) and isinstance(node.get("path"), str) and (node.get("struct_type") == "node" or node.get("message_type") == "node"):
+                yield node
+
+
+def check_restic(rec):
+    e = rec.e
+    ok = key_file(rec, e["password_file"], "password file", e["repository"])
+    if e.get("env_file"):
+        key_file(rec, e["env_file"], "env file", e["repository"])
+    if re.search(r"://[^/\s]*:[^/\s]*@", e["repository"]):
+        key_file(rec, config_path(), "settings file, which holds a password,")
+    key_copy(rec)
+    repo_access(rec)
+    if not ok:
+        return fall_back(rec, "")
+    try:
+        tool = Restic(e)
+        if e["remote"]:
+            ask_out(e, e["remote"])
+        every = tool.snapshots()
+    except Problem as x:
+        return fall_back(rec, str(x))
+    host = e.get("host") or socket.gethostname()
+    snaps = [s for s in every if s["host"] == host]
+    rec.copies = len(snaps)
+    if every and not snaps:
+        rec.add("age", "problem", "no backup of this server (%s) was found; the repository holds %d of other host names" % (host, len(every)), "HIGH",
+                "this server could not be restored", "run the backup job here, or set \"host\" if this server had another name")
+        return
+    rec.age(snaps[0]["time"] if snaps else None, "restic snapshot")
+    if not snaps:
+        return
+    newest = snaps[0]
+    rec.size = newest["size"]
+    before = [s for s in snaps[1:] if s["paths"] == newest["paths"] and s["size"]][:1]
+    if newest["files"] == 0:
+        rec.add("size", "problem", "the newest backup holds no files", "HIGH", "there is nothing in it to restore", "check the paths your backup job names")
+    elif before and newest["size"] is not None and newest["size"] * 2 < before[0]["size"]:
+        rec.add("size", "problem", "the backup of %s is less than half the size of the one before" % day(newest["time"]), "MEDIUM",
+                "data may be missing", "compare the two: restic diff")
+    elif newest["size"] is not None:
+        rec.add("size", "ok", "%d bytes in %s file(s)" % (newest["size"], newest["files"]))
+    # restic's own grouping: the same list of folders is the same job
+    other_sources(rec, snaps, lambda s: tuple(sorted(s["paths"])), lambda s: ", ".join(s["paths"][:3]), "restic",
+                  lambda s: all(any(under(p, q) for n in snaps if time.time() - n["time"] <= e["max_age_hours"] * 3600 for q in n["paths"])
+                                for p in s["paths"]))
+    coverage(rec, tool, snaps)
+    if e["remote"]:
+        rec.unknown("secrets", "files with secret names were not looked for: that would download the whole file list", failed=False)
+        return
+    try:
+        count, first = 0, []
+        for node in tool.nodes(newest):
+            if node.get("type") == "file" and secret_name(node["path"]):
+                count += 1
+                if len(first) < 3:
+                    first.append(vwp.clean(node["path"]))
+        secrets_noted(rec, count, first, True)
+    except Problem as x:
+        rec.unknown("secrets", "files with secret names: " + str(x))
+
+
+def other_sources(rec, snaps, key, label, tool, replaced=None):
+    """age, unread files and size of every source but the newest backup's own, so a fresh one does not hide a stale one.
+    replaced(snapshot): a stale source whose folders are all in a fresh backup is an old form of a job, not reported"""
+    groups = {}
+    for s in snaps:                       # newest first
+        groups.setdefault(key(s), []).append(s)
+    for mine in list(groups.values())[1:]:
+        last, name = mine[0], label(mine[0])
+        stale = time.time() - last["time"] > rec.e["max_age_hours"] * 3600
+        if stale and replaced and replaced(last):
+            continue
+        if stale:
+            rec.add("age", "problem", "%s was last backed up on %s, over the %g hour limit" % (name, day(last["time"]), rec.e["max_age_hours"]), "HIGH",
+                    "its newer files could not be restored", "check the backup job for it; if it was retired, this stays while its backups are kept")
+        if last.get("errors"):
+            rec.add("errors", "problem", "the last backup of %s could not read %d item(s)" % (name, last["errors"]), "MEDIUM",
+                    "they are not in it", "look at the log of your backup job")
+        before = next((s["size"] for s in mine[1:] if s["size"]), None)
+        if last["files"] == 0:
+            rec.add("size", "problem", "the last backup of %s holds no files" % name, "HIGH", "there is nothing in it to restore",
+                    "check the paths your backup job names")
+        elif before and last["size"] is not None and last["size"] * 2 < before:
+            rec.add("size", "problem", "the backup of %s on %s is less than half the size of the one before" % (name, day(last["time"])), "MEDIUM",
+                    "data may be missing", "compare the two: %s diff" % tool)
+
+
+def coverage(rec, tool, snaps):
+    """each important path is looked up in the newest backup that should hold it, not only in its list of folders:
+    an exclude or a one-file-system option can leave it out"""
+    if not rec.e["paths"]:
+        rec.unknown("paths", "important paths are not compared: list them under \"paths\"", failed=False)
+        return
+    limit, good = rec.e["max_age_hours"] * 3600, 0
+    for path in rec.e["paths"]:
+        if not os.path.lexists(path):
+            rec.add("paths", "problem", "%s is named as important but is not on this server" % path, "LOW", "a moved folder may not be in the backup",
+                    "correct \"paths\" in the settings")
+            continue
+        snap, found, child, held, bad = None, False, False, False, ""
+        # restic stores a path as the job wrote it, so one that goes through a link can be there under either name
+        for name in dict.fromkeys((path, os.path.realpath(path))):
+            holds = next((s for s in snaps if any(under(name, p) for p in s["paths"])), None)
+            held = held or any(under(p, name) for s in snaps for p in s["paths"])
+            if not holds or found:
+                continue
+            snap = holds
+            try:
+                for node in tool.nodes(holds, name):
+                    if os.path.normpath(node["path"]) != name:
+                        child = True
+                    elif node.get("type") != "symlink" or os.path.islink(path) and os.path.isfile(path):
+                        found = True       # a stored link holds none of the files it points to
+            except Problem as x:
+                bad = str(x)
+        if bad:
+            rec.unknown("paths", "%s could not be looked up: %s" % (path, bad))
+            continue
+        if not snap:
+            rec.add("paths", "problem", "%s is %s" % (path, "only partly in the backup" if held else "not in any backup"), "HIGH",
+                    "it could not be restored", "add it to your backup job")
+            continue
+        empty_here = True
+        try:
+            empty_here = not os.path.isdir(path) or not os.listdir(path)
+        except OSError:
+            pass
+        if not found:
+            rec.add("paths", "problem", "%s is left out of the backup (an exclude rule, or only a link was saved)" % path, "HIGH", "it could not be restored", "check your backup job")
+        elif not child and not empty_here:
+            rec.add("paths", "problem", "%s is in the backup as an empty folder" % path, "HIGH", "its files could not be restored",
+                    "check the excludes and the one-file-system option of your backup job")
+        elif time.time() - snap["time"] > limit and time.time() - snaps[0]["time"] <= limit:
+            rec.add("paths", "problem", "%s was last in a backup on %s, over the %g hour limit" % (path, day(snap["time"]), rec.e["max_age_hours"]), "HIGH",
+                    "its newer files could not be restored", "check the backup job for this path")
+        else:
+            good += 1
+    if good:
+        rec.add("paths", "ok", "%d of %d important path(s) found in the backup" % (good, len(rec.e["paths"])))
+
+
+def fall_back(rec, why):
+    """the tool could not answer: a marker file still gives an age, and the reason is said either way"""
+    if why:
+        rec.unknown("read", why)
+    if rec.e.get("marker"):
+        marker(rec)
+    elif not why:
+        rec.unknown("age", "the age of the last backup is not known")
+
+
+# ---------------------------------------------------------------- tarsnap: only the user's installed program
+
+def tarsnap_rights(path):
+    text = " ".join(lines_of([program("tarsnap-keymgmt"), "--print-key-permissions", path], base_env(), 30))
+    m = re.search(r"permissions for: ([a-z, ]+)\.", text)
+    if not m:
+        raise Problem("tarsnap-keymgmt did not say what the key may do")
+    words = set(re.findall(r"reading|writing|deleting|nuking", m.group(1)))
+    return words | ({"reading"} if "deleting" in words else set())
+
+
+def tarsnap_list(e):
+    """[(name, time, words of its command line)], newest first"""
+    out = []
+    for line in lines_of([program("tarsnap"), "--list-archives", "-v", "-v", "--no-default-config", "--keyfile", e["key_file"]], base_env(), seconds()):
+        m = re.match(r"^(.*?)\t(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)(?:\t(.*))?$", line)
+        if m:       # TZ is UTC for the program, so its local time is UTC
+            out.append((m.group(1), calendar.timegm(time.strptime(m.group(2), "%Y-%m-%d %H:%M:%S")), re.split(r"[\t ]+", m.group(3) or "")))
+        elif line.strip() and not out:
+            raise Problem("the answer of tarsnap was not understood")
+    return sorted(out, key=lambda a: a[1], reverse=True)
+
+
+def check_tarsnap(rec):
+    e = rec.e
+    ok = key_file(rec, e["key_file"], "key file")
+    key_copy(rec)
+    if not ok:
+        return fall_back(rec, "")
+    rights = None
+    try:
+        rights = tarsnap_rights(e["key_file"])
+    except Problem as x:
+        rec.unknown("delete", "what the key may do is not known: %s" % x)
+    if rights is not None:
+        if rights & {"deleting", "nuking"}:
+            rec.add("delete", "problem", "the key on this server can delete the backups", "MEDIUM", "an intruder here can destroy them too",
+                    "make a write-only key (tarsnap-keymgmt --outkeyfile NEW -w KEY), use it here, and keep the full key off this server")
+        else:
+            rec.add("delete", "ok", "the key on this server cannot delete backups")
+        if "reading" not in rights:     # the safer key: it cannot list archives, so a marker file has to tell the age
+            if e.get("marker"):
+                marker(rec)
+            else:
+                rec.unknown("age", "this key can only write, which is the safer choice, so it cannot list backups: name a \"marker\" file that your job touches after a good run")
+            rec.unknown("paths", "a key that can only write cannot show what is in the backup", failed=False)
+            return
+    try:
+        ask_out(e, "tarsnap.com")
+        every = tarsnap_list(e)
+    except Problem as x:
+        return fall_back(rec, str(x))
+    whole = [a for a in every if not a[0].endswith(".part")]     # an interrupted run is not a backup
+    rec.copies = len(whole)
+    rec.age(whole[0][1] if whole else None, "tarsnap archive")
+    if not whole:
+        return
+    words = whole[0][2]
+    if not e["paths"]:
+        rec.unknown("paths", "important paths are not compared: list them under \"paths\"", failed=False)
+    elif not words[0] or any(w in ("-T", "-I", "--include") for w in words):
+        rec.unknown("paths", "the paths in the newest backup are not known from its command line", failed=False)
+    else:
+        folder, named = "/", []
+        for i, w in enumerate(words[1:], 1):
+            if words[i - 1] == "-C":
+                folder = os.path.join(folder, w)
+            elif not w.startswith("-") and words[i - 1] not in ("-f", "--keyfile", "--cachedir", "--exclude", "-X", "--maxbw"):
+                named.append(os.path.normpath(os.path.join(folder, w)))
+        missing = [p for p in e["paths"] if not any(under(p, n) for n in named)]
+        for p in missing:
+            rec.add("paths", "problem", "%s is not named in the newest backup" % p, "HIGH", "it could not be restored", "add it to your backup job")
+        if len(missing) < len(e["paths"]):
+            rec.add("paths", "ok", "%d of %d important path(s) named in the newest backup; excludes were not looked at" % (len(e["paths"]) - len(missing), len(e["paths"])))
+    rec.unknown("secrets", "files with secret names were not looked for: tarsnap charges for that download", failed=False)
+
+
+# ---------------------------------------------------------------- borg: age, key and access only
+
+def check_borg(rec):
+    e = rec.e
+    if e.get("password_file"):
+        ok = key_file(rec, e["password_file"], "password file", e["repository"])
+        if not ok:
+            return fall_back(rec, "")
+    if e["remote"] and e.get("ssh_key_file"):
+        key_file(rec, e["ssh_key_file"], "ssh key file")
+    key_copy(rec)
+    repo_access(rec)
+    scratch = tempfile.mkdtemp(prefix="vorwatch-borg-")    # borg keeps notes about each repository: not in the user's folder
+    try:
+        env = base_env(BORG_BASE_DIR=scratch, BORG_KEYS_DIR=os.path.join(os.environ.get("HOME") or "/", ".config/borg/keys"),
+                       BORG_RELOCATED_REPO_ACCESS_IS_OK="yes", BORG_UNKNOWN_UNENCRYPTED_REPO_ACCESS_IS_OK="yes")
+        if e.get("password_file"):
+            with open(e["password_file"], encoding="utf-8") as f:
+                env["BORG_PASSPHRASE"] = f.read(65536).split("\n")[0]
+        borg = program("borg")
+        if e["remote"] and any(e.get(k) for k in SSH_KEYS):     # data only: the command itself is fixed here
+            rsh = ["ssh", "-oBatchMode=yes"]
+            if e.get("ssh_key_file"):
+                rsh += ["-oIdentitiesOnly=yes", "-i", e["ssh_key_file"]]
+            if e.get("known_hosts_file"):
+                rsh += ["-oStrictHostKeyChecking=yes", "-oUserKnownHostsFile=" + e["known_hosts_file"]]
+            env["BORG_RSH"] = " ".join(rsh)
+        if e["remote"]:
+            ask_out(e, e["remote"])
+        doc = json.loads("\n".join(lines_of([borg, "list", "--bypass-lock", "--json", e["repository"]], env, seconds())))
+        # borg writes local time, and TZ is UTC for the program
+        times = sorted(calendar.timegm(time.strptime(str(a["start"])[:19], "%Y-%m-%dT%H:%M:%S")) for a in doc["archives"] if not str(a["name"]).endswith(".checkpoint"))
+        mode = str((doc.get("encryption") or {}).get("mode", ""))
+    except Problem as x:
+        return fall_back(rec, str(x))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return fall_back(rec, "the answer of borg was not understood")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    rec.copies = len(times)
+    rec.age(times[-1] if times else None, "borg archive")
+    if mode == "none":
+        rec.add("encryption", "problem", "the repository is not encrypted", "MEDIUM", "whoever copies it can read everything in it", "make a new repository with encryption")
+    rec.unknown("paths", "which paths are in a borg backup is not checked yet", failed=False)
+
+
+# ---------------------------------------------------------------- kopia: age, size, sources, key and access
+
+def go_keys(pairs):
+    """kopia reads this file with Go, which matches a key in any case (and s with the long s) and keeps the last one:
+    keys are folded the same way here, and a key given twice is refused"""
+    out = {}
+    for k, v in pairs:
+        k = k.lower().replace("\u017f", "s")
+        if k in out:
+            raise ValueError("a key is given twice")
+        out[k] = v
+    return out
+
+
+def kopia_storage(path):
+    """(local folder or "", where else) from kopia's own connection file; raises Problem. Read before kopia is started."""
+    try:
+        if not trusted(path):
+            raise Problem("the kopia config file is not used: others can write it, or it belongs to another account")
+        with open(path, encoding="utf-8") as f:
+            doc = json.loads(f.read(1024 * 1024), object_pairs_hook=go_keys)
+    except FileNotFoundError:
+        raise Problem("the kopia config file %s was not found: connect kopia to the repository first" % path)
+    except (OSError, ValueError, RecursionError):
+        raise Problem("the kopia config file could not be read")
+    # kopia then talks to that server, not to "storage"; Go matches the key in any case
+    if isinstance(doc, dict) and any(str(k).lower().replace("\u017f", "s") == "apiserver" and v is not None for k, v in doc.items()):
+        raise Problem("a kopia repository server is not read; use a marker file instead")
+    store = doc.get("storage") if isinstance(doc, dict) else None
+    kind = store.get("type") if isinstance(store, dict) else None
+    conf = store.get("config") if isinstance(store, dict) else None
+    if not isinstance(conf, dict):
+        raise Problem("this kind of kopia connection is not supported; use a marker file instead")
+    if kind == "filesystem" and str(conf.get("path", "")).startswith("/"):
+        return str(conf["path"]), ""
+    # kopia writes "sshCommand": "ssh" for every sftp repository; it starts it only when externalSSH is on
+    if kind not in KOPIA_STORAGE or conf.get("externalssh"):
+        raise Problem("this kopia storage is not read, because it can start another program or is not known; use a marker file instead")
+    host = str(conf.get("host") or conf.get("endpoint") or conf.get("url") or conf.get("bucket") or conf.get("container") or "")
+    host = re.sub(r"^https?://", "", host).split("/")[0].rsplit("@", 1)[-1]
+    return "", ("%s %s" % (kind, vwp.clean(host)[:80])).strip()
+
+
+def kopia_list(e):
+    """[snapshot], newest first. kopia keeps a cache where its config file says; its logs go to a folder that is removed"""
+    kopia = program("kopia")
+    scratch = tempfile.mkdtemp(prefix="vorwatch-kopia-")
+    try:
+        with open(e["password_file"], encoding="utf-8") as f:
+            word = f.read(65536).split("\n")[0]
+        args = [kopia, "snapshot", "list", "--all", "--json", "--show-identical", "--config-file=" + e["config_file"],
+                "--log-dir=" + scratch, "--no-persist-credentials"]
+        doc = json.loads("\n".join(lines_of(args, base_env(KOPIA_PASSWORD=word, KOPIA_CHECK_FOR_UPDATES="false"), seconds()))) or []
+        out = []
+        for s in doc:
+            if s.get("incomplete"):
+                continue
+            summ = (s.get("rootEntry") or {}).get("summ") or {}
+            stats = s.get("stats") or {}
+            out.append({"time": restic_time(s["startTime"]), "host": str(s["source"].get("host", "")), "user": str(s["source"].get("userName", "")), "path": os.path.normpath(str(s["source"]["path"])),
+                        "size": int(summ.get("size", stats.get("totalSize", 0))), "files": summ.get("files", stats.get("fileCount")),
+                        "errors": int(summ.get("numFailed", stats.get("errorCount", 0)))})
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        raise Problem("the answer of kopia was not understood")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    return sorted(out, key=lambda s: s["time"], reverse=True)
+
+
+def check_kopia(rec):
+    e = rec.e
+    try:
+        folder, where = kopia_storage(e["config_file"])
+    except Problem as x:
+        return fall_back(rec, str(x))
+    e.update(repository=folder or where, remote=where)
+    ok = key_file(rec, e["password_file"], "password file", folder)
+    key_file(rec, e["config_file"], "kopia config file", folder)
+    key_copy(rec)
+    repo_access(rec)
+    if not ok:
+        return fall_back(rec, "")
+    try:
+        if where:
+            ask_out(e, where)
+        every = kopia_list(e)
+    except Problem as x:
+        return fall_back(rec, str(x))
+    name = (e.get("host") or socket.gethostname()).lower()
+    snaps = [s for s in every if s["host"].lower() in (name, name.split(".")[0])]
+    rec.copies = len(snaps)
+    if every and not snaps:
+        rec.add("age", "problem", "no backup of this server (%s) was found; the repository holds %d of other host names" % (name, len(every)), "HIGH",
+                "this server could not be restored", "run the backup job here, or set \"host\" if this server had another name")
+        return
+    rec.age(snaps[0]["time"] if snaps else None, "kopia snapshot")
+    if not snaps:
+        return
+    newest = snaps[0]
+    rec.size = newest["size"]
+    # each source is its own snapshot, so size is compared with the one before of the same folder
+    before = [s for s in snaps[1:] if (s["user"], s["path"]) == (newest["user"], newest["path"]) and s["size"]][:1]
+    if newest["errors"]:
+        rec.add("errors", "problem", "the newest backup could not read %d item(s)" % newest["errors"], "MEDIUM", "they are not in it", "look at the log of your backup job")
+    if newest["files"] == 0:
+        rec.add("size", "problem", "the newest backup holds no files", "HIGH", "there is nothing in it to restore", "check the paths your backup job names")
+    elif before and newest["size"] * 2 < before[0]["size"]:
+        rec.add("size", "problem", "the backup of %s is less than half the size of the one before" % day(newest["time"]), "MEDIUM",
+                "data may be missing", "compare the two: kopia diff")
+    else:
+        rec.add("size", "ok", "%d bytes in the newest backup" % newest["size"])
+    other_sources(rec, snaps, lambda s: (s["user"], s["path"]), lambda s: s["path"], "kopia")
+    if not e["paths"]:
+        rec.unknown("paths", "important paths are not compared: list them under \"paths\"", failed=False)
+    else:
+        good = 0
+        for p in e["paths"]:
+            held = [s for s in snaps if under(p, s["path"])]
+            if not held:
+                rec.add("paths", "problem", "%s is not in any backup" % p, "HIGH", "it could not be restored", "add it to your backup job")
+            elif time.time() - held[0]["time"] > e["max_age_hours"] * 3600:
+                rec.add("paths", "problem", "%s was last in a backup on %s, over the %g hour limit" % (p, day(held[0]["time"]), e["max_age_hours"]), "HIGH",
+                        "its newer files could not be restored", "check the backup job for this path")
+            else:
+                good += 1
+        if good:
+            rec.add("paths", "ok", "%d of %d important path(s) are under a backed-up folder; excludes were not looked at" % (good, len(e["paths"])))
+    rec.unknown("secrets", "files with secret names are not looked for in a kopia backup", failed=False)
+
+
+# ---------------------------------------------------------------- any other tool: a folder or a marker file
+
+def check_folder(rec):
+    top = rec.e["path"]
+    if not os.path.isdir(top):
+        rec.unknown("age", "the backup folder %s was not found" % top)
+        return
+    files, broken, seen, late, secrets, first = [], [], 0, False, 0, []
+    end = time.monotonic() + seconds()
+    closed = {top: False}       # can other accounts reach files in this folder?
+    try:
+        p = os.path.realpath(top)
+        while True:
+            closed[top] = closed[top] or not os.stat(p).st_mode & 0o001
+            if p == os.path.dirname(p):
+                break
+            p = os.path.dirname(p)
+    except OSError:
+        closed[top] = True
+    for d, dirs, names in os.walk(top, onerror=broken.append):
+        for x in dirs:
+            try:
+                closed[os.path.join(d, x)] = closed.get(d, True) or not os.lstat(os.path.join(d, x)).st_mode & 0o001
+            except OSError:
+                pass
+        for n in names:
+            seen += 1
+            if seen > WALK_FILES or time.monotonic() > end:
+                late = True
+                break
+            path = os.path.join(d, n)
+            if re.search(r"(?i)\.(?:tmp|part|partial|lock|swp)$|^\.", n) and not secret_name(path):
+                continue
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                files.append((st.st_mtime, st.st_size, path, bool(st.st_mode & 0o004) and not closed.get(d, True)))
+                if secret_name(path):
+                    secrets += 1
+                    first += [vwp.clean(path)] if len(first) < 3 else []
+        if late:
+            break
+    if broken:
+        rec.unknown("read", "part of the backup folder could not be read")
+    if late:
+        rec.unknown("read", "the backup folder holds too many files, so not all were looked at")
+    if not files and (broken or late):
+        rec.unknown("age", "the age of the last backup is not known")
+        return
+    files.sort(reverse=True)
+    rec.copies = len(files)
+    rec.age(files[0][0] if files else None, "newest file")
+    if files:
+        t, rec.size, path, _ = files[0]
+        shape = re.sub(r"\d+", "#", path)
+        before = next((f for f in files[1:] if re.sub(r"\d+", "#", f[2]) == shape and f[1]), None)
+        least = rec.e.get("min_size_bytes", 1)
+        if time.time() - t < 60:
+            rec.unknown("size", "the newest file was written in the last minute, so its size is not judged yet", failed=False)
+        elif rec.size < least:
+            rec.add("size", "problem", "the newest file %s holds %d bytes, under the least you expect (%d)" % (path, rec.size, least), "HIGH",
+                    "it is probably not a whole backup", "look at the log of your backup job")
+        elif before and rec.size * 2 < before[1]:
+            rec.add("size", "problem", "the newest file %s is less than half the size of the one before" % path, "MEDIUM", "data may be missing", "compare the two files")
+        else:
+            rec.add("size", "ok", "the newest file holds %d bytes" % rec.size)
+        loose = [f for f in files if f[3]]
+        if loose:
+            rec.add("access", "problem", "every account can read %d backup file(s) (first: %s)" % (len(loose), sorted(f[2] for f in loose)[0]), "MEDIUM",
+                    "a backup holds everything the live files hold", "chmod 700 " + top)
+        if secrets:
+            secrets_noted(rec, secrets, first, False)
+        same_disk(rec, top)
+    rec.unknown("limits", "for a folder only age, size and access are checked. Whether the files can be restored, what is in them, and other copies are not known", failed=False)
+
+
+def check_marker(rec):
+    marker(rec)
+    rec.unknown("limits", "a marker file only shows that your job said it worked. Size, contents, access and restore are not known", failed=False)
+
+
+ADAPTERS = {"restic": check_restic, "rustic": check_restic, "tarsnap": check_tarsnap, "borg": check_borg, "kopia": check_kopia, "folder": check_folder, "marker": check_marker}
+
+
+# ---------------------------------------------------------------- the saved result
+
+def status_path():
+    return os.path.join(os.environ.get("VORWATCH_DIR") or os.path.expanduser("~/.vorwatch"), STATUS)
+
+
+def saved():
+    try:
+        with open(status_path(), encoding="utf-8") as f:
+            doc = json.loads(f.read(4 * 1024 * 1024))
+        return doc if isinstance(doc, dict) and isinstance(doc.get("backups"), list) else None
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def save(records, checked=None, **more):
+    path = status_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, new = tempfile.mkstemp(prefix=".backup-status-", dir=os.path.dirname(path))    # private from the start, name not guessable
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(dict({"schema": 1, "checked": int(time.time()) if checked is None else checked, "backups": records}, **more), f)
+        os.replace(new, path)
+    except BaseException:
+        os.unlink(new)
+        raise
+
+
+def restore_note(rec, test):
+    if not test:
+        rec.add("restore", "problem", "a restore was never tested from here", "LOW", "you do not know yet that files come back",
+                "vorwatch backup test-restore \"%s\"" % rec.e["name"])
+    elif test["result"] != "ok":
+        rec.add("restore", "problem", "the test restore of %s did not pass" % day(test["time"]), "HIGH", "files may not come back when needed",
+                "run it again, and check the repository with your tool")
+    else:
+        rec.add("restore", "ok", "a test restore of %d file(s) passed on %s" % (test["files"], day(test["time"])))
+
+
+def good_test(t):
+    return isinstance(t, dict) and t.get("result") in ("ok", "failed") and all(isinstance(t.get(k), int) for k in ("time", "files"))
+
+
+def alert_key(c):
+    """one alert per problem: a date or a number that changes in its text must not raise it again"""
+    return c["id"] if c["id"] in ("age", "size", "access", "restore", "disk", "delete") else "%s %s" % (c["id"], c["text"])
+
+
+def scan(run, alerts=False):
+    old = saved() or {"backups": []}
+    try:
+        entries = settings()
+    except Problem as x:
+        run.err(CHECK, str(x))
+        if alerts and not old.get("error_told"):
+            print("ALERT\tbackups are not checked: %s" % x)
+        try:        # the last results stay, marked as not current
+            save(old["backups"], old.get("checked") or 0, error=str(x), error_told=alerts or bool(old.get("error_told")))
+        except OSError:
+            run.err(CHECK, "the result could not be saved in the data folder")
+        return
+    DEADLINE[0] = time.monotonic() + TOTAL
+    past = {b["name"]: b for b in old["backups"] if isinstance(b, dict) and isinstance(b.get("name"), str)}
+    out, say = [], []
+    for e in entries:
+        rec, was = Record(e), past.get(e["name"], {})
+        test = was.get("restore_test") if good_test(was.get("restore_test")) else None
+        if e["refused"]:
+            rec.unknown("settings", "this entry is not used: " + e["refused"])
+        else:
+            try:
+                ADAPTERS[e["tool"]](rec)
+            except Problem as x:
+                rec.unknown("read", str(x))
+            except Exception as x:      # one bad entry must not hide the others, nor look like a good one
+                rec.unknown("read", "the check of this backup crashed (%s)" % type(x).__name__)
+            if e["tool"] in RESTORE:
+                restore_note(rec, test)
+        where = "%s (%s)" % (e["name"], e["tool"])
+        for c in rec.checks:
+            if c["state"] == "problem":
+                run.find(CHECK, c["severity"], where, c["text"], c["why"], c["fix"])
+            elif c["state"] == "unknown" and c["text"] not in rec.errors:
+                run.stats.append("%s: cannot be told: %s" % (where, c["text"]))
+            elif c["state"] != "unknown":
+                run.stats.append("%s: %s" % (where, c["text"]))
+        for text in rec.errors:
+            run.err(CHECK, "%s: %s" % (where, text))
+        told = [k for k in was.get("told") or [] if isinstance(k, str)]
+        if alerts:
+            now = {alert_key(c): "%s - %s: %s" % (c["severity"], where, c["text"]) for c in rec.checks if c["state"] == "problem" and c["severity"] != "LOW"}
+            if rec.errors:
+                now["not checked"] = "%s could not be fully checked: %s" % (where, rec.errors[0])
+            say += [text for k, text in now.items() if k not in told]
+            # while something cannot be read, what was told before stays told
+            told = sorted(set(now) | (set(told) if rec.errors else set()))
+        out.append(dict(rec.json(), restore_test=test, told=told))
+    try:
+        save(out)
+    except OSError:
+        run.err(CHECK, "the result could not be saved in the data folder")
+        say = say[:1] and ["the result could not be saved in the data folder, so alerts may repeat"] + say
+    for text in say:
+        print("ALERT\t%s" % vwp.clean(text))
+
+
+# ---------------------------------------------------------------- test restore: only when a person runs it
+
+def sha(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for part in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(part)
+    return h.hexdigest()
+
+
+def plain(path):
+    """no wildcard, control or odd character: the name goes to the tool's own pattern option"""
+    return bool(re.fullmatch(r"/[^\x00-\x1f*?\[\]\\{}!$]+", path)) and os.path.normpath(path) == path
+
+
+def restic_sample(e, want, only, into):
+    """[(path, size, time in the backup)] after restoring them under the folder `into`"""
+    tool = Restic(e)
+    if e["remote"]:
+        ask_out(e, e["remote"])
+    host = e.get("host") or socket.gethostname()
+    snaps = [s for s in tool.snapshots() if s["host"] == host]
+    if not snaps:
+        raise Problem("no backup of this server was found")
+    snap, pool, seen = snaps[0], [], 0
+    if only:
+        snap = next((s for s in snaps if any(under(only, p) for p in s["paths"])), snap)
+    for node in tool.nodes(snap, *([only] if only else [])):
+        path, size = node["path"], node.get("size", 0)
+        if node.get("type") != "file" or not isinstance(size, int) or size > MAX_SAMPLE or not plain(path):
+            continue
+        if only and path != only or not only and (secret_name(path) or not size):
+            continue
+        # an even pick from a list of any length, without holding the list
+        seen += 1
+        item = (path, size, restic_time(node["mtime"]) if node.get("mtime") else 0)
+        if len(pool) < want:
+            pool.append(item)
+        elif random.randrange(seen) < want:
+            pool[random.randrange(want)] = item
+    if not pool:
+        raise Problem("no file to test was found in the newest backup (files up to 5 MB with plain names are used)")
+    args = ["restore", snap["id"], "--target", into]
+    for path, _, _ in pool:
+        args += ["--include", path]
+    for _ in tool.run(*args):
+        pass
+    return pool
+
+
+def tarsnap_sample(e, want, only, into):
+    if not only:
+        raise Problem("for tarsnap name one file with --file PATH: picking files would download the whole list, which tarsnap charges for")
+    if "reading" not in tarsnap_rights(e["key_file"]):
+        raise Problem("the key on this server cannot read backups, which is the safer choice: test a restore on another machine with the full key")
+    ask_out(e, "tarsnap.com")
+    every = [a for a in tarsnap_list(e) if not a[0].endswith(".part")]
+    if not every:
+        raise Problem("no backup was found")
+    # members are stored without the first slash
+    for _ in lines_of([program("tarsnap"), "-x", "--no-default-config", "--keyfile", e["key_file"], "-f", every[0][0], "-C", into, "--", only.lstrip("/")],
+                      base_env(), seconds()):
+        pass
+    got = os.path.join(into, only.lstrip("/"))
+    if os.path.islink(got) or not os.path.isfile(got):
+        raise Problem("the file did not come back from the backup")
+    st = os.stat(got)
+    return [(only, st.st_size, int(st.st_mtime))]
+
+
+RESTORE = {"restic": restic_sample, "rustic": restic_sample, "tarsnap": tarsnap_sample}
+
+
+def compare(path, size, when, into):
+    """(ok, text). A live file that changed after the backup is not a fault, and is not called a match"""
+    got = os.path.join(into, path.lstrip("/"))
+    if os.path.islink(got) or not os.path.isfile(got):
+        return False, "did not come back from the backup"
+    if os.path.getsize(got) != size:
+        return False, "came back with the wrong size"
+    try:
+        if os.path.islink(path) or not os.path.isfile(path):
+            return True, "came back; the live file is gone, so only the size was compared"
+        live = os.stat(path)
+        same = sha(path) == sha(got)
+    except OSError:
+        return True, "came back; the live file could not be read, so only the size was compared"
+    if same:
+        return True, "came back and matches the live file"
+    if live.st_size == size and int(live.st_mtime) == int(when):
+        return False, "differs from the live file, though its size and date say it did not change"
+    return True, "came back; the live file changed since the backup, so only the size was compared"
+
+
+def test_restore(argv):
+    name, want, only = None, 3, None
+    it = iter(argv)
+    for a in it:
+        if a == "--files":
+            v = next(it, "")
+            want = int(v) if re.fullmatch(r"\d{1,2}", v) and 1 <= int(v) <= 20 else 0
+        elif a == "--file":
+            only = next(it, "")
+        elif a.startswith("-") or name is not None:
+            want = 0
+        else:
+            name = a
+        if not want:
+            break
+    if not name or not want or only is not None and not plain(only):
+        print("usage: vorwatch backup test-restore NAME [--files 1-20 | --file /full/path]. Nothing was done.", file=sys.stderr)
+        return 2
+    into = None
+
+    def stopped(*_):
+        raise Problem("stopped")
+    for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(s, stopped)
+    result, left = None, False
+    try:
+        e = next((x for x in settings() if x["name"] == name), None)
+        if e is None:
+            raise Problem("no backup of that name is in the settings file")
+        if e["refused"]:
+            raise Problem("this entry is not used: " + e["refused"])
+        if e["tool"] not in RESTORE:
+            raise Problem("a test restore works for restic and tarsnap only. Restore by hand for %s" % e["tool"])
+        into = tempfile.mkdtemp(prefix="vorwatch-restore-")     # new, and readable by this account only
+        if shutil.disk_usage(into).free < 2 * want * MAX_SAMPLE:
+            raise Problem("not enough free space in the temporary folder")
+        rows = [(p,) + compare(p, size, when, into) for p, size, when in RESTORE[e["tool"]](e, want, only, into)]
+        for path, ok, text in sorted(rows):
+            print("  %-4s %s %s" % ("OK" if ok else "FAIL", vwp.clean(path), text))
+        result = {"time": int(time.time()), "result": "ok" if all(r[1] for r in rows) else "failed", "files": len(rows)}
+    except Problem as x:
+        print("not tested: %s" % x, file=sys.stderr)
+    except (OSError, ValueError, KeyError, TypeError) as x:
+        print("not tested: something went wrong (%s)" % type(x).__name__, file=sys.stderr)
+    finally:
+        if into:
+            shutil.rmtree(into, ignore_errors=True)
+            left = os.path.exists(into)
+            print("The temporary copy could not be deleted: %s" % into if left else "The temporary copy was deleted.")
+    if result:
+        doc = saved() or {"backups": []}
+        for b in doc["backups"]:
+            if isinstance(b, dict) and b.get("name") == name:
+                b["restore_test"] = result
+                now = Record(e)
+                restore_note(now, result)
+                b["checks"] = [c for c in b.get("checks") or [] if isinstance(c, dict) and c.get("id") != "restore"] + now.checks
+                if result["result"] != "ok":
+                    b["state"] = "problem"
+                break
+        else:
+            doc["backups"].append({"name": name, "tool": e["tool"], "state": "unknown", "checks": [], "restore_test": result})
+        try:
+            save(doc["backups"], doc.get("checked") or 0)      # a test restore is not a check
+        except OSError:
+            print("the result could not be saved in the data folder", file=sys.stderr)
+        print("Test restore passed." if result["result"] == "ok" else "Test restore FAILED.")
+    return 2 if not result or left else 0 if result["result"] == "ok" else 1
+
+
+def show():
+    doc = saved()
+    if not doc:
+        print("not checked yet (run: vorwatch backup)")
+        return 2
+    print("checked %s" % day(doc["checked"]) if doc.get("checked") else "not checked yet")
+    if doc.get("error"):
+        print("NOT CHECKED since then: %s" % vwp.clean(doc["error"]))
+    word = {"ok": "OK", "warning": "WARNING", "problem": "PROBLEM"}
+    for b in doc["backups"]:
+        print("%-8s %s (%s)" % (word.get(b.get("state"), "UNKNOWN"), vwp.clean(b.get("name")), vwp.clean(b.get("tool"))))
+        for c in b.get("checks") or []:
+            mark = c.get("severity") if c.get("state") == "problem" else {"ok": "ok", "note": "note"}.get(c.get("state"), "unknown")
+            print("  %-8s %s" % (mark, vwp.clean(c.get("text"))))
+            if c.get("fix"):
+                print("           fix: %s" % vwp.clean(c["fix"]))
+    return 0
+
+
+def self_test():
+    rec = Record({"name": "t", "tool": "marker", "max_age_hours": 1})
+    rec.age(time.time() - 7200, "test")
+    if rec.state() != "problem":
+        return "an old backup was not reported"
+    if not one_entry({"name": "t", "tool": "marker", "path": "/x", "command": "id"}, 26)[1]:
+        return "a command in the settings was accepted"
+    if not secret_name("/srv/app/.env") or secret_name("/srv/app/.env.example"):
+        return "secret file names are not told apart"
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    a = sys.argv[1:]
+    if set(a) & {"--help", "-h"}:
+        print(__doc__)
+        sys.exit(0)
+    if os.name != "posix":
+        print("vorwatch backup runs on Linux", file=sys.stderr)
+        sys.exit(2)
+    if a[:1] == ["test-restore"]:
+        sys.exit(test_restore(a[1:]))
+    if a == ["show"]:
+        sys.exit(show())
+    if a not in ([], ["check"], ["check", "--alerts"]):
+        print("usage: vorwatch backup [check | show | test-restore NAME]. Nothing was done.", file=sys.stderr)
+        sys.exit(2)
+    vwp.main(CHECK, self_test, lambda run: scan(run, "--alerts" in a))

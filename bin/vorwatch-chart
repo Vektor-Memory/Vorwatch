@@ -1,0 +1,1296 @@
+#!/usr/bin/env python3
+"""vorwatch-chart: renders Helm chart templates without helm, loaded by vorwatch-tplrules."""
+import base64
+import copy
+import fnmatch
+import hashlib
+import json
+import os
+import posixpath
+import re
+import stat
+import sys
+import tarfile
+import zlib
+
+sys.dont_write_bytecode = True
+
+FN = "~fn~"
+NIL = "\x00nil\x00"          # a value that is not set, printed by the template itself
+MAX_STEPS, MAX_TEXT, MAX_FILES, MAX_BYTES = 400000, 1000000, 2000, 20000000
+RELEASE, SPACE_NAME, KUBE = "vorwatch", "release-namespace", "1.34.0"      # made up: chosen at install time
+# the API versions helm knows without a cluster (the built-in ones)
+API = {"v1"} | {"%s/%s" % (g, v) for g, vs in {
+    "admissionregistration.k8s.io": "v1 v1alpha1 v1beta1", "apiextensions.k8s.io": "v1 v1beta1", "apiregistration.k8s.io": "v1 v1beta1",
+    "apps": "v1 v1beta1 v1beta2", "authentication.k8s.io": "v1 v1alpha1 v1beta1", "authorization.k8s.io": "v1 v1beta1",
+    "autoscaling": "v1 v2", "batch": "v1 v1beta1", "certificates.k8s.io": "v1 v1alpha1 v1beta1",
+    "coordination.k8s.io": "v1 v1beta1", "discovery.k8s.io": "v1 v1beta1", "events.k8s.io": "v1 v1beta1", "extensions": "v1beta1",
+    "flowcontrol.apiserver.k8s.io": "v1 v1beta1 v1beta2 v1beta3", "networking.k8s.io": "v1 v1beta1", "node.k8s.io": "v1 v1alpha1 v1beta1",
+    "policy": "v1 v1beta1", "rbac.authorization.k8s.io": "v1 v1alpha1 v1beta1", "scheduling.k8s.io": "v1 v1alpha1 v1beta1",
+    "storage.k8s.io": "v1 v1alpha1 v1beta1"}.items() for v in vs.split()}
+
+
+class Unk:
+    """a value that is only known when the chart is installed"""
+
+    def __deepcopy__(self, memo):
+        return self
+
+
+UNK = Unk()
+
+
+class Raw(str):
+    """an unknown value on lines of its own"""
+
+
+class Method:
+    """a function that belongs to an object, such as .Files.Get"""
+
+    def __init__(self, call):
+        self.call = call
+
+
+class Stop(Exception):
+    """break and continue"""
+
+
+def no(what):
+    raise ValueError(what)
+
+
+# ------------------------------------------------------------ text to tree
+SPACE = " \t\r\n"
+TOKEN = re.compile(r'"(?:[^"\\\n]|\\.)*"|`[^`]*`|\'(?:[^\'\\\n]|\\[^\n]+?)\'|\$\w*|\.[A-Za-z_]\w*|[+\-]?\d[\w.]*|[A-Za-z_]\w*|:=|[=|(),.]')
+ESC = {"n": "\n", "t": "\t", "r": "\r", "a": "\a", "b": "\b", "f": "\f", "v": "\v"}
+
+
+def unquote(t):
+    if t[0] == "`":
+        return t[1:-1]
+
+    def one(m):
+        s = m.group(1)
+        if len(s) > 1:
+            code = int(s, 8) if s[0] in "01234567" else int(s[1:], 16)
+            return chr(code) if code < 0x110000 else ""
+        return ESC.get(s, s)
+    return re.sub(r"\\(x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|[0-7]{3}|.)", one, t[1:-1])
+
+
+def pieces(text):
+    """("text", text, line) and ("do", tokens, line) of a template, white space trimmed as the {{- -}} marks say"""
+    out, at, trim, line = [], 0, False, 1
+    while True:
+        start = text.find("{{", at)
+        plain = text[at:] if start < 0 else text[at:start]
+        here = line
+        line += plain.count("\n")
+        if trim:
+            cut = plain.lstrip(SPACE)
+            here += plain[:len(plain) - len(cut)].count("\n")
+            plain = cut
+        if start < 0:
+            out.append(("text", plain, here))
+            return out
+        i = start + 2
+        if text[i:i + 1] == "-" and text[i + 1:i + 2] in SPACE and i + 1 < len(text):
+            plain, i = plain.rstrip(SPACE), i + 1
+        if plain:
+            out.append(("text", plain, here))
+        begin = line
+        while text[i:i + 1] and text[i] in SPACE:
+            i += 1
+        tokens, trim = [], False
+        if text.startswith("/*", i):
+            end = text.find("*/", i)
+            end >= 0 or no("a comment that is not closed")
+            i = end + 2
+        while True:
+            gap = i
+            while text[i:i + 1] and text[i] in SPACE:
+                i += 1
+            if text.startswith("}}", i):
+                break
+            if text.startswith("-}}", i) and i > gap:
+                trim, i = True, i + 1
+                break
+            m = TOKEN.match(text, i)
+            m or no("a character that is not part of the language")
+            tokens.append((m.group(0), i == gap))
+            i = m.end()
+        at = i + 2
+        line += text.count("\n", start, at)
+        if tokens:
+            out.append(("do", tokens, begin))
+
+
+class Parser:
+    """a template file as nested tuples; its named templates go into `named`"""
+
+    def __init__(self, text, named, work):
+        work.spend(len(text) // 20)
+        self.parts, self.i, self.named, self.work, self.depth = pieces(text), 0, named, work, 0
+
+    def file(self):
+        body, end = self.body()
+        if end:
+            no("an end without a start")
+        return body
+
+    def body(self):
+        """(nodes, tokens of the end or else that closed them)"""
+        self.depth += 1
+        if self.depth > 60:
+            no("nested too deeply")
+        out = []
+        while self.i < len(self.parts):
+            kind, what, line = self.parts[self.i]
+            self.i += 1
+            self.work.spend()
+            if kind == "text":
+                out.append(("text", what, line))
+                continue
+            word = what[0][0]
+            if word in ("end", "else"):
+                self.depth -= 1
+                return out, what
+            if word in ("if", "with", "range"):
+                out.append(self.block(word, what[1:], line))
+            elif word in ("define", "block"):
+                name = unquote(what[1][0])
+                body, end = self.body()
+                if not end or end[0][0] != "end":
+                    no("a define that is not closed")
+                self.named[name] = body
+                if word == "block":
+                    out.append(("template", name, Pipe(what[2:]).whole(), line))
+            elif word == "template":
+                out.append(("template", unquote(what[1][0]), Pipe(what[2:]).whole() if len(what) > 2 else None, line))
+            elif word in ("break", "continue"):
+                out.append((word,))
+            else:
+                out.append(("print", Pipe(what).whole(), line))
+        self.depth -= 1
+        return out, None
+
+    def block(self, word, tokens, line):
+        names = []
+        if word == "range":            # range $i, $v := list
+            if len(tokens) > 3 and tokens[1][0] == "," and tokens[3][0] == ":=":
+                names, tokens = [tokens[0][0], tokens[2][0]], tokens[4:]
+            elif len(tokens) > 1 and tokens[1][0] == ":=":
+                names, tokens = [tokens[0][0]], tokens[2:]
+        pipe = Pipe(tokens).whole()
+        body, end = self.body()
+        other = []
+        if end and end[0][0] == "else":
+            if len(end) > 1:            # else if, else with
+                self.depth += 1
+                other = [self.block(end[1][0], end[2:], line)]
+                self.depth -= 1
+                return (word, names, pipe, body, other, line)
+            other, end = self.body()
+        if not end or end[0][0] != "end":
+            no("a block that is not closed")
+        return (word, names, pipe, body, other, line)
+
+
+class Pipe:
+    """reads one pipeline: ("pipe", variable or None, declared?, commands)"""
+
+    def __init__(self, tokens):
+        self.tokens, self.i = tokens, 0
+
+    def whole(self):
+        node = self.pipe(0)
+        if self.i < len(self.tokens):
+            no("text after a pipeline")
+        return node
+
+    def peek(self):
+        return self.tokens[self.i][0] if self.i < len(self.tokens) else None
+
+    def pipe(self, depth):
+        if depth > 40:
+            no("nested too deeply")
+        name, new = None, False
+        if self.peek() and self.peek()[0] == "$" and self.i + 1 < len(self.tokens) and self.tokens[self.i + 1][0] in (":=", "="):
+            name, new = self.peek(), self.tokens[self.i + 1][0] == ":="
+            self.i += 2
+        commands = [self.command(depth)]
+        while self.peek() == "|":
+            self.i += 1
+            commands.append(self.command(depth))
+        return ("pipe", name, new, commands)
+
+    def command(self, depth):
+        out = []
+        while self.peek() not in (None, "|", ")"):
+            out.append(self.operand(depth))
+        return out or no("an empty command")
+
+    def operand(self, depth):
+        t = self.peek()
+        self.i += 1
+        if t == "(":
+            node = self.pipe(depth + 1)
+            if self.peek() != ")":
+                no("a bracket that is not closed")
+            self.i += 1
+        elif t[0] in "\"`":
+            return ("value", unquote(t))
+        elif t[0] == "'":
+            s = unquote(t)
+            return ("value", ord(s[0]) if s else 0)
+        elif t[0] == "$":
+            node = ("var", t)
+        elif t == ".":
+            return ("dot",)
+        elif t[0] == ".":
+            node = ("field", ("dot",), t[1:])
+        elif t[0].isdigit() or t[0] in "+-":
+            try:
+                return ("value", int(t, 0) if not re.fullmatch(r"[+\-]?\d+", t) else int(t[:40]))
+            except ValueError:
+                return ("value", float.fromhex(t) if "x" in t.lower() else float(t))
+        elif t in ("true", "false", "nil"):
+            return ("value", {"true": True, "false": False}.get(t))
+        elif t[0].isalpha() or t[0] == "_":
+            return ("call", t)
+        else:
+            no("a mark in an unexpected place")
+        while self.i < len(self.tokens) and self.tokens[self.i][1] and re.match(r"\.\w", self.tokens[self.i][0]):
+            node = ("field", node, self.tokens[self.i][0][1:])
+            self.i += 1
+        return node
+
+
+# ------------------------------------------------------------ values as text
+WORDS = {"true", "false", "yes", "no", "on", "off", "y", "n", "null", "none", ""}
+PLAIN = re.compile(r"[A-Za-z_./][\w./@%+=,:()\-]*(?: [\w./@%+=,()\-][\w./@%+=,:()\-]*)*")
+
+
+def yaml_text(v):
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if v is None:
+        return "null"
+    if isinstance(v, (int, float)):
+        return show(v)
+    if isinstance(v, Unk) or isinstance(v, Raw):
+        return FN
+    if v.lower() not in WORDS and PLAIN.fullmatch(v) and not v.endswith(":") and ": " not in v and not re.match(r"\.(?:\d|inf|nan)", v, re.I) and v not in (".", "="):
+        return v
+    return json.dumps(v, ensure_ascii=False)
+
+
+def to_yaml(v, work, indent=0, depth=0):
+    """the lines of v as YAML, keys sorted"""
+    pad, out = " " * indent, []
+    if depth > 60:
+        no("nested too deeply")
+    if isinstance(v, dict) and v:
+        for k in sorted(v, key=str):
+            x, key = v[k], yaml_text(str(k))
+            work.spend()
+            if isinstance(x, dict) and x:
+                out += [pad + key + ":"] + to_yaml(x, work, indent + 2, depth + 1)
+            elif isinstance(x, list) and x:
+                out += [pad + key + ":"] + to_yaml(x, work, indent, depth + 1)
+            else:
+                out += leaf(pad + key + ":", x, indent + 2, work)
+        return out
+    if isinstance(v, list) and v:
+        for x in v:
+            work.spend()
+            if isinstance(x, (dict, list)) and x:
+                below = to_yaml(x, work, indent + 2, depth + 1)
+                out += [pad + "- " + below[0][indent + 2:]] + below[1:]
+            else:
+                out += leaf(pad + "-", x, indent + 2, work)
+        return out
+    return [pad + ("{}" if v == {} else "[]") if isinstance(v, (dict, list)) else pad + yaml_text(v)]
+
+
+def leaf(head, x, indent, work):
+    if isinstance(x, str) and "\n" in x and re.match(r"[^\s]", x) and not re.search(r"[\x00-\x08\r]|\s\Z(?<!\n)|\n\n\Z", x):
+        work.spend(len(x) // 100)
+        rows = (x[:-1] if x.endswith("\n") else x).split("\n")
+        return [head + (" |" if x.endswith("\n") else " |-")] + [" " * indent + r if r else "" for r in rows]
+    if isinstance(x, (dict, list)):
+        return [head + (" {}" if isinstance(x, dict) else " []")]
+    return [head + " " + yaml_text(x)]
+
+
+def show(v):
+    """v as Go prints it"""
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if v is None:
+        return ""
+    if isinstance(v, float):
+        return str(int(v)) if v == v and abs(v) < 1e21 and v == int(v) else repr(v)
+    if isinstance(v, dict):
+        return "map[" + " ".join("%s:%s" % (k, show(v[k])) for k in sorted(v, key=str)) + "]"
+    if isinstance(v, (list, tuple)):
+        return "[" + " ".join(show(x) for x in v) + "]"
+    if isinstance(v, Unk):
+        return FN
+    return str(v) if isinstance(v, (str, int)) else no("an object printed as text")
+
+
+def truth(v):
+    return not (v is None or v is False or isinstance(v, (int, float, str, list, dict)) and not v)
+
+
+def empty(v):
+    return not truth(v)
+
+
+def native(v, work, depth=0):
+    """a value of the YAML reader as Helm sees it: text keys, and yes, no, on, off without quotes as booleans"""
+    work.spend()
+    if depth > 70:
+        no("nested too deeply")
+    if isinstance(v, dict):
+        return {show(k): native(x, work, depth + 1) for k, x in v.items()}
+    if isinstance(v, list):
+        return [native(x, work, depth + 1) for x in v]
+    if type(v) is str:
+        if v.lower() in ("yes", "on", "no", "off") and v in (v.lower(), v.upper(), v.capitalize()):
+            return v.lower() in ("yes", "on")
+        if len(v) < 30 and re.fullmatch(r"[+\-]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+\-]?\d{1,3})?", v):
+            return float(v)
+        return v
+    return str(v) if isinstance(v, str) else v
+
+
+# ------------------------------------------------------------ template functions
+def holds_unknown(v, depth=0):
+    return isinstance(v, (Unk, Raw)) or depth < 3 and isinstance(v, list) and any(holds_unknown(x, depth + 1) for x in v)
+
+
+def whole(v):
+    if isinstance(v, bool):
+        return int(v)
+    if isinstance(v, (int, float)):
+        return int(v)
+    m = re.match(r"\s*([+\-]?\d{1,30})(?:\.\d*)?\s*$", v) if isinstance(v, str) else None
+    return int(m.group(1)) if m else 0
+
+
+def number(v):
+    if isinstance(v, (int, float)):
+        return v
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return 0
+
+
+def words(v):
+    return [show(x) for x in (v if isinstance(v, list) else [] if v is None else [v])]
+
+
+def pattern(w, p, s):
+    """a Go expression as a Python one, or ValueError when it could take long on this text (Go's engine cannot)"""
+    many = len(re.findall(r"(?<!\\)(?:[*+]|\{\d+,)", p))
+    cost = len(s) ** (many + 1)
+    if len(p) > 500 or many > 5 or cost > 1000000 or many > 1 and len(s) > 20 and re.search(r"\)[*+{]", p):
+        no("a regular expression that could take long")
+    w.spend(cost // 500)
+    try:
+        return re.compile(re.sub(r"\[\[:(\w+):\]\]", lambda m: {"alnum": "[A-Za-z0-9]", "alpha": "[A-Za-z]", "digit": "[0-9]",
+                                                              "space": r"\s", "upper": "[A-Z]", "lower": "[a-z]"}.get(m.group(1)) or no("a character class"), p))
+    except (re.error, OverflowError):
+        no("a regular expression that cannot be read here")
+
+
+def regex_replace(w, p, s, to):
+    to = re.sub(r"\$\{?(\w+)\}?", lambda m: r"\g<%s>" % m.group(1), to.replace("\\", "\\\\"))
+    try:
+        return pattern(w, p, s).sub(to, s)
+    except (re.error, IndexError):
+        no("a regular expression that cannot be read here")
+
+
+def version(v):
+    m = re.match(r"\s*v?(\d{1,9})(?:\.(\d{1,9}))?(?:\.(\d{1,9}))?(?:-([\w.\-]+))?(?:\+[\w.\-]+)?\s*$", show(v))
+    if not m:
+        no("a version that cannot be read")
+    pre = tuple((0, int(x), "") if x.isdigit() and len(x) < 20 else (1, 0, x) for x in m.group(4).split(".")) if m.group(4) else ((2, 0, ""),)
+    return tuple(int(x or 0) for x in m.group(1, 2, 3)) + (pre,)
+
+
+def version_fits(rule, have):
+    have = version(have)
+    for way in show(rule).split("||"):
+        ok = True
+        tests = re.findall(r"(\^|~>?|[<>]=?|=[<>]|!?=)?\s*(v?\d[\w.*+\-]*|[*xX])", re.sub(r"(\S+)\s+-\s+(\S+)", r">=\1 <=\2", way))
+        if not tests:
+            no("a version rule that cannot be read")
+        for op, want in tests:
+            parts = [x for x in re.split(r"\.", re.split(r"[-+]", want.lstrip("v"))[0])]
+            loose = next((i for i, x in enumerate(parts) if x in "xX*"), len(parts))
+            if loose == 0:
+                continue
+            pre = "-" + want.split("-", 1)[1] if "-" in want else ""
+            low = version(".".join(parts[:loose]) + pre)
+            if have[3] != ((2, 0, ""),) and not pre:     # a pre-release only fits a rule that names one
+                ok = False
+            if op in ("", "=") and loose == 3:
+                ok = ok and have == low
+            elif op == "!=":
+                ok = ok and have != low
+            elif op in ("^", "~", "~>", "", "="):
+                keep = max(loose, 1) if op in ("", "=") else (min(2, loose) if op != "^" else
+                                                             1 if low[0] or loose == 1 else 2 if low[1] or loose == 2 else 3)
+                ok = ok and have >= low and have[:keep] == low[:keep]
+            elif op == ">":
+                ok = ok and have > low and (loose == 3 or have[:loose] > low[:loose])
+            elif op == "<":
+                ok = ok and have < low
+            elif op in (">=", "=>"):
+                ok = ok and have >= low
+            else:
+                ok = ok and (have <= low or loose < 3 and have[:loose] <= low[:loose])
+        if ok:
+            return True
+    return False
+
+
+def version_object(v):
+    """what semver gives: its parts, and a way to compare"""
+    major, minor, patch, pre = version(v)
+    words = ".".join(str(x[1]) if not x[0] else x[2] for x in pre) if pre[0][0] < 2 else ""
+
+    def against(other):
+        return (version(v) > version(other["Original"])) - (version(v) < version(other["Original"]))
+    return Fixed(Major=major, Minor=minor, Patch=patch, Prerelease=words, Metadata="", Original=show(v), Compare=Method(against))
+
+
+def go_format(work, form, *args):
+    args, at = list(args), [0]
+
+    def one(m):
+        if m.group(4) == "%":
+            return "%"
+        if at[0] >= len(args):
+            return "%!" + m.group(4) + "(MISSING)"
+        v, verb = args[at[0]], m.group(4)
+        at[0] += 1
+        width = min(int(m.group(2) or 0), 200)
+        if verb == "d":
+            s = str(v) if isinstance(v, int) and not isinstance(v, bool) else "%%!d(%s)" % show(v)
+        elif verb == "q":
+            s = json.dumps(show(v), ensure_ascii=False)
+        elif verb in "feg":
+            s = "%.*f" % (min(int(m.group(3) or 6), 50), number(v)) if verb == "f" else show(v)
+        elif verb == "x":
+            s = "%x" % v if isinstance(v, int) else show(v).encode("utf-8", "replace").hex()
+        elif verb == "c":
+            s = chr(v) if isinstance(v, int) and 0 <= v < 0x110000 else ""
+        else:
+            s = "<nil>" if v is None and verb == "v" else show(v)
+            if m.group(3) and verb == "s":
+                s = s[:int(m.group(3))]
+        return s.ljust(width) if "-" in m.group(1) else s.rjust(width, "0" if "0" in m.group(1) else " ")
+    return work.text(re.sub(r"%([+\-# 0]*)(\d{1,5})?(?:\.(\d{1,5}))?([a-zA-Z%])", one, form))
+
+
+def merge(to, more, over, work, depth=0):
+    if depth > 60:
+        no("nested too deeply")
+    for k, v in more.items():
+        work.spend()
+        if isinstance(to.get(k), dict) and isinstance(v, dict):
+            merge(to[k], v, over, work, depth + 1)
+        elif k not in to or (over and not empty(v)) or (not over and empty(to[k])):
+            to[k] = v
+    return to
+
+
+def compare(a, b):
+    a, b = (x if isinstance(x, (int, float)) else x if isinstance(x, str) else no("a comparison of unlike values") for x in (a, b))
+    if isinstance(a, str) != isinstance(b, str):
+        no("a comparison of unlike values")
+    return (a > b) - (a < b)
+
+
+def same(a, b):
+    return a == b and isinstance(a, bool) == isinstance(b, bool)
+
+
+def kind_of(v):
+    return "bool" if isinstance(v, bool) else "string" if isinstance(v, str) else "map" if isinstance(v, dict) else "slice" if isinstance(v, list) else \
+        "int" if isinstance(v, int) else "float64" if isinstance(v, float) else "invalid" if v is None else "struct"
+
+
+def type_of(v):
+    return {"map": "map[string]interface {}", "slice": "[]interface {}", "invalid": "<nil>"}.get(kind_of(v), kind_of(v))
+
+
+def index(v, *keys):
+    for k in keys:
+        if isinstance(v, dict):
+            v = v.get(show(k))
+        elif isinstance(v, (list, str)) and isinstance(k, int):
+            v = v[k] if 0 <= k < len(v) else no("an index outside the list")
+        else:
+            return None if v is None else no("an index into a plain value")
+    return v
+
+
+def dig(*a):
+    v = a[-1]
+    for k in a[:-2]:
+        if not isinstance(v, dict) or k not in v:
+            return a[-2]
+        v = v[k]
+    return v
+
+
+def cut_text(n, s):
+    n = whole(n)
+    return s[:n] if n >= 0 else s[n:]
+
+
+def camel(s, first):
+    parts = [w for w in re.split(r"[_\-\s.]+", s) if w]
+    out = "".join(w[:1].upper() + w[1:] for w in parts)
+    return out if first else out[:1].lower() + out[1:]
+
+
+def snake(s, sep):
+    s = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s)
+    return re.sub(r"[_\-\s.]+", sep, s).lower()
+
+
+def rows(n, s, work):
+    n = whole(n)
+    if not 0 <= n <= 1000:
+        no("an indent that is too wide")
+    work.spend(s.count("\n") * n // 50)
+    return "\n".join(" " * n + r for r in s.split("\n"))
+
+
+def steps(a, b, by, work):
+    a, b, by = whole(a), whole(b), whole(by)
+    n = max(0, (b - a) // by + ((b - a) % by != 0)) if by else 0
+    if n > 10000:
+        no("a list that is too long")
+    work.spend(n)
+    return list(range(a, b, by)) if by else []
+
+
+def listed(v):
+    return v if isinstance(v, list) else [] if v is None else no("a list was expected")
+
+
+def table(v):
+    return v if isinstance(v, dict) else {} if v is None else no("a map was expected")
+
+
+def fold(fn):
+    def run(w, *a):
+        out = whole(a[0])
+        for x in a[1:]:
+            out = fn(out, whole(x))
+        return out if abs(out) < 1 << 64 else no("a number that is too large")
+    return run
+
+
+def quotient(a, b):
+    q = abs(a) // abs(b) if b else no("a division by zero")
+    return q if (a < 0) == (b < 0) else -q
+
+
+def text1(fn):
+    return lambda w, s: w.text(fn(show(s)))
+
+
+def text2(fn):
+    return lambda w, a, s: w.text(fn(show(a), show(s)))
+
+
+def uniq(v, work):
+    out = []
+    work.spend(len(v) ** 2 // 20)
+    for x in v:
+        if x not in out:
+            out.append(x)
+    return out
+
+
+def set_key(w, d, k, v):
+    table(d)[show(k)] = v
+    return d
+
+
+def drop_key(w, d, k):
+    table(d).pop(show(k), None)
+    return d
+
+
+F = {
+    "print": lambda w, *a: w.text("".join((" " if i and not isinstance(x, str) and not isinstance(a[i - 1], str) else "") + show(x) for i, x in enumerate(a))),
+    "println": lambda w, *a: w.text(" ".join(show(x) for x in a) + "\n"), "printf": go_format,
+    "not": lambda w, a: not truth(a), "len": lambda w, a: len(a) if isinstance(a, (str, list, dict)) else no("the length of a plain value"),
+    "eq": lambda w, a, *b: any(same(a, x) for x in b), "ne": lambda w, a, b: not same(a, b),
+    "lt": lambda w, a, b: compare(a, b) < 0, "le": lambda w, a, b: compare(a, b) <= 0,
+    "gt": lambda w, a, b: compare(a, b) > 0, "ge": lambda w, a, b: compare(a, b) >= 0,
+    "index": lambda w, v, *k: index(v, *k), "slice": lambda w, v, *k: v[slice(*[whole(x) for x in k[:2]] if len(k) > 1 else [whole(k[0]) if k else 0, None])],
+    "html": text1(lambda s: s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&#34;").replace("'", "&#39;")),
+    "default": lambda w, d, v=None: d if empty(v) else v, "empty": lambda w, v: empty(v),
+    "coalesce": lambda w, *a: next((x for x in a if not empty(x)), None), "ternary": lambda w, a, b, c: a if truth(c) else b,
+    "all": lambda w, *a: all(map(truth, a)), "any": lambda w, *a: any(map(truth, a)),
+    "quote": lambda w, *a: w.text(" ".join(json.dumps(show(x), ensure_ascii=False) for x in a if x is not None)),
+    "squote": lambda w, *a: w.text(" ".join("'%s'" % show(x) for x in a if x is not None)),
+    "cat": lambda w, *a: w.text(" ".join(show(x) for x in a if x is not None)),
+    "indent": lambda w, n, s: w.text(rows(n, show(s), w)), "nindent": lambda w, n, s: w.text("\n" + rows(n, show(s), w)),
+    "replace": lambda w, a, b, s: w.text(show(s).replace(show(a), show(b)) if len(show(b)) * (show(s).count(show(a)) + 1) < MAX_TEXT else no("a text that grows too large")),
+    "trunc": lambda w, n, s: cut_text(n, show(s)), "substr": lambda w, a, b, s: show(s)[max(whole(a), 0):whole(b) if whole(b) >= 0 else None],
+    "trim": text1(str.strip), "trimAll": text2(lambda a, s: s.strip(a)), "trimPrefix": text2(lambda a, s: s[len(a):] if a and s.startswith(a) else s),
+    "trimSuffix": text2(lambda a, s: s[:-len(a)] if a and s.endswith(a) else s),
+    "upper": text1(str.upper), "lower": text1(str.lower), "title": text1(lambda s: re.sub(r"(?:^|(?<=\s))\w", lambda m: m.group(0).upper(), s)),
+    "untitle": text1(lambda s: re.sub(r"(?:^|(?<=\s))\w", lambda m: m.group(0).lower(), s)), "nospace": text1(lambda s: re.sub(r"\s", "", s)),
+    "snakecase": text1(lambda s: snake(s, "_")), "kebabcase": text1(lambda s: snake(s, "-")), "camelcase": text1(lambda s: camel(s, True)),
+    "repeat": lambda w, n, s: w.text(show(s) * whole(n) if len(show(s)) * whole(n) <= MAX_TEXT else no("a text that grows too large")),
+    "contains": lambda w, a, s: show(a) in show(s), "hasPrefix": lambda w, a, s: show(s).startswith(show(a)), "hasSuffix": lambda w, a, s: show(s).endswith(show(a)),
+    "plural": lambda w, a, b, n: a if whole(n) == 1 else b,
+    "regexMatch": lambda w, p, s: bool(pattern(w, p, show(s)).search(show(s))), "regexReplaceAll": lambda w, p, s, to: w.text(regex_replace(w, p, show(s), to)),
+    "regexFind": lambda w, p, s: (lambda m: m.group(0) if m else "")(pattern(w, p, show(s)).search(show(s))),
+    "regexFindAll": lambda w, p, s, n: [m.group(0) for m in pattern(w, p, show(s)).finditer(show(s))][:whole(n) if whole(n) >= 0 else None],
+    "regexSplit": lambda w, p, s, n: pattern(w, p, show(s)).split(show(s), maxsplit=max(whole(n) - 1, 0)) if whole(n) != 0 else [],
+    "regexQuoteMeta": text1(re.escape), "base": text1(lambda s: s.rstrip("/").rsplit("/", 1)[-1] or ("/" if s else ".")),
+    "dir": text1(lambda s: posixpath.normpath(posixpath.dirname(s) or ".")), "clean": text1(lambda s: posixpath.normpath(s or ".")),
+    "ext": text1(lambda s: re.search(r"(?:\.[^./]*)?\Z", s).group(0)), "isAbs": lambda w, s: show(s).startswith("/"),
+    "list": lambda w, *a: list(a), "tuple": lambda w, *a: list(a), "first": lambda w, a: listed(a)[0] if a else None, "last": lambda w, a: listed(a)[-1] if a else None,
+    "rest": lambda w, a: listed(a)[1:], "initial": lambda w, a: listed(a)[:-1], "append": lambda w, a, x: listed(a) + [x], "prepend": lambda w, a, x: [x] + listed(a),
+    "concat": lambda w, *a: [y for x in a for y in listed(x)], "reverse": lambda w, a: listed(a)[::-1], "uniq": lambda w, a: uniq(listed(a), w),
+    "without": lambda w, a, *x: [y for y in listed(a) if y not in x], "has": lambda w, x, a: any(same(x, y) for y in listed(a)),
+    "compact": lambda w, a: [x for x in listed(a) if not empty(x)], "until": lambda w, n: steps(0, n, 1 if whole(n) >= 0 else -1, w),
+    "untilStep": lambda w, a, b, by: steps(a, b, by, w), "seq": lambda w, *a: " ".join(map(str, steps(a[0] if len(a) > 1 else 1, whole(a[-1]) + 1, a[1] if len(a) > 2 else 1, w))),
+    "join": lambda w, a, v: w.text(show(a).join(words(v))), "sortAlpha": lambda w, v: sorted(words(v)), "toStrings": lambda w, v: words(v),
+    "splitList": lambda w, a, s: show(s).split(show(a)) if show(a) else list(show(s)),
+    "split": lambda w, a, s: {"_%d" % i: x for i, x in enumerate(show(s).split(show(a)))},
+    "splitn": lambda w, a, n, s: {"_%d" % i: x for i, x in enumerate(show(s).split(show(a), max(whole(n) - 1, 0)))},
+    "dict": lambda w, *a: {show(a[i]): a[i + 1] if i + 1 < len(a) else "" for i in range(0, len(a), 2)},
+    "get": lambda w, d, k: table(d).get(show(k), ""), "set": set_key, "unset": drop_key, "hasKey": lambda w, d, k: show(k) in table(d),
+    "pluck": lambda w, k, *d: [x[k] for x in d if k in table(x)], "keys": lambda w, *d: [k for x in d for k in sorted(table(x))],
+    "pick": lambda w, d, *k: {x: table(d)[x] for x in k if x in table(d)}, "omit": lambda w, d, *k: {x: v for x, v in table(d).items() if x not in k},
+    "values": lambda w, d: [table(d)[k] for k in sorted(table(d))], "dig": lambda w, *a: dig(*a),
+    "deepCopy": lambda w, v: w.copied(v), "deepEqual": lambda w, a, b: same(a, b),
+    "merge": lambda w, *d: merge_all(d, False, w), "mergeOverwrite": lambda w, *d: merge_all(d, True, w),
+    "add": fold(lambda a, b: a + b), "sub": fold(lambda a, b: a - b), "mul": fold(lambda a, b: a * b), "div": fold(quotient),
+    "mod": fold(lambda a, b: a - quotient(a, b) * b), "add1": lambda w, a: whole(a) + 1, "max": fold(max), "min": fold(min),
+    "addf": lambda w, *a: sum(map(number, a)), "mulf": lambda w, a, b: number(a) * number(b), "divf": lambda w, a, b: number(a) / (number(b) or no("a division by zero")),
+    "ceil": lambda w, a: float(-int(-number(a) // 1)), "floor": lambda w, a: float(int(number(a) // 1)), "round": lambda w, a, n: round(number(a), whole(n)),
+    "int": lambda w, a: whole(a), "int64": lambda w, a: whole(a), "atoi": lambda w, a: whole(a), "float64": lambda w, a: float(number(a)),
+    "toDecimal": lambda w, a: int(show(a), 8) if re.fullmatch(r"[0-7]{1,20}", show(a)) else 0, "toString": lambda w, a: show(a),
+    "b64enc": text1(lambda s: base64.b64encode(s.encode("utf-8", "replace")).decode()), "b64dec": text1(lambda s: base64.b64decode(s + "===").decode("utf-8", "replace")),
+    "sha256sum": text1(lambda s: hashlib.sha256(s.encode("utf-8", "replace")).hexdigest()), "sha1sum": text1(lambda s: hashlib.sha1(s.encode("utf-8", "replace")).hexdigest()),
+    "adler32sum": text1(lambda s: str(zlib.adler32(s.encode("utf-8", "replace")))),
+    "kindOf": lambda w, v: kind_of(v), "typeOf": lambda w, v: type_of(v), "kindIs": lambda w, k, v: kind_of(v) == k, "typeIs": lambda w, k, v: type_of(v) == k,
+    "typeIsLike": lambda w, k, v: type_of(v) == k.lstrip("*"), "semver": lambda w, v: version_object(v), "semverCompare": lambda w, rule, v: version_fits(rule, v),
+    "toYaml": lambda w, v: w.text("\n".join(to_yaml(v, w))), "toYamlPretty": lambda w, v: w.text("\n".join(to_yaml(v, w))),
+    "toJson": lambda w, v: w.json(v), "toPrettyJson": lambda w, v: w.json(v, 2), "toRawJson": lambda w, v: w.json(v),
+    "fromJson": lambda w, s: from_json(show(s), {}), "fromJsonArray": lambda w, s: from_json(show(s), []),
+}
+F.update({"must" + k[0].upper() + k[1:]: F[k] for k in (
+    "toYaml toJson toPrettyJson toRawJson fromJson regexMatch regexReplaceAll regexFind regexFindAll regexSplit merge mergeOverwrite deepCopy "
+    "first last rest initial append prepend reverse uniq without has compact slice").split()})
+F["regexReplaceAllLiteral"] = lambda w, p, s, to: w.text(pattern(w, p, show(s)).sub(lambda m: to, show(s)))
+F["push"], F["biggest"], F["trimall"] = F["append"], F["max"], F["trimAll"]
+# only known when the chart is installed, or different every time
+DEPLOYED = set("randAlphaNum randAlpha randNumeric randAscii randBytes randInt shuffle uuidv4 now date dateInZone htmlDate ago unixEpoch toDate genPrivateKey genCA "
+               "genCAWithKey genSelfSignedCert genSelfSignedCertWithKey genSignedCert genSignedCertWithKey buildCustomCert derivePassword bcrypt htpasswd "
+               "encryptAES decryptAES getHostByName env expandenv dateModify mustToDate mustDateModify duration".split())
+# these take an unknown value as it is
+KEEPS = {"list", "tuple", "dict", "set", "unset", "hasKey", "pluck", "keys", "pick", "omit", "values", "get", "append", "prepend", "concat", "toYaml",
+         "mustToYaml", "toYamlPretty", "merge", "mergeOverwrite", "mustMerge", "mustMergeOverwrite", "deepCopy", "first", "last", "rest", "initial",
+         "len", "index", "dig", "empty", "coalesce", "all", "any", "not", "compact", "reverse", "mustAppend", "push"}
+
+
+def from_json(s, other):
+    try:
+        got = json.loads(s)
+    except (ValueError, RecursionError):
+        return other
+    return got if isinstance(got, type(other)) else other
+
+
+def merge_all(d, over, work):
+    out = table(d[0])
+    for x in d[1:]:
+        merge(out, table(x), over, work)
+    return out
+
+
+class Work:
+    def __init__(self, steps=MAX_STEPS):
+        self.left = steps
+
+    def spend(self, n=1):
+        self.left -= n
+        if self.left < 0:
+            no("too much work")
+
+    def text(self, s):
+        if len(s) > MAX_TEXT:
+            no("a text that grows too large")
+        self.spend(1 + len(s) // 200)
+        return s
+
+    def json(self, v, indent=None):
+        self.count(v)
+        return self.text(json.dumps(v, sort_keys=True, ensure_ascii=False, indent=indent, separators=None if indent else (",", ":"), default=lambda x: FN))
+
+    def count(self, v, depth=0):
+        self.spend(1 + (len(v) // 200 if isinstance(v, str) else 0))
+        if depth > 60:
+            no("nested too deeply")
+        if isinstance(v, (dict, list)):
+            for x in (v.values() if isinstance(v, dict) else v):
+                self.count(x, depth + 1)
+
+    def copied(self, v):
+        self.count(v)
+        return copy.deepcopy(v)
+
+
+# ------------------------------------------------------------ running a template
+class Runner:
+    def __init__(self, named, work, read_yaml):
+        self.named, self.work, self.read_yaml, self.notes, self.depth = named, work, read_yaml, set(), 0
+
+    def run(self, body, data):
+        """[(text, line)] a template prints for this data"""
+        out = []
+        self.nodes(body, data, [["$", data]], out, True)
+        return out
+
+    def inside(self, name, data):
+        """the text of a named template"""
+        body = self.named.get(name)
+        if body is None:
+            self.notes.add("the helper %s, which is not in the chart" % name[:80])
+            return UNK
+        if self.depth > 45 and self.notes:      # going round on an unknown value
+            return UNK
+        self.depth += 1
+        if self.depth > 45:
+            no("templates that call each other without end")
+        out = []
+        self.nodes(body, data, [["$", data]], out, False)
+        self.depth -= 1
+        return self.work.text("".join(t for t, _ in out))
+
+    def nodes(self, body, dot, names, out, top):
+        for node in body:
+            self.work.spend()
+            kind = node[0]
+            if kind == "text":
+                self.work.spend(len(node[1]) // 200)
+                out.append((node[1], node[2]))
+            elif kind == "print":
+                got = self.pipe(node[1], dot, names)
+                if node[1][1] is None:
+                    out.append((NIL if got is None and top else self.work.text(show(got)), -node[2]))
+            elif kind == "template":
+                got = self.inside(node[1], self.pipe(node[2], dot, names) if node[2] else None)
+                out.append((show(got), -node[3]))
+            elif kind in ("break", "continue"):
+                raise Stop(kind)
+            elif kind == "range":
+                self.each(node, dot, names, out, top)
+            else:
+                mark = len(names)
+                got = self.pipe(node[2], dot, names)
+                if isinstance(got, Unk):
+                    self.notes.add("a condition that needs a value from outside the chart")
+                inner = got if kind == "with" and truth(got) else dot
+                self.nodes(node[3] if truth(got) else node[4], inner, names, out, top)
+                del names[mark:]
+
+    def each(self, node, dot, names, out, top):
+        _, own, pipe, body, other, _ = node
+        mark = len(names)
+        over = self.pipe(pipe, dot, names)
+        if isinstance(over, int) and not isinstance(over, bool):
+            over = steps(0, over, 1, self.work)
+        if isinstance(over, Unk):
+            self.notes.add("a list that needs a value from outside the chart")
+            over = [UNK]
+        pairs = [(k, over[k]) for k in sorted(over)] if isinstance(over, dict) else list(enumerate(over)) if isinstance(over, list) else \
+            [] if over is None else no("a loop over a plain value")
+        for k, v in pairs:
+            if isinstance(v, Method):        # .Files as a list of files
+                continue
+            names += [[own[0], k], [own[1], v]] if len(own) == 2 else [[own[0], v]] if own else []
+            try:
+                self.nodes(body, v, names, out, top)
+            except Stop as e:
+                if str(e) == "break":
+                    break
+            finally:
+                del names[mark:]
+        if not pairs:
+            self.nodes(other, dot, names, out, top)
+        del names[mark:]
+
+    def pipe(self, node, dot, names):
+        _, name, new, commands = node
+        got, last = None, ()
+        for c in commands:
+            got = self.command(c, dot, names, last)
+            last = (got,)
+        if name and new:
+            names.append([name, got])
+        elif name:
+            for pair in reversed(names):
+                if pair[0] == name:
+                    pair[1] = got
+                    break
+            else:
+                no("a variable that is not declared")
+        return got
+
+    def command(self, c, dot, names, last):
+        self.work.spend()
+        head = c[0]
+        if head[0] == "call" and head[1] in ("and", "or"):
+            got = None
+            for x in c[1:]:
+                got = self.operand(x, dot, names)
+                if truth(got) != (head[1] == "and"):
+                    return got
+            return last[0] if last else got
+        args = [self.operand(x, dot, names) for x in c[1:]] + list(last)
+        if head[0] == "call":
+            return self.call(head[1], args, dot, names)
+        got = self.operand(head, dot, names, bool(args))
+        if isinstance(got, Method):
+            return got.call(*args)
+        if isinstance(got, Unk):
+            return got
+        return got if not args else no("arguments given to a plain value")
+
+    def operand(self, node, dot, names, called=False):
+        kind = node[0]
+        if kind == "value":
+            return node[1]
+        if kind == "dot":
+            return dot
+        if kind == "var":
+            for name, v in reversed(names):
+                if name == node[1]:
+                    return v
+            no("a variable that is not declared")
+        if kind == "pipe":
+            return self.pipe(node, dot, names)
+        if kind == "call":
+            return self.call(node[1], [], dot, names)
+        got = self.operand(node[1], dot, names)
+        if isinstance(got, Unk) or got is None:
+            return got
+        if isinstance(got, Fixed) and node[2] not in got:
+            no("the unknown field %s" % node[2][:40])
+        if not isinstance(got, dict):
+            no("a field of a plain value")
+        got = got.get(node[2])
+        return got.call() if isinstance(got, Method) and not called else got
+
+    def call(self, name, args, dot, names):
+        if name == "include":
+            return self.inside(args[0], args[1] if len(args) > 1 else None)
+        if name == "tpl":
+            if isinstance(args[0], Unk):
+                return UNK
+            text = show(args[0])
+            if "{{" not in text:
+                return text
+            self.depth += 1
+            if self.depth > 60:
+                no("templates that call each other without end")
+            named = dict(self.named)
+            body = Parser(text, self.named, self.work).file()
+            out = []
+            self.nodes(body, args[1], [["$", args[1]]], out, False)
+            self.named, self.depth = named, self.depth - 1
+            return self.work.text("".join(t for t, _ in out))
+        if name == "required":
+            return UNK if args[1] is None or args[1] == "" else args[1]
+        if name == "fail":
+            self.notes.add("a chart that asks for more values")
+            return ""
+        if name == "lookup":
+            return {}
+        if name in ("fromYaml", "fromYamlArray"):
+            other = {} if name == "fromYaml" else []
+            if isinstance(args[0], (Unk, Raw)) or FN in show(args[0]):
+                return UNK
+            try:
+                got = self.read_yaml(show(args[0]), self.work)
+            except ValueError:
+                return UNK
+            return got if isinstance(got, type(other)) else other
+        if name in DEPLOYED:
+            return UNK
+        if name == "call":
+            return args[0].call(*args[1:]) if isinstance(args[0], Method) else no("a call of a plain value")
+        fn = F.get(name)
+        if fn is None:
+            no("the function %s" % name[:40])
+        if name not in KEEPS and any(holds_unknown(x) for x in args):
+            if name in ("default", "ternary") and not isinstance(args[-1], Unk):
+                pass                         # the unknown one may not be the one chosen
+            elif name == "nindent":
+                return Raw("\n" + FN)
+            else:
+                return UNK
+        for x in args:
+            if isinstance(x, (str, list, dict)):
+                self.work.spend(len(x) // 100)
+        try:
+            if name in ("index", "dig", "len", "get") and any(isinstance(x, Unk) for x in args):
+                return UNK
+            return fn(self.work, *args)
+        except ValueError:
+            if name.startswith(("regex", "mustRegex")):
+                self.notes.add("a regular expression that was not run")
+                return UNK
+            if any(isinstance(x, Unk) for x in args):
+                return UNK
+            raise
+        except (TypeError, AttributeError, IndexError, KeyError, OverflowError, ZeroDivisionError):
+            no("the use of %s" % name)
+
+
+# ------------------------------------------------------------ charts
+class Fixed(dict):
+    """an object with a set list of fields: another field is an error, as in Go"""
+
+
+def plain_file(path, limit):
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            no("something in the chart that is not a plain file")
+        data = f.read(limit + 1)
+    return data if len(data) <= limit else no("a chart that is too large")
+
+
+class Budget:
+    """files and bytes read for one chart and all its subcharts"""
+
+    def __init__(self):
+        self.files, self.bytes = MAX_FILES, MAX_BYTES
+
+    def take(self, n):
+        self.files, self.bytes = self.files - 1, self.bytes - n
+        if self.files < 0 or self.bytes < 0:
+            no("a chart that is too large")
+
+
+def folder_files(top, budget):
+    """{path in the chart: bytes}; links are left out"""
+    out = {}
+    for folder, dirs, files in os.walk(top):
+        dirs[:] = sorted(d for d in dirs if not os.path.islink(os.path.join(folder, d)) and d != ".git")
+        for name in sorted(files):
+            path = os.path.join(folder, name)
+            rel = os.path.relpath(path, top).replace(os.sep, "/")
+            if os.path.islink(path):
+                continue
+            budget.take(0)
+            if name.lower().endswith(".tgz") and not re.search(r"(?:^|/)charts/[^/]+$", rel):
+                continue
+            try:
+                out[rel] = plain_file(path, budget.bytes)
+            except OSError:
+                no("a file in the chart that cannot be read")
+            budget.take(len(out[rel]))
+    return out
+
+
+def packed_files(data, budget):
+    """{path: bytes} of a packed subchart, read in memory; the first folder name is left out"""
+    import io
+    out = {}
+    try:
+        unpacked = zlib.decompressobj(31)
+        raw = unpacked.decompress(data, max(budget.bytes, 1))
+        if unpacked.unconsumed_tail:
+            no("a packed subchart that is too large")
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as t:
+            for m in t:
+                budget.take(m.size if m.isreg() else 0)
+                if m.isreg() and "/" in m.name:
+                    out[m.name.split("/", 1)[1]] = t.extractfile(m).read()
+    except (tarfile.TarError, zlib.error, EOFError, OSError):
+        no("a packed subchart that cannot be read")
+    return out
+
+
+class Chart:
+    def __init__(self, files, folder, read, budget, depth=0, values=None):
+        """files: {path: bytes}; folder: its place on disk or ""; read(text): the first YAML document"""
+        if depth > 8:
+            no("subcharts nested too deeply")
+        self.files, self.folder, self.subs, self.packed = {}, folder, [], []
+        below = {}
+        for path, data in files.items():
+            m = re.match(r"charts/([^/]+)(?:/(.+))?$", path)
+            if not m:
+                self.files[path] = data
+            elif m.group(2):
+                below.setdefault(m.group(1), {})[m.group(2)] = data
+            elif path.endswith(".tgz"):
+                below[m.group(1)] = packed_files(data, budget)
+                self.packed.append(m.group(1))
+        text = self.text("Chart.yaml")
+        self.meta = table(read(text) if text.strip() else {})
+        self.values = table(read(self.text("values.yaml"))) if values is None else values
+        self.wants = self.meta.get("dependencies")
+        if self.wants is None and "requirements.yaml" in self.files:
+            self.wants = table(read(self.text("requirements.yaml"))).get("dependencies")
+        self.wants = [d for d in self.wants or [] if isinstance(d, dict)]
+        for name, inner in sorted(below.items()):
+            if "Chart.yaml" in inner:
+                self.subs.append(Chart(inner, "" if name in self.packed or not folder else os.path.join(folder, "charts", name), read, budget, depth + 1))
+
+    def text(self, name):
+        return self.files.get(name, b"").decode("utf-8", "replace").lstrip("\ufeff")
+
+    @property
+    def name(self):
+        return show(self.meta.get("name") or os.path.basename(self.folder) or "chart")
+
+
+class Place:
+    """one use of a chart: its name there and its values"""
+
+    def __init__(self, chart, name, values, path):
+        self.chart, self.name, self.values, self.path, self.below = chart, name, values, path, []
+
+
+def lay_over(low, high, work, depth=0):
+    """high wins; a null in it takes the key away"""
+    if depth > 60:
+        no("nested too deeply")
+    out = dict(low)
+    for k, v in high.items():
+        work.spend()
+        if v is None:
+            out.pop(k, None)
+        elif isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = lay_over(out[k], v, work, depth + 1)
+        else:
+            out[k] = v
+    return out
+
+
+def at_path(values, dotted):
+    for part in dotted.split("."):
+        if not isinstance(values, dict) or part not in values:
+            return None
+        values = values[part]
+    return values
+
+
+def switched_on(want, values):
+    """is this dependency on? The first condition that is set decides, then the tags"""
+    for path in show(want.get("condition")).split(","):
+        got = at_path(values, path.strip()) if path.strip() else None
+        if isinstance(got, bool):
+            return got
+    tags = [table(values.get("tags")).get(t) for t in want.get("tags") or []] if isinstance(want.get("tags") or [], list) else []
+    return True in tags or False not in tags
+
+
+def place(chart, name, values, path, work, depth=0):
+    """the tree of charts that are switched on, with the values each one gets"""
+    here = Place(chart, name, values, path)
+    for sub in chart.subs:
+        wants = [d for d in chart.wants if show(d.get("name")) == sub.name] or [{}]
+        for want in wants:
+            if not switched_on(want, values):
+                continue
+            label = show(want.get("alias") or sub.name)
+            given = values.get(label) if isinstance(values.get(label), dict) else {}
+            shared = lay_over(table(sub.values.get("global")), table(given.get("global")), work)
+            shared = lay_over(shared, table(values.get("global")), work)
+            mine = lay_over(sub.values, given, work)
+            mine["global"] = shared
+            for item in want.get("import-values") or []:
+                source = at_path(mine, "exports." + item if isinstance(item, str) else show(table(item).get("child")))
+                target = values
+                if isinstance(item, dict) and show(item.get("parent")) not in ("", "."):
+                    for part in show(item["parent"]).split("."):
+                        target = target.setdefault(part, {})
+                        if not isinstance(target, dict):
+                            no("import-values into a plain value")
+                if isinstance(source, dict):
+                    merge(target, work.copied(source), False, work)
+            values[label] = mine
+            here.below.append(place(sub, label, mine, "%s/charts/%s" % (path, label), work, depth + 1))
+    return here
+
+
+def all_places(here):
+    yield here
+    for x in here.below:
+        yield from all_places(x)
+
+
+def files_object(files):
+    def text(name):
+        return files.get(show(name), b"").decode("utf-8", "replace")
+
+    def glob(p):
+        rx = re.compile(fnmatch.translate(show(p).replace("**", "*")))
+        return files_object({k: v for k, v in files.items() if rx.match(k) and ("**" in p or k.count("/") == p.count("/"))})
+    out = Fixed({k: v.decode("utf-8", "replace") for k, v in files.items()})
+    out.update(Get=Method(text), GetBytes=Method(text), Glob=Method(glob), Lines=Method(lambda n: text(n).split("\n")),
+               AsConfig=Method(lambda: "\n".join(to_yaml({k.rsplit("/", 1)[-1]: v.decode("utf-8", "replace") for k, v in files.items()}, Work()))),
+               AsSecrets=Method(lambda: "\n".join(to_yaml({k.rsplit("/", 1)[-1]: base64.b64encode(v).decode() for k, v in files.items()}, Work()))))
+    return out
+
+
+def data_of(here, template, work):
+    meta = here.chart.meta
+    major, minor = KUBE.split(".")[:2]
+    chart = Fixed({k: None for k in "Name Home Sources Version Description Keywords Maintainers Icon APIVersion Condition Tags AppVersion Deprecated Annotations KubeVersion Dependencies Type".split()})
+    chart.update({k[0].upper() + k[1:]: v if isinstance(v, (dict, list)) else show(v) for k, v in meta.items() if k and k not in ("dependencies", "apiVersion")})
+    chart.update(Name=here.name, APIVersion=show(meta.get("apiVersion")), IsRoot="/" not in here.path)
+    kube = Fixed(Version="v" + KUBE, GitVersion="v" + KUBE, Major=major, Minor=minor)
+    others = {k: v for k, v in here.chart.files.items() if not k.startswith(("templates/", "crds/")) and k not in ("Chart.yaml", "values.yaml", "Chart.lock", "values.schema.json")}
+    return dict(Values=here.values, Chart=chart, Files=files_object(others), Subcharts={x.name: data_of(x, template, work) for x in here.below},
+                 Release=dict(Name=RELEASE, Namespace=SPACE_NAME, Service="Helm", IsInstall=True, IsUpgrade=False, Revision=1),
+                 Capabilities=Fixed(KubeVersion=kube, APIVersions=Fixed(Has=Method(lambda n: show(n) in API)),
+                                    HelmVersion=Fixed(Version="v3.19.0", GitCommit="", GitTreeState="", GoVersion="")),
+                 Template=dict(Name="%s/%s" % (here.path, template), BasePath="%s/templates" % here.path))
+
+
+def top_of(folder):
+    """the outermost chart a chart folder is unpacked in"""
+    for _ in range(8):
+        up = os.path.dirname(folder)
+        above = os.path.dirname(up)
+        if os.path.basename(up) != "charts" or not os.path.isfile(os.path.join(above, "Chart.yaml")):
+            break
+        folder = above
+    return folder
+
+
+def lines_of(out):
+    """(text, the template line behind each line of it) of what a template printed"""
+    rows, at, row, line = [], [], [], 0
+    for text, number in out:
+        first, step = abs(number), number > 0      # plain text goes on line by line; what an action prints is on its line
+        for i, part in enumerate(text.split("\n")):
+            if i:
+                rows.append("".join(row))
+                at.append(line or first)
+                row, line = [], 0
+            if part:
+                row.append(part)
+                if not line and part.strip():
+                    line = first + i if step else first
+    rows.append("".join(row))
+    at.append(line or 1)
+    rows = ["" if r.strip() == NIL else r.replace(NIL, FN) for r in rows]
+    return "\n".join(rows), at
+
+
+class Loaded:
+    """a chart read from disk, ready to render its templates one by one"""
+
+    def __init__(self, top, read_yaml, values):
+        self.work, self.read_yaml, self.left = Work(8 * MAX_STEPS), read_yaml, 15 * MAX_STEPS
+        first = lambda text: read_yaml(text, self.work)
+        chart = Chart(folder_files(top, Budget()), top, first, Budget(), values=native(values, self.work))
+        name = chart.name
+        self.root = place(chart, name, self.work.copied(chart.values), name, self.work)
+        self.named, self.bad, self.packed = {}, [], []
+        for here in sorted(all_places(self.root), key=lambda x: -x.path.count("/")):      # an outer chart's helper wins
+            self.packed += [p for p in here.chart.packed if p not in self.packed]
+            for path in sorted(here.chart.files):
+                if path.startswith("templates/") and path.endswith((".tpl", ".yaml", ".yml", ".txt")):
+                    try:      # a whole file can be included by its path too
+                        self.named["%s/%s" % (here.path, path)] = Parser(here.chart.text(path), self.named, self.work).file()
+                    except (ValueError, IndexError):
+                        self.bad.append(path)
+
+    def render(self, folder, rel, text):
+        """([(rendered text, lines)], notes, packed subcharts): one for each use of the chart that is switched on"""
+        copies, notes = [], set()
+        for here in all_places(self.root):
+            if not here.chart.folder or os.path.normcase(os.path.realpath(here.chart.folder)) != os.path.normcase(os.path.realpath(folder)):
+                continue
+            if os.path.basename(rel).startswith("_") or show(here.chart.meta.get("type")) == "library":
+                copies.append(("", [1]))      # helpers only: seen where they are used
+                continue
+            if self.left < 0:
+                no("too much work")
+            work = Work()
+            runner = Runner(dict(self.named), work, self.read_yaml)
+            body = Parser(text, runner.named, work).file()
+            here.values, kept = work.copied(here.values), here.values      # set and merge change values: only for this file
+            try:
+                copies.append(lines_of(runner.run(body, data_of(here, rel, work))))
+            except Stop:
+                no("a break outside a loop")
+            finally:
+                here.values = kept
+                self.left -= MAX_STEPS - work.left
+            notes |= runner.notes
+        notes |= {"the helpers in %s, which could not be read" % x for x in self.bad[:3]}
+        return copies, notes, self.packed if folder == self.root.chart.folder else []
+
+
+def render_file(path, text, chart_values):
+    """([(rendered text, template line of each line)], notes, packed subcharts) of one template of a chart on disk. chart_values: the
+    values.yaml reader of vorwatch-tplrules. ValueError says why it cannot be rendered."""
+    folder = os.path.dirname(os.path.abspath(path))
+    while os.path.basename(folder) != "templates" or not os.path.isfile(os.path.join(os.path.dirname(folder), "Chart.yaml")):
+        up = os.path.dirname(folder)
+        if up == folder:
+            no("a template outside a chart")
+        folder = up
+    folder = os.path.dirname(folder)
+    top = top_of(folder)
+    values = chart_values(top)
+    if values is None:
+        no("the values of the chart")
+    kept = LOADED.get(top)
+    if not kept or kept[0] is not values:
+        import importlib.machinery
+        import importlib.util
+        if not READER:
+            where = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-k8s")
+            loader = importlib.machinery.SourceFileLoader("vwk8schart", where)
+            module = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwk8schart", loader))
+            loader.exec_module(module)
+            READER.append(module.yaml_docs)
+
+        def read_yaml(text, work):
+            docs = READER[0](text)
+            return native(docs[0], work) if docs else {}
+        LOADED.clear()
+        try:
+            LOADED[top] = values, Loaded(top, read_yaml, values)
+        except (ValueError, RecursionError) as e:
+            LOADED[top] = values, str(e) if isinstance(e, ValueError) else "nested too deeply"
+        kept = LOADED[top]
+    if isinstance(kept[1], str):
+        no(kept[1])
+    try:
+        return kept[1].render(folder, os.path.relpath(os.path.abspath(path), folder).replace(os.sep, "/"), text)
+    except IndexError:
+        no("a tag that is not complete")
+
+
+LOADED, READER = {}, []       # the chart being read (its files come one after the other), and the YAML reader

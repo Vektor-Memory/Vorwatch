@@ -1,0 +1,603 @@
+#!/usr/bin/env python3
+"""vorwatch-rbflow: follows values through Ruby code (Rails, Sinatra, AWS Lambda), with vorwatch-flowcore."""
+import importlib.machinery
+import importlib.util
+import glob
+import os
+import re
+import sys
+
+sys.dont_write_bytecode = True
+_l = importlib.machinery.SourceFileLoader("flowcore", os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-flowcore"))
+fc = importlib.util.module_from_spec(importlib.util.spec_from_loader("flowcore", _l))
+_l.exec_module(fc)
+
+COVERS = fc.RULES
+INFO = dict(fc.INFO)
+# a visitor who picks the path or the address reads other files or reaches internal services: HIGH, as in Python and JavaScript.
+# Only for traced request input; the -maybe forms keep their LOW
+for _rule in ("file", "ssrf"):
+    INFO[_rule] = ("HIGH",) + tuple(fc.INFO[_rule][1:])
+ALL = fc.RULES
+
+
+def _r(*names):
+    return frozenset(names)
+
+
+_KEY = r"(?<![\w.:@])params(?:\[(?::\w+|'\w+'|\"\w+\")\])+"
+
+
+# a match against a regular expression written out, and the lines that can say what it was matched against
+_CASE = re.compile(r"(\s*)(?:[\w@]+\s*=\s*)?case\s+(@?[a-z_][\w.]*)\s*(?:#.*)?$")
+_MATCH = re.compile(r"(\s*)(?:(?P<when>when)\s+|(?:if|elsif)\s+(?P<subject>@?[a-z_][\w.]*(?:\[[:\w'\"]+\])?)\s*(?:=~\s*|\.match\??\(\s*))"
+                    r"(?P<re>/(?:[^/\\\n]|\\.)*/|%r\{(?:[^{}\n]|\{[^{}\n]*\})*\})")
+
+
+def captures(text):
+    """$1 after  case path / when %r{^/files/(.+)$}  or  if path =~ /(.*)/  is a part of what was matched. Only when the
+    first group takes any text at all: a narrower one, such as ([^/]+), checks what it captures"""
+    if "$1" not in text:
+        return text
+    lines, cases, held = text.split("\n"), [], None
+    for n, line in enumerate(lines):
+        indent = len(line) - len(line.lstrip())
+        if held and line.strip() and indent <= held[0] and not line.lstrip().startswith("$1"):
+            held = None
+        c = _CASE.match(line)
+        if c:
+            cases = [x for x in cases if x[0] < len(c.group(1))] + [(len(c.group(1)), c.group(2))]
+        m = _MATCH.match(line)
+        if m:
+            at = len(m.group(1))
+            subject = next((s for i, s in reversed(cases) if i <= at), None) if m.group("when") else m.group("subject")
+            first = re.search(r"(?<!\\)\((?!\?)", m.group("re"))
+            held = (at, subject) if subject and first and re.match(r"\.[*+]\??\)", m.group("re")[first.end():]) else None
+        elif held and re.match(r"\s*%s\s*(?:=(?![=~>])|\+=|<<)" % re.escape(held[1]), line):
+            held = None     # the subject is given another value: $1 still holds a part of the old one
+        elif held and "$1" in line:
+            lines[n] = re.sub(r"\$1(?!\d)", lambda x: held[1], line)
+    return "\n".join(lines)
+
+
+# Entries marked "CodeQL" are from github/codeql (MIT), commit 6afd16cf; files and licence: SPEC-ATTRIBUTION.txt
+class Ruby(fc.Lang):
+    name = "ruby"
+    line_comment = ("#",)
+    source = re.compile(r"(?<![\w.:@])(?:params\b(?!\s*:(?!:))|cookies\b(?!\s*:(?!:))(?:\.(?:permanent|signed))*|request\.(?:params|env|headers|body|"
+                        r"query_string|path_info|fullpath|url|referer|referrer|user_agent|raw_post|query_parameters|request_parameters|cookies|GET|POST|"
+                        # CodeQL actiondispatch/internal/Request.qll
+                        r"parameters|filtered_parameters|original_url|original_fullpath|authorization|content_type|media_type|accept|accept_language|"
+                        r"accept_encoding|body_stream)\b)")
+    not_source = re.compile(r"\bcookies(?:\.permanent)?\.encrypted\b|\brequest\.env(?=\[\s*[\"']\s*(?!HTTP_))")
+    variable = re.compile(r"(?<![\w.:$@])@{0,2}[a-z_]\w*[?!]?(?![\w:(]|\s*=>)|(?<![\w.:$@])@{0,2}[a-z_]\w*(?=::)")
+    extensions = (".rb",)
+    defines = re.compile(r"(?m)^[^\S\n]*def\s+(?:self\.)?([\w?!]+)")
+    constructor = "initialize"
+    scrub = re.compile(r"""\.presence_in\(|\.(?:gsub|delete|tr)!?\(\s*/\[\^(?:a-z|A-Z|0-9|\\w|\\d|_|\\-|-)+\]\+?/\w*\s*,\s*(?:''|"")\s*\)""")
+    # one named part of the request, asked about where it is used: %w[name date].include?(params[:sort]). The list has to be
+    # written out, a constant, or named as what is allowed: blocked.include?(params[:x]) says nothing
+    asked_key = re.compile(_KEY + r"(?![\w\[])")
+    guards = (
+        (re.compile(r"(?:%%[wi](?:\[[^\]\n]*\]|\([^()\n]*\)|\{[^{}\n]*\})|(?<![\w\])])\[[^\[\]\n#]*\]|'[^'\n]*'|(?<![\w.])(?:\w+::)*[A-Z][A-Z0-9_]+|(?<![\w.])@{0,2}(?!\w*(?:disallow|invalid|not_|un(?:allow|permit)))\w*(?:allow|permit|valid|whitelist)\w*)"
+                    r"(?:\.(?:freeze|keys|values|to_a|to_set))*(?:\.include\?|\.member\?|\.key\?|\.has_key\?|\.exclude\?)\(?\s*(?P<x>%s)(?:\.to_s|\.to_sym|\.downcase)?(?![\w.\[(])" % _KEY), ALL),
+        (re.compile(r"(?P<x>%s)(?:\.to_s|\.to_sym|\.downcase)?\.in\?\(\s*(?:%%[wi][\[({]|\[|(?:\w+::)*[A-Z][A-Z0-9_]+\b)" % _KEY), ALL),
+        (re.compile(r"(?P<x>%s)(?:\.to_s)?(?:\s*(?:=~|!~)\s*|\.match\??\(\s*)/\\A(?:[^/\\]|\\.)*?\\[zZ]/" % _KEY), ALL),
+        (re.compile(r"(?:\.include\?|\.member\?|\.key\?|\.exclude\?)\(?\s*(?P<x>@?[a-z_]\w*)\.(?:host|hostname|scheme)\b"), frozenset(("ssrf", "redirect"))),
+        (re.compile(r"(?<![\w.:])(?P<x>@?[a-z_]\w*)\.(?:host|hostname)\s*==(?!=)(?!\s*(?:params|cookies|session|nil|request\.(?!host\b|domain\b))\b)"), frozenset(("ssrf", "redirect"))),
+        (re.compile(r"(?:\.include\?|\.member\?|\.key\?|\.has_key\?|\.exclude\?)\(?\s*(?P<x>@?[a-z_]\w*)(?:\.to_s|\.to_sym|\.downcase)?(?![\w.\[(])"), ALL),
+        (re.compile(r"(?<![\w.:])(?P<x>@?[a-z_]\w*)(?:\.to_s)?\.in\?\("), ALL),
+        (re.compile(r"(?<![\w.:])(?P<x>@?[a-z_]\w*)(?:\.to_s)?(?:\s*(?:=~|!~)\s*|\.match\??\(\s*)/\\A(?:[^/\\]|\\.)*?\\[zZ]/"), ALL),
+        (re.compile(r"/\\A(?:[^/\\]|\\.)*?\\[zZ]/\w*(?:\.match\??\(|\s*===\s*)\s*(?P<x>@?[a-z_]\w*)"), ALL),
+        (re.compile(r"(?<![\w.:])(?P<x>@?[a-z_]\w*)(?:\.to_s)?\.start_with\?\("), frozenset(("file", "include"))),
+    )
+    keywords = frozenset("""alias and begin break case class def defined? do else elsif end ensure false for if in module next
+nil not or redo rescue retry return self super then true undef unless until when while yield puts print require
+require_relative attr_accessor raise lambda proc new""".split())
+    concat = re.compile(r"\+|#\{|<<|%|\bformat\(|\bsprintf\b|\.concat\b|\.join\b")
+    continues = re.compile(r"(?:\.|\+|,|&&|\|\||<<|\\|(?<![=<>!])=)$")
+    leads = re.compile(r"&?\.[a-z_]")
+    first_piece = re.compile(r"""\s*"#\{([^{}"]+)\}/|\s*(@{0,2}[a-z_][\w.]*|[A-Z][\w:]*)\s*\+\s*["']/""")
+    cleaners = (
+        # a digest is letters and digits; a record that was looked up holds what the program stored, not what was just sent
+        (re.compile(r"\b(?:Digest::[\w:]+|OpenSSL::HMAC|OpenSSL::Digest(?:::\w+)?)\.hexdigest\("), ALL),
+        (re.compile(r"(?<![\w.:])(?!(?:File|Dir|IO|Find|Pathname|URI|Kernel)\.)[A-Z]\w*(?:::[A-Z]\w*)*\.(?:find|find_by!?|find_signed!?|where)\("), _r("file", "ssrf")),
+        (re.compile(r"(?<![\w.])(?:Integer|Float)\(|\.(?:to_i|to_f|to_d|size|length|count|present\?|blank\?|nil\?|empty\?|include\?|to_sym_safe)\b"), ALL),
+        (re.compile(r"\b(?:File\.basename|File\.extname)\("), _r("file", "include", "redirect", "ssrf")),
+        (re.compile(r"\b(?:Shellwords\.(?:escape|shellescape))\("), _r("command")),
+        (re.compile(r"(?<![\w.])[a-z_@][\w.]*(?:\[[^\]\n]*\])*\.shellescape\b"), _r("command")),
+        (re.compile(r"(?<![\w.])(?:CGI\.escape(?:HTML)?|ERB::Util\.(?:html_escape|h)|html_escape|html_escape_once|h|sanitize|j|escape_javascript|strip_tags)\("), _r("xss")),
+        # Rails form helpers escape the text and the attributes they are given
+        (re.compile(r"(?<![\w.])(?:textarea|text_area|text_field|hidden_field|password_field|email_field|number_field|label|submit)_tag\("), _r("xss")),
+        (re.compile(r"\b(?:ActiveRecord::Base\.(?:connection\.quote|sanitize_sql\w*)|sanitize_sql\w*|connection\.quote\w*)\("), _r("sql")),
+        (re.compile(r"\b(?:YAML|Marshal|JSON)\.(?:dump|generate)\("), _r("unsafe-load")),
+        # CodeQL Mysql2.model.json, Sqlite3.model.json
+        (re.compile(r"(?<![\w.])(?:Mysql2::Client\.escape|SQLite3::Database\.quote)\("), _r("sql")),
+    )
+
+    @staticmethod
+    def same_key(text):
+        """params["sort"] and params[:sort] are the same"""
+        return re.sub(r"[\[:'\"\]]+", "][", text).replace("params][", "params[", 1)[:-1]
+
+    def rewrite(self, text):
+        """(@@kinds ||= KINDS)[key] looks a key up in the table KINDS, which is kept in a variable on first use"""
+        # request.env["HTTP_X"] and get_header("HTTP_X") are a request header (CodeQL Request.qll). Read here, because the
+        # text of a string is blanked before the source patterns see it
+        text = captures(text)
+        # list.map(&:to_i), list.map { |i| i.to_i }: a list of numbers, which the cleaners read as list.to_i
+        text = re.sub(r"\.(?:map|collect)(?:\(&:(to_[if])\)|[ \t]?\{[ \t]*\|[ \t]*(\w+)[ \t]*\|[ \t]*\2\.(?:strip\.)?(to_[if])[ \t]*\})",
+                      lambda m: "." + (m.group(1) or m.group(3)), text)
+        text = re.sub(r"\brequest\.(?:env\[|(?:get_header|fetch_header)\()[ \t]*([\"'])(?:HTTP_\w+|PATH_INFO)\1[ \t]*[\])]", "request.headers", text)
+        # "#{h name}": an escaper written without brackets, given them so that the cleaners below see it
+        text = re.sub(r"#\{[ \t]*(h|html_escape|sanitize)[ \t]+(?=[\w@:])([^{}\n]+)\}", r"#{\1(\2)}", text)
+        return re.sub(r"\([ \t]*@{1,2}\w+[ \t]*\|\|=[ \t]*([A-Z][A-Z0-9_]{2,})[ \t]*\)(?=\[)", r"\1", text)
+
+    def prepare(self, reader, text):
+        reader.own_open = bool(re.search(r"(?m)^[^\S\n]*def\s+(?:self\.)?open\b", text))
+        reader.shells = set(re.findall(r"(?<![\w.])(\w+)\s*=\s*Shell\.(?:new|cd)\b", text))
+        reader.ftps = set(re.findall(r"(?<![\w.])(@?\w+)\s*=\s*Net::FTP\.(?:new|open)\b", text))
+        reader.ftps |= set(re.findall(r"\bNet::FTP\.(?:new|open)\b[^\n]*?\bdo\s*\|\s*(\w+)", text))
+        # instance variables that hold a record (Hat.find_by(...), x.things.new(...)): redirect_to @hat goes to its own page
+        # here. One other assignment to the name anywhere in the file (@hat = params[:to]) and it is no longer one
+        reader.records, other = set(), set()
+        lines = text.split("\n")
+        for k, line in enumerate(lines):
+            a = re.match(r"\s*(@[a-z_]\w*)\s*(?:\|\|)?=(?![=~])\s*(.{0,400})", line)
+            if not a:
+                continue
+            rhs = a.group(2)
+            if re.match(r"if\b", rhs) and k + 1 < len(lines):
+                rhs = lines[k + 1][:400]
+            if _RECORD.search(rhs) and not _NOT_RECORD.search(rhs):
+                reader.records.add(a.group(1))
+            elif not re.match(r"nil\b", rhs):
+                other.add(a.group(1))
+        reader.records -= other
+
+    def rewrites(self, reader, code, masked):
+        """a route helper returns this site's own address: what was handed to it no longer chooses the host"""
+        return [(m.start(), fc.closing(masked, m.end() - 1) + 1, frozenset(("redirect",)))
+                for m in _ROUTE_CALL.finditer(masked) if _own_route(reader, None, m)]
+
+    def setting(self, code, name):
+        """options[:column] at the start of a condition whose value is bound ("#{options[:column]} >= ?"): a column name
+        the program's own code declares"""
+        spots = [m.start() for m in re.finditer(r"(?<![\w.])" + re.escape(name) + r"(?!\w)", code)]
+        return bool(spots) and all(re.search(r"[\"']#\{$", code[:at]) and re.match(
+            r"\[:[a-z_]\w*\]\}\s*(?:[<>]=?|=|!=|<>|(?i:like|in))\s*\(?\?", code[at + len(name):]) for at in spots)
+
+    def choose(self, code, masked):
+        """a ternary gives one of its branches; what it tests is not part of the value"""
+        gone, stack, start = [], [], 0
+        for at, c in enumerate(masked):
+            if c in "([{":
+                stack.append(start)
+                start = at + 1
+            elif c in ")]}":
+                start = stack.pop() if stack else 0
+            elif c in ",;":
+                start = at + 1
+            elif c == "?" and masked[at - 1:at].isspace() and masked[at + 1:at + 2].isspace() and re.search(r"\s:\s", masked[at + 1:]):
+                gone.append((start, at))
+                start = at + 1
+        for a, b in gone:
+            fill = "0" * (b - a)
+            code, masked = code[:a] + fill + code[b:], masked[:a] + fill + masked[b:]
+        return code, masked
+
+    def creation(self, value):
+        m = re.match(r"\s*(?:\w+::)*([A-Z]\w*)\.new\b(\(?)", value)
+        return (m.group(1), m.end() if m.group(2) else 0) if m else None
+
+    def parameters(self, reader, code, masked):
+        m = re.match(r"def\s+(?:self\.)?([\w?!=]+)\s*(\(?)", masked)
+        if not m:
+            return None
+        rest = masked[m.end():]
+        if m.group(2):
+            rest = rest[:fc.closing(masked, m.end() - 1) - m.end()]
+        names = []
+        lambda_handler = "event:" in rest and "context:" in rest
+        for part in rest.split(","):
+            w = re.match(r"\s*[*&]{0,2}(\w+)", part)
+            if w:
+                names.append((w.group(1), fc.USER if lambda_handler and w.group(1) == "event" else fc.PARAM))
+        return m.group(1), names
+
+    def assignment(self, code, masked):
+        m = re.match(r"\s*(?:(?:if|unless|while)\s+)?(@{0,2}[a-z_]\w*)(\[[^\]\n]*\])?\s*(\+=|<<(?![-~A-Z])|\|\|=|(?<![=!<>])=(?![=~>]))\s*", masked)
+        if m:
+            return [m.group(1)], (code[m.end():], masked[m.end():]), m.group(3) in ("+=", "<<") or bool(m.group(2))
+        m = re.match(r"\s*([a-z_]\w*)\.(?:concat|push|prepend)\b", masked)
+        if m:
+            return [m.group(1)], (code[m.end():], masked[m.end():]), True
+        return None
+
+    def extra(self, reader, unit, line, indent, code, masked):
+        # block variables take what the collection holds
+        m = re.search(r"(?<![\w@])([a-z_@][\w.\[\]:]*(?:\.split\([^()\n]*\))?)\.(?:each|map|each_with_index|collect)\b[^|]*\|\s*(\w+)", masked)
+        if m:
+            start, end = m.start(1), m.end(1)
+            if masked[end - 1] == "]":                      # [a, b].each: the whole list written out
+                at, depth = end, 0
+                while at:
+                    at -= 1
+                    depth += {"]": 1, "[": -1}.get(masked[at], 0)
+                    if not depth:
+                        break
+                if not depth and (not at or not re.match(r"[\w\])}?!]", masked[at - 1])):
+                    start = at
+            unit.env[m.group(2)] = reader.value(unit, code[start:end], masked[start:end])
+
+
+def _first(reader, unit, code, masked, m):
+    parts = fc._args(code, masked, m)
+    if "send" in m.group(0) and parts and re.match(r":?\"\w+#\{", parts[0][0]):
+        return []                # "plugin_#{name}": only methods with this fixed beginning can be called
+    return parts[:1]
+
+
+def _text_only(reader, unit, code, masked, m):
+    parts = fc._args(code, masked, m)
+    if not parts or parts[0][1].lstrip().startswith(("&", "{", "do")) or re.match(r"\s*(?:\{|do\b|$)", masked[m.end():]):
+        return []
+    return parts[:1]
+
+
+def _query(reader, unit, code, masked, m):
+    if re.match(r"&?\.[a-z_]", masked[m.end():]):
+        return []                # where.not(...): the next call has its own match
+    parts = fc._args(code, masked, m)
+    if not parts:
+        return []
+    out = _options(parts, m.group(0))
+    if out:
+        return out
+    text, tmask = parts[0]
+    if m.group(0) == ".select!" or re.match(r"do\b|&[^.]|(?:[<>+*/|]|==|!=|-\s)", tmask):
+        return []                # Array#select!, a block, or arithmetic on the result: no SQL text
+    if re.match(r"\.(?:order|reorder|group|pluck)\b", m.group(0)):
+        # every argument of these is SQL text, not only the first
+        return [(t, k) for t, k in parts if not re.match(r"[:\[{]|[a-z_]\w*:(?!:)", k) and not re.match(r"params(?:\.(?:slice|permit|require)\b|$)", k)]
+    if m.group(0) == ".find" and not (re.match(r"[\"']", text) and ("#{" in text or "+" in tmask)):
+        return []                # find(id) looks up the primary key with a bound value
+    if re.match(r"params(?:\.(?:slice|permit|require)\b|$)", tmask):
+        return []                # a hash of conditions
+    if re.match(r"(?:[a-z_]\w*:(?!:)|:\w+\s*=>|\{)", tmask):
+        return []                # where(name: params[:name]) is safe
+    if tmask.startswith("["):
+        inner = fc.split_args(text[1:-1], tmask[1:-1])
+        return inner[:1]
+    return [(text, tmask)]
+
+
+# finder methods take SQL text under these keys; in find_by(order: x) and where(group: x) the key is a column
+FINDERS = re.compile(r"\.(?:find|all|first|last|count|calculate|sum|average|minimum|maximum|paginate)\b")
+SQL_KEYS = re.compile(r"(?::(conditions|order|group|having|joins|select|from)\s*=>|(conditions|order|group|having|joins|select|from):(?!:))\s*")
+
+
+def _options(parts, method):
+    out = []
+    for text, tmask in parts:
+        if tmask.startswith("{"):
+            continue
+        c = SQL_KEYS.match(tmask)
+        if c and ((c.group(1) or c.group(2)) == "conditions" or FINDERS.match(method)):
+            value, vmask = text[c.end():], tmask[c.end():]
+            if vmask.startswith("["):
+                inner = fc.split_args(value[1:-1], vmask[1:-1])
+                out += inner[:1]
+            elif not re.match(r"\{|:\w|(?:[a-z_]\w*:(?!:))", vmask):
+                out.append((value, vmask))
+    return out
+
+
+def _two(reader, unit, code, masked, m):
+    return fc._args(code, masked, m)[:2]
+
+
+def _url_option(reader, unit, code, masked, m):
+    """RestClient::Request.execute(method: :get, url: address)"""
+    for text, tmask in fc._args(code, masked, m):
+        k = re.match(r"(?::url\s*=>|url:(?!:))\s*", tmask)
+        if k:
+            return [(text[k.end():], tmask[k.end():])]
+    return []
+
+
+def _keys(reader, unit, code, masked, m):
+    return _options(fc._args(code, masked, m), m.group(0))
+
+
+SHELL_NAME = re.compile(r"[\"'](?:/(?:usr/)?bin/)?(?:ba|z|da)?sh[\"']$|[\"']cmd(?:\.exe)?[\"']$")
+
+
+def _shell(reader, unit, code, masked, m):
+    parts = fc._args(code, masked, m)
+    if parts and parts[0][1].startswith("["):
+        text, tmask = parts[0]
+        inner = fc.split_args(text[1:text.rfind("]")], tmask[1:tmask.rfind("]")])
+        if not inner:
+            return []
+        if SHELL_NAME.match(inner[0][0]):
+            return inner[1:]              # the list starts a shell: the rest is its command line
+        if not re.match(r"[\"'][^\"'#]*[\"']$", inner[0][0]):
+            return inner[:1]              # the program itself is not fixed
+        return []
+    splat = re.match(r"\*([a-z_]\w*)$", parts[0][1]) if parts else None
+    if splat and any(re.match(r"%s\s*=\s*\[\s*[\"'](?!(?:/bin/)?(?:ba)?sh[\"'])[^\"'\s]+[\"']\s*[,\]]" % splat.group(1), s[2]) for s in unit.body):
+        return []                # a list whose program is fixed: no shell
+    if len(parts) > 1 and re.match(r"[\"'][^\"'#]*[\"']$", parts[0][0]) and not re.match(r"[\"'](?:/bin/)?(?:ba)?sh[\"']", parts[0][0]):
+        return []                # separate arguments: no shell
+    return parts
+
+
+def _backtick(reader, unit, code, masked, m):
+    body = code[m.start() + 1:m.end() - 1]
+    return [(body, fc.mask('"' + body + '"', "ruby")[1:-1])]
+
+
+def _kernel_open(reader, unit, code, masked, m):
+    """a bare open() runs a command when the name starts with "|"; a fixed beginning rules that out"""
+    if reader.own_open or re.search(r"\bdef\s+$", masked[:m.start()]):
+        return []
+    parts = fc._args(code, masked, m)[:1]
+    if not parts or re.match(r"[\"'](?!#\{|\|)|[:\[{]|[a-z_]\w*:(?!:)", parts[0][0]):
+        return []
+    return parts
+
+
+def _shell_object(reader, unit, code, masked, m):
+    if m.group(1) != "Shell" and m.group(1) not in reader.shells:
+        return []
+    return fc._args(code, masked, m)
+
+
+def _ftp(reader, unit, code, masked, m):
+    """Net::FTP hands a local file name that starts with "|" to the shell"""
+    return fc._args(code, masked, m) if m.group(1) in reader.ftps else []
+
+
+def _link(reader, unit, code, masked, m):
+    """link_to text, address: an address a visitor gives can be javascript:"""
+    parts = fc._args(code, masked, m)
+    at = 0 if re.search(r"\bdo(?:\s*\|[^|]*\|)?\s*(?:-?%>)?\s*$", masked) else 1
+    if len(parts) > at and re.match(r"(?!params\b)[a-z_]\w*\.merge\(\s*(?::\w+\s*=>|[a-z_]\w*:(?!:))", parts[at][1]):
+        return []                # a hash of route parts, not an address written as text
+    if len(parts) <= at or re.match(r"[{:]|[a-z_]\w*:(?!:)|\w+_(?:path|url)\b|url_for\b|[\"'](?:/|#|https?:)", parts[at][0]):
+        return []
+    return [parts[at]]
+
+
+def _load(reader, unit, code, masked, m):
+    parts = fc._args(code, masked, m)
+    if len(parts) > 1 and m.group(0).startswith("Oj"):
+        return []                # options given
+    return parts[:1]
+
+
+def _render(reader, unit, code, masked, m):
+    parts = fc._args(code, masked, m)
+    out = []
+    for i, (text, tmask) in enumerate(parts):
+        k = re.match(r"(?::(\w+)\s*=>|(\w+):(?!:))\s*", tmask)
+        if k:
+            if (k.group(1) or k.group(2)) in ("file", "template", "action", "partial"):
+                out.append((text[k.end():], tmask[k.end():]))
+        elif i == 0 and not tmask.startswith((":", "@", "{")):
+            out.append((text, tmask))
+    return out
+
+
+def _inline(reader, unit, code, masked, m):
+    text, tmask = code[m.end():], masked[m.end():]
+    parts = fc.split_args(text, tmask)
+    return parts[:1]
+
+
+# a Rails route helper (edit_hat_path(@hat), Routes.title_path @story) or url_for: the address stays on this site,
+# unless it is given its own host. A variable or a method of the program that is only named like one (return_url,
+# user.website_url, def back_path) is not a route helper: _own_route() tells them apart
+_ROUTE_NAME = r"(?:(?P<recv>[A-Za-z_][\w:.]*)\.)?(?P<name>[a-z_]\w*_(?:path|url)|url_for)"
+_ROUTE = re.compile(r"\s*" + _ROUTE_NAME + r"\b(?![?!.\[])")
+_ROUTE_CALL = re.compile(r"(?<![\w.:@$])(?:(?P<recv>[A-Za-z_][\w:.]*)\.)?(?P<name>[a-z_]\w*_path)\(")
+_ROUTES = re.compile(r"(?:^|[.:])(?:\w*[Rr]outes|url_helpers|main_app)$")
+_GIVEN_ADDRESS = re.compile(r"^(?:\w+_)?(?:return|return_to|redirect|redirect_to|next|back|referr?er|target|continue|callback|origin|dest|"
+                            r"destination|forward|external|website|homepage|success|failure|cancel|request|original)_(?:path|url)$")
+
+
+def _own_route(reader, unit, m):
+    recv, name = m.group("recv"), m.group("name")
+    if recv:
+        return bool(_ROUTES.search(recv))
+    if name == "url_for":
+        return name not in reader.local
+    if _GIVEN_ADDRESS.match(name) or name in reader.local or name in reader.units[0].env or unit is not None and name in unit.env:
+        return False
+    return name not in reader.project.index(reader.lang)
+
+
+# a call that hands back a record of the database: any finder (Hat.find_by(...), hats.find(...)), and first, new and
+# the like only on a model or on something an instance variable or the signed-in user holds (@user.hats.new(...))
+_RECORD = re.compile(r"^\s*(?:[@A-Za-z_][^\n#]*?\.(?:find(?!\s*(?:\{|do\b))|find_by!?|find_or_create_by!?|find_or_initialize_by)\b"
+                     r"|(?:[A-Z]\w*|@\w+|current_\w+)\b[^\n#]*?\.(?:first!?|last!?|take!?|sole|new|create!?|build)\b"
+                     r"|[a-z_]\w*(?:\.[a-z_]\w*){1,4}\.(?:new|create!?|build)\b)")
+_NOT_RECORD = re.compile(r"^\s*(?:params|request|cookies|session|flash)\b|^\s*(?:::)?(?:URI|Addressable|String|CGI|JSON|Pathname|File|ENV|Array|Hash|"
+                         r"Struct|OpenStruct)\b|\b(?:params|cookies)\b[^\n(]*\.(?:first|last|take)\b")
+_ADDRESS_NAME = re.compile(r"(?i)url|uri\b|link|href|path|location|target|redirect|return|next|refer|origin|dest|back|goto|forward|continue|callback|site|host|domain|\bto\b")
+_OWN_HOST = re.compile(r"\b(?:host|domain|subdomain|protocol)(?::(?!:)|\s*=>)")
+
+
+_RAILS_SAFE = {}
+
+
+def _rails_refuses_other_hosts(path):
+    """Rails 7.0 and later (config.load_defaults 7.0 or higher) raise UnsafeRedirectError when redirect_to is handed
+    another host, unless the application turns raise_on_open_redirects off"""
+    d = os.path.dirname(os.path.abspath(path or "."))
+    for _ in range(8):
+        conf = os.path.join(d, "config", "application.rb")
+        if os.path.isfile(conf):
+            if conf not in _RAILS_SAFE:
+                text = ""
+                try:
+                    with open(conf, encoding="utf-8", errors="replace") as f:
+                        text = f.read(200000)
+                    for extra in sorted(glob.glob(os.path.join(d, "config", "environments", "*.rb")) +
+                                        glob.glob(os.path.join(d, "config", "initializers", "*.rb")))[:80]:
+                        if not os.path.isfile(extra):       # opening a named pipe would hold up the scan
+                            continue
+                        with open(extra, encoding="utf-8", errors="replace") as f:
+                            text += "\n" + f.read(200000)
+                except OSError:
+                    pass
+                code = re.sub(r"#[^\n]*", "", text)
+                ver = re.search(r"\bload_defaults[\s(]{0,9}[\"']?(\d+)\.(\d+)", code)
+                _RAILS_SAFE[conf] = bool(ver and int(ver.group(1)) >= 7 and
+                                         not re.search(r"\braise_on_open_redirects\s*=(?!\s*true\b)|\baction_on_open_redirect\s*=(?!\s*:raise\b)", code))
+            return _RAILS_SAFE[conf]
+        if os.path.dirname(d) == d:
+            break
+        d = os.path.dirname(d)
+    return False
+
+
+def _redirect(reader, unit, code, masked, m):
+    parts = fc._args(code, masked, m)
+    if not parts or re.match(r"\s*[\"']/(?!/)", parts[0][0]) or re.search(r"only_path(?::|\s*=>)\s*true", masked):
+        return []
+    if m.group(0).startswith("redirect_to") and not re.search(r"allow_other_host(?::|\s*=>)(?!\s*false\b)", " ".join(p[0] for p in parts)) \
+            and _rails_refuses_other_hosts(getattr(reader, "path", None)):
+        return []
+    first, fmask = parts[0]
+    route = _ROUTE.match(fmask)
+    if route and _own_route(reader, unit, route) and not _OWN_HOST.search(fmask):
+        return []
+    # redirect_to user: name (a hash of route parts) or redirect_to :back stays on this site too
+    if re.match(r"\s*(?:[a-z_]\w*:(?!:)|:[a-z_]\w*\s*=>|\{)", fmask) and not _OWN_HOST.search(fmask):
+        return []
+    rec = re.match(r"\s*(@[a-z_]\w*)((?:\.[a-z_]\w*)*)\s*$", fmask)
+    if rec and rec.group(1) in getattr(reader, "records", ()) and not _ADDRESS_NAME.search(fmask):
+        return []
+    return parts[:1]
+
+
+def _receiver(reader, unit, code, masked, m):
+    """the expression a method such as html_safe is called on"""
+    at, depth = m.start(), 0
+    while at > 0:
+        c = masked[at - 1]
+        if c in ")]}":
+            depth += 1
+        elif c in "([{":
+            if not depth:
+                break
+            depth -= 1
+        elif c in "\"'`":                               # a string is one piece: its blanked text is not a space to stop at
+            at = _string_start(masked, at - 1)
+            continue
+        elif not depth and c in " =,\n":
+            break
+        at -= 1
+    return [(code[at:m.start()], masked[at:m.start()])]
+
+
+def _string_start(masked, end):
+    """where the string that ends with the quote at `end` begins (a quote inside its #{...} is not the start)"""
+    quote, braces = masked[end], 0
+    for i in range(end - 1, -1, -1):
+        c = masked[i]
+        if c == "}":
+            braces += 1
+        elif c == "{" and braces:
+            braces -= 1
+        elif c == quote and not braces:
+            return i
+    return end
+
+
+Ruby.sinks = (
+    ("command", re.compile(r"(?<![\w.:])(?:Kernel\.)?(?:system|exec|spawn)\b(?!\s*[:=])|\b(?:IO\.popen|Process\.spawn|Open3\.\w+|PTY\.spawn)\b"), _shell, "audit"),
+    ("command", re.compile(r"(?<![\w.:$@])(?:Kernel\.)?open\b(?![?!]|\s*[:=,.)\]}|])"), _kernel_open, "audit"),
+    ("command", re.compile(r"`[^`]*`|%x\{[^}]*\}|%x\([^)]*\)"), _backtick, "audit"),
+    ("command", re.compile(r"(?<![\w.])(Shell|[a-z_]\w*)\.(?!new\b|cd\b)(?:cat|open|system|transact|foreach|glob|mkdir|echo|test|delete|rm)\b"), _shell_object, "user"),
+    ("sql", re.compile(r"\.(?:where|not|find_by_sql|count_by_sql|order|reorder|group|having|joins|pluck|select|from|lock|exists\?|"
+                       r"find_by|find_or_create_by|find_or_initialize_by|delete_by|destroy_by|delete_all|destroy_all|update_all|calculate|sum|average|minimum|maximum|find)\b!?"), _query, "built"),
+    ("sql", re.compile(r"(?<![\w.:])(?:where|order|find_by_sql|having|joins)\((?!\s*\))"), _query, "built"),
+    ("sql", re.compile(r"\.(?:execute|exec_query|select_all|select_one|select_value|select_values|select_rows|exec_delete|exec_update|"
+                       r"exec|exec_params|async_exec|query|prepare|xquery)\b(?!\s*=)"), _query, "built"),
+    ("code", re.compile(r"(?<![\w.])eval\b(?!\s*[:=])|\bInstructionSequence\.compile\b"), _first, "audit"),
+    # class_exec and instance_exec only ever take a block; the _eval forms run text only when given text, not a block
+    ("code", re.compile(r"\.(?:instance_eval|class_eval|module_eval)\b"), _text_only, "audit"),
+    ("code", re.compile(r"\.(?:send|__send__|public_send|const_get)\b"), _first, "user"),
+    ("code", re.compile(r"\.(?:constantize|safe_constantize)\b"), _receiver, "user"),
+    ("code", re.compile(r"\bERB\.new\b"), _first, "audit"),
+    ("code", re.compile(r"(?<![\w.:])render\b.*?(?:\binline:|:inline\s*=>)\s*", re.S), _inline, "user"),
+    ("command", re.compile(r"(?<![\w.:$])(@?[a-z_]\w*)\.(?:get|getbinaryfile|gettextfile|put|putbinaryfile|puttextfile)\b"), _ftp, "user"),
+    ("xss", re.compile(r"(?<![\w.:])link_to(?:_if|_unless)?\b(?!\s*[:=])"), _link, "user"),
+    ("code", re.compile(r"(?:\.to_sym)?\.to_proc\b"), _receiver, "user"),
+    ("ssrf", re.compile(r"\b(?:Excon\.(?:get|post|new)|RestClient::Resource\.new)\b"), _first, "user"),
+    ("file", re.compile(r"\bRails\.root\.join\b"), fc.every, "user"),
+    ("sql", re.compile(r"\.(?:all|first|last|count|paginate)\b(?=\()"), _keys, "built"),
+    ("unsafe-load", re.compile(r"\b(?:Marshal\.(?:load|restore)|YAML\.(?:load|unsafe_load|load_stream)|Psych\.(?:load|unsafe_load)|"
+                               r"CSV\.load|Oj\.(?:load|object_load))\b"), _load, "audit"),
+    ("file", re.compile(r"\b(?:File|Dir|IO|Kernel|PStore|Pathname)\.(?:open|read|readlines|write|binread|binwrite|foreach|delete|unlink|"
+                        r"new|chdir|chroot|entries|glob|mkdir|rmdir|truncate|readlink|chmod|lchmod|chown|lchown|link|symlink|rename)\b"), _first, "user"),
+    ("file", re.compile(r"(?<![\w.:])send_file\b|\bFileUtils\.\w+\b|\bPathname\.new\b"), _first, "user"),
+    ("include", re.compile(r"(?<![\w.:])(?:render|render_to_string)\b(?!:|\s*=(?![>]))"), _render, "user"),
+    ("xss", re.compile(r"\.html_safe\b"), _receiver, "audit"),
+    ("xss", re.compile(r"(?<![\w.:])(?:raw)\b(?!\s*[:=])|<%==|(?<![\w.:])content_tag\b"), _first, "audit"),
+    ("xss", re.compile(r"\bERB\.new\b"), _first, "audit"),
+    ("code", re.compile(r"\.eval\b(?!\s*[:=(])"), _receiver, "audit"),
+    ("redirect", re.compile(r"(?<![\w.:])(?:redirect_to|redirect_back_or_to|redirect)\b(?!\s*[:=])"), _redirect, "user"),
+    ("ssrf", re.compile(r"\bURI(?:\.parse)?(?=\([^()]*(?:\([^()]*\)|\[[^\]]*\])*[^()]*\)\.(?:open|read)\b)"), _first, "user"),
+    ("ssrf", re.compile(r"\b(?:Net::HTTP\.(?:get|get_response|post|post_form|start)|URI\.open|HTTParty\.\w+|Faraday\.(?:get|post)|"
+                        r"RestClient\.\w+|Typhoeus\.\w+|HTTP\.(?:get|post))\b|(?<![\w.:])open\b(?=\s*\(?\s*params)"), _first, "user"),
+    # CodeQL core/Kernel.qll, stdlib/Process.qll, stdlib/Open3.qll, PosixSpawn.qll, terrapin/model.json
+    ("command", re.compile(r"\b(?:Process\.exec|Open4\.(?:open4|popen4ext|popen4|spawn)|POSIX::Spawn\.(?:spawn|fspawn|popen4|pspawn|system|_pspawn)|"
+                           r"POSIX::Spawn::Child\.(?:new|build))\b"), _shell, "audit"),
+    ("command", re.compile(r"\bTerrapin::CommandLine\.new\b"), _two, "audit"),
+    # CodeQL Sequel.qll, Sqlite3.qll, Pg.qll, ActiveRecord.qll
+    ("sql", re.compile(r"\.(?:execute_ddl|execute_dui|execute_insert|execute2|execute_batch2?|with_sql(?:_all|_delete|_each|_first|_insert|_single_value|_update)?|"
+                       r"fetch_rows|get_first_row|get_first_value|async_exec_params|exec_insert|rewhere|reselect)\b(?!\s*=)"), _query, "built"),
+    ("sql", re.compile(r"(?:(?<![\w.:])DB\.(?:run|fetch)|\bconnection\.(?:insert|update|delete|create))\b(?!\s*=)"), _query, "built"),
+    # CodeQL http_clients/*.qll
+    ("ssrf", re.compile(r"\b(?:HTTPClient(?:\.new(?:\(\))?)?\.(?:get|head|delete|options|post|put|trace|get_content|post_content)|Net::HTTP\.new|"
+                        r"Faraday(?:::Connection)?\.new|Faraday\.(?:put|patch|delete|head)|Excon\.(?:head|delete|put|patch|options|trace|request)|"
+                        r"Excon::Connection\.new|Typhoeus::Request\.new|OpenURI\.open_uri)\b"), _first, "user"),
+    ("ssrf", re.compile(r"\bRestClient::Request\.(?:execute|new)\b"), _url_option, "user"),
+)
+
+LANG = Ruby()
+
+
+class Flow(fc.Flow):
+    def __init__(self, project):
+        fc.Flow.__init__(self, project, LANG)
+
+
+Project = fc.Project
+
+
+def scan_text(text):
+    return fc.scan_text(text, LANG)
+
+
+SAMPLES = (
+    ("sql", "def a\n  User.where(\"name = '#{params[:n]}'\")\nend", "def a\n  User.where(\"name = ?\", params[:n])\nend", "sql"),
+    ("command", "def a\n  h = params[:h]\n  system(\"ping #{h}\")\nend", "def a\n  system(\"ping\", params[:h])\nend", "command"),
+    ("file", "def a\n  send_file params[:f]\nend", "def a\n  send_file File.basename(params[:f])\nend", "file"),
+    ("redirect", "def a\n  redirect_to params[:to]\nend", "def a\n  redirect_to \"/home\"\nend", "redirect"),
+)
+
+
+def self_test():
+    return fc.check(LANG, SAMPLES)
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # file, advisory and model text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(fc.main(sys.modules[__name__], ".rb"))

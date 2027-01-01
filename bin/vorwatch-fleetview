@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+"""vorwatch-fleetview: see several servers in one place without opening any port.
+
+  on each server:   vorwatch-fleetview export OUTFILE [--name NAME]
+  in one place:     vorwatch-fleetview view FOLDER [--json]
+
+export writes one file from the findings already saved in VORWATCH_DIR (~/.vorwatch). Name it NAME.json and move it
+with what you already use (scp or rsync over your SSH, pulled by the viewing machine). Nothing here connects or listens.
+
+VORWATCH_FLEET_KEY_FILE: a file with a shared secret (32 characters or more). When set, export signs the file and
+view rejects anything unsigned or changed. Use one key per server (on the viewer: FOLDER/keys/NAME.key) so that
+one broken server cannot write another's report. The file is signed, not encrypted.
+VORWATCH_FLEET_STALE_HOURS (36).
+"""
+import hashlib
+import hmac
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import socket
+import stat
+import sys
+import time
+
+POSTURE = "extra-findings.txt"   # posture findings, attack paths among them: group check severity where what why fix [note]
+FILES = ("app-findings.txt", "libs-findings.txt", "software-findings.txt", POSTURE)
+LIMIT = 4 * 1024 * 1024
+# what a check could not do is kept beside its findings, which may then be empty or from an earlier run
+ERRORS = {"app-findings.txt": "app-error-state.txt", "libs-findings.txt": "libs-error-state.txt",
+          "software-findings.txt": "software-error-state.txt"}
+NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.\-_]{0,62}$")
+
+
+_c = importlib.machinery.SourceFileLoader("vwc", os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-cloud"))
+vwc = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwc", _c))
+sys.dont_write_bytecode = True
+_c.exec_module(vwc)
+
+
+def clean(s):
+    return re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", str(s))[:600]
+
+
+def read_key(path):
+    with open(path, "rb") as f:
+        key = f.read(4096).strip()
+    if len(key) < 32:
+        raise ValueError("the key file holds fewer than 32 characters")
+    return key
+
+
+def sign(body, key):
+    return hmac.new(key, json.dumps(body, sort_keys=True, separators=(",", ":")).encode(), hashlib.sha256).hexdigest()
+
+
+def posture_rows(text, base):
+    """posture findings as FIND rows (the lower-precision extra tier stays behind, as on the server's own report),
+    and what the last posture check could not do, so that no findings is not read as nothing found"""
+    rows = []
+    for l in text.splitlines():
+        p = l.split("\t")
+        if len(p) >= 7 and not (len(p) > 7 and p[7].startswith("extra tier")):
+            rows.append("\t".join(["FIND"] + p[1:7]))
+    try:
+        with open(os.path.join(base, "extra-stats.txt"), "rb") as f:
+            stats = f.read(65536).decode("utf-8", "replace")
+    except FileNotFoundError:
+        stats = ""
+    for l in stats.splitlines():
+        p = l.split("\t")
+        if len(p) >= 3 and p[1] == "error":
+            rows.append("ERR\t%s\t%s" % (p[0], p[2]))
+    return rows
+
+
+def app_row(line):
+    """"SEV APP-WATCH: check - where: what" as a FIND row, or None"""
+    sev, mark, rest = line.partition(" APP-WATCH: ")
+    if not mark or not sev.isalpha():
+        return None
+    check, sep, rest = rest.partition(" - ")
+    if not sep:
+        check, rest = "", check
+    where, sep, what = rest.partition(": ")
+    if not sep:
+        where, what = "", where
+    return "\t".join(["FIND", check.replace("\t", " "), sev, where.replace("\t", " "), what.replace("\t", " ")])
+
+
+def software_row(line):
+    """one sentence of software-findings.txt, with the severity and title the dashboard gives it on that server"""
+    kind, sep, message = line.partition(": ")
+    if not sep:
+        kind, message = "SOFTWARE", line
+    if not message.strip():
+        return None
+    sev = "HIGH" if "out of support" in message else "MEDIUM"
+    return "\t".join(["FIND", kind.replace("\t", " "), sev, "this server", message.partition(" - ")[0].replace("\t", " ")])
+
+
+def _partial(sources, n, base):
+    """what a finished scan still left out: library gaps, and posture areas whose helper failed"""
+    other = {"libs-findings.txt": "libs-gaps.txt", POSTURE: "extra-stats.txt"}.get(n)
+    if not other or not os.path.isfile(os.path.join(base, other)):
+        return
+    path = os.path.join(base, other)
+    with open(path, "rb") as f:
+        rows = f.read(65536).decode("utf-8", "replace").splitlines()
+    if n == POSTURE:
+        rows = ["%s: %s" % (p[0], p[2]) for p in (r.split("\t") for r in rows) if len(p) > 2 and p[1] == "error"]
+    said = ["ERR\t" + vwc.redact_secrets(r).replace("\t", " ") for r in rows if r.strip()]
+    if said:
+        s = sources[n] or {"checked": int(os.path.getmtime(path)), "lines": [], "cut": False}
+        s["lines"] = s["lines"] + said
+        sources[n] = s
+
+
+def export(out, name, now=None):
+    base = os.environ.get("VORWATCH_DIR") or os.path.expanduser("~/.vorwatch")
+    if not NAME.fullmatch(name):
+        raise ValueError("the server name may hold letters, digits, dot, dash and underscore")
+    body = {"format": 1, "server": name, "time": int(now or time.time()), "sources": {}}
+    for n in FILES:
+        path = os.path.join(base, n)
+        # a smaller share for posture, so that the whole report still fits in what `fleet pull` collects
+        limit = LIMIT // 4 if n == POSTURE else LIMIT
+        try:
+            with open(path, "rb") as f:
+                data = f.read(limit + 1)
+            text = data[:limit].decode("utf-8", "replace")
+            rows = posture_rows(text, base) if n == POSTURE else []
+            for l in [] if n == POSTURE else text.splitlines():
+                l = vwc.redact_secrets(l)   # round 41: before it is cut into fields, so that "key: value" is still seen whole
+                row = app_row(l) if n == "app-findings.txt" else None
+                if row:  # app and software findings are plain text, not tab rows
+                    rows.append(row)
+                elif l.split("\t")[0] in ("FIND", "ERR", "STAT", "OK"):
+                    rows.append(l)
+                elif n == "software-findings.txt" and software_row(l):
+                    rows.append(software_row(l))
+            body["sources"][n] = {"checked": int(os.path.getmtime(path)), "lines": [vwc.redact_secrets(r) for r in rows], "cut": len(data) > limit}
+        except FileNotFoundError:
+            body["sources"][n] = None
+        path = os.path.join(base, ERRORS.get(n, ""))
+        if n in ERRORS and os.path.isfile(path):
+            with open(path, "rb") as f:
+                errors = f.read(65536).decode("utf-8", "replace").splitlines()
+            errors = ["ERR\t" + vwc.redact_secrets(l).replace("\t", " ") for l in errors if l.strip()]
+            if errors:
+                s = body["sources"][n] or {"checked": int(os.path.getmtime(path)), "lines": [], "cut": False}
+                s["lines"] = s["lines"] + errors
+                body["sources"][n] = s
+        _partial(body["sources"], n, base)
+    doc = {"body": body}
+    key_file = os.environ.get("VORWATCH_FLEET_KEY_FILE")
+    if key_file:
+        doc["hmac"] = sign(body, read_key(key_file))
+    if out == "-":  # for `vorwatch fleet pull` over SSH: nothing is left on this server
+        json.dump(doc, sys.stdout)
+        return
+    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+    fd = os.open(out + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(doc, f)
+    os.replace(out + ".tmp", out)
+
+
+def one(path, folder, now):
+    """a row for one report; 'problem' set means its contents are not trusted or usable"""
+    row = {"file": os.path.basename(path), "server": os.path.basename(path)[:-5], "problem": "", "notes": [],
+           "findings": [], "signed": False}
+    try:
+        # round 23: a named pipe or a link to a device among the reports (rsync -a copies them) held the view forever
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as f:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("not a plain file")
+            data = f.read(17000001)
+        if len(data) > 17000000:   # what `fleet pull` will collect
+            raise ValueError("too large")
+        doc = json.loads(data.decode("utf-8"))
+        if not isinstance(doc, dict) or not isinstance(doc.get("body"), dict):
+            raise ValueError("not a Vorwatch server report")
+        body = doc["body"]
+        if not {"server", "time", "sources", "format"} <= set(body):
+            raise ValueError("not a Vorwatch server report")
+        name, stamp, sources = body["server"], int(body["time"]), body["sources"]
+        # round 41: a time past what the dashboard reads (64 bits) went into .seen, and the dashboard then read no .seen
+        if body["format"] != 1 or not NAME.fullmatch(name) or not isinstance(sources, dict) or not -2 ** 63 <= stamp < 2 ** 63:
+            raise ValueError("unknown format")
+        if name + ".json" != row["file"]:
+            row["problem"] = "the file name does not match the server name inside it"
+            return row
+        key_file = os.path.join(folder, "keys", name + ".key")
+        if not os.path.isfile(key_file):
+            key_file = os.environ.get("VORWATCH_FLEET_KEY_FILE", "")
+        if key_file:
+            if not hmac.compare_digest(str(doc.get("hmac", "")).encode(), sign(body, read_key(key_file)).encode()):
+                row["problem"] = "not signed with this server's key, so it was not read"
+                return row
+            row["signed"] = True
+        else:
+            row["notes"].append("unsigned: anyone who can write the folder can change it")
+        row["time"] = stamp
+        stale = float(os.environ.get("VORWATCH_FLEET_STALE_HOURS") or 36) * 3600
+        if now - stamp > stale:
+            row["notes"].append("old report: %d hours" % ((now - stamp) // 3600))
+        if stamp - now > 600:
+            row["notes"].append("its clock is ahead of this one")
+        if all(sources.get(n) is None for n in FILES):
+            row["empty"] = True
+        for n in FILES:
+            s = sources.get(n)
+            if s is None:
+                if n not in sources:
+                    row["notes"].append("%s: not sent (that server runs an older version)" % n)
+                else:
+                    row["notes"].append("%s: never written" % n)
+                continue
+            if now - int(s["checked"]) > stale:
+                row["notes"].append("%s: not updated for %d hours" % (n, (now - int(s["checked"])) // 3600))
+            if s.get("cut"):
+                row["notes"].append("%s: cut off" % n)
+            for l in s["lines"]:
+                parts = [clean(p) for p in str(l).split("\t")]
+                if parts[0] == "FIND":
+                    if n == "app-findings.txt" and len(parts) == 3:   # an older server's app rows
+                        again = app_row("%s APP-WATCH: %s" % (parts[1], parts[2]))
+                        parts = again.split("\t") if again else ["FIND", "", parts[1], "", parts[2]]
+                    row["findings"].append([n] + parts[1:])
+                elif parts[0] == "ERR":
+                    row["notes"].append("%s could not check: %s" % (n, " ".join(parts[1:])))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError) as e:
+        row["problem"] = "could not be read (%s)" % type(e).__name__
+        row["findings"] = []
+    return row
+
+
+def view(folder, now=None):
+    now = int(now or time.time())
+    rows = [one(os.path.join(folder, n), folder, now) for n in sorted(os.listdir(folder)) if n.endswith(".json")]
+    # remember the newest report of each server, so that an old copy put back is noticed
+    state = os.path.join(folder, ".seen")
+    try:
+        with open(state, encoding="utf-8") as f:
+            seen = json.load(f)
+    except (OSError, ValueError, RecursionError):   # round 23: a nested file broke the whole view
+        seen = {}
+    # round 41: only names and 64-bit times are kept, so that the dashboard can still read the file
+    seen = {k: v for k, v in (seen.items() if isinstance(seen, dict) else ())
+            if isinstance(k, str) and NAME.fullmatch(k) and type(v) is int and -2 ** 63 <= v < 2 ** 63}
+    for r in rows:
+        if not r["problem"]:
+            if r["time"] < seen.get(r["server"], 0):
+                r["notes"].append("this report is older than one seen before")
+            seen[r["server"]] = max(r["time"], seen.get(r["server"], 0))
+    for r in rows:   # after .seen: such a report is still the newest one of its server
+        if r.pop("empty", False) and not r["problem"]:
+            r["problem"] = "no scan results in it, so nothing was checked"
+    # a server whose last `fleet pull` failed is not shown as it was before, and one never collected is still listed
+    for n in sorted(os.listdir(folder)):
+        if n.startswith(".failed-") and NAME.fullmatch(n[8:]):
+            failed = n[8:]
+            for r in rows:
+                if r["server"] == failed and not r["problem"]:
+                    r["problem"] = "the last pull failed, so this report is not current"
+            if failed not in {r["server"] for r in rows}:
+                rows.append({"file": "", "server": failed, "problem": "never collected: the last pull failed", "notes": [], "findings": [], "signed": False})
+    for name in sorted(set(seen) - {r["server"] for r in rows}):
+        rows.append({"file": "", "server": name, "problem": "seen before but its report is gone", "notes": [], "findings": [], "signed": False})
+    with open(state + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(seen, f)
+    os.replace(state + ".tmp", state)
+    return rows
+
+
+def main(argv):
+    try:
+        if argv[:1] == ["export"] and (len(argv) == 2 or len(argv) == 4 and argv[2] == "--name"):
+            export(argv[1], argv[3] if len(argv) == 4 else socket.gethostname())
+            if argv[1] == "-":
+                return 0
+            print("written: " + argv[1])
+            name = argv[3] if len(argv) == 4 else socket.gethostname()
+            if os.path.basename(argv[1]) != name + ".json":
+                print("note: 'fleet view' only reads this file when it is named %s.json" % name)
+            return 0
+        if argv[:1] == ["view"] and len(argv) >= 2:
+            rows = view(argv[1])
+            if "--json" in argv:
+                print(json.dumps(rows, indent=1))
+            elif not rows:
+                print("no reports in the folder")
+            else:
+                for r in rows:
+                    print("%s: %s" % (clean(r["server"]), r["problem"] or "%d finding(s)" % len(r["findings"])))
+                    for n in r["notes"]:
+                        print("  note: " + n)
+                    for f in r["findings"]:
+                        print("  " + "  ".join(f))
+            return 1 if not rows or any(r["problem"] for r in rows) else 0
+    except (OSError, ValueError) as e:
+        sys.stderr.write("vorwatch-fleetview: %s\n" % e)
+        return 1
+    sys.stderr.write(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # file, advisory and model text may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))

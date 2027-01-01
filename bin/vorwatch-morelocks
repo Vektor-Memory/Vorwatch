@@ -1,0 +1,411 @@
+#!/usr/bin/env python3
+"""Readers for renv.lock, Podfile.lock, cpanfile.snapshot, cabal.project.freeze and stack.yaml.lock, used by vorwatch-libscan.
+
+Each takes (path, read, gap): read(path) returns the file's text, gap(path, names, why) lists what was skipped.
+OSV.dev has CRAN and Bioconductor advisories. It has none for CocoaPods or CPAN. CPAN is matched against the CPAN
+Security Advisory database (CPANSA, github.com/briandfoy/cpan-security-advisory, Artistic-2.0), read at run time and not
+shipped. No open advisory source lists CocoaPods itself, so a public pod is matched by the repository and tag in its
+podspec (github.com/CocoaPods/Specs, MIT) against two sources read from OSV.dev, both CC-BY 4.0: GitHub's Swift
+advisories (SwiftURL) and the CVE records OSV ties to a repository (GIT). A pod with no match is never cleared.
+"""
+import hashlib
+import json
+import re
+
+NAMES = ("renv.lock", "Podfile.lock", "cpanfile.snapshot", "cabal.project.freeze", "stack.yaml.lock")
+ECOSYSTEMS = ("CRAN", "Bioconductor", "CocoaPods", "CPAN", "Hackage")
+NO_ADVISORIES = ("CocoaPods",)
+CPANSA_HOST = "raw.githubusercontent.com"
+CPANSA_URL = "https://" + CPANSA_HOST + "/briandfoy/cpan-security-advisory/master/cpan-security-advisory.json"
+
+
+def cpan_version(text):
+    """a comparable form of a Perl version, or None. 1.5 is 1.500.0 and 0.080 is 0.08; v1.2.3 is taken part by part"""
+    s = str(text).strip().replace("_", "")
+    dotted = s.startswith("v") or s.count(".") > 1
+    s = s.lstrip("v")
+    if not re.match(r"^\d{1,18}(\.\d{1,18})*$", s):
+        return None
+    parts = s.split(".")
+    if not dotted and len(parts) == 2:
+        frac = parts[1] + "0" * (-len(parts[1]) % 3)
+        parts = parts[:1] + [frac[i:i + 3] for i in range(0, len(frac), 3)]
+    out = [int(x) for x in parts]
+    while out and not out[-1]:
+        out.pop()
+    return tuple(out)
+
+
+def cpan_in(version, expression):
+    """is the version inside "<1.2" or ">=1.0,<2.0"? None when that cannot be told"""
+    have = cpan_version(version)
+    if have is None:
+        return None
+    for part in str(expression).split(","):
+        m = re.match(r"^\s*(<=|>=|==|!=|<|>|=)?\s*(\S+)\s*$", part)
+        want = m and cpan_version(m.group(2))
+        if want is None:
+            return None
+        op = m.group(1) or ">="    # a bare version is a minimum, as in CPAN requirements
+        if not {"<": have < want, "<=": have <= want, ">": have > want, ">=": have >= want,
+                "==": have == want, "=": have == want, "!=": have != want}[op]:
+            return False
+    return True
+
+
+def cpan_range_hits(raw, ranged):
+    """(hits, records, checked) for cpanfile modules asked for as a range with no lock file: ranged is
+    {(distribution, requirement): cpanfile}. An advisory is reported only when every released version the requirement
+    allows is affected, so it holds whichever one is installed. Anything less stays not checked."""
+    dists = json.loads(raw.decode("utf-8")).get("dists") or {}
+    hits, records, checked = [], {}, 0
+    for (name, wanted), src in sorted(ranged.items()):
+        entry = dists.get(name)
+        if not isinstance(entry, dict):
+            continue
+        allowed = [v for v in (str(x.get("version") or "") for x in entry.get("versions") or [] if isinstance(x, dict))
+                   if "_" not in v and cpan_version(v) is not None and cpan_in(v, wanted or "0")]
+        if not allowed:
+            continue
+        checked += 1
+        common = None
+        for version in (allowed[0], allowed[-1]) + tuple(allowed):
+            found, known, _ = cpan_hits(raw, [("CPAN", name, version, src)])
+            records.update(known)
+            ids = set(found[0][4]) if found else set()
+            common = ids if common is None else common & ids
+            if not common:
+                break
+        if common:
+            hits.append(("CPAN", name, wanted or "any version", src, sorted(common)))
+    return hits, records, checked
+
+
+def cpan_hits(raw, items):
+    """(hits, records by id, "name version" not fully compared). items: (ecosystem, name, version, source).
+    Raises ValueError when raw is not the advisory database."""
+    try:
+        dists = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        raise ValueError("not the CPAN advisory database: %d bytes that are not JSON" % len(raw)) from None
+    modules = dists.get("module2dist") if isinstance(dists, dict) else None
+    modules = modules if isinstance(modules, dict) else {}
+    dists = dists.get("dists") if isinstance(dists, dict) else None
+    if not isinstance(dists, dict) or len(dists) < 1:
+        raise ValueError("not the CPAN advisory database")
+    hits, records, unsure = [], {}, []
+    for eco, name, version, src in items:
+        entry, ids, unclear = dists.get(name), [], cpan_version(version) is None
+        for a in (entry.get("advisories") if isinstance(entry, dict) else None) or []:
+            ranges = a.get("affected_versions") if isinstance(a, dict) else None
+            ranges = [ranges] if isinstance(ranges, str) else ranges or []
+            got = [cpan_in(version, r) for r in ranges]
+            if not any(got):
+                unclear = unclear or None in got or not ranges
+                continue
+            vid = str(a.get("id") or "CPANSA-unnamed")
+            ids.append(vid)
+            fixed = a.get("fixed_versions")
+            fixed = [fixed] if isinstance(fixed, str) else fixed or []
+            records[vid] = {"id": vid, "aliases": [str(c) for c in a.get("cves") or []],
+                            "database_specific": {"severity": a.get("severity")},
+                            "affected": [{"package": {"name": name}, "ranges": [{"events": [{"fixed": str(x)} for x in fixed]}]}]}
+        if ids:
+            hits.append((eco, name, version, src, ids))
+        # a module that ships inside a distribution of another name has no entry under its own
+        if entry is None and str(modules.get(name.replace("-", "::"), name)) != name:
+            unclear = True
+        if unclear:
+            unsure.append("%s %s" % (name, version))
+    return hits, records, unsure
+
+
+PODSPEC_URL = "https://cdn.jsdelivr.net/cocoa/Specs/%s/%s/%s/%s/%s/%s.podspec.json"
+TRUNK = set()    # (name, version) a Podfile.lock says came from the public pod repository
+# Pods matched by name, for review: pod -> (upstream repository, tag made from the upstream version). Only pods whose
+# version is the upstream release they build. Checked by hand against each repository's tags on 2027-01-01.
+# The first five are React Native's own copies of C++ libraries, which Podfile.lock lists from a folder of node_modules.
+POD_NAMES = {
+    "boost": ("https://github.com/boostorg/boost", "boost-%s"),
+    "glog": ("https://github.com/google/glog", "v%s"),
+    "fmt": ("https://github.com/fmtlib/fmt", "%s"),
+    "RCT-Folly": ("https://github.com/facebook/folly", "v%s"),
+    "DoubleConversion": ("https://github.com/google/double-conversion", "v%s"),
+    "libdav1d": ("https://code.videolan.org/videolan/dav1d", "%s"),      # the podspec names a build wrapper
+    "sqlite3": ("https://github.com/sqlite/sqlite", "version-%s"),
+    "OpenSSL-Universal": ("https://github.com/openssl/openssl", "openssl-%s"),   # the podspec names a binary release
+}
+VENDORED = set()    # (name, version) a Podfile.lock takes from React Native's third-party folders
+
+
+def pod_upstream(name, version):
+    """(repository, tag, upstream version) from the name map, or None. OpenSSL-Universal 3.3.3001 is OpenSSL 3.3.3
+    (the last three digits count the pod's own builds); its 1.1 numbering is irregular and is not converted."""
+    if name not in POD_NAMES:
+        return None
+    version = version.split("+")[0]
+    if name == "OpenSSL-Universal":
+        m = re.match(r"^(3\.\d+)\.(\d{1,2})\d{3}$", version)
+        if not m:
+            return None
+        version = "%s.%d" % (m.group(1), int(m.group(2)))
+    elif not re.match(r"^\d+(\.\d+)+$", version):
+        return None
+    repo, tag = POD_NAMES[name]
+    return repo, tag % version, version
+
+
+VERSIONS_URL = "https://cdn.cocoapods.org/all_pods_versions_%s_%s_%s.txt"
+RANGED = {}    # (name, requirements) -> Podfile, a public pod asked for as a range with no lock file
+MAX_RANGE = 100
+
+
+def versions_url(name):
+    return VERSIONS_URL % tuple(hashlib.md5(name.encode("utf-8")).hexdigest()[:3])
+
+
+def _plain(text):
+    """a released version as a tuple, or None for a pre-release"""
+    if not re.match(r"^\d+(\.\d+)*(\+[\w.]+)?$", text):
+        return None
+    out = [int(x) for x in text.split("+")[0].split(".")]
+    while out and not out[-1]:
+        out.pop()
+    return tuple(out)
+
+
+def pod_allowed(raw, name, requirements):
+    """released versions of the pod that every requirement ("~> 1.2", ">= 1.0") allows, oldest first; None when a
+    requirement is not understood. raw: the public version list the pod is on"""
+    wants = []
+    for r in requirements:
+        m = re.match(r"^\s*(~>|>=|<=|!=|=|>|<)?\s*(\d+(?:\.\d+)*)\s*$", r)
+        if not m:
+            return None
+        op, want = m.group(1) or "=", _plain(m.group(2))
+        if op == "~>":      # ~> 1.2.3 is at least that, and below 1.3
+            parts = [int(x) for x in m.group(2).split(".")]
+            upper = parts[:-1] or parts
+            wants += [(">=", want), ("<", tuple(upper[:-1] + [upper[-1] + 1]))]
+        else:
+            wants.append((op, want))
+    line = [x for x in raw.decode("utf-8").splitlines() if x.split("/")[0] == name]
+    out = []
+    for text in line[0].split("/")[1:] if line else []:
+        have = _plain(text)
+        if have is not None and all({">=": have >= w, "<=": have <= w, ">": have > w, "<": have < w, "=": have == w,
+                                     "!=": have != w}[op] for op, w in wants):
+            out.append((have, text))
+    return [text for _, text in sorted(out)]
+
+
+# OSV matches repository names by exact case
+CASED = {n.lower(): n for n in ("github.com/sparkle-project/Sparkle", "github.com/emqx/CocoaMQTT", "github.com/marmelroy/Zip",
+                               "github.com/weichsel/ZIPFoundation", "github.com/migueldeicaza/SwiftTerm")}
+
+
+def podspec_url(name, version):
+    """None for a name or version that cannot be put in an address"""
+    if not all(re.match(r"^[A-Za-z0-9_][A-Za-z0-9_.+\-]*$", x) for x in (name, version)):
+        return None
+    h = hashlib.md5(name.encode("utf-8")).hexdigest()
+    return PODSPEC_URL % (h[0], h[1], h[2], name, version.replace("+", "%2B"), name)
+
+
+def pod_source(raw, version):
+    """(repository address, tag, name in Swift advisories or None) the podspec builds from, or None when it names no
+    public git repository and tag. Swift advisories go by version, so they are only asked when the tag is the version."""
+    spec = json.loads(raw.decode("utf-8"))
+    source = spec.get("source") if isinstance(spec, dict) else None
+    if not isinstance(source, dict):
+        return None
+    url, tag = str(source.get("git") or ""), str(source.get("tag") or "")
+    if url:
+        m = re.match(r"^(?:https?://|git://|ssh://git@|git@)(?:www\.)?([\w\-]+(?:\.[\w\-]+)+)[/:]([\w.\-]+(?:/[\w.\-]+)+)/?$", url)
+        repo = m and re.sub(r"\.git$", "", "%s/%s" % (m.group(1).lower(), m.group(2)))
+    else:
+        m = re.match(r"^https://github\.com/([\w.\-]+/[\w.\-]+)/releases/download/([\w.+\-]+)/", str(source.get("http") or ""))
+        repo, tag = m and "github.com/" + m.group(1), m.group(2) if m else ""
+    if not (repo and re.match(r"^[\w.+/\-]{1,100}$", tag)):
+        return None
+    swift = CASED.get(repo.lower(), repo) if repo.split("/")[0] == "github.com" and tag in (version, "v" + version) else None
+    return "https://" + repo, tag, swift
+
+
+def pod_queries(repo, tag, version, swift):
+    """OSV compares repository names by exact case, and newer CVE records write them in small letters"""
+    asks = [("GIT", name, tag) for name in sorted({repo, repo.lower()})]
+    return asks + ([("SwiftURL", name, version) for name in sorted({swift, swift.lower()})] if swift else [])
+
+
+# NVD states versions by CPE (vendor and product), not by repository. Only a product named as the repository is, from
+# a vendor named as its owner or the product, is taken as the same library.
+NVD_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0?virtualMatchString=cpe:2.3:a:*:%s"
+NVD_PLATFORMS = ("*", "-", "iphone_os", "ios", "mac_os", "macos", "swift", "objective-c")
+
+
+# libraries NVD names otherwise than their repository: repository owner/name -> (vendor, product).
+# Each had CVE records under that name in NVD on 2026-12-31
+NVD_NAMES = {"curl/curl": ("haxx", "libcurl"), "protocolbuffers/protobuf": ("google", "protobuf"),
+             "sqlcipher/sqlcipher": ("zetetic", "sqlcipher"), "aomediacodec/libavif": ("aomedia", "libavif"),
+             "mbed-tls/mbedtls": ("arm", "mbed_tls"), "facebook/zstd": ("facebook", "zstandard"),
+             "tukaani-project/xz": ("tukaani", "xz")}
+
+
+def nvd_product(repo):
+    """(product, vendors) for a repository address, or None for a name that cannot be asked"""
+    parts = repo.lower().split("/")
+    owner, base = parts[-2], parts[-1]
+    known = parts[-3:-2] == ["github.com"] and NVD_NAMES.get("%s/%s" % (owner, base))
+    if known:
+        return known[1], {known[0]}
+    if not re.match(r"^[a-z0-9_][a-z0-9_.\-]*$", base):
+        return None
+    return base, {x + end for x in (owner, base) for end in ("", "_project", "project")}
+
+
+def _nvd_inside(match, have, number):
+    """True, False, or None when the entry gives no version that can be compared"""
+    exact = match["criteria"].split(":")[5]
+    bounds = [(k, match[k]) for k in ("versionStartIncluding", "versionStartExcluding", "versionEndIncluding", "versionEndExcluding")
+              if k in match]
+    if exact not in ("*", "-"):
+        if match["criteria"].split(":")[6] not in ("*", "-"):      # a beta or release candidate of that number
+            return False
+        return None if number(exact) is None else number(exact) == have
+    if exact == "-" or not bounds:        # "every version" is not a range that can be trusted
+        return None
+    for key, text in bounds:
+        edge = number(text)
+        if edge is None:
+            return None
+        if not {"versionStartIncluding": have >= edge, "versionStartExcluding": have > edge,
+                "versionEndIncluding": have <= edge, "versionEndExcluding": have < edge}[key]:
+            return False
+    return True
+
+
+def other_part(record, repo, pod):
+    """True: an OSS-Fuzz record for one project inside a larger repository, and this pod is not that project.
+    Firestore's records name firebase-ios-sdk, which FirebaseAuth is also built from"""
+    def plain(text):
+        return re.sub(r"[^a-z0-9]", "", str(text).lower())
+    projects = [plain((a.get("package") or {}).get("name", "")) for a in (record or {}).get("affected") or []
+                if (a.get("package") or {}).get("ecosystem") == "OSS-Fuzz"]
+    base = plain(repo.rstrip("/").split("/")[-1].removesuffix(".git"))
+    if base and plain(pod) == base:     # the pod is the repository's own library (Little-CMS's is fuzzed as lcms)
+        return False
+    return bool(projects) and not any(p and (p in plain(pod) or p in base or base in p) for p in projects)
+
+
+def nvd_records(payload, repo, version, number):
+    """({CVE id: advisory record} for this version, CVE ids of this library whose versions could not be compared)"""
+    product, vendors = nvd_product(repo)
+    have, found, unsure = number(version), {}, set()
+    for item in payload.get("vulnerabilities") or []:
+        cve = item.get("cve") or {}
+        vid = str(cve.get("id") or "")
+        if not vid.startswith("CVE-") or cve.get("vulnStatus") == "Rejected":
+            continue
+        inside, fixed = False, []
+        for conf in cve.get("configurations") or []:
+            for node in conf.get("nodes") or []:
+                for m in node.get("cpeMatch") or []:
+                    p = str(m.get("criteria") or "").split(":")
+                    if not (m.get("vulnerable") and len(p) == 13 and p[2] == "a" and p[4] == product and p[3] in vendors
+                            and p[10] in NVD_PLATFORMS):
+                        continue
+                    hit = None if have is None else _nvd_inside(m, have, number)
+                    if hit is None:
+                        unsure.add(vid)
+                    elif hit:
+                        inside = True
+                        fixed += [m["versionEndExcluding"]] if "versionEndExcluding" in m else []
+        if not inside:
+            continue
+        unsure.discard(vid)
+        metrics, severity = cve.get("metrics") or {}, None
+        for key in ("cvssMetricV40", "cvssMetricV31", "cvssMetricV30", "cvssMetricV2"):
+            for x in metrics.get(key) or []:
+                severity = severity or (x.get("cvssData") or {}).get("baseSeverity") or x.get("baseSeverity")
+        found[vid] = {"id": vid, "database_specific": {"severity": severity} if severity else {},
+                      "affected": [{"package": {"name": re.sub(r"^https://", "", repo)},
+                                    "ranges": [{"events": [{"fixed": f} for f in sorted(set(fixed))]}]}]}
+    return found, unsure
+
+
+def renv_lock(path, read, gap):
+    pk, missed = {}, []
+    for name, p in json.loads(read(path))["Packages"].items():
+        source, repo = str(p.get("Source", "")), str(p.get("Repository", ""))
+        name, version = str(p.get("Package") or name), p.get("Version")
+        if version and (source == "Bioconductor" or repo.startswith("BioC")):
+            pk[("Bioconductor", name, str(version))] = path
+        elif version and source == "Repository":
+            pk[("CRAN", name, str(version))] = path
+        else:
+            missed.append(name)
+    gap(path, missed, "package(s) not from CRAN or Bioconductor, not checked")
+    return pk
+
+
+TRUNK_REPOS = ("trunk", "https://github.com/cocoapods/specs.git", "https://cdn.cocoapods.org/")
+
+
+def podfile_lock(path, read, gap):
+    pk, inside, section, repo, public = {}, False, "", "", set()
+    for line in read(path).splitlines():
+        if line and not line[0].isspace():
+            section = line.strip()
+            inside = section == "PODS:"
+            continue
+        if section == "SPEC REPOS:":
+            if re.match(r"^  \S", line):
+                repo = line.strip().rstrip(":").strip("\"'").lower()
+            elif repo in TRUNK_REPOS:
+                public.add(line.strip().lstrip("- ").strip("\"'").split("/")[0])
+        m = inside and re.match(r'^  - "?([^\s"(]+) \(([^)\s]+)\)', line)
+        if m:
+            pk[("CocoaPods", m.group(1).split("/")[0], m.group(2))] = path
+    TRUNK.update((n, v) for _, n, v in pk if n in public)
+    vendored = set(re.findall(r'(?m)^  - "?([^\s"(/]+) \(from `[^`]*(?:react-native/third-party-podspecs/|build/rndeps-facades/)', read(path)))
+    VENDORED.update((n, v) for _, n, v in pk if n in vendored)
+    return pk
+
+
+def cpanfile_snapshot(path, read, gap):
+    pk, missed, inside = {}, [], False
+    for line in read(path).splitlines():
+        if line and not line[0].isspace():
+            inside = line.strip() == "DISTRIBUTIONS"
+            continue
+        if not inside or not re.match(r"^  \S", line):
+            continue
+        m = re.match(r"^  (\S+)-v?(\d[\w.]*)$", line.rstrip())
+        if m:
+            pk[("CPAN", m.group(1), m.group(2))] = path
+        else:
+            missed.append(line.strip())
+    gap(path, missed, "distribution(s) with no readable version, not checked")
+    return pk
+
+
+def cabal_freeze(path, read, gap):
+    """constraints: any.name ==1.2.3, ... ; flag lines carry no version"""
+    text = re.sub(r"(?m)^[ \t]*--.*$", "", read(path))
+    return {("Hackage", m.group(1), m.group(2)): path
+            for m in re.finditer(r"(?<![\w.\-])(?:any\.)?([A-Za-z][A-Za-z0-9\-]*)\s*==\s*(\d+(?:\.\d+)*)", text)}
+
+
+def stack_lock(path, read, gap):
+    """only the packages pinned beside the snapshot are written here"""
+    text = read(path)
+    pk = {("Hackage", m.group(1), m.group(2)): path for m in
+          re.finditer(r"(?m)^[ \t]*(?:-[ \t]+)?hackage:[ \t]*['\"]?([A-Za-z][A-Za-z0-9\-]*?)-(\d+(?:\.\d+)*)(?=[@'\"\s]|$)", text)}
+    if re.search(r"(?m)^snapshots:", text):
+        gap(path, ["snapshot"], "package set(s) named only, their packages were not checked")
+    return pk
+
+
+READERS = {"cabal.project.freeze": cabal_freeze, "stack.yaml.lock": stack_lock,
+           "renv.lock": renv_lock, "Podfile.lock": podfile_lock, "cpanfile.snapshot": cpanfile_snapshot}

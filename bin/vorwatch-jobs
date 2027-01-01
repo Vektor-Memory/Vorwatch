@@ -1,0 +1,651 @@
+#!/usr/bin/env python3
+"""vorwatch-jobs: did your scheduled jobs run, and did they end well? Only the jobs you name are looked at. It reads the
+schedule, the cron log and systemd's own record. It never starts, stops, enables or changes a job.
+
+  vorwatch jobs            check every job named in the settings file, now
+
+Settings: /etc/vorwatch/jobs.json (VORWATCH_JOBS_CONFIG), data only. Example:
+  {"max_age_hours": 26, "jobs": [
+    {"name": "nightly report", "timer": "report.timer"},
+    {"name": "cleanup", "cron": "/usr/local/bin/cleanup.sh"},
+    {"name": "log rotation", "cron": "/etc/cron.daily/logrotate"},
+    {"name": "sync", "marker": "/var/lib/sync/last-ok"}]}
+timer   a systemd timer: is it on, is a next run planned, did the last run end well, how old is it
+cron    text that is in the job's cron line, or a script in /etc/cron.daily and the like: is the line there and not
+        commented out, does cron accept the file, is cron running, did the job start when it was last due
+marker  a file your job touches after a good run: how old it is. Most cron logs do not say whether a job ended well,
+        so this is the surest sign. It can be added to a timer or cron entry too.
+"user" limits a cron entry to one account. "max_age_hours" can also be set for one job.
+For the scheduled check also set VORWATCH_JOB_CHECKS=true."""
+import datetime
+import glob
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+
+sys.dont_write_bytecode = True
+
+
+def _load(name):
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), os.path.join(os.path.dirname(os.path.realpath(__file__)), name))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(mod)
+    return mod
+
+
+vwp = _load("vorwatch-pcommon")
+cloud = _load("vorwatch-cloud")
+schedule = _load("vorwatch-schedule")
+audit = _load("vorwatch-hostaudit")
+
+CHECK = "jobs"
+KEYS = {"name": str, "timer": str, "cron": str, "marker": str, "user": str, "max_age_hours": (int, float)}
+MAX_JOBS = 50
+CONFIG_BYTES = 8 * 1024 * 1024   # a settings file larger than this is refused as too big, never called invalid
+GRACE = 600               # seconds a job may be late before anything is said
+LOG_BYTES = 64 * 1024 * 1024
+UNIT = re.compile(r"^[A-Za-z0-9_][\w@:.\\\-]{0,200}\.timer$")
+NICKNAMES = {"hourly": "0 * * * *", "daily": "0 0 * * *", "midnight": "0 0 * * *", "weekly": "0 0 * * 0",
+             "monthly": "0 0 1 * *", "yearly": "0 0 1 1 *", "annually": "0 0 1 1 *"}
+PERIODS = {"hourly": 1, "daily": 24, "weekly": 168, "monthly": 744}     # hours
+FAILED = "run it by hand and read its output, then fix the cause"
+
+
+class Problem(Exception):
+    """something could not be looked at; the text is safe to print"""
+
+
+def day(t):
+    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(t))
+
+
+def ago(seconds):
+    hours = max(0, seconds) / 3600.0
+    return "%d minutes" % (hours * 60) if hours < 2 else "%d hours" % hours if hours < 72 else "%d days" % (hours / 24)
+
+
+def text_of(path, limit=1024 * 1024):
+    """an ordinary file's text. Raises OSError; a pipe or a device is refused, never waited for"""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("not a file")
+        return f.read(limit).decode("utf-8", "replace")
+
+
+# ---------------------------------------------------------------- settings
+
+def settings():
+    """[(entry, why it is refused or "")]; raises Problem"""
+    path = os.environ.get("VORWATCH_JOBS_CONFIG") or "/etc/vorwatch/jobs.json"
+    try:
+        st = os.stat(path)
+        text = text_of(path, CONFIG_BYTES + 1)
+    except FileNotFoundError:
+        raise Problem("not set up: write %s first (vorwatch-jobs --help shows an example)" % path)
+    except OSError:
+        raise Problem("%s could not be read" % path)
+    # as for vorwatch's own settings: a group counts unless it is root's, or your own when you are not root
+    if hasattr(os, "geteuid") and (st.st_uid not in (0, os.geteuid()) or st.st_mode & 0o002 or st.st_mode & 0o020 and
+                                   st.st_gid != 0 and (os.geteuid() == 0 or st.st_gid != os.getegid())):
+        raise Problem("%s is not used: it must belong to root or to whoever runs vorwatch, and others must not be able to write it" % path)
+    if st.st_size > CONFIG_BYTES or len(text) > CONFIG_BYTES:
+        raise Problem("%s is too big to read (over %d MB): it is not used" % (path, CONFIG_BYTES // (1024 * 1024)))
+    try:
+        doc = json.loads(text)
+    except (ValueError, RecursionError):
+        raise Problem("%s is not valid JSON" % path)
+    if not isinstance(doc, dict) or not isinstance(doc.get("jobs"), list) or not doc["jobs"] or set(doc) - {"jobs", "max_age_hours"}:
+        raise Problem('%s needs a "jobs" list with at least one entry, and may hold "max_age_hours"' % path)
+    out, names = [], set()
+    for i, raw in enumerate(doc["jobs"][:MAX_JOBS]):
+        e, why = one_entry(raw, doc.get("max_age_hours"))
+        if not e.get("name") or e["name"] in names:
+            e["name"], why = "entry %d" % (i + 1), why or "another entry has the same name"
+        names.add(e["name"])
+        out.append((e, why))
+    if len(doc["jobs"]) > MAX_JOBS:
+        out.append(({"name": "the rest"}, "only the first %d entries are read" % MAX_JOBS))
+    return out
+
+
+def one_entry(raw, hours):
+    if not isinstance(raw, dict):
+        return {}, "it is not an object"
+    name = raw.get("name")
+    e = {"name": vwp.clean(cloud.redact_secrets(name)).strip()[:60] if isinstance(name, str) else ""}
+    if not e["name"]:
+        return e, "it has no name"
+    for k, v in raw.items():
+        if k not in KEYS:
+            return e, 'the setting "%s" is not known (commands are never run from this file)' % vwp.clean(k)[:40]
+        if not isinstance(v, KEYS[k]) or isinstance(v, bool) or v == "":
+            return e, 'the setting "%s" has the wrong type' % k
+    e = dict(raw, name=e["name"], max_age_hours=raw.get("max_age_hours", hours))
+    limit = e["max_age_hours"]
+    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, (int, float)) or not 0.25 <= limit <= 8784):
+        return e, '"max_age_hours" must be from 0.25 to 8784'
+    if "timer" in raw and "cron" in raw or not {"timer", "cron", "marker"} & set(raw):
+        return e, 'it needs a "timer", a "cron" or a "marker" (a marker can be added to either of the others)'
+    if "timer" in raw and not UNIT.match(raw["timer"]):
+        return e, '"timer" must be the name of a systemd timer, such as report.timer'
+    if "cron" in raw and (not 3 <= len(raw["cron"].strip()) <= 300 or not re.match(r"^[\x20-\x7e]+$", raw["cron"])):
+        return e, '"cron" must be 3 to 300 plain characters that are in the cron line'
+    if "marker" in raw and (not raw["marker"].startswith("/") or re.search(r"[\x00-\x1f]", raw["marker"])):
+        return e, '"marker" must be a full path'
+    if "marker" in raw and limit is None:
+        return e, 'a marker needs "max_age_hours"'
+    return e, ""
+
+
+# ---------------------------------------------------------------- one look at this machine
+
+class Host:
+    """what is read once for all jobs"""
+
+    def __init__(self, run):
+        self.run, self.root, self.now = run, run.sys_root, time.time()
+        self._cron = self._log = None
+
+    def at(self, path):
+        return audit.at(self.root, path)
+
+    def booted(self):
+        try:
+            return self.now - float(text_of(self.at("proc/uptime"), 100).split()[0])
+        except (OSError, ValueError, IndexError):
+            return None
+
+    # --- findings: (kind, name) is what makes a problem the same one next time
+    def problem(self, job, kind, what, fix, sev="HIGH"):
+        self.run.find(CHECK, sev, job["name"], what, "a job that stops in silence is noticed when its result is needed", fix)
+        self.run.keys.append(("%s:%s" % (kind, job["name"]), "%s: %s (%s)" % (job["name"], what, fix)))
+
+    def note(self, job, text):
+        self.run.stats.append("%s: %s" % (job["name"], text))
+
+    def unknown(self, job, text):
+        self.run.err(CHECK, "%s: %s" % (job["name"], text))
+        self.run.keys.append(("unknown:" + job["name"], "not checked: %s: %s" % (job["name"], text)))
+
+    # --- cron tables
+    def cron_lines(self):
+        """([(file, owner or None, schedule or @word, user, command, commented out)], files that could not be read)"""
+        if self._cron is None:
+            found, unread = [], []
+            tables = [("etc/crontab", None)] + [(p, None) for p in self.names("etc/cron.d/*")]
+            for folder in ("var/spool/cron/crontabs", "var/spool/cron/tabs", "var/spool/cron", "etc/crontabs"):
+                try:
+                    names = sorted(os.listdir(self.at(folder)))
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    unread.append("/" + folder)
+                    continue
+                tables += [(folder + "/" + n, n) for n in names if not n.startswith(".") and not os.path.isdir(self.at(folder + "/" + n))]
+            for path, user in tables:
+                try:
+                    text = text_of(self.at(path))
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    unread.append("/" + path)
+                    continue
+                own_zone = re.search(r"(?m)^\s*CRON_TZ\s*=", text) is not None
+                found += [(path, user is not None, own_zone, text.endswith("\n")) + row for row in table_rows(text, user)]
+            self._cron = found, unread
+        return self._cron
+
+    def names(self, pattern):
+        base = self.at("")
+        return [os.path.relpath(p, base).replace(os.sep, "/") for p in sorted(glob.glob(os.path.join(glob.escape(base), pattern)))]
+
+    def cron_runs(self):
+        """True, False, or None when that cannot be told"""
+        seen = False
+        try:
+            pids = [p for p in os.listdir(self.at("proc")) if p.isdigit()]
+        except OSError:
+            return None
+        for pid in pids:
+            try:
+                name = text_of(self.at("proc/%s/comm" % pid), 64).strip()
+                if name == "busybox":
+                    name = os.path.basename(text_of(self.at("proc/%s/cmdline" % pid), 200).split("\0")[0])
+            except OSError:
+                continue
+            seen = seen or pid == "1"
+            if name in ("cron", "crond", "fcron", "cronie"):
+                return True
+        # systemd-cron turns the tables into timers and has no program of its own
+        if not seen or self.names("usr/lib/systemd/system-generators/systemd-crontab-generator"):
+            return None
+        return False
+
+    def log(self):
+        """([(time, process, user, command)], {process: exit code} of failed ones, first time covered, last time covered)"""
+        if self._log is None:
+            starts, failed, first, last = [], [], None, None
+            for name in ("cron", "cron.log", "syslog", "messages"):
+                path = self.at("var/log/" + name)
+                old = audit.rotated(path)
+                for p in ([old] if old else []) + [path]:
+                    got = read_cron_log(audit.log_lines(p, LOG_BYTES), self.now)
+                    if got[2] is not None:
+                        starts, failed = starts + got[0], failed + got[1]
+                        first = min(first or got[2], got[2])
+                        try:
+                            last = max(last or 0, os.stat(p).st_mtime)
+                        except OSError:
+                            pass
+            if first is None:
+                starts, failed, first = read_cron_log(self.journal(), self.now)
+                last = self.now if first is not None else None
+            self._log = sorted(set(starts)), failed, first, last
+        return self._log
+
+    def journal(self):
+        if self.root not in ("", "/") or not shutil.which("journalctl"):
+            return []
+        try:
+            r = subprocess.run(["journalctl", "-q", "--no-pager", "-o", "short-iso", "--since", "-40days", "-t", "CRON", "-t", "cron",
+                                "-t", "CROND", "-t", "crond",
+                                # cron itself runs as root; any account can write a line with the tag CRON (logger -t CRON)
+                                "_UID=0"], capture_output=True, timeout=60, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            return []
+        # an account that may read only its own part must not take that for the whole
+        err = r.stderr.decode("utf-8", "replace")
+        if r.returncode != 0 or "insufficient permissions" in err or "not seeing messages from other users" in err:
+            return []
+        return r.stdout.decode("utf-8", "replace").split("\n")
+
+
+ROW = re.compile(r"^((?:[\d*][\d*,/\-]*\s+){2}(?:[\w*,/\-]+\s+){3}|@\w+\s+)(\S.*)$")
+
+
+def table_rows(text, user):
+    """(schedule, user, command, commented out) for each job line of a cron table"""
+    out = []
+    for line in text.split("\n"):
+        line = line.strip()
+        off = line.startswith("#")
+        m = ROW.match(line.lstrip("# \t") if off else line)
+        if not m:
+            continue
+        who, command = user, m.group(2)
+        if user is None:
+            who, _, command = command.partition(" ")
+            who, _, more = who.partition("\t")
+            command = (more + " " + command).strip()
+        if command:
+            out.append((" ".join(m.group(1).split()), who, command, off))
+    return out
+
+
+STAMP = re.compile(r"^(\d{4}-\d\d-\d\d)T(\d\d:\d\d:\d\d)(?:\.\d+)?(Z|[+-]\d\d:?\d\d)?$")
+STARTED = re.compile(r"^\((.*?)\) CMD \((.*)\)\s*$")
+BUSYBOX = re.compile(r"^USER (\S+) pid +(\d+) cmd (.*)$")
+ENDED_BADLY = re.compile(r"grandchild #(\d+) failed with exit status (\d+)")
+
+
+def when(text, now):
+    """seconds since 1970 for the time at the start of a log line, or None"""
+    m = STAMP.match(text)
+    try:
+        if m:
+            zone = (m.group(3) or "").replace("Z", "+0000").replace(":", "")
+            return datetime.datetime.strptime("%s %s%s" % (m.group(1), m.group(2), zone), "%Y-%m-%d %H:%M:%S" + ("%z" if zone else "")).timestamp()
+        # "Dec 28 10:00:01" names no year: the newest one that is not in the future
+        year = datetime.datetime.fromtimestamp(now).year
+        for y in (year, year - 1):
+            t = datetime.datetime.strptime("%d %s" % (y, text), "%Y %b %d %H:%M:%S").timestamp()
+            if t <= now + 86400:
+                return t
+    except (ValueError, OverflowError, OSError):
+        pass
+    return None
+
+
+def read_cron_log(lines, now):
+    """(starts, failures, time of cron's first line or None)"""
+    starts, failed, first = [], [], None
+    for line in lines:
+        if "cron" not in line and "CRON" not in line:
+            continue
+        parsed = audit.parse(line)
+        if not parsed or os.path.basename(parsed[1]).lower() not in ("cron", "crond"):
+            continue
+        t = when(parsed[0], now)
+        if t is None:
+            continue
+        first = min(first or t, t)
+        pid = re.search(r"\[(\d+)\]: ", line)
+        m, b, bad = STARTED.match(parsed[2]), BUSYBOX.match(parsed[2]), ENDED_BADLY.search(parsed[2])
+        if m:
+            starts.append((t, pid.group(1) if pid else "", m.group(1), m.group(2)))
+        elif b:
+            starts.append((t, b.group(2), b.group(1), b.group(3)))
+        elif bad:
+            failed.append((t, bad.group(1), bad.group(2)))
+    return starts, failed, first
+
+
+# ---------------------------------------------------------------- marker files
+
+def check_marker(host, job):
+    limit = job["max_age_hours"] * 3600
+    try:
+        st = os.stat(host.at(job["marker"]))
+    except FileNotFoundError:
+        host.problem(job, "marker", "its marker file does not exist, so no good run is on record", "check the path, then run the job once")
+        return
+    except OSError:
+        host.unknown(job, "its marker file could not be looked at")
+        return
+    if not stat.S_ISREG(st.st_mode):
+        host.unknown(job, "its marker is not an ordinary file")
+    elif st.st_mtime > host.now + GRACE:
+        host.problem(job, "marker", "its marker file is dated in the future (%s), so its age means nothing" % day(st.st_mtime),
+                     "check the clock and what else touches the file", "MEDIUM")
+    elif host.now - st.st_mtime > limit:
+        host.problem(job, "marker", "no good run for %s (last %s, limit %g hours)" % (ago(host.now - st.st_mtime), day(st.st_mtime), job["max_age_hours"]),
+                     "find out why the job stopped or fails")
+    else:
+        host.note(job, "last good run %s" % day(st.st_mtime))
+
+
+# ---------------------------------------------------------------- systemd timers
+
+def show(unit, wanted):
+    """{property: value} of one unit, from systemctl show; raises Problem"""
+    path = shutil.which("systemctl", path=os.environ.get("PATH", "") + os.pathsep + "/usr/bin" + os.pathsep + "/bin")
+    if not path:
+        raise Problem("systemctl is not installed here")
+    try:
+        r = subprocess.run([path, "show", "--no-pager", "-p", ",".join(wanted), "--", unit], capture_output=True, timeout=20,
+                           stdin=subprocess.DEVNULL, env=dict(os.environ, TZ="UTC", LC_ALL="C"))
+    except (OSError, subprocess.SubprocessError):
+        raise Problem("systemctl did not answer")
+    got = dict(line.split("=", 1) for line in r.stdout.decode("utf-8", "replace").split("\n") if "=" in line)
+    if r.returncode or "LoadState" not in got:
+        raise Problem("systemd is not running here, or did not answer")
+    return got
+
+
+def moment(text):
+    m = re.search(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)(?:\.\d+)? UTC$", text or "")
+    return datetime.datetime.strptime(m.group(1) + " +0000", "%Y-%m-%d %H:%M:%S %z").timestamp() if m else None
+
+
+def check_timer(host, job):
+    name = job["timer"]
+    timer = show(name, ("LoadState", "ActiveState", "SubState", "UnitFileState", "LastTriggerUSec", "Unit"))
+    if timer["LoadState"] != "loaded":
+        host.problem(job, "off", "%s %s" % (name, {"not-found": "does not exist", "masked": "is masked, so it cannot start"}
+                                            .get(timer["LoadState"], "cannot be loaded (%s)" % vwp.clean(timer["LoadState"])[:30])),
+                     "check the name, or install the timer again")
+        return
+    if timer.get("ActiveState") != "active":
+        host.problem(job, "off", "%s is not running (%s)" % (name, vwp.clean(timer.get("ActiveState", "unknown"))[:20]),
+                     "systemctl enable --now " + name)
+        return
+    if timer.get("SubState") == "elapsed":
+        host.problem(job, "off", "%s has no next run planned" % name, "look at its schedule: systemctl list-timers " + name)
+        return
+    if timer.get("UnitFileState") == "disabled":
+        host.note(job, "%s runs now, but is not enabled: it will be gone after a restart" % name)
+    service = timer.get("Unit") or name[:-6] + ".service"
+    s = show(service, ("LoadState", "ActiveState", "Result", "ExecMainStatus", "ExecMainStartTimestamp", "ExecMainExitTimestamp"))
+    if s["LoadState"] != "loaded":
+        host.problem(job, "off", "the service that %s starts cannot be started (%s)" % (name, vwp.clean(s["LoadState"])[:30]), "systemctl status " + service)
+        return
+    begun, ended, asked = (moment(x) for x in (s.get("ExecMainStartTimestamp"), s.get("ExecMainExitTimestamp"), timer.get("LastTriggerUSec")))
+    limit = job["max_age_hours"] * 3600 if job["max_age_hours"] else None
+    if s.get("ActiveState") in ("active", "activating", "reloading") and begun and not (ended and ended >= begun):
+        if limit and host.now - begun > limit:
+            host.problem(job, "late", "its last run began %s ago and has not ended (limit %g hours)" % (ago(host.now - begun), job["max_age_hours"]),
+                         "see whether it hangs: systemctl status " + service)
+        else:
+            host.note(job, "running since %s" % day(begun))
+        return
+    if s.get("Result", "success") != "success":
+        code = " %s" % s["ExecMainStatus"] if re.match(r"^\d+$", s.get("ExecMainStatus", "")) and s["ExecMainStatus"] != "0" else ""
+        host.problem(job, "failed", "its last run failed (%s%s)%s" % (vwp.clean(s["Result"])[:30], code, ", " + day(ended) if ended else ""),
+                     "journalctl -u " + service)
+        return
+    # systemd forgets a service's last run at a restart of the machine; a persistent timer still knows when it asked for one
+    last = max((t for t in (ended, asked) if t), default=None) if not ended else ended
+    boot = host.booted()
+    if limit and last and host.now - last > limit and (ended or not boot or host.now - boot > limit):
+        host.problem(job, "late", "no good run for %s (last %s, limit %g hours)" % (ago(host.now - last), day(last), job["max_age_hours"]),
+                     "systemctl status %s %s" % (name, service))
+    elif limit and not last and boot and host.now - boot > limit:
+        host.problem(job, "late", "no run since this server started %s ago (limit %g hours)" % (ago(host.now - boot), job["max_age_hours"]),
+                     "systemctl status %s %s" % (name, service))
+    elif ended:
+        host.note(job, "last run ended well, %s" % day(ended))
+    else:
+        host.note(job, "on, last started %s; how that run ended is not on record" % day(asked) if asked else "on; no run on record since this server started")
+
+
+# ---------------------------------------------------------------- cron
+
+def debian(host):
+    return os.path.exists(host.at("etc/debian_version"))
+
+
+def script_refused(host, path):
+    """why run-parts passes over a script in /etc/cron.daily and the like, or "" """
+    full = host.at(path)
+    if not os.path.lexists(full):
+        return "%s does not exist" % path
+    try:
+        st = os.stat(full)
+    except FileNotFoundError:
+        return "%s is a link to a file that is gone" % path
+    if not st.st_mode & 0o111 and os.name != "nt":
+        return "%s is not executable, so cron passes over it without a word" % path
+    if debian(host) and not re.match(r"^[A-Za-z0-9_-]+$", os.path.basename(path)):
+        return "%s is passed over without a word: on this system a script name there may hold only letters, digits, - and _" % path
+    return ""
+
+
+def table_refused(host, path, ends):
+    """why cron does not use a file in /etc/cron.d, or "" (the rules of Debian's cron)"""
+    if not path.startswith("etc/cron.d/") or not debian(host):
+        return ""
+    if not re.match(r"^[A-Za-z0-9_-]+$", os.path.basename(path)):
+        return "cron does not read /%s: a file name there may hold only letters, digits, - and _" % vwp.clean(path)
+    if not ends:
+        return "cron does not read /%s: its last line has no line end" % path
+    try:
+        st = os.stat(host.at(path))
+        root = os.stat(host.at("etc")).st_uid     # root's on a real server; the test folder's owner under VORWATCH_SYS_ROOT
+    except OSError:
+        return ""
+    if os.name != "nt" and (st.st_uid != root or st.st_mode & 0o022):
+        return "cron does not read /%s: it must belong to root, and only root may write it" % path
+    return ""
+
+
+def due(expr, now):
+    """(the last time it should have started, at least GRACE ago, and the time before that), or None when that cannot be worked out"""
+    expr = NICKNAMES.get(expr[1:], expr) if expr.startswith("@") else expr
+    f = expr.split()
+    # "*/2" in one day field and a value in the other is read differently from one cron to the next
+    if len(f) != 5 or any(x.startswith("*") and x != "*" for x in (f[2], f[4])) and f[2] != "*" and f[4] != "*":
+        return None
+    try:
+        last = schedule.slot(expr, "local", now - GRACE)
+        return (last, schedule.slot(expr, "local", last - 1) or 0) if last else None
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def check_cron(host, job):
+    wanted, user = job["cron"].strip(), job.get("user")
+    m = re.match(r"^/etc/cron\.(hourly|daily|weekly|monthly)/[^/]+$", wanted)
+    if m:
+        why = script_refused(host, wanted)
+        if why:
+            host.problem(job, "off", why, "correct it, then: run-parts --test /etc/cron." + m.group(1))
+            return
+        if anacron(host, job, m.group(1)):
+            return
+        wanted = "/etc/cron." + m.group(1)
+    rows, unread = host.cron_lines()
+    # a line for the same script in a comment, or one of another account, is not this job
+    rows = [r for r in rows if wanted in r[6] and (user is None or r[5] == user)]
+    on = [r for r in rows if not r[7]]
+    if not on:
+        if unread and not rows:
+            host.unknown(job, "no cron line was found, but %s could not be read (run it with sudo)" % ", ".join(unread[:3]))
+        elif rows:
+            host.problem(job, "off", "its cron line is commented out in /%s" % vwp.clean(rows[0][0]), "take the # away, or remove the job from jobs.json")
+        else:
+            host.problem(job, "off", "no cron line holds the text you gave", "check the text, or add the line again (crontab -l)")
+        return
+    refused = [table_refused(host, r[0], r[3]) for r in on]
+    if all(refused):
+        host.problem(job, "off", refused[0], "correct the file")
+        return
+    on = [r for r, why in zip(on, refused) if not why]
+    if host.cron_runs() is False:
+        host.problem(job, "off", "cron itself is not running, so no cron job runs", "systemctl enable --now cron (crond on Fedora and the like)")
+        return
+    judge_starts(host, job, wanted, on, m is not None)
+
+
+def judge_starts(host, job, wanted, rows, script):
+    starts, failed, first, last = host.log()
+    if first is None:
+        host.unknown(job, "its cron line is there, but no cron log could be read; add a marker file to the entry")
+        return
+    users = {r[5] for r in rows}
+    mine = [s for s in starts if wanted in s[3] and s[2] in users]
+    latest = mine[-1] if mine else None
+    if latest:
+        code = next((c for t, pid, c in failed if pid == latest[1] and pid and 0 <= t - latest[0] < 7 * 86400), None)
+        if code:
+            host.problem(job, "failed", "its last run failed (exit code %s), started %s" % (code, day(latest[0])), FAILED)
+            return
+    if all(r[4] == "@reboot" for r in rows):
+        host.note(job, "runs only when the server starts; the line is there" + (", last start %s" % day(latest[0]) if latest else ""))
+        return
+    times = [] if any(r[2] for r in rows) else [d for d in (due(r[4], host.now) for r in rows) if d]
+    if times:
+        slot, before = max(times)
+        # a change of the clock moves a night job by an hour
+        early = 3700 if slot - before >= 7200 else 60
+        if latest and latest[0] >= slot - early:
+            pass
+        elif (host.booted() or 0) > slot:
+            host.note(job, "was due at %s, before this server started" % day(slot))
+            return
+        elif first > slot - early or (last or 0) < slot:
+            host.unknown(job, "the cron log does not cover %s, when it was last due; add a marker file to the entry" % day(slot))
+            return
+        else:
+            host.problem(job, "late", "it did not start when it was due at %s%s" % (day(slot), ", last start %s" % day(latest[0]) if latest else ""),
+                         "look at the cron log and the cron line")
+            return
+    elif latest and job["max_age_hours"] and host.now - latest[0] > job["max_age_hours"] * 3600:
+        host.problem(job, "late", "it has not started for %s (limit %g hours)" % (ago(host.now - latest[0]), job["max_age_hours"]), "look at the cron log and the cron line")
+        return
+    elif not latest:
+        host.unknown(job, "its cron line is there, but its schedule could not be worked out and no start is in the log; add a marker file to the entry")
+        return
+    host.note(job, "started %s%s" % (day(latest[0]), "" if "marker" in job else
+                                     (" (the whole folder; this script's own result is not in the log)" if script else "; most cron logs do not say how a job ended, a marker file does")))
+
+
+def anacron(host, job, period):
+    """True when anacron runs this folder and its own record of the last day was judged"""
+    try:
+        text = text_of(host.at("var/spool/anacron/cron." + period), 64).strip()
+        ran = datetime.datetime.strptime(text, "%Y%m%d").timestamp()
+    except (OSError, ValueError):
+        return False
+    hours, boot = PERIODS[period], host.booted()
+    if host.now - ran > (hours + 48) * 3600 and not (boot and host.now - boot < 86400):
+        host.problem(job, "late", "anacron last ran /etc/cron.%s on %s-%s-%s" % (period, text[:4], text[4:6], text[6:]), "see whether anacron still runs: systemctl status anacron.timer")
+    else:
+        host.note(job, "anacron ran /etc/cron.%s on %s-%s-%s; this script's own result is not recorded" % (period, text[:4], text[4:6], text[6:]))
+    return True
+
+
+# ---------------------------------------------------------------- running
+
+def scan(run):
+    run.keys = []
+    host = Host(run)
+    try:
+        jobs = settings()
+    except Problem as e:
+        run.err(CHECK, str(e))
+        run.keys.append(("settings", "not checked: %s" % e))
+        return
+    for job, why in jobs:
+        if why:
+            host.unknown(job, why)
+            continue
+        for part, check in (("timer", check_timer), ("cron", check_cron), ("marker", check_marker)):
+            if part in job:
+                try:
+                    check(host, job)
+                except Problem as e:
+                    host.unknown(job, str(e))
+
+
+def self_test():
+    now = datetime.datetime(2026, 1, 5, 10, 0).timestamp()
+    line = "Jan  5 03:00:01 host CRON[71]: (root) CMD (/opt/a.sh)"
+    if [s[1:] for s in read_cron_log([line], now)[0]] != [("71", "root", "/opt/a.sh")]:
+        return "a cron log line was not read"
+    if table_rows("0 3 * * * root /opt/a.sh\n#0 3 * * * root /opt/b.sh\nA=1\n", None) != [
+            ("0 3 * * *", "root", "/opt/a.sh", False), ("0 3 * * *", "root", "/opt/b.sh", True)]:
+        return "a cron table was not read"
+    if (due("0 3 * * *", now) or (0,))[0] != datetime.datetime(2026, 1, 5, 3, 0).timestamp():
+        return "the time a job was due was not worked out"
+
+
+def alerts():
+    """for vorwatch check: OK, then ALERT <key> <text>. A job that cannot be judged is an alert too, never silence"""
+    run = vwp.Run()
+    try:
+        problem = self_test()
+        if problem:
+            raise RuntimeError(problem)
+        scan(run)
+    except Exception as e:
+        print("ERR\t%s\tthe check crashed: %s" % (CHECK, type(e).__name__))
+        return 0
+    print("OK\tself-test")
+    for key, text in run.keys:
+        print("ALERT\t%s\t%s" % (key, vwp.clean(text)))
+    return 0
+
+
+def main(argv):
+    if argv == ["--alerts"]:
+        return alerts()
+    if argv and not set(argv) & {"--help", "-h"}:
+        sys.stderr.write("usage: vorwatch jobs\n")
+        return 2
+    vwp.main(CHECK, self_test, scan)
+    return 0
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):   # job names may not fit this terminal or pipe
+        if getattr(_s, "errors", "") == "strict" and hasattr(_s, "reconfigure"):
+            _s.reconfigure(errors="backslashreplace")
+    sys.exit(main(sys.argv[1:]))
