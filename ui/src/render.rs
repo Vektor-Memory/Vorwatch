@@ -113,11 +113,12 @@ fn document(title: &str, body: &str) -> String {
     )
 }
 
-const THEME: &str = "<button type=\"button\" id=\"theme\" class=\"theme\"><span aria-hidden=\"true\">\u{25D0}</span> Theme</button>";
+/// the Vektor Memory mark and name, in the theme's own ink
+const BRAND: &str = concat!("<div class=\"logo\"><button type=\"button\" id=\"theme\" class=\"theme\" aria-label=\"Switch light or dark\" title=\"Switch light or dark\">", include_str!("../assets/mark.svg"), "</button><strong class=\"brand\">V\u{00D6}RWATCH</strong></div><span class=\"by\">a Vektor Memory solution</span>");
 
 /// pages without data: sign in, not found
 pub fn bare(title: &str, body: &str) -> String {
-    document(title, &format!("<main class=\"bare\"><div class=\"top\"><strong class=\"brand\">V\u{00D6}RWATCH</strong>{THEME}</div><div class=\"card\">{body}</div></main>"))
+    document(title, &format!("<main class=\"bare\"><div class=\"top\"><div class=\"who\">{BRAND}</div></div><div class=\"card\">{body}</div></main>"))
 }
 
 /// the shell with the sidebar; `extra` goes outside it (the side panels)
@@ -138,8 +139,8 @@ pub(crate) fn shell(c: &Ctx, active: &str, title: &str, sub: &str, body: &str, e
     document(
         title,
         &format!(
-            "<div class=\"shell\"><aside class=\"side\"><div class=\"who\"><strong class=\"brand\">V\u{00D6}RWATCH</strong><span class=\"host\">{}</span>{sample}</div>\
-<nav aria-label=\"Main\">{nav}</nav><div class=\"foot\">{THEME}{who}<p>Alert only. Nothing on this server is changed.</p></div></aside>\
+            "<div class=\"shell\"><aside class=\"side\"><div class=\"who\">{BRAND}<span class=\"host\">{}</span>{sample}</div>\
+<nav aria-label=\"Main\">{nav}</nav><div class=\"foot\">{who}<p>Alert only. Nothing on this server is changed.</p></div></aside>\
 <main><header class=\"head\"><h1>{}</h1><p class=\"sub\">{}</p></header>{body}</main></div>{extra}",
             esc(c.host),
             esc(title),

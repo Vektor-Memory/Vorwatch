@@ -1,5 +1,9 @@
 # Vörwatch
 
+<img src="docs/vektor-mark.png" alt="Vektor Memory" width="80">
+
+**A Vektor Memory solution.**
+
 Security monitoring for a Linux server. It looks for early signs of a break-in, weak settings, vulnerable or out-of-date software and risky code in your apps, then writes down what it found and can tell you about it.
 
 This page describes release 0.17.0.
