@@ -294,6 +294,34 @@ fn severity_bar(counts: [usize; 5], filter: Option<&str>) -> String {
     o
 }
 
+/// what one action deals with, counted the way the report counts: an installed package, the old archives
+/// in a folder, or one file of secrets
+fn thing(f: &Finding) -> (u8, String) {
+    if !f.package.is_empty() {
+        return (0, format!("{}\t{}\t{}", f.place, f.package, f.version));
+    }
+    if let Some((archive, _)) = f.place.split_once('!') {
+        return (1, archive.rsplit_once('/').map_or("", |x| x.0).to_string());
+    }
+    if f.check == "secrets" {
+        let file = f.place.rsplit_once(':').filter(|(_, n)| n.bytes().all(|b| b.is_ascii_digit())).map_or(f.place.as_str(), |x| x.0);
+        return (2, file.to_string());
+    }
+    (3, format!("{}\t{}\t{}", f.check, f.place, f.title))
+}
+
+/// one finding for each thing to fix: the worst one
+fn things(findings: &[Finding]) -> Vec<&Finding> {
+    let mut worst: std::collections::HashMap<(u8, String), &Finding> = std::collections::HashMap::new();
+    for f in findings {
+        let at = worst.entry(thing(f)).or_insert(f);
+        if f.sev < at.sev {
+            *at = f;
+        }
+    }
+    worst.into_values().collect()
+}
+
 pub fn overview(c: &Ctx) -> String {
     let s = c.s;
     let have = !s.sources.is_empty();
@@ -310,12 +338,13 @@ pub fn overview(c: &Ctx) -> String {
     let fresh = s.findings.iter().filter(|f| age(c, f).is_some_and(|d| d < 7)).count();
     let _ = write!(
         o,
-        "<div class=\"stats\"><div class=\"card stat\"><a href=\"/findings\"><h2>Open issues</h2><span class=\"num\">{}</span></a>{}</div>\
+        "<div class=\"stats\"><div class=\"card stat\"><a href=\"/findings\"><h2>Things to fix</h2><span class=\"num\">{}</span></a>{}{}</div>\
 <a class=\"card stat\" href=\"/findings#exposure=dormant\"><h2>Dormant</h2><span class=\"num\">{}</span><p class=\"sub\">Nothing runs or serves them. Still open.{}</p></a>\
 <a class=\"card stat\" href=\"/findings\"><h2>New in 7 days</h2><span class=\"num\">{}</span><p class=\"sub\">Application findings. Other kinds carry no date.</p></a>\
 <a class=\"card stat\" href=\"/findings#fixed\"><h2>Fixed and verified</h2><span class=\"num\">{}</span><p class=\"sub\">Application findings, last 30 days.</p></a></div>",
-        num(have && !(lost && total == 0), total),
-        if have { severity_bar(count_sev(s.findings.iter()), Some("")) } else { String::new() },
+        num(have && !(lost && total == 0), things(&s.findings).len()),
+        if have { severity_bar(count_sev(things(&s.findings).into_iter()), Some("")) } else { String::new() },
+        if total > 0 { format!("<p class=\"sub\">From {total} findings. One package, one file of secrets or one folder of old archives counts once.</p>") } else { String::new() },
         num(dated, dormant),
         if blocked > 0 { format!(" {blocked} more blocked by the web server.") } else { String::new() },
         num(dated, fresh),

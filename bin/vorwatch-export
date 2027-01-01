@@ -2,6 +2,7 @@
 """vorwatch-export: alerts and findings for a SIEM, a CI system or AWS Security Hub.
 
   vorwatch-export json   [FILE...]    print one JSON object per line
+                                      (no FILE and nothing piped in: every saved result)
   vorwatch-export syslog [FILE...]    send as RFC 5424 to VORWATCH_SYSLOG_ADDR
   vorwatch-export junit  [FILE...]    print one JUnit XML report
   vorwatch-export asff   [FILE...] --account-id ID --region NAME
@@ -14,6 +15,7 @@ import os
 import re
 import socket
 import ssl
+import stat
 import sys
 import time
 import urllib.parse
@@ -23,13 +25,20 @@ sys.dont_write_bytecode = True
 _l = importlib.machinery.SourceFileLoader("vwc", os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-cloud"))
 vwc = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwc", _l))
 _l.exec_module(vwc)
+_g = importlib.machinery.SourceFileLoader("vwg", os.path.join(os.path.dirname(os.path.realpath(__file__)), "vorwatch-gcommon"))
+vwg = importlib.util.module_from_spec(importlib.util.spec_from_loader("vwg", _g))
+_g.exec_module(vwg)
 
-PRIORITY = {"HIGH": 2, "MEDIUM": 4, "LOW": 5, "ALERT": 4, "ERROR": 3}   # syslog severity
+PRIORITY = {"CRITICAL": 2, "HIGH": 2, "MEDIUM": 4, "LOW": 5, "ALERT": 4, "ERROR": 3}   # syslog severity
 FACILITY = 13 * 8                                                       # log audit
 
 
 def clean(s):
     return re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", " ", vwc.redact_secrets(str(s)))[:2000]
+
+
+# what the dashboard and the MCP server read, and the software result
+SAVED = ("app-raw.txt", "libs-findings.txt", "extra-raw.txt", "imported-strix.txt", "software-findings.txt")
 
 
 def events(lines, plain):
@@ -40,6 +49,13 @@ def events(lines, plain):
         base = {"time": now, "host": host, "source": "vorwatch"}
         cols = line.split("\t")
         logged = re.match(r"^\[([^\]]*)\] ALERT: (.*)$", line)
+        # a library row has its own columns; the shared reader knows both layouts
+        library = cols[0] == "FIND" and len(cols) >= 8 and cols[1] in vwg.ECOSYSTEMS
+        if library:
+            for f in vwg.parse_lines(line)[0]:
+                yield dict(base, kind="finding", severity=f["sev"], check=clean(f["check"]), where=clean(f["path"]),
+                           message=clean(f["what"]), why=clean(f["why"]), fix=clean(f["fix"]), tier="default")
+            continue
         if cols[0] == "FIND" and len(cols) >= 7:
             base.update(kind="finding", severity=cols[2] if cols[2] in ("HIGH", "MEDIUM", "LOW") else "ERROR", check=clean(cols[1]),
                         where=clean(cols[3]), message=clean(cols[4]), why=clean(cols[5]), fix=clean(cols[6]),
@@ -121,7 +137,7 @@ def junit(items):
     return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(top, encoding="unicode")
 
 
-ASFF_LABEL = {"HIGH": "HIGH", "MEDIUM": "MEDIUM", "LOW": "LOW", "ALERT": "MEDIUM", "ERROR": "INFORMATIONAL"}
+ASFF_LABEL = {"CRITICAL": "CRITICAL", "HIGH": "HIGH", "MEDIUM": "MEDIUM", "LOW": "LOW", "ALERT": "MEDIUM", "ERROR": "INFORMATIONAL"}
 
 
 def aws_target(options):
@@ -191,11 +207,21 @@ def main(argv):
             except ValueError as e:
                 sys.stderr.write("vorwatch-export: %s\n" % e)
                 return 2
+        paths = argv[1:]
+        # no file named and nothing piped in (a terminal, or /dev/null from cron): the saved results themselves
+        if not paths and stat.S_ISCHR(os.fstat(0).st_mode):
+            data = os.environ.get("VORWATCH_DIR") or os.path.expanduser("~/.vorwatch")
+            paths = [p for p in (os.path.join(data, n) for n in SAVED) if os.path.isfile(p)]
+            plain = True   # the software result file holds alert lines with no stamp
+            if not paths:
+                sys.stderr.write("vorwatch-export: no saved results in %s: run 'vorwatch check' first\n" % data)
+                return 1
+            argv = argv[:1] + paths
         lines = []
-        for path in argv[1:]:
+        for path in paths:
             with open(_plain(path), encoding="utf-8", errors="replace") as f:
                 lines += f.read().split("\n")
-        if len(argv) == 1:
+        if not paths:
             lines = sys.stdin.buffer.read().decode("utf-8", "replace").split("\n")
         items = list(events(lines, plain))
         # junit and asff: empty input must not read as a clean result, so standard input is held to the same rule

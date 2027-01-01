@@ -3,6 +3,7 @@
 
 use crate::data::{clean, Finding, Sev, Snapshot};
 use crate::render::{self, badge, cell, esc, Ctx};
+use std::collections::hash_map::Entry as Slot;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
@@ -345,8 +346,36 @@ fn panel(i: usize, r: &Row) -> String {
     )
 }
 
+/// for the page only: one kernel source is installed as many packages that share every id, so those are one row.
+/// The CSV, SBOM and VEX keep a row for each package
+fn grouped(rows: Vec<Row>) -> Vec<Row> {
+    let mut at: HashMap<(String, String, String), usize> = HashMap::new();
+    let mut out: Vec<(Row, usize)> = Vec::new();
+    for r in rows {
+        if !r.package.starts_with("os:") {
+            out.push((r, 0));
+            continue;
+        }
+        match at.entry((r.id.clone(), r.version.clone(), r.place.clone())) {
+            Slot::Occupied(e) => out[*e.get()].1 += 1,
+            Slot::Vacant(e) => {
+                e.insert(out.len());
+                out.push((r, 0));
+            }
+        }
+    }
+    out.into_iter()
+        .map(|(mut r, more)| {
+            if more > 0 {
+                let _ = write!(r.package, " (+{more} more from the same version)");
+            }
+            r
+        })
+        .collect()
+}
+
 pub fn page(c: &Ctx) -> String {
-    let all = rows(c.s, c.now);
+    let all = grouped(rows(c.s, c.now));
     let mut o = String::new();
     let mut panels = String::new();
     render::notices(c.s, &mut o, false);
